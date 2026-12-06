@@ -1,0 +1,50 @@
+{
+  "format": "pulla-connector/v1",
+  "connector": {
+    "slug": "feishu-webhook",
+    "name": "飞书群通知",
+    "description": "飞书群通知",
+    "base_url_test": "https://open.feishu.cn",
+    "base_url_prod": "https://open.feishu.cn",
+    "allowed_hosts": [
+      "open.feishu.cn"
+    ],
+    "credential_slot": "feishu-webhook",
+    "credential_fields": [
+      "hook"
+    ]
+  },
+  "capabilities": [
+    {
+      "name": "notify",
+      "title": "发送飞书卡片",
+      "description": "发送飞书卡片",
+      "kind": "action",
+      "driver": "http_declarative",
+      "default_output_file": "notify.json",
+      "param_schema": [
+        {
+          "name": "message",
+          "label": "通知正文",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "spec": {
+        "method": "POST",
+        "endpoint": "open-apis/bot/v2/hook/${cred.hook}",
+        "body_template": {
+          "msg_type": "interactive",
+          "card": {
+            "elements": [
+              {
+                "tag": "markdown",
+                "content": "${message}"
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

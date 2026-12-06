@@ -1,0 +1,400 @@
+"""Admin-owned systems and reusable sealed capabilities. Work orders use published snapshots."""
+
+import io
+import re
+import json
+import sqlite3
+from copy import deepcopy
+from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+
+from pulla.templates.store import now
+from pulla.work import parameters
+from pulla.work.connector_slots import checked_values, slot_key, update_values
+from pulla.work.errors import Conflict, Missing
+from pulla.work.file_contract import require_files
+from pulla.work.hashing import fingerprint, pack
+from pulla.work.sealed_runner import SLOT_NAME, validate
+
+FORMAT = "pulla-connector/v1"
+META = ("slug", "name", "description", "base_url_test", "base_url_prod", "allowed_hosts", "credential_slot", "credential_fields", "personal_credential_fields")
+CAP = ("name", "title", "description", "kind", "driver", "default_output_file", "param_schema", "spec")
+IMPLEMENTATION = {"endpoint", "test", "prod", "method", "methods", "headers", "body_template", "credential_headers",
+                  "source", "service", "test_service", "capture", "execute", "reconcile", "mcp_arg_map",
+                  "sync_receipt", "preview_template", "contract_cases", "transport", "allowed_mcp_tools"}
+PACK_LIMIT = 8 * 1024 * 1024
+
+
+def _names(values, label, *, identifiers=False):
+    if not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values):
+        raise ValueError(label + "应为字符串列表")
+    names = list(dict.fromkeys(v.strip() for v in values))
+    if identifiers and not all(SLOT_NAME.fullmatch(v) for v in names):
+        raise ValueError(label + "中含无效标识")
+    return names
+
+
+def metadata(data):
+    if not isinstance(data, dict):
+        raise ValueError("连接器配置应为对象")
+    item = {key: str(data.get(key) or "").strip() for key in META if key not in {"allowed_hosts", "credential_fields", "personal_credential_fields"}}
+    item["credential_slot"] = item["credential_slot"] or item["slug"]
+    if not SLOT_NAME.fullmatch(item["slug"]) or not SLOT_NAME.fullmatch(item["credential_slot"]) or not item["name"]:
+        raise ValueError("请填写系统名称、有效的英文标识和凭证槽")
+    slot_key("test", item["credential_slot"])
+    hosts = [h.lower() for h in _names(data.get("allowed_hosts", []), "白名单")]
+    for host in hosts:
+        if urlsplit("https://" + host).hostname != host.strip("[]") or any(c in host for c in "/?#@"):
+            raise ValueError("白名单请仅填写主机名")
+    item["allowed_hosts"] = hosts
+    item["credential_fields"] = _names(data.get("credential_fields", []), "凭证字段", identifiers=True)
+    item["personal_credential_fields"] = _names(data.get("personal_credential_fields", []), "个人凭证字段", identifiers=True)
+    if set(item["credential_fields"]) & set(item["personal_credential_fields"]):
+        raise ValueError("共享与个人凭证字段不能重名")
+    for env in ("test", "prod"):
+        base = item["base_url_" + env]
+        if base:
+            parsed = urlsplit(base)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+                raise ValueError("环境基础地址应为 HTTPS 地址")
+    return item
+
+
+def compile_spec(system, cap, bindings=None, *, allow_unconfigured=False):
+    spec = deepcopy(cap["spec"])
+    spec.update(output_file=cap["default_output_file"], kind=cap["kind"], driver=cap["driver"], connector_tool=cap["name"],
+                param_schema=cap["param_schema"], allowed_hosts=list(system["allowed_hosts"]),
+                credential_slot=system["credential_slot"], credential_fields=system["credential_fields"],
+                personal_credential_fields=system.get("personal_credential_fields", []), input_bindings=bindings or {})
+    bases = {env: system["base_url_" + env] for env in ("test", "prod")}
+    spec["base_urls"] = bases
+    if "transport" in spec:
+        if not isinstance(spec["transport"], dict):
+            raise ValueError("transport 应为对象")
+        spec["transport"]["allowed_hosts"] = spec["allowed_hosts"]
+    endpoint = spec.pop("endpoint", "")
+    pending_base = False
+    if spec["driver"] == "http_declarative" and endpoint:
+        if not isinstance(endpoint, str):
+            raise ValueError("请填写接口路径")
+        phase = "capture" if spec["kind"] == "capture" else "execute"
+        absolute = bool(urlsplit(endpoint).scheme)
+        if not absolute:
+            spec["relative_endpoint"] = endpoint
+        for env, base in bases.items():
+            url = endpoint if absolute else ""
+            if not absolute and base:
+                url = urljoin(base.rstrip("/") + "/", endpoint.lstrip("/"))
+            spec[env] = {**spec.get(env, {}), phase: url}
+        pending_base = allow_unconfigured and not absolute and not bases["test"]
+        if not spec["test"][phase] and not pending_base:
+            raise ValueError("请先在连接器配置测试环境地址")
+    return validate(spec, pending_base=pending_base)
+
+
+def capability(system, body):
+    local = str(body.get("name") or "").removeprefix(system["slug"] + ".")
+    if not SLOT_NAME.fullmatch(local):
+        raise ValueError("请填写系统内唯一的英文能力标识")
+    output = require_files([body.get("default_output_file")], body.get("title") or local)[0]
+    raw = body.get("spec")
+    if not isinstance(raw, dict):
+        raise ValueError("请填写能力实现")
+    spec = {key: deepcopy(v) for key, v in raw.items() if key in IMPLEMENTATION}
+    item = dict(name=system["slug"] + "." + local, title=str(body.get("title") or local).strip(),
+                description=str(body.get("description") or ""), kind=body.get("kind") or raw.get("kind"),
+                driver=body.get("driver") or raw.get("driver"), param_schema=parameters.schema(body.get("param_schema", [])),
+                default_output_file=output, spec=spec)
+    compile_spec(system, item, allow_unconfigured=True)
+    return item
+
+
+_TEST_SLUG = re.compile(r"(?:^|[-_])(?:r\d+b\d+|errprobe\d*|testprobe\d*)(?:$|[-_])", re.I)
+
+
+def _directory_rows(db, where="", args=()):
+    rows = db.execute("SELECT id,slug,name FROM enterprise_connector" + where + " ORDER BY name,id", args)
+    systems = [{**dict(row), "test_system": bool(_TEST_SLUG.search(row["slug"]))} for row in rows]
+    # Stable partition before pagination keeps named production systems together.
+    return sorted(systems, key=lambda system: system["test_system"])
+
+
+class Connectors:
+    def __init__(self, templates):
+        self.store = templates.store
+        self.forge = templates.forge
+
+    @staticmethod
+    def _system(db, cid):
+        row = db.execute("SELECT * FROM enterprise_connector WHERE id=?", (cid,)).fetchone()
+        if not row:
+            raise Missing("找不到企业连接器")
+        item = dict(row)
+        for key in ("allowed_hosts", "credential_fields", "personal_credential_fields"):
+            item[key] = json.loads(item[key])
+        return item
+
+    def _status(self, system, *, actor=None):
+        fields = system["credential_fields" if actor is None else "personal_credential_fields"]
+        status = {}
+        for env in ("test", "prod"):
+            values = self.forge.secrets.get_json(slot_key(env, system["credential_slot"], actor=actor))
+            keys = sorted(k for k in fields if values.get(k))
+            status[env] = {"keys": keys, "configured": bool(keys) and len(keys) == len(fields)}
+        return status
+
+    def tools(self, db, *, connector_id=None, kind=None):
+        tools = self.store.list_library_tools(db, connector_id=connector_id, kind=kind)
+        for tool in tools:
+            if tool["connector_id"] and not self.forge.verified_connector(tool):
+                tool["verified_at"] = ""
+        return tools
+
+    def list(self, offset=0, limit=100, q=""):
+        with self.store.tx(False) as db:
+            systems = []
+            where = " WHERE LOWER(name) LIKE ? OR LOWER(slug) LIKE ?"
+            args = ("%" + q.lower() + "%",) * 2
+            rows = _directory_rows(db, where, args)
+            total = len(rows)
+            for row in rows[offset:offset + limit]:
+                cid = row["id"]
+                item = self._system(db, cid)
+                tools = self.tools(db, connector_id=cid)
+                systems.append({**item, "test_system": row["test_system"], "capability_count": len(tools), "verified_count": sum(bool(t["verified_at"]) for t in tools),
+                                "credentials": self._status(item)})
+            return {"personal_credentials": True, "total": total, "more": offset + limit < total, "connectors": systems, "ungrouped": self.store.list_library_tools(db, connector_id="")}
+
+    @staticmethod
+    def public_tool(item):
+        return {k: item[k] for k in ("name", "title", "description", "kind", "param_schema", "default_output_file", "verified_at")}
+
+    def design_tools(self):
+        with self.store.tx(False) as db:
+            return [self.public_tool(t) for t in self.tools(db) if t["connector_id"]]
+
+    def design_catalogue(self, cid=None):
+        with self.store.tx(False) as db:
+            if cid is None:
+                return {"connectors": _directory_rows(db)}
+            system = self._system(db, cid)
+            return {**{k: system[k] for k in ("id", "slug", "name")},
+                    "capabilities": [self.public_tool(t) for t in self.tools(db, connector_id=cid)]}
+
+    def get(self, cid):
+        with self.store.tx(False) as db:
+            item = self._system(db, cid)
+            return {**item, "credentials": self._status(item), "capabilities": self.tools(db, connector_id=cid)}
+
+    def resolve(self, *, cid=None, slug=None):
+        if cid and not slug:
+            with self.store.tx(False) as db:
+                row = db.execute("SELECT id FROM enterprise_connector WHERE id=? OR slug=? ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END LIMIT 1",
+                                 (cid, cid, cid)).fetchone()
+        else:
+            with self.store.tx(False) as db:
+                row = db.execute("SELECT id FROM enterprise_connector WHERE slug=?", (slug,)).fetchone()
+            if row and cid and cid != row[0]:
+                raise ValueError("系统 ID 和标识不匹配")
+        if not row:
+            raise Missing("找不到企业连接器")
+        return row[0]
+
+    def _personal(self, system, actor):
+        return {**{k: system[k] for k in ("id", "name", "slug", "personal_credential_fields")},
+                "credentials": self._status(system, actor=actor)}
+
+    def personal(self, actor):
+        with self.store.tx(False) as db:
+            rows = db.execute("SELECT id FROM enterprise_connector WHERE personal_credential_fields <> '[]' ORDER BY name,id")
+            return [self._personal(self._system(db, row[0]), actor) for row in rows]
+
+    def set_personal(self, actor, cid, env, values, *, clear=False):
+        with self.store.tx() as db:
+            system = self._system(db, cid)
+            fields = system["personal_credential_fields"]
+            if not fields:
+                raise Missing("此系统没有个人凭证字段")
+            key = slot_key(env, system["credential_slot"], actor=actor)
+            if clear:
+                update_values(self.forge.secrets, key, dict.fromkeys(fields, ""))
+            else:
+                update_values(self.forge.secrets, key, checked_values(values, fields))
+            return self._personal(system, actor)
+
+    def _insert(self, db, actor, item):
+        cid, stamp = str(uuid4()), now()
+        values = [pack(item[k]) if isinstance(item[k], list) else item[k] for k in META]
+        placeholders = ",".join("?" for _ in range(len(META) + 4))
+        try:
+            db.execute(f"INSERT INTO enterprise_connector(id,{','.join(META)},created_at,updated_at,created_by) VALUES({placeholders})",
+                       (cid, *values, stamp, stamp, actor))
+        except sqlite3.IntegrityError as exc:
+            raise Conflict("连接器标识已存在：" + item["slug"]) from exc
+        self.forge.secrets.seal_existing_work_slot(item["credential_slot"])
+        return cid
+
+    def save_system(self, actor, body, cid=None):
+        with self.store.tx() as db:
+            old = self._system(db, cid) if cid else {}
+            item = metadata({**old, **body})
+            credentials = body.get("credentials", {})
+            if not isinstance(credentials, dict) or set(credentials) - {"test", "prod"}:
+                raise ValueError("共享凭证请按 test 或 prod 环境填写")
+            for fields in credentials.values():
+                checked_values(fields, item["credential_fields"])
+            if cid:
+                if old["slug"] != item["slug"]:
+                    raise ValueError("系统标识已用于能力引用，请保留原标识")
+                values = [pack(item[k]) if isinstance(item[k], list) else item[k] for k in META]
+                db.execute(f"UPDATE enterprise_connector SET {','.join(k+'=?' for k in META)}, updated_at=? WHERE id=?",
+                           (*values, now(), cid))
+                self.forge.secrets.seal_existing_work_slot(item["credential_slot"])
+                prod_retargeted = bool(old["base_url_prod"]) and old["base_url_prod"] != item["base_url_prod"]
+                if prod_retargeted or any(old[k] != item[k] for k in META if k not in {"name", "description", "base_url_prod"}):
+                    db.execute("UPDATE sealed_library SET verified_at='' WHERE connector_id=?", (cid,))
+            else:
+                cid = self._insert(db, actor, item)
+            for env, fields in credentials.items():
+                changed = update_values(self.forge.secrets, slot_key(env, item["credential_slot"]), fields)
+                if changed and env == "test":
+                    db.execute("""UPDATE sealed_library SET verified_at='' WHERE connector_id IN
+                                  (SELECT id FROM enterprise_connector WHERE credential_slot=?)""", (item["credential_slot"],))
+        return self.get(cid)
+
+    def delete(self, cid, name=None):
+        with self.store.tx() as db:
+            system = self._system(db, cid)
+            if name is not None:
+                item = self._tool(db, system, name)
+                self.store.delete_library_tool(db, item["name"])
+            else:
+                db.execute("DELETE FROM sealed_library WHERE connector_id=?", (cid,))
+                db.execute("DELETE FROM enterprise_connector WHERE id=?", (cid,))
+
+    def _tool(self, db, system, name):
+        local = name.removeprefix(system["slug"] + ".")
+        item = self.store.get_library_tool(db, system["slug"] + "." + local)
+        if item["connector_id"] != system["id"]:
+            raise Missing("该系统下没有这条能力")
+        return item
+
+    def _save(self, db, actor, system, cap, move_from=None, *, create_only=False):
+        spec = {**cap["spec"], "kind": cap["kind"], "driver": cap["driver"]}
+        existing = db.execute("SELECT connector_id FROM sealed_library WHERE name=?", (cap["name"],)).fetchone()
+        if existing and existing[0] != system["id"] and move_from != cap["name"]:
+            raise Conflict("能力标识已被占用")
+        if existing and not move_from:
+            current = self.store.get_library_tool(db, cap["name"])
+            if current["spec"] == spec and all(current[k] == cap[k] for k in CAP if k != "spec"):
+                return current
+            if create_only:
+                raise Conflict("该标识已有能力，请更换标识或打开已有能力编辑")
+        if move_from:
+            original = self.store.get_library_tool(db, move_from)
+            if original["connector_id"] or (existing and move_from != cap["name"]):
+                raise Conflict("仅可移入未分组能力，且不能覆盖已有能力")
+            self.store.delete_library_tool(db, move_from)
+        self.store.upsert_library_tool(db, actor, cap["name"], title=cap["title"], description=cap["description"],
+                                       spec=spec)
+        db.execute("""UPDATE sealed_library SET connector_id=?, param_schema=?, default_output_file=?, verified_at=''
+                      WHERE name=?""", (system["id"], pack(cap["param_schema"]), cap["default_output_file"], cap["name"]))
+        return self.store.get_library_tool(db, cap["name"])
+
+    def save_cap(self, actor, cid, body):
+        with self.store.tx() as db:
+            system = self._system(db, cid)
+            cap = capability(system, body)
+            return self._save(db, actor, system, cap, body.get("move_from"), create_only=body.get("create_only") is True)
+
+    def _compiled(self, db, cid, name, bindings=None):
+        system = self._system(db, cid)
+        tool = self._tool(db, system, name)
+        return compile_spec(system, tool, bindings), tool
+
+    def binding(self, cid, name, bindings):
+        with self.store.tx(False) as db:
+            spec, tool = self._compiled(db, cid, name, bindings)
+            return {"spec": spec, "default_output_file": tool["default_output_file"]}
+
+    def test(self, cid, name, values, *, actor="", requests=None, expected_digest=None):
+        with self.store.tx(False) as db:
+            spec, tool = self._compiled(db, cid, name)
+            if expected_digest is not None and expected_digest != fingerprint([cid, name, tool["updated_at"], self._system(db, cid)["updated_at"]]):
+                raise Conflict("能力配置已更新，请重新核对")
+            handler = self.forge._handler(spec, environment="test", secrets=self.forge.secrets, mcp=self.forge.mcp)
+            credentials = handler.credentials(actor=actor)
+        snapshots = self.forge.snapshots(spec)
+        requests = [] if requests is None else requests
+        result = self.forge.run_sample(spec, {"proposal": values}, snapshots, request_log=requests, actor=actor)
+        with self.store.tx() as db:
+            current, row = self._compiled(db, cid, name)
+            if (current != spec or row["updated_at"] != tool["updated_at"] or self.forge.snapshots(spec) != snapshots
+                    or credentials != handler.credentials(actor=actor)):
+                raise Conflict("能力已更新，请重新试跑")
+            stamp = now()
+            db.execute("UPDATE sealed_library SET verified_at=?, verified_snapshot=? WHERE name=?", (stamp, fingerprint(snapshots), row["name"]))
+        return {"verified_at": stamp, "result": result, "request_preview": requests}
+
+    def export(self, cid):
+        data = self.get(cid)
+        caps = []
+        for tool in sorted(data["capabilities"], key=lambda item: item["name"]):
+            item = {k: tool[k] for k in CAP}
+            item.update(name=item["name"].removeprefix(data["slug"] + "."), spec={k: v for k, v in item["spec"].items() if k in IMPLEMENTATION})
+            caps.append(item)
+        bundle = {"format": FORMAT, "connector": {k: data[k] for k in META}, "capabilities": caps}
+        return bundle
+
+    def import_pack(self, actor, bundle, confirm):
+        if not isinstance(bundle, dict) or bundle.get("format") != FORMAT or not isinstance(bundle.get("connector"), dict):
+            raise ValueError("请选择 pulla-connector/v1 连接器包")
+        system = metadata(bundle["connector"])
+        if not isinstance(bundle.get("capabilities"), list):
+            raise ValueError("缺少能力清单")
+        caps = [capability(system, entry) for entry in bundle["capabilities"] if isinstance(entry, dict)]
+        if len(caps) != len(bundle["capabilities"]) or len({c["name"] for c in caps}) != len(caps):
+            raise ValueError("能力清单无效或标识重复")
+        if not confirm:
+            return {"connector": system, "capabilities": [{k: c[k] for k in CAP if k != "spec"} for c in caps]}
+        with self.store.tx() as db:
+            cid = self._insert(db, actor, system)
+            for cap in caps:
+                self._save(db, actor, {**system, "id": cid}, cap)
+        return self.get(cid)
+
+
+def zip_pack(bundle):
+    buffer = io.BytesIO()
+    bundle = deepcopy(bundle)
+    with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
+        for tool in bundle["capabilities"]:
+            if tool["driver"] == "python_isolated":
+                spec = tool["spec"]
+                path = f"scripts/{tool['name']}.py"
+                archive.writestr(path, spec.pop("source"))
+                spec["source_file"] = path
+        archive.writestr(bundle["connector"]["slug"] + ".connector.json", json.dumps(bundle, ensure_ascii=False, indent=2))
+    return buffer.getvalue()
+
+
+def read_pack(raw):
+    if len(raw) > PACK_LIMIT:
+        raise ValueError("连接器包超过 8 MiB")
+    if not raw.startswith(b"PK"):
+        return json.loads(raw)
+    try:
+        with ZipFile(io.BytesIO(raw)) as archive:
+            entries = archive.infolist()
+            manifests = [e.filename for e in entries if e.filename.endswith(".connector.json")]
+            if len(manifests) != 1 or sum(e.file_size for e in entries) > PACK_LIMIT:
+                raise ValueError("ZIP 需包含一份连接器清单，解包大小上限为 8 MiB")
+            bundle = json.loads(archive.read(manifests[0]))
+            for cap in bundle["capabilities"]:
+                spec = cap["spec"]
+                if "source_file" in spec:
+                    spec["source"] = archive.read(spec.pop("source_file")).decode("utf-8")
+            return bundle
+    except (BadZipFile, KeyError, TypeError, UnicodeError, RuntimeError) as exc:
+        raise ValueError("连接器 ZIP 或脚本文件无效") from exc

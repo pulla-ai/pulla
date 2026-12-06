@@ -1,0 +1,356 @@
+"""Draft-specific handler tests and immutable publication manifests."""
+
+import base64
+import json
+from copy import copy
+from hashlib import sha256
+from uuid import uuid4
+
+from pulla.work import line
+from pulla.work.declaration import load_pack
+from pulla.work.errors import Conflict, Missing
+from pulla.work.hashing import fingerprint, pack
+from pulla.work.sealed_runner import SealedHandler
+from pulla.templates.schema import draft_issues
+
+
+class Forge:
+    def __init__(self, store, base, secrets, mcp, *, test_handlers=None):
+        self.store = store
+        self.base = base
+        self.test_base = test_handlers or base
+        self.secrets = secrets
+        self.mcp = mcp
+
+    def _handler(self, spec, **options):
+        if spec.get("driver") == "demo_finance":
+            from pulla.packs.onboarding import Finance
+            store = Finance(self.secrets.root.parent / ("demo_finance_" + options["environment"] + ".sqlite"))
+            options["local_call"] = store.run
+        return SealedHandler(spec, **options)
+
+    def snapshots(self, spec):
+        if spec.get("driver") != "mcp_sealed":
+            return {}
+        snapshots = {}
+        for env in ("test", "prod"):
+            name = spec.get("test_service", spec["service"]) if env == "test" else spec["service"]
+            try:
+                service = self.mcp.store.get_enterprise(name, include_connector_sources=True)
+            except Missing as exc:
+                raise Conflict("找不到企业封印服务 " + name) from exc
+            phases = ["capture"] if spec["kind"] == "capture" else ["execute", "reconcile"]
+            for phase in phases:
+                if phase == "reconcile" and not spec.get(phase):
+                    continue
+                tool = next((t for t in service["tools"] if t["name"] == spec.get(phase)), {})
+                if (
+                    service["status"] != "published"
+                    or not tool
+                    or not (tool.get("seal_for_work") or spec.get("connector_tool"))
+                    or (phase != "execute" and not tool.get("readonly"))
+                ):
+                    raise Conflict("请为 " + name + " 启用对应封印，读取和对账需标记只读")
+            snapshots[env] = {k: service[k] for k in ("name", "config", "transport", "auth_schema")}
+        return snapshots
+
+    def verified_connector(self, tool):
+        if not tool["verified_at"] or tool["driver"] != "mcp_sealed":
+            return bool(tool["verified_at"])
+        try:
+            current = self.snapshots({**tool["spec"], "connector_tool": tool["name"]})
+        except (ValueError, Missing):
+            return False
+        return tool["verified_snapshot"] == fingerprint(current)
+
+    @staticmethod
+    def output_spec(body, name, spec):
+        files = [f for slot in body.get("slots", []) if slot.get("handler") == name
+                 for f in (slot.get("expected_files") or []) if isinstance(f, str)]
+        if not files:
+            return spec
+        return {**spec, "output_file": next((f for f in files if f.lower().endswith(".json")), files[0])}
+
+    @staticmethod
+    def test_definition(spec):
+        definition = {k: v for k, v in spec.items() if k not in {"prod", "base_urls", "relative_endpoint"}}
+        # Previously tested handlers implicitly have no personal fields.
+        if not definition.get("personal_credential_fields"):
+            definition.pop("personal_credential_fields", None)
+        if "base_urls" in spec:
+            definition["base_test"] = spec["base_urls"].get("test")
+        if "transport" in definition:
+            definition["transport"] = {k: v for k, v in spec["transport"].items() if k != "prod"}
+        return definition
+
+    def test_digest(self, body, name, spec, snapshots):
+        tested = self.test_definition(self.output_spec(body, name, spec))
+        return fingerprint([tested, snapshots.get("test")])
+
+    def production_base(self, ref):
+        with self.store.tx(False) as db:
+            row = db.execute("SELECT base_url_prod FROM enterprise_connector WHERE slug=?", (ref.split(".", 1)[0],)).fetchone()
+        if row is None:
+            return None  # A removed directory entry leaves the published endpoint in effect.
+        if not row[0]:
+            raise Conflict("尚未配置该连接器的生产地址")
+        return row[0]
+
+    def registry(self, body, env):
+        base = self.test_base if env == "test" else self.base
+        registry = copy(base)
+        registry._specs = dict(base._specs)
+        for name, spec in (body.get("forged_handlers") or {}).items():
+            handler = self._handler(
+                self.output_spec(body, name, spec),
+                environment=env,
+                secrets=self.secrets,
+                mcp=self.mcp,
+                service_snapshot=(body.get("sealed_services", {}).get(name) or {}).get(env)
+                if env == "prod"
+                else None,
+            )
+            if env == "prod" and spec.get("connector_tool"):
+                handler.production_base = self.production_base
+            register = registry.register_capture if spec["kind"] == "capture" else registry.register_action
+            register(name, handler)
+        return registry
+
+    def test(self, tid, name, sample, *, requests=None, actor=""):
+        with self.store.tx(False) as db:
+            body = self.store.current_draft(db, tid)["body"]
+        spec = (body.get("forged_handlers") or {}).get(name)
+        if not spec:
+            raise ValueError("请先保存封印配置")
+        snapshots = self.snapshots(spec)
+        requests = [] if requests is None else requests
+        result = self.run_sample(self.output_spec(body, name, spec), sample, snapshots, request_log=requests, actor=actor)
+        digest = self.test_digest(body, name, spec, snapshots)
+        with self.store.tx() as db:
+            current_body = self.store.current_draft(db, tid)["body"]
+            current = (current_body.get("forged_handlers") or {}).get(name)
+            if not current or self.test_digest(current_body, name, current, self.snapshots(current)) != digest:
+                raise Conflict("处理器已更新，请重新测试")
+            db.execute(
+                "INSERT INTO handler_test(template_id,name,digest,receipt) VALUES(?,?,?,?) ON CONFLICT(template_id,name,digest) DO UPDATE SET receipt=excluded.receipt", (tid, name, digest, pack(result))
+            )
+        return {"name": name, "sha256": digest, "result": result, "request_preview": requests}
+
+    def run_sample(self, spec, sample, snapshots, *, request_log=None, actor=""):
+        handler = self._handler(
+            spec,
+            environment="test",
+            secrets=self.secrets,
+            mcp=self.mcp,
+            service_snapshot=snapshots.get("test"),
+        )
+        handler.request_log = request_log
+        cases = spec.get("contract_cases", [])
+        if spec["driver"] == "python_isolated":
+            from pulla.work.sealed_runner import _fn_arg_count
+
+            main_phase = "capture" if spec["kind"] == "capture" else "execute"
+            uses_ctx = _fn_arg_count(spec.get("source", ""), main_phase) >= 2
+            if not cases and not uses_ctx and "param_schema" not in spec:
+                raise Conflict("请先为隔离 Python 包补充至少一条契约样例")
+            for case in cases:
+                actual = handler.python(
+                    case["phase"], case["input"], handler.credentials(actor=actor) if case["phase"] != "prepare" else {}
+                )
+                if not isinstance(actual, dict) or not all(
+                    actual.get(k) == v for k, v in case["expect"].items()
+                ):
+                    raise Conflict("Python 契约样例的输出与期望不一致")
+        def file_bytes(val):
+            if isinstance(val, dict):
+                content = val.get("content", "")
+                return base64.b64decode(content, validate=True) if val.get("encoding") == "base64" else content.encode("utf-8")
+            return val.encode("utf-8") if isinstance(val, str) else bytes(val)
+
+        inline_files: dict[str, dict[str, bytes]] = {}
+        for sid, fmap in (sample.get("slot_files") or {}).items():
+            if isinstance(fmap, dict):
+                inline_files[sid] = {
+                    str(fn): file_bytes(val)
+                    for fn, val in fmap.items()
+                }
+        slots_doc = {}
+        for sid, val in (sample.get("slots") or {}).items():
+            if isinstance(val, dict) and ("data" in val or "files" in val):
+                slots_doc[sid] = val
+            elif isinstance(val, dict):
+                slots_doc[sid] = {"data": val, "files": []}
+        doc = {"owner": actor, "scope": sample.get("scope", {}), "slots": slots_doc, "revision": 1}
+        if spec["driver"] == "demo_finance":
+            doc["order_id"] = "sample-" + uuid4().hex
+        with handler.blob_context(None, inline_files):
+            if spec["kind"] == "capture":
+                result = handler.capture(doc, sample.get("proposal"))
+                if not result:
+                    raise Conflict("读回结果为空")
+            else:
+                preview = handler.prepare(doc, sample.get("proposal", {}))
+                request = str(uuid4())
+                try:
+                    dispatch = handler.execute(doc, preview, request)
+                    skip_reconcile = bool(handler.spec.get("sync_receipt")) or (
+                        spec["driver"] == "mcp_sealed" and not spec.get("reconcile")
+                    )
+                    receipt = dispatch if skip_reconcile else handler.reconcile(doc, request)
+                except (Conflict, ValueError) as exc:
+                    msg = str(exc)
+                    if request not in msg:
+                        msg = f"{msg}（request_id={request}，可凭此单号做只读核对）"
+                    raise type(exc)(msg) from exc
+                if dispatch.status == "failed" or receipt.status != "done":
+                    snippet = json.dumps(receipt.data or dispatch.data or {}, ensure_ascii=False)[:320]
+                    raise Conflict(
+                        f"测试动作未获得成功回执（request_id={request}，"
+                        f"execute={dispatch.status}，reconcile={receipt.status}）：{snippet}"
+                    )
+                result = {"request_id": request, "preview": preview, "receipt": receipt.data}
+        return result
+
+    def audit(self, db, tid, body, *, seal=False):
+        registry = self.registry(body, "test")
+        issues = draft_issues(body, registry)
+        from pulla.templates.connectors import Connectors, compile_spec
+        verified = set()
+        prod_issues = []
+        connector_names = {}
+        capability_titles = {}
+        for slot in body.get("slots", []):
+            reference = slot.get("connector_tool")
+            if not reference:
+                continue
+            try:
+                tool = self.store.get_library_tool(db, reference)
+                system = Connectors._system(db, tool["connector_id"])
+                connector_names[reference] = system["name"]
+                capability_titles[reference] = tool["title"]
+                latest = compile_spec(system, tool, slot.get("input_bindings"))
+                bound = (body.get("forged_handlers") or {}).get(slot.get("handler")) or {}
+                # An address used only in production does not change what the test exercised.
+                latest_test = self.test_definition(latest)
+                bound_test = self.test_definition(bound)
+                # Declarations saved before output_file was recorded inherit the slot's file contract.
+                bound_test.setdefault("output_file", latest_test.get("output_file"))
+                if latest_test != bound_test:
+                    raise ValueError("请同步连接器最新定义并重新试跑")
+                phases = ["capture"] if latest["kind"] == "capture" else (
+                    ["execute"] if latest.get("sync_receipt") else ["execute", "reconcile"])
+                if latest["driver"] == "http_declarative" and any(not latest.get("prod", {}).get(p) for p in phases):
+                    prod_issues.append({"code":"prod_address","connector_id":system["id"],"message":system["name"] + " 尚未配置生产地址"})
+                if seal:
+                    body["forged_handlers"][slot["handler"]] = latest
+                expected_json = any(f.lower().endswith(".json") for f in slot.get("expected_files", []) if isinstance(f, str))
+                checked_json = tool["default_output_file"].lower().endswith(".json")
+                if self.verified_connector(tool) and (not expected_json or checked_json):
+                    verified.add(slot["handler"])
+            except (ValueError, Missing) as exc:
+                issues.append({"code": "connector", "connector_id": tool["connector_id"] if reference in connector_names else None, "handler": slot.get("handler"), "message": f"{slot.get('label') or reference} · {exc}"})
+        manifest = {}
+        credential_slots: dict[str, dict[str, bool]] = {}
+        for name, spec in (body.get("forged_handlers") or {}).items():
+            snapshots = self.snapshots(spec)
+            if seal and snapshots:
+                body.setdefault("sealed_services", {})[name] = snapshots
+            digest = fingerprint([spec, snapshots])
+            test_digest = self.test_digest(body, name, spec, snapshots)
+            tested = name in verified or db.execute(
+                "SELECT 1 FROM handler_test WHERE template_id=? AND name=? AND digest IN (?,?)",
+                (tid, name, test_digest, digest)
+            ).fetchone()
+            if spec["driver"] == "http_declarative" and not spec.get("connector_tool"):
+                phases = ["capture"] if spec["kind"] == "capture" else (["execute"] if spec.get("sync_receipt") else ["execute","reconcile"])
+                if any(not (spec.get("prod") or {}).get(p) for p in phases):
+                    prod_issues.append({"code":"prod_address", "handler":name, "message":f"{name} 尚未配置完整生产地址"})
+            slot = str(spec.get("credential_slot") or "").strip()
+            slot_required = slot and spec.get("credential_fields") != []
+            if slot_required:
+                status = credential_slots.setdefault(slot, {"test": True, "prod": True})
+                for env in status:
+                    values = self.secrets.get_json("work-" + env + "-" + slot)
+                    status[env] = status[env] and bool(values) and all(values.get(k) for k in spec.get("credential_fields", []))
+            manifest[name] = {
+                "sha256": digest,
+                "tested": bool(tested),
+                "driver": spec["driver"],
+                "hosts": (spec.get("transport") or spec).get("allowed_hosts", []),
+                "credential_slot": slot or None,
+            }
+            if spec["driver"] == "python_isolated":
+                manifest[name]["source_sha256"] = sha256(spec["source"].encode()).hexdigest()
+                manifest[name]["contract_cases"] = len(spec.get("contract_cases", []))
+            if not tested:
+                issues.append({"code": "test", "handler": name, "message": name + " 尚未通过单步测试"})
+
+        for name, info in manifest.items():
+            slot = info.get("credential_slot")
+            if slot in credential_slots and not credential_slots[slot]["prod"]:
+                issue = {
+                    "code": "prod_credential",
+                    "handler": name,
+                    "slot": slot,
+                    "message": f"{name} 尚未配置生产环境安全凭证槽「{slot}」",
+                }
+                bound_tool = (body.get("forged_handlers") or {}).get(name, {}).get("connector_tool")
+                if bound_tool in connector_names:
+                    issue["connector_id"] = self.store.get_library_tool(db, bound_tool)["connector_id"]
+                prod_issues.append(issue)
+
+        checked = []
+        if not issues:
+            pack_obj = load_pack(body, handlers=registry)
+            labels = pack_obj.labels()
+            for route in pack_obj.routes:
+                doc = line.new_order(
+                    route.steps,
+                    route.confirm,
+                    pack_obj.action_ids(),
+                    optional=[s.id for s in pack_obj.slots if s.optional],
+                )
+                for step in route.steps:
+                    if line.current(doc) != step:
+                        raise ValueError("路线中的步骤无法按声明顺序办理")
+                    spec_slot = pack_obj.slot(step)
+                    synth_files = []
+                    for pat in spec_slot.expected_files:
+                        clean = str(pat or "").strip()
+                        if not clean:
+                            continue
+                        if clean.startswith("*."):
+                            fname = "sample" + clean[1:]
+                        elif clean.startswith("."):
+                            fname = "sample" + clean
+                        else:
+                            fname = clean.replace("*", "sample").replace("?", "x")
+                        synth_files.append({"filename": fname, "sha256": "0" * 64})
+                    value = {"data": {"test": True}, "files": synth_files}
+                    if step in doc["actions"]:
+                        line.begin(doc, labels, step, "contract-check")
+                        line.finish(doc, labels, step, value)
+                    else:
+                        line.put(doc, labels, step, value)
+                    if step in route.confirm:
+                        line.confirm(doc, labels, step, "contract-check")
+                if line.current(doc):
+                    raise ValueError("路线最后一个步骤必须允许完工")
+                checked.append(route.id)
+        for slot, ready in credential_slots.items():
+            if not ready["test"]:
+                issues.append({"code":"test_credential", "slot":slot, "message":f"尚未配置测试环境凭证槽「{slot}」"})
+        test_ready = all(v["test"] for v in credential_slots.values())
+        prod_ready = not prod_issues
+        return {
+            "ok": not issues,
+            "test_ready": not issues and test_ready,
+            "prod_ready": not issues and prod_ready,
+            "issues": issues,
+            "prod_issues": prod_issues,
+            "handlers": manifest,
+            "credential_slots": credential_slots,
+            "checked_routes": checked,
+            "connector_names": connector_names,
+            "capability_titles": capability_titles,
+        }

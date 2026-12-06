@@ -1,0 +1,2057 @@
+<script setup lang="ts">
+import { streamTurn } from "../api";
+import {relativeName, droppedFiles} from "../droppedFiles";
+import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { api, modelApi, request, type AskQuestion, type ChatSessionDetail, type ChatTurn, type InteractionField, type WorkSummary, type WorkspaceFile, summarizeArgs, toolTitle, type ToolStep } from "../api";
+import { designSession, post, type CatalogueItem } from "../workApi";
+import OpeningCard from "./work/OpeningCard.vue";
+import CredentialSlotCard from "./work/CredentialSlotCard.vue";
+import MarkdownText from "./MarkdownText.vue";
+import ModelSwitcher from "./ModelSwitcher.vue";
+const FileManager = defineAsyncComponent(() => import("./files/FileManager.vue"));
+import MakeSkillButton from "./skills/MakeSkillButton.vue";
+import ConfirmButton from "./ConfirmButton.vue";
+import { mergeTextDelta } from "../stream";
+import { toolsOpenDefault } from "../prefs";
+import { RouterLink, useRouter } from "vue-router";
+import { t } from "../i18n";
+
+const router = useRouter();
+const enteringStudio = ref(false);
+
+const props = defineProps<{ sessionId: string; studio?: boolean; openingInPanel?: boolean }>();
+const emit = defineEmits<{
+  deleted: [];
+  created: [id: string];
+  updated: [detail: ChatSessionDetail];
+  handoff: [];
+  browser: [];
+  workbench: [];
+  filesOpen: [];
+  launchTemplate: [kind: string, title: string];
+}>();
+const detail = ref<ChatSessionDetail | null>(null);
+const pendingWorkStep = computed(() => (detail.value?.work as import("../workApi").Order | undefined)?.steps?.find(s => s.waiting_confirm) ||
+  ((detail.value?.work as import("../workApi").Order | undefined)?.preview ? { label: t("chat.externalAction") } : undefined));
+const text = ref("");
+const pendingModel = ref("");
+const confirmDeleteSession = ref(false);
+const contextOpen = ref(false);
+const moreAlignLeft = ref(false);
+const moreWrap = ref<HTMLElement | null>(null);
+function mention(value:string){text.value+=value;nextTick(()=>composerBox.value?.focus())}
+async function enterTemplateStudio() {
+  const card = detail.value?.work_card;
+  if (!card || card.type !== "template_design" || enteringStudio.value) return;
+  enteringStudio.value = true;
+  error.value = "";
+  try {
+    if (props.sessionId) {
+      await uploadPending(props.sessionId);
+    }
+    const targetUrl = await designSession(undefined, undefined, false, props.sessionId || undefined, {
+      title: String(card.title || "").trim(),
+      brief: String(card.brief || "").trim(),
+      domain: String(card.domain || "general").trim(),
+    });
+    if (props.sessionId) {
+      await post("/api/work/open/cancel", { session_id: props.sessionId }).catch(() => {});
+    }
+    await router.push(targetUrl);
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    enteringStudio.value = false;
+  }
+}
+
+async function dismissTemplateDesignCard() {
+  if (!props.sessionId) return;
+  try {
+    await post("/api/work/open/cancel", { session_id: props.sessionId });
+    await syncWork();
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+async function syncWork(){
+  if(!props.sessionId)return;
+  const id = props.sessionId, generation = pumpGen.value;
+  const latest = await api.getSession(id);
+  if (props.sessionId !== id || generation !== pumpGen.value) return;
+  detail.value = latest;
+  emit("updated", latest);
+  if(detail.value.active_turn_id && !busy.value){
+    turnId.value=detail.value.active_turn_id;
+    busy.value=true;
+    void pump(props.sessionId,turnId.value,detail.value.pending_permissions||[]);
+  }
+}
+async function importedMaterials(){
+  const instruction = t("chat.importedMaterialsPrompt");
+  if(busy.value && turnId.value) await api.supplementTurn(props.sessionId,turnId.value,instruction);
+  else await api.sendChat(props.sessionId,instruction,true);
+  await syncWork();
+}
+async function relayWork(instruction: string) {
+  if (!props.sessionId || !instruction.trim()) return;
+  await syncWork();
+  if (detail.value?.model?.configured === false) return;
+  try {
+    if (busy.value && turnId.value) await api.supplementTurn(props.sessionId, turnId.value, instruction);
+    else await api.sendChat(props.sessionId, instruction, true);
+    await syncWork();
+  } catch {
+    /* Keep lamp state refreshed even if auto-relay cannot start a model turn. */
+  }
+}
+function closeFiles() {
+  if (fileManager.value && !fileManager.value.canLeave()) return;
+  showFiles.value = false;
+}
+function toggleFiles() {
+  if (showFiles.value) { closeFiles(); return; }
+  showFiles.value = !showFiles.value;
+  showBind.value = false;
+  if (showFiles.value) {
+    emit("filesOpen");
+    void refreshFiles();
+  }
+}
+defineExpose({syncWork,mention,uploadPending,importedMaterials,relayWork,closeFiles});
+const error = ref("");
+const busy = ref(false);
+const status = ref("");
+const streamText = ref("");
+const turnId = ref("");
+const fileInput = ref<HTMLInputElement | null>(null);
+const files = ref<WorkspaceFile[]>([]);
+const fileManager = ref<InstanceType<typeof FileManager> | null>(null);
+const editingTitle = ref(false);
+const titleDraft = ref("");
+
+type PermissionCard = {
+  kind?: "permission" | "question" | "form";
+  request_id: string;
+  tool: string;
+  questions?: AskQuestion[];
+  title?: string;
+  description?: string;
+  fields?: InteractionField[];
+  confirm_label?: string;
+  cancel_label?: string;
+  reason?: string;
+  arguments?: Record<string, unknown>;
+  expires_at?: string;
+};
+const permissions = ref<PermissionCard[]>([]);
+const questionDrafts = ref<Record<string, Record<string, string | string[]>>>({});
+const questionOthers = ref<Record<string, Record<string, string>>>({});
+const formDrafts = ref<Record<string, Record<string, string | number | boolean>>>({});
+const failed = ref<{ message: string; code: string; detail?: string } | null>(null);
+const GENERIC_REASONS = new Set([
+  "\u547d\u4ee4\u9700\u8981\u786e\u8ba4",
+  "MCP \u5de5\u5177\u9700\u8981\u786e\u8ba4",
+  "\u6309\u4f60\u7684\u8bbe\u7f6e\uff0c\u4f7f\u7528\u524d\u9700\u8981\u786e\u8ba4",
+]);
+
+function failFrom(err: unknown): { message: string; code: string; detail?: string } {
+  const status = (err as { status?: number }).status;
+  const raw = err instanceof Error ? err.message : "";
+  if (status && status >= 500) {
+    return { message: t("chat.errServerRetry"), code: "internal", detail: t("chat.requestFailedCode", { status }) };
+  }
+  if (status === 401 || status === 403) {
+    return { message: t("chat.errAuth"), code: "auth", detail: raw || undefined };
+  }
+  if (status && status >= 400) {
+    const generic = /(\u8bf7\u6c42\u5931\u8d25\uff08\d+\uff09|Request failed \(\d+\))/.test(raw);
+    return { message: raw && !generic ? raw : t("chat.errTurnFailed"), code: "internal", detail: raw || t("chat.requestFailedCode", { status }) };
+  }
+  return { message: t("chat.errNetwork"), code: "network", detail: raw || undefined };
+}
+
+function cardCommand(card: PermissionCard): string {
+  const args = card.arguments;
+  if (!args || typeof args !== "object") return "";
+  if (typeof args.command === "string" && args.command.trim()) return args.command;
+  if (typeof args.cmd === "string" && args.cmd.trim()) return args.cmd;
+  if (typeof args.path === "string" && Object.keys(args).length === 1) return args.path;
+  if (typeof args.url === "string" && Object.keys(args).length === 1) return args.url;
+  try {
+    return JSON.stringify(args, null, 2);
+  } catch {
+    return summarizeArgs(args);
+  }
+}
+
+function cardReason(card: PermissionCard): string {
+  const reason = (card.reason || "").trim();
+  return reason && !GENERIC_REASONS.has(reason) ? reason : "";
+}
+const works = ref<WorkSummary[]>([]);
+const bindChoice = ref("");
+const showFiles = ref(false);
+const showBind = ref(false);
+const stopping = ref(false);
+const pumpGen = ref(0);
+let turnStreamAbort: AbortController | null = null;
+let sending: { session: string | undefined; cancelled: boolean } | null = null;
+function leaveTurn() {
+  pumpGen.value++;
+  turnStreamAbort?.abort();
+  sending = null;
+  turnId.value = "";
+  busy.value = stopping.value = false;
+  status.value = "";
+  failed.value = null;
+}
+watch(pumpGen, () => turnStreamAbort?.abort(), { flush: "sync" });
+onUnmounted(leaveTurn);
+const turns = computed(() => detail.value?.messages || []);
+const isDraft = computed(() => !props.sessionId);
+
+function formatSize(size?: number) {
+  if (!size) return "—";
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${Math.round(size / 102.4) / 10} KB`;
+  return `${Math.round(size / 1024 / 102.4) / 10} MB`;
+}
+
+function sourceLabel(skill: { mandatory?: boolean; source?: string; override?: string; version?: number | null; follow_latest?: boolean }) {
+  if (skill.override === "workspace") return t("chat.skillSourceWorkspace");
+  if (skill.source === "builtin") return t("chat.skillSourceBuiltin");
+  if (skill.mandatory) return t("chat.skillSourceMandatory");
+  if (skill.source === "personal") return t("chat.skillSourcePersonal");
+  if (skill.follow_latest) return t("chat.skillSourceFollowLatest");
+  if (skill.source === "enterprise" || skill.version != null) return t("chat.skillSourcePinned", { version: skill.version ?? "?" });
+  return skill.source || "";
+}
+
+async function refreshFiles() {
+  if (!props.sessionId) {
+    files.value = [];
+    return;
+  }
+  const id = props.sessionId;
+  const list = await api.listFiles(id);
+  if (id !== props.sessionId) return;
+  files.value = list.files.filter(file => file.path !== 'shared');
+  void fileManager.value?.refresh();
+}
+
+function savedFailure(last?: ChatTurn) {
+  if (last?.role !== "assistant") return null;
+  const code = last.body.error_code || last.body.status || "";
+  if (!last.body.error_code && !["error", "paused", "stopped"].includes(code)) return null;
+  const labels: Record<string, string> = {
+    auth: t("chat.errAuth"),
+    network: t("chat.errNetwork"),
+    internal: t("chat.errInternalRetry"),
+    interrupted: t("chat.errInterruptedRetry"),
+    stopped: t("chat.errStopped"),
+  };
+  return { code, message: labels[code] || last.body.text || t("chat.errTurnRetry") };
+}
+
+async function load() {
+  error.value = "";
+  missing.value = false;
+  if (!props.sessionId) {
+    detail.value = null;
+    files.value = [];
+    titleDraft.value = t("chat.newChat");
+    return;
+  }
+  const sid = props.sessionId, generation = pumpGen.value;
+  try {
+    const snapshot = await api.getSession(sid);
+    if (generation !== pumpGen.value || sid !== props.sessionId) return;
+    detail.value = snapshot;
+    titleDraft.value = detail.value.title;
+    emit("updated", detail.value);
+    applySearchHit();
+    if (!locatedSeq.value) scrollToBottom();
+    files.value = detail.value.files || [];
+    if (detail.value.active_turn_id) {
+      turnId.value = detail.value.active_turn_id;
+      busy.value = true;
+      await pump(props.sessionId, detail.value.active_turn_id, detail.value.pending_permissions || []);
+    } else {
+      busy.value = false;
+      status.value = "";
+      failed.value = savedFailure(detail.value.messages.at(-1));
+    }
+  } catch (item) {
+    if (generation !== pumpGen.value || sid !== props.sessionId) return;
+    const code = (item as { status?: number }).status;
+    if (code === 404 || code === 400) {
+      missing.value = true;
+      detail.value = null;
+      busy.value = false;
+      return;
+    }
+    error.value = item instanceof Error ? item.message : t("chat.openSessionFailed");
+  }
+}
+
+function phaseLabel(phase: string): string {
+  const map: Record<string, string> = {
+    preparing: t("chat.phasePreparing"),
+    tools: t("chat.phaseTools"),
+    container_starting: t("chat.phaseContainerStarting"),
+    container: t("chat.phaseContainerReady"),
+    recovering: t("chat.phaseRecovering"),
+    retrying: t("chat.phaseRetrying"),
+    running: t("chat.phaseRunning"),
+    thinking: t("chat.phaseThinking"),
+    tool: t("chat.phaseTool"),
+    compacting: t("chat.phaseCompacting"),
+  };
+  return map[phase] || t("chat.statusReplying");
+}
+
+function isBrowserHandoff(data: { name?: unknown; arguments?: unknown }) {
+  const name = String(data.name || "");
+  const short = name.includes("__") ? name.split("__").pop() : name;
+  if (short !== "Browser") return false;
+  const args = data.arguments;
+  return Boolean(args && typeof args === "object" && (args as { action?: string }).action === "handoff");
+}
+
+function isBrowserTool(data: { name?: unknown }) {
+  const name = String(data.name || "");
+  const short = name.includes("__") ? name.split("__").pop() : name;
+  return short === "Browser" || short === "BrowserExecute";
+}
+
+const sawBrowser = ref(false);
+const liveTasks = ref<{ task_id: string; status: string; title?: string; summary?: string }[]>([]);
+async function cancelSupplement(id: string) {
+  if (!props.sessionId || !turnId.value) return;
+  try {
+    await api.cancelSupplement(props.sessionId, turnId.value, id);
+    const item = queuedSupplements.value.find(q => q.input_id === id);
+    if (item) item.state = "cancelled";
+    await syncWork();
+  } catch (err) { error.value = err instanceof Error ? err.message : t("chat.cancelSupplementFailed"); }
+}
+const queuedSupplements = ref<{ input_id: string; text: string; state: string }[]>([]);
+
+function isTaskTerminal(status: string) {
+  return status === "completed" || status === "failed" || status === "stopped" || status === "killed";
+}
+
+function taskStatusLabel(status: string) {
+  const map: Record<string, string> = {
+    running: t("chat.taskRunning"),
+    pending: t("chat.taskPending"),
+    completed: t("chat.taskCompleted"),
+    failed: t("chat.taskFailed"),
+    stopped: t("chat.taskStopped"),
+    killed: t("chat.taskKilled"),
+  };
+  return map[status] || status;
+}
+
+async function stopBgTask(taskId: string) {
+  if (!props.sessionId) return;
+  try {
+    await api.stopTask(props.sessionId, taskId);
+    liveTasks.value = liveTasks.value.map((t) => (t.task_id === taskId ? { ...t, status: "stopped" } : t));
+  } catch (item) {
+    error.value = item instanceof Error ? item.message : t("chat.stopTaskFailed");
+  }
+}
+
+function toolLabel(name: string) {
+  const short = String(name || "").split("__").pop() || "";
+  const labels: Record<string, string> = {
+    Bash: t("chat.toolBash"),
+    Read: t("chat.toolRead"),
+    Write: t("chat.toolWrite"),
+    Edit: t("chat.toolEdit"),
+    Glob: t("chat.toolGlob"),
+    Grep: t("chat.toolGrep"),
+    Agent: t("chat.toolAgent"),
+    Task: t("chat.toolTask"),
+    CheckoutPersonalSkill: t("chat.toolCheckoutPersonalSkill"),
+    SavePersonalSkill: t("chat.toolSavePersonalSkill"),
+    RequestFileAccess: t("chat.toolRequestFileAccess"),
+    InspectGrantedFiles: t("chat.toolInspectGrantedFiles"),
+    CopyGrantedFile: t("chat.toolCopyGrantedFile"),
+    RequestUserInteraction: t("chat.toolRequestUserInteraction"),
+    ReadLampBoard: t("chat.toolReadLampBoard"),
+    ReadBoardMaterial: t("chat.toolReadBoardMaterial"),
+    UpsertLamp: t("chat.toolUpsertLamp"),
+    ReorderLamps: t("chat.toolReorderLamps"),
+    RemoveLamp: t("chat.toolRemoveLamp"),
+    UpdateBoardMeta: t("chat.toolUpdateBoardMeta"),
+    ForgeSealedHandler: t("chat.toolForgeSealedHandler"),
+    TestSealedHandler: t("chat.toolTestSealedHandler"),
+    RunTemplateContractCheck: t("chat.toolRunTemplateContractCheck"),
+    DraftStarterSkill: t("chat.toolDraftStarterSkill"),
+    ListSealedLibrary: t("chat.toolListSealedLibrary"),
+    SaveToSealedLibrary: t("chat.toolSaveToSealedLibrary"),
+    AdoptSealedLibraryTool: t("chat.toolAdoptSealedLibraryTool"),
+    CheckCredentialSlot: t("chat.toolCheckCredentialSlot"),
+    RequestCredentialSlot: t("chat.toolRequestCredentialSlot"),
+  };
+  return labels[short] || t("chat.toolDefault");
+}
+
+async function pump(sessionId: string, id: string, pending: PermissionCard[] = []) {
+  const gen = pumpGen.value + 1;
+  pumpGen.value = gen;
+  const streamAbort = new AbortController();
+  turnStreamAbort?.abort();
+  turnStreamAbort = streamAbort;
+  let after = 0;
+  let finalStatus = "running";
+  streamText.value = "";
+  failed.value = null;
+  liveTools.value = [];
+  liveTasks.value = [];
+  queuedSupplements.value = [];
+  permissions.value = pending;
+  for (const card of permissions.value) {
+    if (isFormCard(card)) ensureFormDraft(card);
+  }
+  turnId.value = id;
+  stopping.value = false;
+  status.value = t("chat.statusReplying");
+  const mine = () => pumpGen.value === gen;
+  try {
+    const deadline = Date.now() + 30 * 60 * 1000;
+    for await (const page of streamTurn(sessionId, id, streamAbort.signal)) {
+      if (Date.now() >= deadline) break;
+      if (!mine()) return;
+      for (const event of page.events) {
+        after = event.seq;
+        const data = event.data || {};
+        if (stopping.value && !["text", "text_delta", "stopped"].includes(event.type)) continue;
+        if (event.type === "text_delta" && typeof data.text === "string") {
+          streamText.value = mergeTextDelta(streamText.value, data.text);
+        }
+        if (event.type === "text" && typeof data.text === "string") {
+          streamText.value = data.text;
+        }
+        if (event.type === "context" && detail.value && typeof data.context_tokens === "number") {
+          const limit = Number(data.context_limit || detail.value.usage?.context_limit || 200000);
+          detail.value.usage = { ...detail.value.usage, context_tokens: data.context_tokens, context_source: "model_request", context_limit: limit, ratio: data.context_tokens / limit };
+        }
+        if (event.type === "compact") status.value = t("chat.phaseCompacting");
+        if (event.type === "status") status.value = phaseLabel(String(data.phase || ""));
+        if (event.type === "tool" && data.name) status.value = t("chat.toolStatusRunning", { label: toolLabel(String(data.name)) });
+        if (event.type === "tool" && isBrowserHandoff(data)) emit("handoff");
+        if (event.type === "tool" && data.phase === "start" && isBrowserTool(data)) {
+          sawBrowser.value = true;
+          emit("browser");
+        }
+        if (event.type === "permission" && data.request_id) {
+          if (!permissions.value.some((card) => card.request_id === data.request_id)) {
+            const card = data as PermissionCard;
+            if (isFormCard(card)) ensureFormDraft(card);
+            permissions.value = [...permissions.value, card];
+          }
+        }
+        if (event.type === "tool" && data.name) {
+          if (data.phase === "start") {
+            liveTools.value = [...liveTools.value, { name: String(data.name), arguments: (data.arguments as Record<string, unknown>) || {}, running: true }];
+          } else {
+            const index = typeof data.index === "number" ? data.index : liveTools.value.length - 1;
+            const steps = [...liveTools.value];
+            const step = steps[index] || { name: String(data.name) };
+            steps[index >= 0 ? index : steps.length] = {
+              ...step,
+              running: false,
+              ok: data.ok !== false,
+              error: (data.error as string) || null,
+              output: typeof data.output === "string" ? data.output : data.output ? JSON.stringify(data.output) : "",
+              duration_ms: (data.duration_ms as number) ?? null,
+            };
+            liveTools.value = steps;
+          }
+        }
+        if (event.type === "tool" && data.phase !== "start") {
+          // A tool that ran or was refused closes its card.
+          permissions.value = permissions.value.filter((card) => card.tool !== data.name);
+          const shortName = String(data.name || "").split("__").pop() || "";
+          if (
+            [
+              "OpenWork",
+              "PutWorkSlot",
+              "PrepareWorkAction",
+              "ConfirmWorkEvidence",
+              "SkipWorkStep",
+              "RedoWorkStep",
+              "CloseWorkStep",
+              "RestoreWorkStep",
+              "ReconcileWorkEffect",
+              "PutWorkArtifact",
+              "UpsertLamp",
+              "ReorderLamps",
+              "RemoveLamp",
+              "UpdateBoardMeta",
+              "ForgeSealedHandler",
+              "RequestCredentialSlot",
+            ].includes(shortName)
+          ) {
+            void syncWork();
+          }
+          if (
+            [
+              "Write",
+              "Edit",
+              "WriteWorkspaceFile",
+              "CopyGrantedFile",
+              "RestoreWorkFile",
+              "ReadArchivedWork",
+              "PutWorkArtifact",
+              "Bash",
+            ].includes(shortName)
+          ) {
+            void refreshFiles();
+          }
+        }
+        if (event.type === "confirmation_pending") {
+          failed.value = { message: String(data.message), code: "confirmation_pending" };
+        }
+        if (event.type === "error" && data.message) {
+          failed.value = { message: String(data.message), code: String(data.code || "internal") };
+        }
+        if (event.type === "task" && data.task_id) {
+          const tid = String(data.task_id);
+          const nextTask = {
+            task_id: tid,
+            status: String(data.status || "running"),
+            title: String(data.title || ""),
+            summary: String(data.summary || ""),
+          };
+          const idx = liveTasks.value.findIndex((t) => t.task_id === tid);
+          if (idx >= 0) {
+            const copy = [...liveTasks.value];
+            copy[idx] = { ...copy[idx], ...nextTask, title: nextTask.title || copy[idx].title };
+            liveTasks.value = copy;
+          } else {
+            liveTasks.value = [...liveTasks.value, nextTask];
+          }
+        }
+        if ((event.type === "supplement" || event.type === "supplement_user") && data.input_id) {
+          const sidInput = String(data.input_id);
+          const st = String(data.state || "queued");
+          const item = queuedSupplements.value.find(q => q.input_id === sidInput);
+          if (item && item.state !== "cancelled" && !(item.state === "delivered" && st === "queued")) item.state = st;
+          else if (!item && data.text) queuedSupplements.value.push({ input_id: sidInput, text: String(data.text), state: st });
+        }
+      }
+      finalStatus = page.turn.status;
+      if (page.turn.status !== "running") break;
+
+    }
+  } catch (item) {
+    if (mine()) failed.value = { ...failFrom(item), code: "stream", message: t("chat.errStreamDisconnected") };
+  } finally {
+    streamAbort.abort();
+    if (mine()) {
+      status.value = "";
+      stopping.value = false;
+      permissions.value = [];
+      turnId.value = "";
+      busy.value = false;
+      if (finalStatus === "error" && !failed.value) failed.value = { message: t("chat.errServerRetry"), code: "internal" };
+      if (finalStatus === "stopped" && !failed.value) failed.value = { message: t("chat.errStoppedRetry"), code: "stopped" };
+      try {
+        const latest = await api.getSession(sessionId);
+        if (mine()) {
+          detail.value = latest;
+          titleDraft.value = latest.title;
+          emit("updated", latest);
+          if (latest.active_turn_id === id && finalStatus === "running") return;
+          const last = latest.messages.at(-1);
+          if (failed.value?.code === "stream" && last?.role === "assistant") {
+            failed.value = savedFailure(last);
+          }
+          if (last?.role === "assistant") streamText.value = "";
+          liveTools.value = [];
+          liveTasks.value = [];
+          queuedSupplements.value = [];
+        }
+      } catch { /* Keep the streamed reply when refreshing the transcript is unavailable. */ }
+    }
+  }
+}
+
+
+function showLocalUser(message: string) {
+  const existing = detail.value?.messages || [];
+  const last = existing[existing.length - 1];
+  if (last?.role === "user" && (last.body?.text || "") === message) return;
+  const seq = (typeof last?.seq === "number" ? last.seq : existing.length) + 1;
+  const now = new Date().toISOString();
+  const currentTitle = detail.value?.title || "";
+  const title =
+    !currentTitle || currentTitle === "\u65b0\u4f1a\u8bdd" || currentTitle === "\u65b0\u5bf9\u8bdd" || currentTitle === "New Chat"
+      ? message.slice(0, 40)
+      : currentTitle;
+  const base =
+    detail.value ||
+    ({
+      id: props.sessionId || "",
+      kind: "chat",
+      title,
+      preview: message,
+      created_at: now,
+      updated_at: now,
+      messages: [],
+      files: [],
+      skills: [],
+      model_configured: true,
+      browser: { available: false },
+    } as ChatSessionDetail);
+  detail.value = {
+    ...base,
+    title,
+    updated_at: now,
+    messages: [...existing, { seq, role: "user", body: { text: message }, created_at: now } as ChatTurn],
+  };
+  titleDraft.value = title;
+  emit("updated", detail.value);
+}
+
+async function send() {
+  await readingDrop;
+  let message = text.value.trim();
+  if (busy.value) {
+    if ((!message && !pendingFiles.value.length) || !props.sessionId || !turnId.value || stopping.value || supplementing.value) return;
+    if (!message) message = t("chat.defaultAttachmentMsg");
+    text.value = "";
+    error.value = "";
+    supplementing.value = true;
+    try {
+      if (pendingFiles.value.length) {
+        message = withAttachments(message, await uploadPending(props.sessionId));
+        await refreshFiles();
+      }
+      const res = await api.supplementTurn(props.sessionId, turnId.value, message);
+      if (!queuedSupplements.value.some(q => q.input_id === res.input_id)) queuedSupplements.value.push({ input_id: res.input_id, text: message, state: res.state || "queued" });
+      showLocalUser(message);
+    } catch (item) {
+      error.value = item instanceof Error ? item.message : t("chat.supplementFailed");
+      if (!text.value) text.value = message;
+    } finally {
+      supplementing.value = false;
+    }
+    return;
+  }
+  if (!message && !pendingFiles.value.length) return;
+  if (!message) message = t("chat.defaultAttachmentMsg");
+  const previousSeq = detail.value?.messages.at(-1)?.seq || 0;
+  const attempt = { session: props.sessionId, cancelled: false };
+  sending = attempt;
+  pumpGen.value++;
+  const current = () => sending === attempt && !attempt.cancelled && props.sessionId === attempt.session;
+  const acknowledge = async (sid: string, id?: string) => {
+    if (current()) return true;
+    if (attempt.cancelled && sid && id) await api.stopTurn(sid, id, AbortSignal.timeout(2800)).catch(() => {});
+    return false;
+  };
+  text.value = "";
+  error.value = "";
+  failed.value = null;
+  busy.value = true;
+  status.value = t("chat.statusReplying");
+  if (editingSeq.value != null && props.sessionId) {
+    try {
+      detail.value = await api.rewindSession(props.sessionId, editingSeq.value);
+      emit("updated", detail.value);
+    } catch (item) {
+      error.value = item instanceof Error ? item.message : t("chat.editMessageFailed");
+      busy.value = false;
+      status.value = "";
+      text.value = message;
+      return;
+    }
+    editingSeq.value = null;
+  }
+  showLocalUser(message);
+  follow.value = true;
+  try {
+    if (!props.sessionId && (pendingFiles.value.length || pendingModel.value)) {
+      // Apply the chosen model before any first-turn model request.
+      const created = await api.createSession("");
+      if (!current()) return;
+      if (pendingModel.value) await modelApi.setSessionModel(created.id, pendingModel.value);
+      const paths = await uploadPending(created.id);
+      if (!current()) return;
+      message = withAttachments(message, paths);
+      const result = await api.sendChat(created.id, message, true);
+      if (!await acknowledge(created.id, result.turn_id)) return;
+      if (result.session) {
+        detail.value = result.session;
+        emit("updated", result.session);
+      }
+      if (result.turn_id) turnId.value = result.turn_id;
+      emit("created", created.id);
+      if (result.turn_id && props.sessionId === created.id) await pump(created.id, result.turn_id);
+      return;
+    }
+    if (!props.sessionId) {
+      const started = await api.startSession(message, true);
+      const id = started.session?.id || started.session_id || "";
+      if (!await acknowledge(id, started.turn_id)) return;
+      const newTurn = started.turn_id;
+      if (!id) throw new Error(t("chat.createSessionFailed"));
+      if (started.session) {
+        detail.value = started.session;
+        titleDraft.value = started.session.title || titleDraft.value;
+        emit("updated", started.session);
+      }
+      emit("created", id);
+      // The parent will switch the session id and load() will attach to the
+      // active turn. Pumping here as well would append every chunk twice.
+      if (newTurn && props.sessionId === id) await pump(id, newTurn);
+      return;
+    }
+    const sid = props.sessionId;
+    if (pendingFiles.value.length) {
+      message = withAttachments(message, await uploadPending(sid));
+      if (!current()) return;
+      await refreshFiles();
+    }
+    if (!current()) return;
+    const result = await api.sendChat(sid, message, true);
+    if (!await acknowledge(sid, result.turn_id)) return;
+    if (result.turn_id) await pump(sid, result.turn_id);
+  } catch (item) {
+    if (!current()) return;
+    // A dropped POST response does not mean the server rejected the message.
+    if (attempt.session && !(item as {status?: number})?.status) {
+      try {
+        const latest = await api.getSession(attempt.session, AbortSignal.timeout(2200));
+        if (!current()) return;
+        const accepted = latest.messages.some(m => m.seq > previousSeq && m.role === "user" && m.body.text === message);
+        if (accepted) {
+          detail.value = latest;
+          emit("updated", latest);
+          if (latest.active_turn_id) await pump(attempt.session, latest.active_turn_id, latest.pending_permissions || []);
+          else { busy.value = false; status.value = ""; }
+          return;
+        }
+      } catch { /* Keep the draft available if acceptance cannot be verified. */ }
+    }
+    if (!current()) return;
+    error.value = item instanceof Error ? item.message : t("chat.sendFailed");
+    busy.value = false;
+    status.value = "";
+    if (!text.value) text.value = message;
+    const msgs = detail.value?.messages || [];
+    const last = msgs[msgs.length - 1];
+    if (last?.role === "user" && (last.body?.text || "") === message) {
+      detail.value = { ...detail.value!, messages: msgs.slice(0, -1) };
+    }
+  }
+}
+
+async function stopAndRedirect() {
+  const message = text.value.trim();
+  if (!message || !props.sessionId || stopping.value) return;
+  const sid = props.sessionId;
+  await stop();
+  if (sid !== props.sessionId || stopping.value || busy.value) return;
+  text.value = message;
+  await send();
+}
+
+function summarizeToolTrace(trace: ToolStep[]): string {
+  if (!trace || !trace.length) return "";
+  const labels: string[] = [];
+  for (const step of trace) {
+    const lbl = toolLabel(step.name);
+    if (lbl && !labels.includes(lbl)) labels.push(lbl);
+    if (labels.length >= 3) break;
+  }
+  const suffix = labels.length
+    ? t("chat.toolTraceSuffix", { items: `${labels.join(t("chat.listSeparator"))}${trace.length > labels.length ? t("chat.listEtc") : ""}` })
+    : "";
+  return t("chat.toolTraceSummary", { count: trace.length, suffix });
+}
+
+async function stop() {
+  const sid = props.sessionId, id = turnId.value;
+  if (stopping.value) return;
+  const gen = pumpGen.value;
+  if (sending) sending.cancelled = true;
+  if (!sid) {
+    leaveTurn();
+    failed.value = { code: "stopped", message: t("chat.stopRequested") };
+    return;
+  }
+  stopping.value = true;
+  status.value = t("chat.stopping");
+  permissions.value = [];
+  let confirmed = false;
+  try {
+    if (id) {
+      const signal = AbortSignal.timeout(2800);
+      const result = await api.stopTurn(sid, id, signal);
+      confirmed = result.running === false;
+      while (!confirmed && !signal.aborted && gen === pumpGen.value && stopping.value) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const latest = await api.getSession(sid, signal);
+        confirmed = latest.active_turn_id !== id;
+      }
+    }
+  } catch { /* The durable stream can still report the terminal state. */ }
+  if (gen !== pumpGen.value || sid !== props.sessionId || !stopping.value) return;
+  leaveTurn();
+  failed.value = { code: "stopped", message: confirmed ? t("chat.errStopped") : t("chat.stopRequested") };
+  const generation = pumpGen.value;
+  try {
+    const latest = await api.getSession(sid, AbortSignal.timeout(1500));
+    if (generation === pumpGen.value && sid === props.sessionId && latest.active_turn_id !== id) {
+      detail.value = latest; emit("updated", latest);
+      if (latest.messages.at(-1)?.role === "assistant") streamText.value = "";
+    }
+  } catch { /* Preserve the last streamed text. */ }
+}
+
+async function retry() {
+  if (!props.sessionId || busy.value) return;
+  const messages = detail.value?.messages || [];
+  let index = messages.length - 1;
+  while (index >= 0 && messages[index].role !== "user") index--;
+  if (index < 0) return;
+  const original = messages[index];
+  const message = original.body?.text || "";
+  failed.value = null;
+  error.value = "";
+  try {
+    detail.value = await api.rewindSession(props.sessionId, original.seq);
+    emit("updated", detail.value);
+  } catch (item) {
+    error.value = item instanceof Error ? item.message : t("chat.retryFailed");
+    return;
+  }
+  text.value = message;
+  await send();
+}
+
+async function decide(requestId: string, decision: "allow" | "allow_session" | "allow_always" | "deny") {
+  if (!props.sessionId) return;
+  try {
+    await api.resolvePermission(props.sessionId, requestId, decision);
+    permissions.value = permissions.value.filter((item) => item.request_id !== requestId);
+    delete questionDrafts.value[requestId];
+    delete questionOthers.value[requestId];
+    delete formDrafts.value[requestId];
+  } catch (item) {
+    error.value = item instanceof Error ? item.message : t("chat.permissionSubmitFailed");
+  }
+}
+
+function isQuestionCard(card: PermissionCard) {
+  return (card.kind === "question" || card.tool === "AskUserQuestion") && Array.isArray(card.questions) && card.questions.length > 0;
+}
+
+function isFormCard(card: PermissionCard) {
+  return (card.kind === "form" || card.tool === "RequestUserInteraction") && Array.isArray(card.fields) && card.fields.length > 0;
+}
+
+function isFileAccessCard(card: PermissionCard) {
+  return card.tool === "RequestFileAccess" || card.tool.endsWith("__RequestFileAccess");
+}
+
+function ensureFormDraft(card: PermissionCard) {
+  if (formDrafts.value[card.request_id]) return;
+  const init: Record<string, string | number | boolean> = {};
+  for (const field of card.fields || []) {
+    if (field.default !== undefined) init[field.name] = field.default;
+    else if (field.type === "checkbox") init[field.name] = false;
+    else if (field.type === "select" && field.options?.length) init[field.name] = field.options[0].value;
+    else init[field.name] = "";
+  }
+  formDrafts.value = { ...formDrafts.value, [card.request_id]: init };
+}
+
+function setFormValue(requestId: string, name: string, value: string | number | boolean) {
+  const current = { ...(formDrafts.value[requestId] || {}) };
+  current[name] = value;
+  formDrafts.value = { ...formDrafts.value, [requestId]: current };
+}
+
+async function submitForm(card: PermissionCard) {
+  if (!props.sessionId) return;
+  ensureFormDraft(card);
+  const values = { ...(formDrafts.value[card.request_id] || {}) };
+  for (const field of card.fields || []) {
+    if (!field.required) continue;
+    const v = values[field.name];
+    if (field.type === "checkbox") {
+      if (!v) {
+        error.value = t("chat.formCheckRequired", { label: field.label });
+        return;
+      }
+    } else if (v === undefined || v === null || String(v).trim() === "") {
+      error.value = t("chat.formFillRequired", { label: field.label });
+      return;
+    }
+  }
+  error.value = "";
+  try {
+    await api.resolvePermission(props.sessionId, card.request_id, "allow", { values });
+    permissions.value = permissions.value.filter((item) => item.request_id !== card.request_id);
+    delete formDrafts.value[card.request_id];
+  } catch (item) {
+    error.value = item instanceof Error ? item.message : t("chat.formSubmitFailed");
+  }
+}
+
+function selectOption(requestId: string, question: AskQuestion, label: string) {
+  const current = { ...(questionDrafts.value[requestId] || {}) };
+  if (question.multiSelect) {
+    const list = Array.isArray(current[question.question]) ? [...(current[question.question] as string[])] : [];
+    const idx = list.indexOf(label);
+    if (idx >= 0) list.splice(idx, 1);
+    else list.push(label);
+    current[question.question] = list;
+  } else {
+    current[question.question] = label;
+  }
+  questionDrafts.value = { ...questionDrafts.value, [requestId]: current };
+}
+
+function isOptionSelected(requestId: string, question: AskQuestion, label: string): boolean {
+  const val = questionDrafts.value[requestId]?.[question.question];
+  if (Array.isArray(val)) return val.includes(label);
+  return val === label;
+}
+
+function setOtherText(requestId: string, questionText: string, value: string) {
+  const current = { ...(questionOthers.value[requestId] || {}) };
+  current[questionText] = value;
+  questionOthers.value = { ...questionOthers.value, [requestId]: current };
+}
+
+async function submitQuestion(card: PermissionCard) {
+  if (!props.sessionId) return;
+  const selected = questionDrafts.value[card.request_id] || {};
+  const others = questionOthers.value[card.request_id] || {};
+  const answers: Record<string, string | string[]> = {};
+  for (const q of card.questions || []) {
+    const val = selected[q.question];
+    const other = (others[q.question] || "").trim();
+    if (q.multiSelect) {
+      const arr = Array.isArray(val) ? [...val] : [];
+      if (other) arr.push(other);
+      if (arr.length) answers[q.question] = arr;
+    } else {
+      const picked = typeof val === "string" && val ? val : "";
+      if (picked && other) answers[q.question] = t("chat.answerWithOther", { picked, other });
+      else if (picked || other) answers[q.question] = picked || other;
+    }
+  }
+  if (!Object.keys(answers).length) {
+    error.value = t("chat.questionRequired");
+    return;
+  }
+  error.value = "";
+  try {
+    await api.resolvePermission(props.sessionId, card.request_id, "allow", { answers });
+    permissions.value = permissions.value.filter((item) => item.request_id !== card.request_id);
+    delete questionDrafts.value[card.request_id];
+    delete questionOthers.value[card.request_id];
+  } catch (item) {
+    error.value = item instanceof Error ? item.message : t("chat.questionSubmitFailed");
+  }
+}
+
+function startRename() {
+  if (!props.sessionId) return;
+  if (renameLock && !renameLock.claim("header")) return;
+  titleDraft.value = detail.value?.title || "";
+  editingTitle.value = true;
+}
+
+async function saveTitle() {
+  if (!editingTitle.value || !props.sessionId) return;
+  const title = titleDraft.value.trim();
+  editingTitle.value = false;
+  renameLock?.release("header");
+  if (!title || title === detail.value?.title) {
+    titleDraft.value = detail.value?.title || "";
+    return;
+  }
+  error.value = "";
+  try {
+    detail.value = await api.renameSession(props.sessionId, title);
+    titleDraft.value = detail.value.title;
+    emit("updated", detail.value);
+  } catch (item) {
+    error.value = item instanceof Error ? item.message : t("chat.renameFailed");
+    titleDraft.value = detail.value?.title || "";
+  }
+}
+
+async function removeSession() {
+  if (!props.sessionId) return;
+  confirmDeleteSession.value = false;
+  moreOpen.value = false;
+  error.value = "";
+  try {
+    await api.deleteSession(props.sessionId);
+    emit("deleted");
+  } catch (item) {
+    error.value = item instanceof Error ? item.message : t("chat.deleteSessionFailed");
+  }
+}
+
+function onFiles(event: Event) {
+  const input = event.target as HTMLInputElement;
+  addPending(input.files);
+  input.value = "";
+}
+
+async function loadWorks() {
+  try {
+    works.value = (await api.listWorks()).works;
+  } catch {
+    works.value = [];
+  }
+}
+
+function workKey(item: WorkSummary) {
+  return `${item.kind || ""}::${item.order_id || item.id || ""}`;
+}
+
+async function bindSelected() {
+  if (!props.sessionId) return;
+  const chosen = works.value.find((item) => workKey(item) === bindChoice.value);
+  if (!chosen || !chosen.kind) return;
+  try {
+    detail.value = await api.bindWork(props.sessionId, chosen.kind, String(chosen.order_id || chosen.id || ""));
+    emit("updated", detail.value);
+    showBind.value = false;
+  } catch (item) {
+    error.value = item instanceof Error ? item.message : t("chat.bindWorkFailed");
+  }
+}
+
+
+// ---- r7 conversation features ----
+const missing = ref(false);
+const scroller = ref<HTMLElement | null>(null);
+const composerBox = ref<HTMLTextAreaElement | null>(null);
+const follow = ref(true);
+const showJump = ref(false);
+const moreOpen = ref(false);
+const skillsOpen = ref(false);
+const toolsOpen = toolsOpenDefault();
+const liveTools = ref<ToolStep[]>([]);
+const editingSeq = ref<number | null>(null);
+const copiedSeq = ref<number | null>(null);
+const pendingFiles = ref<File[]>([]);
+const supplementing = ref(false);
+let readingDrop: Promise<void> = Promise.resolve();
+const dragging = ref(false);
+const highlight = ref("");
+const locatedSeq = ref<number | null>(null);
+const compacting = ref(false);
+const renameLock = inject<{ claim: (key: string) => boolean; release: (key: string) => void } | null>("pulla-rename", null);
+const EXAMPLES = computed(() => [
+  t("chat.example1"),
+  t("chat.example2"),
+]);
+const enterpriseTemplates = ref<CatalogueItem[]>([]);
+let landingLoaded = false;
+async function loadLandingContext() {
+  if (props.sessionId || props.studio || landingLoaded) return;
+  landingLoaded = true;
+  try {
+    const tplRes = await request<{ templates: CatalogueItem[] }>("/api/work/templates").catch(() => ({ templates: [] }));
+    enterpriseTemplates.value = tplRes.templates || [];
+  } catch {
+    // Non-fatal landing enhancement.
+  }
+}
+watch(
+  () => props.sessionId,
+  (sid) => {
+    if (!sid && !props.studio) {
+      pendingModel.value = "";
+      landingLoaded = false;
+      void loadLandingContext();
+    }
+  },
+  { immediate: true },
+);
+const lastAssistantSeq = computed(() => {
+  const list = turns.value;
+  for (let i = list.length - 1; i >= 0; i--) if (list[i].role === "assistant") return list[i].seq;
+  return null;
+});
+const visibleTurns = computed(() => turns.value.filter((item) => item.role === "user" || item.role === "assistant" || item.role === "system"));
+const usage = computed(() => detail.value?.usage || null);
+const usageKnown = computed(() => usage.value?.context_tokens != null);
+const usagePercent = computed(() => Math.round(((usage.value?.ratio as number) || 0) * 1000) / 10);
+const workspaceLabel = computed(() => {
+  const path = detail.value?.workspace || "";
+  const parts = path.split("/").filter(Boolean);
+  return parts.length > 3 ? `…/${parts.slice(-3).join("/")}` : path;
+});
+
+function onScroll() {
+  const el = scroller.value;
+  if (!el) return;
+  const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  follow.value = near;
+  showJump.value = !near;
+}
+
+function scrollToBottom() {
+  nextTick(() => {
+    const el = scroller.value;
+    if (el) el.scrollTop = el.scrollHeight;
+    follow.value = true;
+    showJump.value = false;
+  });
+}
+
+watch(
+  () => [streamText.value, turns.value.length, permissions.value.length, liveTools.value.length, failed.value],
+  () => {
+    if (follow.value) scrollToBottom();
+  },
+);
+
+async function copyMessage(item: ChatTurn) {
+  try {
+    await navigator.clipboard.writeText(item.body?.text || "");
+    copiedSeq.value = item.seq;
+    setTimeout(() => {
+      if (copiedSeq.value === item.seq) copiedSeq.value = null;
+    }, 1500);
+  } catch {
+    error.value = t("chat.copyFailedManual");
+  }
+}
+
+function editMessage(item: ChatTurn) {
+  if (busy.value) return;
+  editingSeq.value = item.seq;
+  text.value = item.body?.text || "";
+  nextTick(() => composerBox.value?.focus());
+}
+
+function cancelEdit() {
+  editingSeq.value = null;
+  text.value = "";
+}
+
+function useExample(example: string) {
+  text.value = example;
+  nextTick(() => composerBox.value?.focus());
+}
+
+function durationLabel(ms?: number | null) {
+  if (ms == null) return "";
+  return ms < 1000 ? t("chat.durationMs", { ms }) : t("chat.durationSec", { sec: (ms / 1000).toFixed(1) });
+}
+
+function outputSummary(step: ToolStep) {
+  const raw = step.error || step.output || "";
+  const textValue = typeof raw === "string" ? raw : JSON.stringify(raw);
+  return textValue.length > 400 ? `${textValue.slice(0, 400)}…` : textValue;
+}
+
+function pullbackReason(step: ToolStep): string {
+  const raw = step.error || step.output || "";
+  const text = typeof raw === "string" ? raw : JSON.stringify(raw);
+  const hit = text.match(/\u8fd8\u6ca1\u653e\uff1a[^\n"'}]+/);
+  return hit ? hit[0] : "";
+}
+
+function stepState(step: ToolStep) {
+  if (step.running) return t("chat.stepRunning");
+  if (pullbackReason(step)) return t("chat.stepMissingRequired");
+  return step.ok === false ? t("chat.stepFailed") : t("chat.stepDone");
+}
+
+function exportMarkdown() {
+  if (!detail.value) return;
+  const lines = [`# ${detail.value.title || t("chat.title")}`, ""];
+  for (const item of turns.value) {
+    if (item.role === "system") continue;
+    lines.push(item.role === "user" ? t("chat.exportRoleUser") : t("chat.exportRoleAssistant"), "");
+    for (const step of item.body?.tool_trace || []) {
+      const args = summarizeArgs(step.arguments || null);
+      lines.push(
+        t("chat.exportToolLine", {
+          title: toolTitle(step.name),
+          args: args ? t("chat.exportToolArgs", { args }) : "",
+          state: stepState(step),
+          duration: step.duration_ms != null ? ` · ${durationLabel(step.duration_ms)}` : "",
+        }),
+      );
+    }
+    if ((item.body?.tool_trace || []).length) lines.push("");
+    lines.push(item.body?.text || "", "");
+  }
+  const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${(detail.value.title || t("chat.title")).replace(/[\\/:*?"<>|]/g, "_").slice(0, 40)}.md`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const clearing = ref(false);
+const filesWidth = ref(Number(localStorage.getItem("pulla.files.width")) || 400);
+
+function startFilesResize(event: MouseEvent) {
+  event.preventDefault();
+  const startX = event.clientX;
+  const startW = filesWidth.value;
+  document.body.style.cursor = "col-resize";
+  document.body.style.userSelect = "none";
+  const onMove = (e: MouseEvent) => {
+    filesWidth.value = Math.max(300, Math.min(800, startW + (startX - e.clientX)));
+  };
+  const onUp = () => {
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+    localStorage.setItem("pulla.files.width", String(Math.round(filesWidth.value)));
+    window.removeEventListener("mousemove", onMove);
+    window.removeEventListener("mouseup", onUp);
+  };
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mouseup", onUp);
+}
+
+async function clearContextNow() {
+  if (!props.sessionId || busy.value || clearing.value) return;
+  clearing.value = true;
+  error.value = "";
+  try {
+    const result = await api.clearContext(props.sessionId);
+    detail.value = result.session;
+    emit("updated", result.session);
+    const msg = t("chat.contextCleared");
+    status.value = msg;
+    setTimeout(() => {
+      if (status.value === msg) status.value = "";
+    }, 3500);
+  } catch (item) {
+    error.value = item instanceof Error ? item.message : t("chat.clearContextFailed");
+  } finally {
+    clearing.value = false;
+  }
+}
+
+async function compactNow() {
+  if (!props.sessionId || busy.value || compacting.value) return;
+  compacting.value = true;
+  busy.value = true;
+  turnId.value = "";
+  error.value = "";
+  try {
+    const result = await api.compactSession(props.sessionId);
+    detail.value = result.session;
+    emit("updated", result.session);
+    const msg = t("chat.contextCompacted", { path: result.path });
+    status.value = msg;
+    setTimeout(() => {
+      if (status.value === msg) status.value = "";
+    }, 4000);
+  } catch (item) {
+    error.value = item instanceof Error ? item.message : t("chat.compactFailed");
+  } finally {
+    compacting.value = false;
+    busy.value = false;
+    stopping.value = false;
+  }
+}
+
+function addPending(list: FileList | File[] | null | undefined) {
+  if (!list) return;
+  const arr = Array.from(list);
+  if (!arr.length) return;
+  if (pendingFiles.value.length+arr.length>256) {error.value=t("chat.maxPendingFiles");return;}
+  pendingFiles.value = [...pendingFiles.value, ...arr];
+}
+
+function removePending(index: number) {
+  pendingFiles.value = pendingFiles.value.filter((_, i) => i !== index);
+}
+
+async function onDrop(event: DragEvent) {
+  dragging.value = false;
+  const selection = droppedFiles(event.dataTransfer);
+  readingDrop=Promise.all([readingDrop,selection]).then(([,files])=>addPending(files)).catch(e=>{error.value=String(e)});
+  await readingDrop;
+}
+
+function onPaste(event: ClipboardEvent) {
+  const items = Array.from(event.clipboardData?.items || []);
+  const images = items
+    .filter((item) => item.kind === "file")
+    .map((item) => item.getAsFile())
+    .filter((file): file is File => Boolean(file))
+    .map((file) => (file.name && file.name !== "image.png" ? file : new File([file], `${t("chat.screenshotPrefix")}-${Date.now()}.png`, { type: file.type || "image/png" })));
+  if (images.length) {
+    event.preventDefault();
+    addPending(images);
+  }
+}
+
+async function uploadPending(sessionId: string): Promise<string[]> {
+  await readingDrop;
+  const names: string[] = [];
+  for (const file of pendingFiles.value) {
+    const uploaded = await api.uploadFile(sessionId, file, `uploads/${relativeName(file)}`);
+    names.push(uploaded.path);
+  }
+  pendingFiles.value = [];
+  return names;
+}
+
+function withAttachments(message: string, paths: string[]) {
+  if (!paths.length) return message;
+  const images = paths.filter((path) => /\.(png|jpe?g|gif|webp)$/i.test(path));
+  const note = paths.map((path) => `@${JSON.stringify(path)}`).join(" ");
+  const hint = images.length ? t("chat.attachmentImageHint") : "";
+  return `${message}\n\n${t("chat.attachmentPrefix", { note, hint })}`;
+}
+
+// Slash commands and @file references.
+const menuIndex = ref(0);
+const slashItems = computed(() => {
+  const value = text.value;
+  if (!value.startsWith("/") || value.includes("\n")) return [] as { key: string; label: string; hint: string }[];
+  const q = value.slice(1).toLowerCase();
+  const base = [
+    { key: "/clear", label: "/clear", hint: t("chat.slashClearHint") },
+    { key: "/compact", label: "/compact", hint: t("chat.slashCompactHint") },
+    { key: "/export", label: "/export", hint: t("chat.slashExportHint") },
+  ];
+  const skills = (detail.value?.skills || []).map((skill) => ({
+    key: `/skill:${skill.name}`,
+    label: `/${skill.title || skill.name}`,
+    hint: t("chat.slashSkillHint"),
+  }));
+  return [...base, ...skills].filter((item) => item.label.toLowerCase().includes(q) || item.key.includes(q)).slice(0, 8);
+});
+const mentionQuery = computed(() => {
+  const match = text.value.match(/(?:^|\s)@([^\s@]*)$/);
+  return match ? match[1] : null;
+});
+const mentionItems = computed(() => {
+  if (mentionQuery.value === null) return [] as WorkspaceFile[];
+  const q = mentionQuery.value.toLowerCase();
+  return files.value.filter((file) => (file.path || "").toLowerCase().includes(q)).slice(0, 8);
+});
+
+async function pickSlash(item: { key: string }) {
+  menuIndex.value = 0;
+  if (item.key === "/clear") {
+    text.value = "";
+    await clearContextNow();
+    return;
+  }
+  if (item.key === "/compact") {
+    text.value = "";
+    await compactNow();
+    return;
+  }
+  if (item.key === "/export") {
+    text.value = "";
+    exportMarkdown();
+    return;
+  }
+  if (item.key.startsWith("/skill:")) {
+    const name = item.key.slice(7);
+    const skill = (detail.value?.skills || []).find((entry) => entry.name === name);
+    text.value = t("chat.useSkillPrompt", { name: skill?.title || name });
+    nextTick(() => composerBox.value?.focus());
+  }
+}
+
+function pickMention(file: WorkspaceFile) {
+  text.value = text.value.replace(/@([^\s@]*)$/, `@${file.path} `);
+  menuIndex.value = 0;
+  nextTick(() => composerBox.value?.focus());
+}
+
+function isComposingKey(event: KeyboardEvent) {
+  // Chinese IME uses Enter to confirm a candidate; keyCode 229 is the legacy signal.
+  return event.isComposing || event.keyCode === 229;
+}
+
+function onComposerKey(event: KeyboardEvent) {
+  if (isComposingKey(event)) return;
+  const list = slashItems.value.length ? slashItems.value : mentionItems.value;
+  if (list.length) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      menuIndex.value = (menuIndex.value + 1) % list.length;
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      menuIndex.value = (menuIndex.value - 1 + list.length) % list.length;
+      return;
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      if (slashItems.value.length) pickSlash(slashItems.value[menuIndex.value]);
+      else pickMention(mentionItems.value[menuIndex.value]);
+      return;
+    }
+    if (event.key === "Escape") {
+      menuIndex.value = 0;
+      if (slashItems.value.length) text.value = "";
+      return;
+    }
+  }
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    void send();
+  }
+}
+
+function applySearchHit() {
+  highlight.value = "";
+  locatedSeq.value = null;
+  let hit: { id?: string; q?: string } = {};
+  try {
+    hit = JSON.parse(sessionStorage.getItem("pulla.searchHit") || "{}");
+  } catch {
+    hit = {};
+  }
+  if (!hit.q || hit.id !== props.sessionId) return;
+  const q = hit.q.toLowerCase();
+  highlight.value = hit.q;
+  const found = turns.value.find((item) => (item.body?.text || "").toLowerCase().includes(q));
+  if (!found) return;
+  locatedSeq.value = found.seq;
+  follow.value = false;
+  nextTick(() => document.getElementById(`msg-${found.seq}`)?.scrollIntoView({ block: "center" }));
+}
+
+function closeRename() {
+  editingTitle.value = false;
+  titleDraft.value = detail.value?.title || "";
+  renameLock?.release("header");
+}
+
+function onDocMouseDown(event: MouseEvent) {
+  const target = event.target as HTMLElement | null;
+  if (moreOpen.value && !target?.closest(".chat-more")) {
+    moreOpen.value = false;
+    confirmDeleteSession.value = false;
+  }
+  if (skillsOpen.value && !target?.closest(".skills-trigger-wrap")) skillsOpen.value = false;
+  if (contextOpen.value && !target?.closest(".context-trigger-wrap")) contextOpen.value = false;
+  if (!editingTitle.value) return;
+  if (target?.closest(".header-rename")) return;
+  closeRename();
+}
+
+function toggleMore() {
+  confirmDeleteSession.value = false;
+  const next = !moreOpen.value;
+  if (next) {
+    const el = moreWrap.value;
+    const pane = el?.closest(".chat-pane") as HTMLElement | null;
+    if (el && pane) {
+      const btnRect = el.getBoundingClientRect();
+      const paneRect = pane.getBoundingClientRect();
+      moreAlignLeft.value = btnRect.right - paneRect.left < 210;
+    } else {
+      moreAlignLeft.value = Boolean(props.studio);
+    }
+  }
+  moreOpen.value = next;
+}
+
+function fromMore(action: () => void) {
+  confirmDeleteSession.value = false;
+  moreOpen.value = false;
+  action();
+}
+
+const sessionSkills = computed(() => detail.value?.skills || []);
+
+function applyHandoff() {
+  if (!props.sessionId) return;
+  const key = "pulla.handoff." + props.sessionId;
+  try {
+    const note = sessionStorage.getItem(key);
+    if (note) {
+      sessionStorage.removeItem(key);
+      text.value = note;
+      nextTick(() => composerBox.value?.focus());
+    }
+  } catch {}
+}
+
+watch(
+  () => props.sessionId,
+  () => {
+    leaveTurn();
+    detail.value = null;
+    showFiles.value = false;
+    showBind.value = false;
+    streamText.value = "";
+    permissions.value = [];
+    liveTools.value = [];
+    pendingFiles.value = [];
+    editingSeq.value = null;
+    moreOpen.value = false;
+    skillsOpen.value = false;
+    contextOpen.value = false;
+    sawBrowser.value = false;
+    load();
+    loadWorks();
+    applyHandoff();
+  },
+);
+onMounted(() => {
+  load();
+  loadWorks();
+  applyHandoff();
+  document.addEventListener("mousedown", onDocMouseDown);
+});
+onUnmounted(() => {
+  leaveTurn();
+  document.removeEventListener("mousedown", onDocMouseDown);
+  renameLock?.release("header");
+});
+</script>
+
+<template>
+  <section class="pane chat-pane" :class="{ 'with-files': sessionId && showFiles && !missing, 'is-studio': studio }" @dragover.prevent="dragging = true" @dragleave.self="dragging = false" @drop.prevent="onDrop">
+    <div v-if="missing" class="missing-state">
+      <h2>{{ t("chat.missingTitle") }}</h2>
+      <p class="muted">{{ t("chat.missingDesc") }}</p>
+      <div class="toolbar">
+        <RouterLink v-if="studio" class="btn" to="/admin/templates">{{ t("chat.backToTemplates") }}</RouterLink>
+        <RouterLink v-else class="btn" to="/chat">{{ t("chat.backToList") }}</RouterLink>
+        <RouterLink v-if="!studio" class="btn primary" to="/chat/new">{{ t("chat.createNewChat") }}</RouterLink>
+      </div>
+    </div>
+    <template v-else>
+    <header class="chat-header">
+      <slot name="studio-head" />
+      <div class="pane-head">
+        <div v-if="editingTitle" class="header-rename rename-box">
+          <input
+            v-model="titleDraft"
+            class="title-edit title"
+            :aria-label="t('chat.titleAria')"
+            autofocus
+            @keydown.enter.prevent="saveTitle"
+            @keydown.escape.prevent="closeRename"
+          />
+          <button class="btn primary" type="button" @click="saveTitle">{{ t("chat.confirm") }}</button>
+          <button class="btn ghost" type="button" @click="closeRename">{{ t("chat.cancel") }}</button>
+        </div>
+        <h2 v-else-if="!studio" class="title" :title="isDraft ? t('chat.newChat') : (detail?.title || t('chat.sessionFallback'))" @dblclick="startRename">{{ isDraft ? t("chat.newChat") : (detail?.title || t("chat.sessionFallback")) }}</h2>
+        <button v-if="!sessionId" class="btn ghost" type="button" @click="emit('workbench')">{{ t("chat.workbench") }}</button>
+        <div v-else class="chat-toolbar">
+          <button
+            class="btn ghost"
+            type="button"
+            :class="{ on: showFiles }"
+            :aria-pressed="showFiles"
+            :title="t('chat.filesBtnTitle')"
+            @click="toggleFiles"
+          >
+            {{ t("chat.filesBtn") }}{{ files.length ? ` · ${files.length}` : "" }}
+          </button>
+          <div ref="moreWrap" class="chat-more">
+            <button class="btn ghost" type="button" :class="{ on: moreOpen }" :aria-expanded="moreOpen" aria-haspopup="menu" @click="toggleMore">{{ t("chat.more") }}</button>
+            <div v-if="moreOpen" class="chat-more-menu" :class="{ 'align-left': moreAlignLeft }" role="menu">
+              <button v-if="!studio && !detail?.work" type="button" role="menuitem" @click="fromMore(() => { showBind = true; showFiles = false; })">{{ t("chat.linkWork") }}</button>
+              <button v-else-if="!studio" type="button" role="menuitem" disabled>{{ t("chat.workLinked") }}</button>
+              <MakeSkillButton :session-id="sessionId" />
+              <button type="button" role="menuitem" @click="fromMore(() => emit('workbench'))">{{ t("chat.workbench") }}</button>
+              <button type="button" role="menuitem" :disabled="!detail?.browser?.available" :title="detail?.browser?.available ? t('chat.browserOpenTitle') : t('chat.browserUnavailableTitle')" @click="fromMore(() => emit('browser'))">{{ t("chat.viewBrowser") }}</button>
+              <button type="button" role="menuitem" :disabled="busy || clearing" @click="fromMore(clearContextNow)">{{ t("chat.clearContext") }}</button>
+              <button type="button" role="menuitem" :disabled="!turns.length" @click="fromMore(exportMarkdown)">{{ t("chat.exportMarkdown") }}</button>
+              <button v-if="!studio" type="button" role="menuitem" @click="fromMore(startRename)">{{ t("chat.rename") }}</button>
+              <button
+                v-if="!studio"
+                type="button"
+                role="menuitem"
+                class="danger"
+                @click="moreOpen = false; confirmDeleteSession = true"
+              >
+                {{ t("chat.deleteChat") }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p v-if="detail && !detail.model_configured" class="hint">{{ t("chat.noModelHint") }}</p>
+    </header>
+    <section v-if="sessionId && showBind && !detail?.work" class="workspace">
+      <div class="workspace-head">
+        <strong>{{ t("chat.linkWorkTitle") }}</strong>
+        <button class="btn ghost" type="button" @click="showBind = false">{{ t("chat.collapse") }}</button>
+      </div>
+      <p v-if="!works.length" class="muted">{{ t("chat.noLinkableWorks") }}</p>
+      <div v-else class="bind-row">
+        <select v-model="bindChoice">
+          <option value="">{{ t("chat.selectWorkPlaceholder") }}</option>
+          <option v-for="item in works" :key="workKey(item)" :value="workKey(item)">
+            {{ item.intent || item.title || t("chat.untitledWork") }}
+          </option>
+        </select>
+        <button class="btn" type="button" :disabled="!bindChoice" @click="bindSelected">{{ t("chat.linkBtn") }}</button>
+      </div>
+    </section>
+    <div class="chat-body">
+    <div ref="scroller" class="scroll" @scroll="onScroll">
+      <div v-if="!turns.length && !streamText" class="empty">
+        <template v-if="studio"><strong>{{ t("chat.studioEmptyTitle") }}</strong><p>{{ t("chat.studioEmptyDesc") }}</p></template>
+        <template v-else-if="sessionId">{{ t("chat.continuePrompt") }}</template>
+        <template v-else>
+          <p class="empty-lead">{{ t("chat.landingLead") }}</p>
+          <p v-if="enterpriseTemplates.length" class="muted">{{ t("chat.commonTemplates") }}</p>
+          <div v-if="enterpriseTemplates.length" class="examples">
+            <button
+              v-for="tpl in enterpriseTemplates.slice(0, 3)"
+              :key="tpl.kind"
+              class="example-chip tpl-chip"
+              type="button"
+              @click="emit('launchTemplate', tpl.kind, tpl.title)"
+            >
+
+              <span>{{ tpl.title }}</span>
+            </button>
+          </div>
+          <p class="muted">{{ t("chat.tryFreeChat") }}</p>
+          <div class="examples">
+            <button v-for="example in EXAMPLES" :key="example" class="example-chip" type="button" @click="useExample(example)">{{ example }}</button>
+          </div>
+          <div v-if="enterpriseTemplates.length > 3" class="landing-more-row">
+            <RouterLink to="/ledger?tab=templates" class="link-btn">
+              {{ t("chat.viewAllTemplates", { count: enterpriseTemplates.length }) }}
+            </RouterLink>
+          </div>
+        </template>
+      </div>
+      <div
+        v-for="item in visibleTurns"
+        :id="`msg-${item.seq}`"
+        :key="item.seq"
+        class="message"
+        :class="[item.role, { located: locatedSeq === item.seq, editing: editingSeq === item.seq }]"
+      >
+        <details v-if="item.role === 'assistant' && item.body.tool_trace?.length" class="tool-timeline" :open="false">
+          <summary>{{ summarizeToolTrace(item.body.tool_trace) }}</summary>
+          <ol>
+            <li v-for="(step, index) in item.body.tool_trace" :key="index" :class="{ failed: step.ok === false && !pullbackReason(step), pullback: Boolean(pullbackReason(step)) }">
+              <details>
+                <summary>
+                  <strong>{{ toolTitle(step.name) }}</strong>
+                  <span v-if="pullbackReason(step)" class="pullback-pill">{{ t("chat.pullbackDetail", { reason: pullbackReason(step) }) }}</span>
+                  <span v-else-if="summarizeArgs(step.arguments || null)" class="muted"> · {{ summarizeArgs(step.arguments || null) }}</span>
+                  <span class="step-state"> · {{ stepState(step) }}<template v-if="step.duration_ms != null"> · {{ durationLabel(step.duration_ms) }}</template></span>
+                </summary>
+                <pre v-if="outputSummary(step)" class="step-output">{{ outputSummary(step) }}</pre>
+                <p v-else class="muted">{{ t("chat.noOutput") }}</p>
+              </details>
+            </li>
+          </ol>
+        </details>
+        <p v-if="item.role === 'system'" class="muted system-note">{{ item.body.text || t("chat.contextCompactedShort") }}</p>
+        <MarkdownText v-else :source="item.body.text || ''" :highlight="highlight" />
+        <div v-if="item.role !== 'system'" class="message-actions">
+          <button type="button" class="link-btn" @click="copyMessage(item)">{{ copiedSeq === item.seq ? t("chat.copied") : t("chat.copy") }}</button>
+          <button v-if="item.role === 'user' && !busy" type="button" class="link-btn" :title="t('chat.editMessageTitle')" @click="editMessage(item)">{{ t("chat.edit") }}</button>
+          <button v-if="item.role === 'assistant' && item.seq === lastAssistantSeq && !busy" type="button" class="link-btn" @click="retry">{{ t("chat.regenerate") }}</button>
+        </div>
+      </div>
+      <OpeningCard
+        v-if="!openingInPanel && detail?.work_card?.type==='opening'"
+        :sid="sessionId"
+        :card="detail.work_card"
+        @changed="(msg) => (msg ? relayWork(msg) : syncWork())"
+        @cancel="(msg) => (msg ? relayWork(msg) : syncWork())"
+      />
+      <CredentialSlotCard
+        v-if="detail?.work_card?.type==='credential_slot'"
+        :session-id="sessionId"
+        :card="detail.work_card"
+        @saved="(info) => relayWork(t('chat.credentialSavedRelay', { env: info.environment === 'prod' ? t('chat.envProd') : t('chat.envTest'), slot: info.slot, keys: info.keys.join(t('chat.listSeparator')) }))"
+        @dismiss="syncWork()"
+      />
+      <section
+        v-if="detail?.work_card?.type === 'template_design'"
+        class="permission-card"
+        role="region"
+        :aria-label="t('chat.templateDesignAria')"
+      >
+        <div class="permission-head">
+          <strong>{{ t("chat.templateDesignHeading", { title: detail.work_card.title || t("chat.newTemplateTitle") }) }}</strong>
+          <span class="tag">{{ t("chat.adminDirectTag") }}</span>
+        </div>
+        <p v-if="detail.work_card.brief" style="margin: 6px 0 8px; font-size: 13px; line-height: 1.55; white-space: pre-wrap">
+          {{ detail.work_card.brief }}
+        </p>
+        <p class="muted" style="margin: 0 0 10px; font-size: 12px">
+          {{ t("chat.templateDesignDesc") }}
+        </p>
+        <div class="permission-actions">
+          <button
+            type="button"
+            class="btn primary compact"
+            :disabled="enteringStudio"
+            @click="enterTemplateStudio"
+          >
+            {{ enteringStudio ? t("chat.enteringStudio") : t("chat.enterStudioBtn") }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost compact"
+            :disabled="enteringStudio"
+            @click="dismissTemplateDesignCard"
+          >
+            {{ t("chat.stayInChat") }}
+          </button>
+        </div>
+      </section>
+      <div v-if="liveTools.length || streamText" class="message assistant">
+        <details v-if="liveTools.length" class="tool-timeline" open>
+          <summary>{{ t("chat.usingToolsCount", { count: liveTools.length }) }}</summary>
+          <ol>
+            <li v-for="(step, index) in liveTools" :key="index" :class="{ failed: step.ok === false && !pullbackReason(step), pullback: Boolean(pullbackReason(step)) }">
+              <strong>{{ toolTitle(step.name) }}</strong>
+              <span v-if="pullbackReason(step)" class="pullback-pill">{{ t("chat.pullbackCompleting", { reason: pullbackReason(step) }) }}</span>
+              <span v-else-if="summarizeArgs(step.arguments || null)" class="muted"> · {{ summarizeArgs(step.arguments || null) }}</span>
+              <span class="step-state"> · {{ stepState(step) }}<template v-if="step.duration_ms != null"> · {{ durationLabel(step.duration_ms) }}</template></span>
+            </li>
+          </ol>
+        </details>
+        <MarkdownText v-if="streamText" :source="streamText" />
+      </div>
+      <div v-if="liveTasks.length" class="tool-timeline" style="margin: 8px 0">
+        <div class="muted" style="font-size: 12px; margin-bottom: 4px">{{ t("chat.bgTasksCount", { count: liveTasks.length }) }}</div>
+        <ol>
+          <li v-for="task in liveTasks" :key="task.task_id">
+            <strong>{{ task.title || task.task_id }}</strong>
+            <span class="muted"> · {{ taskStatusLabel(task.status) }}</span>
+            <span v-if="task.summary" class="muted"> · {{ task.summary }}</span>
+            <button v-if="!isTaskTerminal(task.status)" type="button" class="link-btn" style="margin-left: 8px" @click="stopBgTask(task.task_id)">{{ t("chat.stopTask") }}</button>
+          </li>
+        </ol>
+      </div>
+      <div v-if="queuedSupplements.length" class="muted" style="font-size: 12px; margin: 4px 0; display: flex; flex-wrap: wrap; gap: 8px">
+        <span v-for="sup in queuedSupplements" :key="sup.input_id" class="tag">
+          {{ t("chat.supplementChip", { text: sup.text.slice(0, 18) + (sup.text.length > 18 ? "…" : "") }) }}
+          {{ sup.state === "delivered" ? t("chat.supplementDelivered") : sup.state === "rejected" ? t("chat.supplementRejected") : sup.state === "cancelled" ? t("chat.supplementCancelled") : t("chat.supplementQueued") }}
+          <button v-if="sup.state === 'queued'" class="link-btn" @click="cancelSupplement(sup.input_id)">{{ t("chat.cancelChip") }}</button>
+        </span>
+      </div>
+      <p v-if="status" class="muted" role="status">{{ permissions.length ? t("chat.waitingConfirmStatus") : status }}</p>
+      <div v-for="card in permissions" :key="card.request_id" class="permission-card" role="alertdialog" :aria-label="isQuestionCard(card) ? t('chat.questionCardAria') : isFormCard(card) ? (card.title || t('chat.formCardAria')) : t('chat.confirmToolAria', { tool: toolTitle(card.tool) })">
+        <template v-if="isQuestionCard(card)">
+          <div class="permission-head">
+            <strong>{{ t("chat.questionCardTitle") }}</strong>
+          </div>
+          <div v-for="q in card.questions" :key="q.question" class="ask-q-block">
+            <div class="ask-q-title">
+              <span v-if="q.header" class="tag" style="margin-right: 6px">{{ q.header }}</span>
+              <span>{{ q.question }}</span>
+              <span v-if="q.multiSelect" class="muted" style="margin-left: 6px; font-size: 12px">{{ t("chat.multiSelectHint") }}</span>
+            </div>
+            <div class="ask-q-options">
+              <button
+                v-for="opt in q.options"
+                :key="opt.label"
+                type="button"
+                class="ask-q-opt"
+                :class="{ on: isOptionSelected(card.request_id, q, opt.label) }"
+                @click="selectOption(card.request_id, q, opt.label)"
+              >
+                <strong>{{ opt.label }}</strong>
+                <span v-if="opt.description" class="muted">{{ opt.description }}</span>
+              </button>
+            </div>
+            <input
+              type="text"
+              class="ask-q-other"
+              :value="questionOthers[card.request_id]?.[q.question] || ''"
+              :placeholder="t('chat.otherInputPlaceholder')"
+              @input="setOtherText(card.request_id, q.question, ($event.target as HTMLInputElement).value)"
+            />
+          </div>
+          <div class="composer-row wrap">
+            <button class="btn primary" type="button" @click="submitQuestion(card)">{{ t("chat.submitAnswer") }}</button>
+            <button class="btn ghost" type="button" @click="decide(card.request_id, 'deny')">{{ t("chat.skip") }}</button>
+          </div>
+        </template>
+        <template v-else-if="isFormCard(card)">
+          <div class="permission-head">
+            <strong>{{ card.title || t("chat.formDefaultTitle") }}</strong>
+          </div>
+          <p v-if="card.description" class="muted" style="margin: 0 0 10px">{{ card.description }}</p>
+          <div class="interaction-fields">
+            <div v-for="field in card.fields" :key="field.name" class="field">
+              <label v-if="field.type === 'checkbox'" class="check-row">
+                <input
+                  type="checkbox"
+                  :checked="Boolean(formDrafts[card.request_id]?.[field.name])"
+                  @change="setFormValue(card.request_id, field.name, ($event.target as HTMLInputElement).checked)"
+                />
+                <span>{{ field.label }}<span v-if="field.required" style="color: var(--danger)"> *</span></span>
+              </label>
+              <template v-else>
+                <span>{{ field.label }}<span v-if="field.required" style="color: var(--danger)"> *</span></span>
+                <textarea
+                  v-if="field.type === 'textarea'"
+                  rows="3"
+                  :placeholder="field.placeholder || ''"
+                  :value="String(formDrafts[card.request_id]?.[field.name] ?? '')"
+                  @input="setFormValue(card.request_id, field.name, ($event.target as HTMLTextAreaElement).value)"
+                />
+                <select
+                  v-else-if="field.type === 'select'"
+                  :value="String(formDrafts[card.request_id]?.[field.name] ?? '')"
+                  @change="setFormValue(card.request_id, field.name, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option v-for="opt in field.options || []" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+                </select>
+                <input
+                  v-else
+                  :type="field.type === 'number' ? 'number' : field.type === 'date' ? 'date' : 'text'"
+                  :placeholder="field.placeholder || ''"
+                  :value="String(formDrafts[card.request_id]?.[field.name] ?? '')"
+                  @input="setFormValue(card.request_id, field.name, ($event.target as HTMLInputElement).value)"
+                />
+              </template>
+            </div>
+          </div>
+          <div class="composer-row wrap" style="margin-top: 10px">
+            <button class="btn primary" type="button" @click="submitForm(card)">{{ card.confirm_label || t("chat.submit") }}</button>
+            <button class="btn ghost" type="button" @click="decide(card.request_id, 'deny')">{{ card.cancel_label || t("chat.cancel") }}</button>
+          </div>
+        </template>
+        <template v-else>
+          <div class="permission-head">
+            <strong>{{ t("chat.permissionTitle", { tool: toolTitle(card.tool) }) }}</strong>
+          </div>
+          <pre v-if="cardCommand(card)" class="permission-cmd">{{ cardCommand(card) }}</pre>
+          <p v-if="cardReason(card)" class="muted">{{ cardReason(card) }}</p>
+          <p v-if="!isFileAccessCard(card)" class="muted" style="font-size: 11.5px; margin: 4px 0 8px">
+            {{ t("chat.permissionScopeHint") }}
+          </p>
+          <p v-if="isFileAccessCard(card)" class="muted">{{ t("chat.fileAccessScopeHint") }}</p>
+          <div class="composer-row wrap">
+            <button class="btn primary" type="button" @click="decide(card.request_id, 'allow')">{{ isFileAccessCard(card) ? t("chat.allowTurn") : t("chat.allowOnce") }}</button>
+            <button class="btn" type="button" @click="decide(card.request_id, 'allow_session')">{{ isFileAccessCard(card) ? t("chat.allowSessionScope") : t("chat.allowSession") }}</button>
+            <button v-if="!isFileAccessCard(card)" class="btn" type="button" :title="t('chat.allowAlwaysTitle')" @click="decide(card.request_id, 'allow_always')">{{ t("chat.allowAlways") }}</button>
+            <button class="btn ghost danger" type="button" @click="decide(card.request_id, 'deny')">{{ t("chat.deny") }}</button>
+          </div>
+        </template>
+      </div>
+      <div v-if="failed && !busy"  :class="['confirmation_pending', 'stopped'].includes(failed.code || '') ? 'notice-bar' : 'failure-card'" role="status">
+        <div>
+          <p>{{ failed.message }}</p>
+          <details v-if="failed.detail" class="failure-detail">
+            <summary>{{ t("chat.details") }}</summary>
+            <pre>{{ failed.detail }}</pre>
+          </details>
+        </div>
+        <button v-if="failed.code === 'context'" class="btn primary" type="button" :disabled="compacting" @click="compactNow">{{ compacting ? t("chat.compacting") : t("chat.compactContext") }}</button>
+        <button v-else-if="failed.code === 'stream'" class="btn primary" type="button" @click="load">{{ t("chat.reconnect") }}</button>
+        <button v-else-if="failed.code === 'confirmation_pending'" class="btn" @click="relayWork(t('chat.reconfirmPrompt'))">{{ t("chat.reconfirmBtn") }}</button>
+        <button v-else class="btn primary" type="button" @click="retry">{{ t("chat.retry") }}</button>
+      </div>
+    </div>
+    <div
+      v-if="sessionId && showFiles"
+      class="pane-resizer"
+      :title="t('chat.resizeFilesTitle')"
+      @mousedown="startFilesResize"
+      @dblclick="filesWidth = 400"
+    />
+    <FileManager v-if="sessionId && showFiles" ref="fileManager" :session-id="sessionId" compact
+      :style="{ width: filesWidth + 'px', flexBasis: filesWidth + 'px', flexShrink: 0 }"
+      @close="closeFiles" @changed="refreshFiles" @reference="path => mention(` @${JSON.stringify(path)} `)" />
+    <button v-if="showJump" class="jump-bottom" type="button" @click="scrollToBottom">{{ t("chat.jumpToBottom") }}</button>
+    </div>
+    <div class="composer" :class="{ dragging }">
+      <button v-if="pendingWorkStep" class="btn soft" @click="emit('workbench')">{{ t("chat.pendingWorkConfirm", { label: pendingWorkStep.label }) }}</button>
+      <slot name="quick-prompts" :busy="busy" />
+      <p v-if="error" class="error">{{ error }}</p>
+      <p v-if="editingSeq != null" class="hint">{{ t("chat.editingNotice") }}<button class="link-btn" type="button" @click="cancelEdit">{{ t("chat.cancelEdit") }}</button></p>
+      <ul v-if="pendingFiles.length" class="pending-files">
+        <li v-for="(file, index) in pendingFiles" :key="index">
+          {{ file.name }} <span class="muted">{{ formatSize(file.size) }}</span>
+          <button class="link-btn" type="button" :aria-label="t('chat.removeFileAria', { name: file.name })" @click="removePending(index)">{{ t("chat.remove") }}</button>
+        </li>
+      </ul>
+      <ul v-if="slashItems.length || mentionQuery !== null" class="composer-menu" role="listbox">
+        <template v-if="slashItems.length">
+          <li v-for="(item, index) in slashItems" :key="item.key" :class="{ active: index === menuIndex }" role="option" @mousedown.prevent="pickSlash(item)">
+            <strong>{{ item.label }}</strong> <span class="muted">{{ item.hint }}</span>
+          </li>
+        </template>
+        <template v-else>
+          <li v-if="!mentionItems.length" class="muted" role="status">{{ mentionQuery ? t("chat.noMatchingFiles") : t("chat.noWorkspaceFiles") }}</li>
+          <li v-for="(file, index) in mentionItems" :key="file.path" :class="{ active: index === menuIndex }" role="option" @mousedown.prevent="pickMention(file)">
+            <strong>@{{ file.path }}</strong> <span class="muted">{{ file.kind === "dir" ? t("chat.folder") : formatSize(file.size) }}</span>
+          </li>
+        </template>
+      </ul>
+      <div class="composer-box">
+        <textarea
+          ref="composerBox"
+          v-model="text"
+          rows="2"
+          :placeholder="dragging ? t('chat.dropPlaceholder') : t('chat.composerPlaceholder')"
+          @keydown="onComposerKey"
+          @paste="onPaste"
+        />
+        <div class="composer-row">
+          <div class="composer-tools">
+            <input ref="fileInput" type="file" multiple hidden @change="onFiles" />
+            <button class="composer-tool-btn" type="button" :title="t('chat.attachFileTitle')" @click="fileInput?.click()">{{ t("chat.attachFileBtn") }}</button>
+            <button v-if="sawBrowser && detail?.browser?.available" class="composer-tool-btn" type="button" @click="emit('browser')">{{ t("browser.eyebrow") }}</button>
+            <span v-if="sessionId && detail && usage" class="context-trigger-wrap">
+              <button
+                type="button"
+                class="meta-chip meta-chip-btn context-pill"
+                :class="{ on: contextOpen }"
+                :aria-expanded="contextOpen"
+                :title="usageKnown ? t('chat.contextTitleKnown', { percent: usagePercent, tokens: usage.context_tokens ?? 0, limit: usage.context_limit || 200000 }) : t('chat.contextTitlePending')"
+                @click="contextOpen = !contextOpen; skillsOpen = false"
+              >
+                <span class="usage-dot" :class="{ warn: usagePercent >= 70, full: usagePercent >= 90 }"></span>
+                <span class="meta-val">{{ usageKnown ? `${usagePercent}%` : t("chat.pendingMeasure") }}</span>
+              </button>
+              <div v-if="contextOpen" class="context-popover" role="region" :aria-label="t('chat.contextManageAria')">
+                <div class="context-popover-head">
+                  <strong>{{ t("chat.contextUsageHeading", { value: usageKnown ? `${usagePercent}%` : t("chat.pendingMeasure") }) }}</strong>
+                  <span class="muted">{{ usageKnown ? usage.context_tokens : "—" }} / {{ usage.context_limit || 200000 }}</span>
+                </div>
+                <div class="usage-bar usage-bar-wide" :class="{ warn: usagePercent >= 70, full: usagePercent >= 90 }">
+                  <i :style="{ width: `${Math.min(usagePercent, 100)}%` }"></i>
+                </div>
+                <p class="muted context-popover-meta">{{ t("chat.contextPopoverDesc") }}</p>
+                <p class="muted context-popover-meta">{{ t("chat.cumulativeTokens", { input: usage.input_tokens || 0, output: usage.output_tokens || 0 }) }}</p>
+                <div class="context-popover-actions">
+                  <button
+                    class="btn compact"
+                    type="button"
+                    :disabled="busy || compacting"
+                    :title="t('chat.compactBtnTitle')"
+                    @click="contextOpen = false; compactNow()"
+                  >
+                    {{ compacting ? t("chat.compactingShort") : t("chat.compactContext") }}
+                  </button>
+                  <button
+                    class="btn ghost compact"
+                    type="button"
+                    :disabled="busy || clearing"
+                    :title="t('chat.clearContextTitle')"
+                    @click="contextOpen = false; clearContextNow()"
+                  >
+                    {{ clearing ? t("chat.clearingShort") : t("chat.clearContext") }}
+                  </button>
+                </div>
+              </div>
+            </span>
+            <span v-if="sessionId && detail && !studio && sessionSkills.length" class="skills-trigger-wrap">
+              <button
+                type="button"
+                class="meta-chip meta-chip-btn"
+                :class="{ on: skillsOpen }"
+                :aria-expanded="skillsOpen"
+                @click="skillsOpen = !skillsOpen; contextOpen = false"
+              >
+                <span class="meta-label">{{ t("chat.skillsBtn") }}</span>
+                <span class="meta-val">{{ sessionSkills.length }}</span>
+                <span class="meta-caret">{{ skillsOpen ? "▾" : "▴" }}</span>
+              </button>
+              <div v-if="skillsOpen" class="skills-popover skills-popover-up" role="region" :aria-label="t('chat.enabledSkillsAria')">
+                <div class="skills-popover-head">
+                  <strong>{{ t("chat.sessionSkillsHeading", { count: sessionSkills.length }) }}</strong>
+                  <RouterLink class="link-btn" to="/me/capabilities" @click="skillsOpen = false">{{ t("chat.manage") }}</RouterLink>
+                </div>
+                <ul class="skills-popover-list">
+                  <li v-for="sk in sessionSkills" :key="sk.name">
+                    <span class="skills-popover-name">{{ sk.title || sk.name }}</span>
+                    <span class="tag">{{ sourceLabel(sk) || sk.source }}</span>
+                  </li>
+                </ul>
+              </div>
+            </span>
+            <ModelSwitcher
+              v-if="!sessionId || detail"
+              :session-id="sessionId"
+              :pending-choice="pendingModel"
+              @selected="pendingModel = $event"
+              :detail="detail"
+              :running="busy"
+              @changed="(d) => { detail = d; emit('updated', d); }"
+            />
+          </div>
+          <div class="composer-send">
+            <button v-if="busy" class="btn compact composer-stop" type="button" :disabled="stopping" @click="stop">{{ stopping ? t("chat.stopping") : t("chat.stop") }}</button>
+            <button
+              v-if="busy && sessionId && text.trim()"
+              class="btn soft compact"
+              type="button"
+              :disabled="stopping"
+              :title="t('chat.stopAndRedirectTitle')"
+              @click="stopAndRedirect"
+            >
+              {{ t("chat.stopAndRedirect") }}
+            </button>
+            <button
+              class="btn primary composer-send-btn"
+              type="button"
+              :title="busy ? t('chat.queueFollowUpTitle') : t('chat.send')"
+              :disabled="busy ? (!sessionId || !turnId || stopping || supplementing || (!text.trim() && !pendingFiles.length)) : false"
+              @click="send"
+            >
+              {{ busy ? t("chat.queueFollowUp") : t("chat.send") }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div
+      v-if="confirmDeleteSession && sessionId && !studio"
+      class="modal-mask"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="t('chat.confirmDeleteChatAria')"
+      @click.self="confirmDeleteSession = false"
+      @keydown.escape="confirmDeleteSession = false"
+    >
+      <div class="modal-panel" style="max-width: 420px">
+        <header class="modal-head">
+          <h3 class="modal-title">{{ t("chat.deleteChat") }}</h3>
+          <button class="btn ghost icon-btn" type="button" :aria-label="t('chat.close')" @click="confirmDeleteSession = false">✕</button>
+        </header>
+        <div class="modal-body">
+          <p style="margin: 0 0 14px; font-size: 13.5px; line-height: 1.55">
+            {{ t("chat.deleteChatModalBody", { title: detail?.title || t("chat.thisSession") }) }}
+          </p>
+        </div>
+        <footer class="modal-foot">
+            <button type="button" class="btn ghost" @click="confirmDeleteSession = false">{{ t("chat.cancel") }}</button>
+            <button type="button" class="btn danger" @click="removeSession">{{ t("chat.confirmDelete") }}</button>
+        </footer>
+      </div>
+    </div>
+    </template>
+  </section>
+</template>

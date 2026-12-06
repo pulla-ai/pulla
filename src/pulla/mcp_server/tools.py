@@ -1,0 +1,148 @@
+from dataclasses import dataclass
+from urllib.parse import quote
+
+from pulla.mcp_server.catalog import TOOLS, validate
+from pulla.mcp_server.management import manage, prompt_inventory
+from pulla.mcp_server.orders import catalogue, handle_order
+from pulla.templates.access import Access, Forbidden
+from pulla.work.hashing import pack
+from pulla.work.ledger import Ledger
+
+
+@dataclass(frozen=True)
+class TokenAccess(Access):
+    with_admin: bool = False
+
+    def roles(self, actor):
+        return super().roles(actor) if self.with_admin else []
+
+
+@dataclass
+class Context:
+    board: object
+    token: dict
+    base: str
+    strict_pairing: bool = False
+
+    def __post_init__(self):
+        self.actor = self.token["actor"]
+        self.work = self.board.work
+        self.access = TokenAccess(
+            frozenset(),
+            directory=self.board.app.accounts,
+            with_admin=bool(self.token["allow_admin"]),
+        )
+        self.roles = self.access.roles(self.actor)
+        self.ledger = Ledger(self.work, self.access)
+
+    def permits(self, role):
+        if not role:
+            return True
+        if role == "admin":
+            return any(self.permits(r) for r in ("connector_admin", "skill_admin"))
+        return "super_admin" in self.roles or role in self.roles
+
+
+def descriptions(ctx):
+    return [t.public() for t in TOOLS.values() if ctx.permits(t.role)]
+
+
+PHILOSOPHY = {
+    "name": "pulla:template-philosophy",
+    "title": "按事实坍缩点设计工单",
+    "description": "从业务意图、必交原件和需本人确认的外部写入起草模板。",
+}
+
+
+def prompts(ctx):
+    return [PHILOSOPHY] + [
+        {
+            "name": "skill:" + n,
+            "title": item.get("title") or n,
+            "description": item.get("description") or "",
+        }
+        for n, (item, _) in prompt_inventory(ctx).items()
+    ]
+
+
+def prompt(ctx, name):
+    if name == PHILOSOPHY["name"]:
+        text = (
+            "先明确业务意图，再问哪些真实文件必须交齐、哪些外部写入须本人核对。"
+            "每次聚焦一两个业务问题。每个节点对应可打开的原件或有回执的写入，"
+            "把调研、计算和排查路径留给办理人和 Agent。对齐后起草、预演，由本人发布。"
+        )
+        return {"description": PHILOSOPHY["description"], "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
+    inventory = prompt_inventory(ctx)
+    slug = name.removeprefix("skill:")
+    if not name.startswith("skill:") or slug not in inventory:
+        raise KeyError("找不到可见的技能")
+    _, personal = inventory[slug]
+    skills = ctx.board.app.skills
+    detail = (
+        skills.detail(ctx.actor, slug)
+        if personal
+        else skills.enterprise(ctx.actor, slug)
+    )
+    return {
+        "description": detail.get("description", ""),
+        "messages": [
+            {"role": "user", "content": {"type": "text", "text": detail["body"]}}
+        ],
+    }
+
+
+def card_target(name, a):
+    if name in ("app_order_control", "app_confirm_action"):
+        return ["工单", a["order_id"]]
+    if name == "app_publish_template":
+        return ["工单模板", a["template_id"]]
+    if a["op"] == "test":
+        return ["连接器能力", a["connector_id"], a["name"]]
+    return ["技能投稿", a["submission_id"]]
+
+
+def call(ctx, full_name, args, meta):
+    name = full_name.removeprefix("pulla_")
+    tool = TOOLS.get(name)
+    if not tool or full_name != "pulla_" + name or not ctx.permits(tool.role):
+        raise Forbidden("没有此工具的访问权限")
+    validate(args, tool.schema)
+    if name.startswith("app_"):
+        if name == "app_admin_action" and not ctx.permits(
+            "connector_admin" if args["op"] == "test" else "skill_admin"
+        ):
+            raise Forbidden("没有此模块的管理权限")
+    if name.startswith("app_") and ctx.strict_pairing:
+        grant = ctx.board.app.accounts.card_grant(
+            ctx.token["id"],
+            meta.get("io.pulla/card-key"),
+            pack(card_target(name, args)),
+        )
+        if not grant["approved_at"]:
+            return {
+                "needs_pairing": True,
+                "web_url": ctx.base + "/me/mcp-card/" + quote(grant["id"]),
+                "message": "首次使用这张卡片，请用本人的 Pulla 账号授权，然后返回卡片继续。",
+            }
+    if name == "whoami":
+        return {
+            "actor": ctx.actor,
+            "roles": ctx.board.app.access.roles(ctx.actor),
+            "allow_admin": bool(ctx.roles),
+            "visible_templates": len(catalogue(ctx)),
+        }
+    if name == "list_templates":
+        return {"templates": catalogue(ctx)}
+    if name in {
+        "open_order",
+        "get_order",
+        "submit_step",
+        "prepare_action",
+        "reconcile_action",
+        "search_archive",
+        "app_confirm_action",
+        "app_order_control",
+    }:
+        return handle_order(ctx, name, args)
+    return manage(ctx, name, args)

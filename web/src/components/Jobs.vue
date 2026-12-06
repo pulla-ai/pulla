@@ -1,0 +1,576 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from "vue";
+import {
+  api,
+  formatSchedule,
+  formatTime,
+  getTimezone,
+  type ChatSessionSummary,
+  type JobInfo,
+  type JobRun,
+} from "../api";
+import ConfirmButton from "./ConfirmButton.vue";
+import { t } from "../i18n";
+
+const jobs = ref<JobInfo[]>([]);
+const runs = ref<Record<string, JobRun[]>>({});
+const openRuns = ref("");
+const sessions = ref<ChatSessionSummary[]>([]);
+const error = ref("");
+const formError = ref("");
+const scheduleError = ref("");
+const sessionError = ref("");
+const showForm = ref(false);
+const editingId = ref("");
+const filter = ref<"all" | "repeat" | "once">("all");
+const timezone = getTimezone();
+const previewAt = ref("");
+const sessionQuery = ref("");
+const showChoices = ref(false);
+
+const tomorrow = (() => {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  d.setHours(9, 0, 0, 0);
+  return d;
+})();
+
+function pad(n: number) {
+  return String(n).padStart(2, "0");
+}
+
+function ymd(d: Date) {
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+const form = ref({
+  title: "",
+  prompt: "",
+  mode: "repeat" as "repeat" | "once" | "advanced",
+  freq: "daily" as "hourly" | "daily" | "weekly",
+  date: ymd(tomorrow),
+  time: "09:00",
+  weekday: "1",
+  advanced: "",
+  session_mode: "new" as "new" | "continue",
+  session_id: "",
+  session_title: "",
+});
+
+const exampleAt = computed(() => `${ymd(tomorrow)} ${form.value.time || "09:00"}`);
+
+const visibleJobs = computed(() => {
+  if (filter.value === "all") return jobs.value;
+  return jobs.value.filter((job) => {
+    const kind = (job.schedule || "").trim().startsWith("at ") ? "once" : "repeat";
+    return kind === filter.value;
+  });
+});
+
+const sessionChoices = computed(() => {
+  const needle = sessionQuery.value.trim().toLowerCase();
+  return sessions.value
+    .filter((item) => !item.archived)
+    .filter((item) => {
+      if (!needle) return true;
+      return (item.title || "").toLowerCase().includes(needle) || formatTime(item.updated_at).includes(needle);
+    })
+    .slice(0, 20);
+});
+
+function expression(): string {
+  const f = form.value;
+  if (f.mode === "advanced") return f.advanced.trim();
+  if (f.mode === "once") return `at ${f.date} ${f.time}`;
+  if (f.freq === "hourly") return "0 * * * *";
+  const [h, m] = (f.time || "09:00").split(":");
+  if (f.freq === "weekly") return `${Number(m) || 0} ${Number(h) || 9} * * ${f.weekday}`;
+  return `${Number(m) || 0} ${Number(h) || 9} * * *`;
+}
+
+async function refreshPreview() {
+  scheduleError.value = "";
+  previewAt.value = "";
+  const schedule = expression();
+  if (!schedule) return;
+  try {
+    const result = await api.previewJob(schedule);
+    previewAt.value = result.next_run_at || "";
+  } catch (item) {
+    scheduleError.value = item instanceof Error ? item.message : t("jobs.errPreview");
+  }
+}
+
+watch(
+  () => [form.value.mode, form.value.freq, form.value.date, form.value.time, form.value.weekday, form.value.advanced],
+  () => {
+    if (showForm.value) refreshPreview();
+  },
+);
+
+function resetForm() {
+  editingId.value = "";
+  formError.value = "";
+  scheduleError.value = "";
+  sessionError.value = "";
+  form.value = {
+    title: "",
+    prompt: "",
+    mode: "repeat",
+    freq: "daily",
+    date: ymd(tomorrow),
+    time: "09:00",
+    weekday: "1",
+    advanced: "",
+    session_mode: "new",
+    session_id: "",
+    session_title: "",
+  };
+  previewAt.value = "";
+}
+
+function openCreate() {
+  resetForm();
+  showForm.value = true;
+  refreshPreview();
+}
+
+function parseIntoForm(job: JobInfo) {
+  const text = (job.schedule || "").trim();
+  const next = {
+    ...form.value,
+    title: job.title,
+    prompt: job.prompt,
+    session_mode: (job.session_mode as "new" | "continue") || "new",
+    session_id: job.session_id || "",
+    session_title: "",
+  };
+  if (job.session_id) {
+    const found = sessions.value.find((item) => item.id === job.session_id);
+    next.session_title = found?.title || t("jobs.selectedSessionFallback");
+    sessionQuery.value = next.session_title;
+  }
+  const everyHour = /^every\s+1h$/i.test(text) || text === "0 * * * *";
+  const daily = text.match(/^(\d+)\s+(\d+)\s+\*\s+\*\s+\*$/);
+  const weekly = text.match(/^(\d+)\s+(\d+)\s+\*\s+\*\s+(\d+)$/);
+  const at = text.match(/^at\s+(.+)$/i);
+  if (everyHour) {
+    next.mode = "repeat";
+    next.freq = "hourly";
+  } else if (daily) {
+    next.mode = "repeat";
+    next.freq = "daily";
+    next.time = `${daily[2].padStart(2, "0")}:${daily[1].padStart(2, "0")}`;
+  } else if (weekly) {
+    next.mode = "repeat";
+    next.freq = "weekly";
+    next.time = `${weekly[2].padStart(2, "0")}:${weekly[1].padStart(2, "0")}`;
+    next.weekday = weekly[3];
+  } else if (at) {
+    next.mode = "once";
+    const raw = at[1].trim();
+    const dt = new Date(raw.includes("T") ? raw : raw.replace(" ", "T"));
+    if (!Number.isNaN(dt.getTime())) {
+      next.date = ymd(dt);
+      next.time = `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+    }
+  } else {
+    next.mode = "advanced";
+    next.advanced = text;
+  }
+  form.value = next;
+}
+
+function openEdit(job: JobInfo) {
+  resetForm();
+  showForm.value = true;
+  editingId.value = job.id;
+  parseIntoForm(job);
+  refreshPreview();
+}
+
+function pickSession(item: ChatSessionSummary) {
+  form.value.session_id = item.id;
+  form.value.session_title = item.title;
+  sessionQuery.value = item.title;
+  showChoices.value = false;
+  sessionError.value = "";
+}
+
+async function load() {
+  error.value = "";
+  try {
+    jobs.value = (await api.listJobs()).jobs;
+    sessions.value = (await api.listSessions()).sessions;
+  } catch (item) {
+    error.value = item instanceof Error ? item.message : t("jobs.errLoad");
+  }
+}
+
+async function save() {
+  formError.value = "";
+  scheduleError.value = "";
+  sessionError.value = "";
+  if (!form.value.prompt.trim()) {
+    formError.value = t("jobs.errPromptRequired");
+    return;
+  }
+  if (form.value.session_mode === "continue") {
+    if (!form.value.session_id) {
+      sessionError.value = t("jobs.errSelectSession");
+      return;
+    }
+    if (!sessions.value.some((item) => item.id === form.value.session_id)) {
+      sessionError.value = t("jobs.errSessionNotFound");
+      return;
+    }
+  }
+  const schedule = expression();
+  try {
+    await api.previewJob(schedule);
+  } catch (item) {
+    scheduleError.value =
+      item instanceof Error
+        ? item.message.replace(/at 20\d{2}-\d{2}-\d{2} \d{2}:\d{2}/, `at ${exampleAt.value}`)
+        : t("jobs.errInvalidSchedule");
+    return;
+  }
+  const payload = {
+    title: form.value.title.trim() || t("jobs.defaultTitle"),
+    prompt: form.value.prompt.trim(),
+    schedule,
+    session_mode: form.value.session_mode,
+    session_id: form.value.session_mode === "continue" ? form.value.session_id : "",
+  };
+  try {
+    if (editingId.value) await api.updateJob(editingId.value, payload);
+    else await api.createJob(payload);
+    showForm.value = false;
+    resetForm();
+    await load();
+  } catch (item) {
+    formError.value = item instanceof Error ? item.message : t("jobs.errSave");
+  }
+}
+
+async function toggle(job: JobInfo) {
+  await api.setJobEnabled(job.id, !job.enabled);
+  await load();
+}
+
+async function remove(job: JobInfo) {
+  await api.deleteJob(job.id);
+  await load();
+}
+
+const runningJob = ref("");
+const runNotice = ref("");
+
+async function runNow(job: JobInfo) {
+  if (runningJob.value) return;
+  runningJob.value = job.id;
+  runNotice.value = "";
+  try {
+    const run = await api.runJob(job.id);
+    runNotice.value =
+      run.status === "failed"
+        ? t("jobs.runFailed", { title: job.title, error: run.error || t("jobs.unknownReason") })
+        : t("jobs.runSucceeded", { title: job.title });
+    openRuns.value = job.id;
+    runs.value[job.id] = (await api.jobRuns(job.id)).runs;
+    await load();
+  } catch (item) {
+    runNotice.value = item instanceof Error ? item.message : t("jobs.errRun");
+  } finally {
+    runningJob.value = "";
+  }
+}
+
+async function toggleRuns(job: JobInfo) {
+  if (openRuns.value === job.id) {
+    openRuns.value = "";
+    return;
+  }
+  openRuns.value = job.id;
+  runs.value[job.id] = (await api.jobRuns(job.id)).runs;
+}
+
+function kindLabel(job: JobInfo) {
+  return (job.schedule || "").trim().startsWith("at ") ? t("jobs.kindOnce") : t("jobs.kindRepeat");
+}
+
+onMounted(load);
+</script>
+
+<template>
+  <section class="page">
+    <div class="page-head">
+      <div>
+        <h1 class="title">{{ t("jobs.title") }}</h1>
+        <p>{{ t("jobs.subtitle", { timezone }) }}</p>
+      </div>
+      <button class="btn primary" type="button" @click="openCreate()">{{ t("jobs.createBtn") }}</button>
+    </div>
+    <p v-if="error" class="error">{{ error }}</p>
+
+    <div
+      v-if="showForm"
+      class="modal-mask"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="editingId ? t('jobs.modalEditTitle') : t('jobs.modalCreateTitle')"
+      @click.self="
+        showForm = false;
+        resetForm();
+      "
+      @keydown.escape="
+        showForm = false;
+        resetForm();
+      "
+    >
+      <div class="modal-panel">
+        <header class="modal-head">
+          <h3 class="modal-title">{{ editingId ? t("jobs.modalEditTitle") : t("jobs.modalCreateTitle") }}</h3>
+          <button
+            class="btn ghost icon-btn"
+            type="button"
+            :aria-label="t('jobs.close')"
+            @click="
+              showForm = false;
+              resetForm();
+            "
+          >
+            ✕
+          </button>
+        </header>
+        <div class="modal-body">
+          <p v-if="formError" class="error">{{ formError }}</p>
+          <label class="field">{{ t("jobs.fieldTitle") }} <input v-model="form.title" :placeholder="t('jobs.fieldTitlePlaceholder')" /></label>
+          <label class="field">
+            {{ t("jobs.fieldPrompt") }}
+            <textarea v-model="form.prompt" :placeholder="t('jobs.fieldPromptPlaceholder')" rows="3" />
+          </label>
+          <div class="form-grid-2">
+            <label class="field">
+              {{ t("jobs.fieldType") }}
+              <select v-model="form.mode">
+                <option value="repeat">{{ t("jobs.modeRepeat") }}</option>
+                <option value="once">{{ t("jobs.modeOnce") }}</option>
+                <option value="advanced">{{ t("jobs.modeAdvanced") }}</option>
+              </select>
+            </label>
+            <label v-if="form.mode === 'repeat'" class="field">
+              {{ t("jobs.fieldFreq") }}
+              <select v-model="form.freq">
+                <option value="hourly">{{ t("jobs.freqHourly") }}</option>
+                <option value="daily">{{ t("jobs.freqDaily") }}</option>
+                <option value="weekly">{{ t("jobs.freqWeekly") }}</option>
+              </select>
+            </label>
+            <label v-if="form.mode === 'once'" class="field">
+              {{ t("jobs.fieldDate") }}
+              <input v-model="form.date" type="date" :min="ymd(new Date())" />
+            </label>
+            <label v-if="form.mode !== 'advanced' && form.freq !== 'hourly'" class="field">
+              {{ t("jobs.fieldTime") }}
+              <input v-model="form.time" type="time" />
+            </label>
+            <label v-if="form.mode === 'repeat' && form.freq === 'weekly'" class="field">
+              {{ t("jobs.fieldWeekday") }}
+              <select v-model="form.weekday">
+                <option value="1">{{ t("jobs.weekdayMon") }}</option>
+                <option value="2">{{ t("jobs.weekdayTue") }}</option>
+                <option value="3">{{ t("jobs.weekdayWed") }}</option>
+                <option value="4">{{ t("jobs.weekdayThu") }}</option>
+                <option value="5">{{ t("jobs.weekdayFri") }}</option>
+                <option value="6">{{ t("jobs.weekdaySat") }}</option>
+                <option value="0">{{ t("jobs.weekdaySun") }}</option>
+              </select>
+            </label>
+          </div>
+          <label v-if="form.mode === 'advanced'" class="field" :class="{ invalid: scheduleError }">
+            {{ t("jobs.fieldExpr") }}
+            <input v-model="form.advanced" :placeholder="t('jobs.exprPlaceholder', { example: exampleAt })" />
+            <span v-if="scheduleError" class="field-error">{{ scheduleError }}</span>
+            <span v-else class="muted">{{ t("jobs.exprHint", { example: exampleAt }) }}</span>
+          </label>
+          <p v-if="scheduleError && form.mode !== 'advanced'" class="field-error">{{ scheduleError }}</p>
+          <p v-if="previewAt" class="preview-line">{{ t("jobs.nextRunPreview", { time: formatTime(previewAt), timezone }) }}</p>
+          <p v-else-if="form.mode === 'once'" class="preview-line muted">{{ t("jobs.previewHintOnce") }}</p>
+
+          <label class="field">
+            {{ t("jobs.fieldSessionMode") }}
+            <select v-model="form.session_mode">
+              <option value="new">{{ t("jobs.sessionNew") }}</option>
+              <option value="continue">{{ t("jobs.sessionContinue") }}</option>
+            </select>
+          </label>
+          <div v-if="form.session_mode === 'continue'" class="field session-picker" :class="{ invalid: sessionError }">
+            {{ t("jobs.pickSessionLabel") }}
+            <input
+              v-model="sessionQuery"
+              type="search"
+              :placeholder="t('jobs.pickSessionPlaceholder')"
+              @focus="showChoices = true"
+              @input="showChoices = true"
+            />
+            <p v-if="form.session_title" class="muted">{{ t("jobs.selectedSession", { title: form.session_title }) }}</p>
+            <p v-if="sessionError" class="field-error">{{ sessionError }}</p>
+            <ul v-if="showChoices" class="choices">
+              <li v-if="!sessionChoices.length" class="muted" style="padding: 8px 12px">{{ t("jobs.noMatchingSessions") }}</li>
+              <li v-for="item in sessionChoices" :key="item.id">
+                <button type="button" @click="pickSession(item)">
+                  <strong>{{ item.title }}</strong>
+                  <div class="muted">{{ formatTime(item.updated_at) }}</div>
+                </button>
+              </li>
+            </ul>
+          </div>
+        </div>
+        <footer class="modal-foot">
+            <button
+              class="btn ghost"
+              type="button"
+              @click="
+                showForm = false;
+                resetForm();
+              "
+            >
+              {{ t("jobs.cancel") }}
+            </button>
+            <button class="btn primary" type="button" @click="save">{{ t("jobs.saveBtn") }}</button>
+        </footer>
+      </div>
+    </div>
+
+    <div class="section-head">
+      <div class="segmented" style="max-width: 260px">
+        <button class="seg-btn" :class="{ active: filter === 'all' }" type="button" @click="filter = 'all'">{{ t("jobs.filterAll") }}</button>
+        <button class="seg-btn" :class="{ active: filter === 'repeat' }" type="button" @click="filter = 'repeat'">{{ t("jobs.filterRepeat") }}</button>
+        <button class="seg-btn" :class="{ active: filter === 'once' }" type="button" @click="filter = 'once'">{{ t("jobs.filterOnce") }}</button>
+      </div>
+      <span v-if="runNotice" class="notice-bar">{{ runNotice }}</span>
+    </div>
+
+    <div v-if="!visibleJobs.length" class="card-block empty-card">
+      <strong>{{ t("jobs.emptyTitle") }}</strong>
+      <p class="hint">{{ t("jobs.emptyHint") }}</p>
+    </div>
+
+    <div v-else class="lamp-card-grid">
+      <article
+        v-for="job in visibleJobs"
+        :key="job.id"
+        class="entity-card static-card"
+        :class="{ 'is-disabled': !job.enabled }"
+      >
+        <header class="entity-head">
+          <div class="entity-title-wrap">
+            <h2 class="entity-title">{{ job.title }}</h2>
+            <div class="entity-meta">
+              <span class="tag">{{ kindLabel(job) }}</span>
+              <span>{{ formatSchedule(job.schedule) }}</span>
+            </div>
+          </div>
+          <span class="status-chip" :class="job.enabled ? 'st-done' : 'st-disabled'">
+            <i class="status-dot" />{{ job.enabled ? t("jobs.statusEnabled") : t("jobs.statusDisabled") }}
+          </span>
+        </header>
+
+        <p class="card-desc">{{ job.prompt }}</p>
+
+        <div class="job-times">
+          <span>{{ t("jobs.nextRun", { time: job.enabled && job.next_run_at ? formatTime(job.next_run_at) : t("jobs.statusDisabled") }) }}</span>
+          <span class="dot-sep">·</span>
+          <span>{{ t("jobs.lastRun", { time: formatTime(job.last_run_at) }) }}</span>
+        </div>
+
+        <div v-if="openRuns === job.id" class="job-runs-card">
+          <p v-if="!(runs[job.id] || []).length" class="muted" style="margin: 0; font-size: 12.5px">{{ t("jobs.noRuns") }}</p>
+          <ul v-else class="job-runs-list">
+            <li v-for="run in runs[job.id]" :key="run.id || run.started_at">
+              <span>{{ formatTime(run.started_at) }}</span>
+              <span class="pill" :class="run.status === 'ok' ? 'published' : 'disabled'">
+                {{ run.status === "ok" ? t("jobs.runOk") : t("jobs.runFail") }}
+              </span>
+              <span v-if="run.error" class="muted">{{ run.error }}</span>
+              <RouterLink v-if="run.session_id" class="link-btn" :to="`/chat/${run.session_id}`">{{ t("jobs.openChat") }}</RouterLink>
+            </li>
+          </ul>
+        </div>
+
+        <footer class="entity-foot">
+          <div class="toolbar wrap">
+            <ConfirmButton
+              :label="runningJob === job.id ? t('jobs.running') : t('jobs.runNow')"
+              btn-class="btn soft compact"
+              :confirm-text="t('jobs.runNow')"
+              :cancel-text="t('jobs.cancel')"
+              :danger="false"
+              :disabled="!!runningJob"
+              :message="t('jobs.runNowConfirmMsg', { title: job.title })"
+              @confirm="runNow(job)"
+            />
+            <button class="btn ghost compact" type="button" @click="openEdit(job)">{{ t("jobs.edit") }}</button>
+            <button class="btn ghost compact" type="button" @click="toggleRuns(job)">
+              {{ openRuns === job.id ? t("jobs.hideRuns") : t("jobs.showRuns") }}
+            </button>
+            <button class="btn ghost compact" type="button" @click="toggle(job)">
+              {{ job.enabled ? t("jobs.disable") : t("jobs.enable") }}
+            </button>
+            <ConfirmButton
+              :label="t('jobs.delete')"
+              :confirm-text="t('jobs.deleteConfirmBtn')"
+              :cancel-text="t('jobs.cancel')"
+              :message="t('jobs.deleteConfirmMsg', { title: job.title })"
+              @confirm="remove(job)"
+            />
+          </div>
+        </footer>
+      </article>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.static-card { cursor: default; }
+.static-card:hover { transform: none; }
+.entity-card.is-disabled { opacity: 0.78; }
+.card-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.job-times {
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.job-runs-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-soft, #faf7f2);
+  border: 1px solid var(--line);
+}
+.job-runs-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+.job-runs-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+</style>

@@ -1,0 +1,57 @@
+import { t, type MessageKey } from "../i18n";
+
+const HISTORY_ACTION_KEYS: Record<string, MessageKey> = {
+  opened: "evidence.action.opened",
+  renamed: "evidence.action.renamed",
+  slot_changed: "evidence.action.slot_changed",
+  user_confirmed: "evidence.action.user_confirmed",
+  skipped: "evidence.action.skipped",
+  redo: "evidence.action.redo",
+  step_closed: "evidence.action.step_closed",
+  step_restored: "evidence.action.step_restored",
+  action_prepared: "evidence.action.action_prepared",
+  sent: "evidence.action.sent",
+  pending: "evidence.action.pending",
+  executed: "evidence.action.executed",
+  pending_resolved: "evidence.action.pending_resolved",
+  reconciled_unresolved: "evidence.action.reconciled_unresolved",
+  reviewer_assigned: "evidence.action.reviewer_assigned",
+  transferred: "evidence.action.transferred",
+  deleted: "evidence.action.deleted",
+};
+
+export function historyActionLabel(event: Record<string, unknown>, stepLabels: Record<string, string> = {}): string {
+  const action = String(event.action || "");
+  const key = HISTORY_ACTION_KEYS[action];
+  const base = key ? t(key) : action;
+  const parts = [base];
+  if (action === "reviewer_assigned") {
+    parts.push(
+      event.reviewer
+        ? t("evidence.reviewerAssigned", { reviewer: String(event.reviewer) })
+        : t("evidence.reviewerCleared"),
+    );
+  } else if (action === "transferred") {
+    parts.push(
+      t("evidence.transferred", {
+        from: String(event.from || t("evidence.prevOwner")),
+        to: String(event.to || t("evidence.newOwner")),
+      }),
+    );
+  }
+  if (event.reason) parts.push(String(event.reason));
+  const cleared = Array.isArray(event.cleared) ? (event.cleared as string[]) : [];
+  if (cleared.length) {
+    parts.push(
+      t("evidence.cascadeReset", {
+        steps: cleared.map((id) => stepLabels[id] || id).join(t("work.listSep")),
+      }),
+    );
+  }
+  return parts.join(" · ");
+}
+
+// The history list describes business changes; technical events remain in snapshots.
+export function isBusinessHistory(event: Record<string, unknown>): boolean {
+  return ["opened", "renamed", "slot_changed", "user_confirmed", "executed", "redo", "skipped", "step_closed", "step_restored", "goal_changed", "pending_resolved", "reviewer_assigned", "transferred"].includes(String(event.action || ""));
+}

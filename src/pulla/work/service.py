@@ -1,0 +1,472 @@
+"""Work-order service. The two surfaces (person and executor) share this API.
+
+This module depends on packs and storage, nowhere on an Agent SDK.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from uuid import uuid4
+
+from pulla.work.errors import Conflict, Missing
+from pulla.work.pack import BusinessPack
+from pulla.work.registry import Registry
+from pulla.work.store import Store
+
+
+class WorkService:
+    """Isolate each work kind in SQLite files or scoped PostgreSQL relations."""
+
+    def __init__(self, path, registry: Registry, *, access=None):
+        from pulla.templates.access import Access
+        self.access = access or Access(frozenset())
+        self.path = Path(path)
+        self.registry = registry
+        self._stores = {
+            pack.kind: Store(self.path / f"{pack.kind}.sqlite", pack, registry=registry)
+            for pack in registry
+        }
+
+    def pack(self, kind: str) -> BusinessPack:
+        return self.registry.get(kind)
+
+    def store(self, kind: str) -> Store:
+        try:
+            current = self.pack(kind)
+        except Missing:
+            versions = self.registry.versions(kind)
+            if not versions:
+                raise
+            current = self.registry.get(kind, version=max(versions))
+        if kind not in self._stores:
+            # A pack registered after construction is still served.
+            pack = current
+            self._stores[kind] = Store(self.path / f"{pack.kind}.sqlite", pack, registry=self.registry)
+        else:
+            # Keep the store's current pack in sync when a new version becomes current.
+            existing = self._stores[kind]
+            if existing.pack is not current:
+                existing.pack = current
+                existing.labels = current.labels()
+        return self._stores[kind]
+
+    def drop_store(self, kind: str) -> None:
+        """Drop a cached store for an unregistered, unused kind."""
+        self._stores.pop(kind, None)
+        from pulla.persist import postgres_enabled
+        if postgres_enabled():
+            return
+        for suffix in (".sqlite", ".sqlite-wal", ".sqlite-shm"):
+            p = self.path / f"{kind}{suffix}"
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+    def kinds(self) -> list[str]:
+        known = set(self._stores) | set(self.registry.archived_kinds())
+        try:
+            known.update(pack.kind for pack in self.registry)
+        except TypeError:
+            pass
+        return sorted(known)
+
+    def list_for(self, actor: str, kind: str | None = None, limit: int = 50) -> list[dict]:
+        items = []
+        kinds = [kind] if kind else self.kinds()
+        for item_kind in kinds:
+            try:
+                store = self.store(item_kind)
+            except Exception:
+                continue
+            for doc in store.list_documents(actor, limit):
+                view = store.render(doc)
+                items.append(
+                    {
+                        "id": doc.get("order_id") or view.get("id") or view.get("order_id"),
+                        "order_id": doc.get("order_id"),
+                        "kind": doc.get("kind") or item_kind,
+                        "intent": doc.get("intent") or view.get("intent") or "",
+                        "subject": view["subject"],
+                        "status": view.get("status") or "",
+                        "revision": view.get("revision") or doc.get("revision"),
+                        "next": view.get("next") or "",
+                    }
+                )
+        return items[:limit]
+
+    def template_tags(self, kind, defaults=()):
+        if self.access.directory:
+            policy = self.access.directory.template_policy(kind)
+            if policy.get("updated_at"):
+                return policy["tags"]
+        return list(defaults)
+
+    def catalogue(self, connector_labels=None, *, actor=None, verified_tools=None):
+        items = []
+        for p in self.registry:
+            if actor is not None and not self.access.can_access_template(actor, p.kind):
+                continue
+            routes = list(p.routes or ())
+            chosen = next((r for r in routes if r.id in {"standard", "default"}), None)
+            if chosen is None and routes:
+                chosen = max(routes, key=lambda r: len(r.steps))
+            confirm_set = set(chosen.confirm) if chosen else set()
+            slot_map = {s.id: s for s in p.slots}
+            lamps = []
+            if chosen:
+                for sid in chosen.steps:
+                    spec = slot_map.get(sid)
+                    if not spec:
+                        continue
+                    lamps.append(
+                        {
+                            "id": spec.id,
+                            "label": spec.label,
+                            "kind": spec.kind,
+                            "confirm": spec.id in confirm_set,
+                            "optional": bool(spec.optional),
+                            "stoppable": bool(spec.stoppable),
+                            "expected_files": list(spec.expected_files),
+                        }
+                    )
+            systems = []
+            refs = set()
+            for slot in p.slots:
+                handler = (p.actions if slot.kind == "action" else p.captures).get(slot.id)
+                ref = getattr(handler, "spec", {}).get("connector_tool") or slot.connector_tool
+                if ref:
+                    refs.add(ref)
+                    slug = ref.split(".", 1)[0]
+                    name = p.connector_names.get(ref) or (connector_labels or {}).get(slug, slug)
+                    if name not in systems:
+                        systems.append(name)
+            items.append(
+                dict(
+                    connector_names=systems,
+                    connector_unverified=verified_tools is not None and bool(refs - verified_tools),
+                    kind=p.kind,
+                    title=p.title,
+                    version=p.version,
+                    route_count=len(routes), route_lengths={r.id:len(r.steps) for r in routes},
+                    access_mode=self.access.directory.template_policy(p.kind)["access_mode"] if self.access.directory else "all",
+                    route_labels=p.route_labels or {r.id: r.label for r in routes},
+                    default_route_label=(p.route_labels.get(chosen.id) or chosen.label) if chosen else "",
+                    lamps=lamps,
+                    **{**p.metadata(), "tags": self.template_tags(p.kind, p.tags)},
+                )
+            )
+        return items
+
+    def advance_captures(self, actor, kind, order_id):
+        if not self.access.can_access_template(actor, kind):
+            return self.read(actor, kind, order_id)
+        store = self.store(kind)
+        capture_notice = None
+        while True:
+            with store.tx() as db:
+                doc = store.load(db, actor, order_id, access="approve")
+                from pulla.work.line import current
+                step = current(doc)
+                if doc["pending"] or not step or step in doc["slots"] or store.pack_for(doc).slot(step).kind != "capture":
+                    break
+                from pulla.work.parameters import proposal_fields
+                spec = getattr(store.pack_for(doc).captures[step], "spec", {})
+                if any(f["required"] for f in proposal_fields(spec)):
+                    break
+                try:
+                    store.capture_in(db, doc, step)
+                except Exception as exc:
+                    capture_notice = {"step": step, "message": str(exc)}
+                    break
+        view = store.read_view(actor, order_id)
+        if capture_notice:
+            view["capture_notice"] = capture_notice
+        return view
+
+    def skip(self, actor, kind, order_id, step, reason=None, revision=None):
+        return self.writable(actor, kind, order_id).skip(actor, order_id, step, reason, revision=revision)
+
+    def template(self, kind: str):
+
+        return self.pack(kind).template()
+
+    def preview_opening(self, kind: str, intent: str, scope: dict):
+        pack = self.pack(kind)
+        available = pack.routes_for(scope)
+        try:
+            variant = pack.variant(scope)
+        except Conflict:
+            variant = available[0].id if available else None
+        goals = []
+        for route in available:
+            for step in route.steps:
+                if step in pack.goals or pack.slot(step).stoppable:
+                    goals.append({"value": step, "label": pack.goals.get(step, pack.slot(step).label), "route": route.id})
+            if route.id in pack.goals:
+                goals.append({"value": route.id, "label": pack.goals[route.id], "route": route.id})
+        # Unique goal values, first occurrence wins.
+        seen, choices = set(), []
+        for item in goals:
+            if item["value"] not in seen:
+                seen.add(item["value"])
+                choices.append(item)
+        return {
+            "kind": kind,
+            "intent": intent,
+            "goal": scope.get("goal") or (choices[0]["value"] if choices else None),
+            "route_type": variant, "version": pack.version, "title": pack.title,
+            "opening_fields": list(pack.opening_fields),
+            "routes": {item.id: list(item.steps) for item in available},
+            "route_labels": {item.id: item.label for item in available},
+            "choices": choices,
+            "labels": pack.labels(),
+        }
+
+    def open(self, actor, kind, intent, scope, *, approved_goal, request_id=None, origin=None, expected_version=None):
+        self.access.require_template_use(actor, kind)
+        opening_pack = self.pack(kind)
+        if expected_version is not None and opening_pack.version != expected_version:
+            raise Conflict("模板已更新，请重新预览")
+        store = self.store(kind)
+        request_id = request_id or str(uuid4())
+        with store.tx() as db:
+            return store.open(
+                db, actor, request_id, intent, dict(scope), origin, approved_goal=approved_goal, opening_pack=opening_pack
+            )
+
+    def read(self, actor, kind, order_id, revision=None):
+        view = self.store(kind).read_view(actor, order_id, revision=revision)
+        if not self.access.can_access_template(actor, kind):
+            view.update(can_write=False, can_approve=False, actions={}, preview=None)
+        return self._enrich_lineage(actor, view)
+
+    def record_reference(self, actor: str, kind: str, order_id: str, ref_type: str, ref_id: str, label: str = "") -> None:
+        if not self.access.can_access_template(actor, kind):
+            return
+        try:
+            self.store(kind).record_reference(order_id, ref_type, ref_id, label)
+        except Exception:
+            pass
+
+    def _enrich_lineage(self, actor: str, view: dict, *, allow_enterprise: bool = False, is_admin: bool = False) -> dict:
+        oid = view.get("order_id")
+        if not oid:
+            return view
+        kind = view.get("kind")
+        if kind:
+            try:
+                references = self.store(kind).references(oid)
+                visible = []
+                for reference in references:
+                    if reference["type"] == "archived_work":
+                        source_kind, _, source_id = reference["id"].partition(":")
+                        if not self._lookup_brief(actor, source_id, kind=source_kind,
+                                                  allow_enterprise=True, is_admin=is_admin):
+                            continue
+                    visible.append(reference)
+                view["references"] = visible
+            except Exception:
+                view.setdefault("references", [])
+        continues = view.get("continues")
+        if isinstance(continues, dict) and continues.get("order_id"):
+            parent = self._lookup_brief(
+                actor,
+                continues["order_id"],
+                kind=continues.get("kind"),
+                allow_enterprise=allow_enterprise,
+                is_admin=is_admin,
+            )
+            if parent:
+                view["continues"] = parent
+            else:
+                view.pop("continues", None)
+        view["continued_by"] = self._find_children(
+            actor, oid, allow_enterprise=allow_enterprise, is_admin=is_admin
+        )
+        return view
+
+    def _lookup_brief(
+        self, actor: str, order_id: str, *, kind: str | None = None, allow_enterprise: bool = False, is_admin: bool = False
+    ) -> dict | None:
+        kinds = [kind] if kind else self.kinds()
+        for item_kind in kinds:
+            try:
+                store = self.store(item_kind)
+            except Missing:
+                continue
+            with store.tx(False) as db:
+                row = db.execute(
+                    "SELECT owner, body FROM work WHERE id=? AND body != ''", (str(order_id),)
+                ).fetchone()
+                if not row:
+                    continue
+                owner, raw = row[0], row[1]
+                from pulla.work import archive
+
+                doc = archive.read_document(db, raw)
+                if doc.get("deleted_at"):
+                    continue
+                st = archive.status(doc)
+                vis = store.pack_for(doc).visibility
+                if owner != actor and not self.access.can_access_template(actor, item_kind):
+                    continue
+                if (
+                    owner == actor
+                    or is_admin
+                    or (allow_enterprise and st == "goal_met" and vis == "enterprise_archive")
+                ):
+                    return {
+                        "kind": item_kind,
+                        "order_id": doc["order_id"],
+                        "intent": doc.get("intent") or "",
+                        "subject": doc.get("subject") or doc.get("intent") or "",
+                        "status": st,
+                        "owner": owner,
+                    }
+        return None
+
+    def _find_children(
+        self, actor: str, parent_id: str, *, allow_enterprise: bool = False, is_admin: bool = False
+    ) -> list[dict]:
+        children: list[dict] = []
+        from pulla.work import archive
+
+        for item_kind in self.kinds():
+            try:
+                store = self.store(item_kind)
+            except Missing:
+                continue
+            with store.tx(False) as db:
+                rows = db.execute(
+                    "SELECT owner, body FROM work WHERE body != '' AND json_valid(body) "
+                    "AND json_extract(body, '$.origin.continues')=? "
+                    "AND json_extract(body, '$.deleted_at') IS NULL "
+                    "ORDER BY updated DESC, id",
+                    (str(parent_id),),
+                ).fetchall()
+                for owner, raw in rows:
+                    if owner != actor and not self.access.can_access_template(actor, item_kind):
+                        continue
+                    doc = archive.read_document(db, raw)
+                    st = archive.status(doc)
+                    vis = store.pack_for(doc).visibility
+                    if (
+                        owner == actor
+                        or is_admin
+                        or (allow_enterprise and st == "goal_met" and vis == "enterprise_archive")
+                    ):
+                        children.append(
+                            {
+                                "kind": item_kind,
+                                "order_id": doc["order_id"],
+                                "intent": doc.get("intent") or "",
+                                "subject": doc.get("subject") or doc.get("intent") or "",
+                                "status": st,
+                                "owner": owner,
+                            }
+                        )
+        return children
+
+    def read_artifact_text(self, actor, kind, order_id, sha: str, *, offset: int = 0, limit: int = 32000, revision=None):
+        return self.store(kind).read_artifact_text(
+            actor, order_id, sha, offset=offset, limit=limit, revision=revision
+        )
+
+    def save_dialogue_snapshot(self, kind: str, order_id: str, title: str, items: list[dict]) -> None:
+        self.store(kind).save_dialogue_snapshot(order_id, title, items)
+
+    def read_dialogue_snapshot(self, kind: str, order_id: str) -> dict | None:
+        return self.store(kind).read_dialogue_snapshot(order_id)
+
+    def orders_from_session(self, actor: str, session_id: str) -> list[tuple[str, str]]:
+        """Return (kind, order_id) pairs opened from this session by actor."""
+        found: list[tuple[str, str]] = []
+        for item_kind in self.kinds():
+            try:
+                store = self.store(item_kind)
+            except Missing:
+                continue
+            with store.tx(False) as db:
+                rows = db.execute(
+                    "SELECT id FROM work WHERE owner=? AND body != '' AND json_valid(body) "
+                    "AND json_extract(body, '$.origin.session_id')=? "
+                    "AND json_extract(body, '$.deleted_at') IS NULL",
+                    (actor, str(session_id)),
+                ).fetchall()
+                for (oid,) in rows:
+                    found.append((item_kind, oid))
+        return found
+
+    def writable(self, actor, kind, order_id):
+        store = self.store(kind)
+        if not self.access.can_access_template(actor, kind):
+            # Ownership determines whether the caller may know that this order exists.
+            with store.tx(False) as db:
+                store.load(db, actor, order_id, access="read")
+            from pulla.templates.access import Forbidden
+            raise Forbidden("模板权限已变更，本人工单仅可查阅")
+        return store
+
+    def put(self, actor, kind, order_id, slot, data=None, files=None, uploads=None):
+        return self.writable(actor, kind, order_id).put(actor, order_id, slot, data=data, files=files, uploads=uploads)
+
+    def rename(self, actor, kind, order_id, subject):
+        self.writable(actor, kind, order_id).rename(actor, order_id, subject)
+        return self.read(actor, kind, order_id)
+
+    def confirm(self, actor, kind, order_id, stage, revision):
+        return self.writable(actor, kind, order_id).confirm(actor, order_id, stage, revision)
+
+    def redo(self, actor, kind, order_id, step, reason=None):
+        return self.writable(actor, kind, order_id).redo(actor, order_id, step, reason)
+
+    def close_step(self, actor, kind, order_id, step, reason=None):
+        return self.writable(actor, kind, order_id).drop(actor, order_id, step, reason)
+
+    def restore_step(self, actor, kind, order_id, step, reason=None):
+        return self.writable(actor, kind, order_id).restore(actor, order_id, step, reason)
+
+    def capture(self, actor, kind, order_id, step, proposal=None):
+        return self.writable(actor, kind, order_id).capture(actor, order_id, step, proposal)
+
+    def prepare_action(self, actor, kind, order_id, step, proposal, *, editing_token=None):
+        return self.writable(actor, kind, order_id).prepare_action(actor, order_id, step, proposal, editing_token=editing_token)
+
+    def submit_action(self, actor, kind, order_id, step, *, token=None, user_confirmed=False):
+        return self.writable(actor, kind, order_id).submit_action(
+            actor, order_id, step, token=token, user_confirmed=user_confirmed
+        )
+
+    def reconcile(self, actor, kind, order_id, step, *, request_id: str | None = None):
+        return self.writable(actor, kind, order_id).reconcile(actor, order_id, step, request_id=request_id)
+
+    def resolve_pending(
+        self, actor, kind, order_id, step, *, outcome: str, note: str, request_id: str | None = None
+    ):
+        return self.writable(actor, kind, order_id).resolve_pending(
+            actor, order_id, step, outcome=outcome, note=note, request_id=request_id
+        )
+
+    def put_artifact(self, actor, kind, order_id, body: bytes):
+        return self.writable(actor, kind, order_id).put_artifact(actor, order_id, body)
+
+    def get_artifact(self, actor, kind, order_id, sha: str):
+        return self.store(kind).data(actor, order_id, sha)
+
+    def history(self, actor, kind, order_id, before=None, limit=50, step=None):
+        return self.store(kind).history(actor, order_id, before=before, limit=limit, step=step)
+
+    def delete(self, actor, kind, order_id):
+        return self.writable(actor, kind, order_id).delete(actor, order_id)
+
+    def locate(self, actor, order_id):
+        """Find which pack owns this order for this actor."""
+        last = None
+        for kind in self.registry.kinds():
+            try:
+                return kind, self.read(actor, kind, order_id)
+            except Missing as exc:
+                last = exc
+        raise last or Missing("没有这张工单")

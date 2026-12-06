@@ -1,0 +1,38 @@
+{
+  "kind": "general_delivery",
+  "version": 1,
+  "title": "通用成果留档",
+  "domain": "general",
+  "visibility": "enterprise_archive",
+  "trigger_hint": "没有专属业务模板时，用于把最终交付原件（报告、表格、脚本、方案等）经本人核对确认后正式归档到企业台账，供同事检索查阅或承接续办。",
+  "opening_fields": [],
+  "goals": {
+    "standard": "已达到本单目标，成果原件已核对并归档至企业台账。",
+    "delivery": "成果原件已归档"
+  },
+  "slots": [
+    {
+      "id": "delivery",
+      "label": "成果原件与说明",
+      "description": "提交至少 1 份真实交付原件文件，并附简明背景与结论摘要。",
+      "kind": "delivery",
+      "stoppable": true,
+      "expected_files": [
+        "*.md"
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "id": "standard",
+      "label": "标准成果归档",
+      "steps": [
+        "delivery"
+      ],
+      "confirm": [
+        "delivery"
+      ]
+    }
+  ],
+  "select": []
+}

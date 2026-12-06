@@ -1,0 +1,1413 @@
+"""Create, list, continue and run ordinary harness chat sessions."""
+
+from __future__ import annotations
+
+import logging
+import shutil
+import threading
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from pulla.browser.runtime import UnavailableBrowser
+from pulla.harness.factory import build_runtime, sdk_available
+from pulla.harness.runtime import CONFIRMATION_WAIT_SECONDS, PermissionDecision, TurnController, TurnEvent
+from pulla.sessions.store import SessionStore
+from pulla.sessions.workspace import Workspace, MAX_FILE
+from pulla.accounts.paths import account_session_dir, legacy_session_dir, removable_session_dir
+from pulla.work.errors import Missing, Conflict
+
+
+MCP_PREPARE_SECONDS = 25
+PERMISSION_TIMEOUT = CONFIRMATION_WAIT_SECONDS
+PENDING_CONFIRMATION = "本次确认已暂挂，核对完可随时重新发起。"
+LOGGER = logging.getLogger("pulla.sessions")
+USER_ERROR = "这一轮没能完成，模型没有给出回复。可以点「重试」。"
+
+
+
+def _after_compact(history: list, workspace) -> list:
+    """After a manual /compact or /clear only messages after the latest marker are replayed."""
+    marker = None
+    marker_kind = None
+    for index, message in enumerate(history):
+        kind = (message.get("body") or {}).get("kind")
+        if message.get("role") == "system" and kind in {"compact", "clear"}:
+            marker = index
+            marker_kind = kind
+    if marker is None:
+        return history
+    if marker_kind == "clear":
+        return history[marker + 1 :]
+    note = "上下文已整理。请先阅读 .pulla/progress.md 再继续。"
+    try:
+        path = Path(workspace) / ".pulla" / "progress.md"
+        if path.is_file():
+            note += "\n\n" + path.read_text(encoding="utf-8")[:3000]
+    except OSError:
+        pass
+    return [{"role": "assistant", "body": {"text": note}}] + history[marker + 1 :]
+
+
+def _history_without_current(messages, text: str) -> list:
+    """Drop the already-stored user utterance so the runtime does not see it twice."""
+    history = list(messages or [])
+    if not history:
+        return history
+    last = history[-1]
+    if last.get("role") != "user":
+        return history
+    body = last.get("body") or {}
+    if (body.get("text") or "") == text:
+        return history[:-1]
+    return history
+
+
+
+
+def _summary(value, limit: int = 400) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text") or item.get("content") or ""))
+            else:
+                parts.append(str(item))
+        text = "\n".join(p for p in parts if p)
+    elif isinstance(value, dict):
+        import json as _json
+
+        text = _json.dumps(value, ensure_ascii=False)
+    else:
+        text = str(value)
+    text = text.strip()
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _compact_trace(trace: list) -> list:
+    """Keep a short, persistable record of each tool step for the timeline."""
+    out = []
+    for item in trace or []:
+        if not isinstance(item, dict):
+            continue
+        arguments = item.get("arguments") or {}
+        safe_args = {}
+        if isinstance(arguments, dict):
+            for key, value in arguments.items():
+                if str(key).lower() in {"api_key", "auth_token", "password", "secret", "token"}:
+                    continue
+                safe_args[key] = value if isinstance(value, (int, float, bool)) or value is None else _summary(value, 300)
+        out.append(
+            {
+                "name": item.get("name") or "",
+                "arguments": safe_args,
+                "ok": item.get("ok", True),
+                "error": _summary(item.get("error"), 200) if item.get("error") else None,
+                "output": _summary(item.get("output")),
+                "duration_ms": item.get("duration_ms"),
+            }
+        )
+    return out
+
+
+class SessionService:
+    def __init__(
+        self,
+        store: SessionStore,
+        workspaces: Path,
+        *,
+        skills,
+        mcp,
+        settings,
+        browser=None,
+        model=None,
+        work=None,
+        data_dir=None,
+    ):
+        self.store = store
+        self.workspaces = Path(workspaces).resolve()
+        self.skills = skills
+        self.mcp = mcp
+        self.settings = settings
+        self.browser = browser or UnavailableBrowser()
+        self._model_override = model
+        self.work = work
+        self.data_dir = (Path(data_dir) if data_dir is not None else self.workspaces.parent).resolve()
+        self._permission_events: dict[str, threading.Event] = {}
+        self._execution_scopes = {}
+        self._turn_events = {}
+        self._permission_decisions: dict[str, str] = {}
+        self._permission_answers: dict[str, dict] = {}
+        self._stops: set[str] = set()
+        self._running: dict[str, str] = {}
+        self._permission_meta: dict[str, dict] = {}
+        self._active_runtimes: dict[str, object] = {}
+        self._pending_supplements: dict[str, list[tuple[str, str]]] = {}
+        self._unfinalized_turns: set[str] = set()
+        self._session_generations: dict[str, int] = {}
+        self._turn_generations: dict[str, int] = {}
+        self._lock = threading.Lock()
+        self._builder_lock = threading.Lock()
+        self._sdk_roots_ready = False
+        self._started_at = __import__("pulla.persist", fromlist=["now"]).now()
+
+    def _model(self, actor=None, choice=None):
+        return self.settings.build_model(self._model_override, actor, choice)
+
+    def _credential(self, actor=None, choice=None):
+        # 需求 6: session choice > personal override > enterprise default.
+        return self.settings.credential(actor, choice)
+
+    def _runtime(self, credential=None):
+        return build_runtime(model=self._model_override, credential=credential if credential is not None else self._credential())
+
+    def _ensure_sdk_roots(self):
+        if self._sdk_roots_ready:
+            return
+        for rel in ("sdk-config", "sdk-state"):
+            path = self.data_dir / rel
+            path.mkdir(parents=True, exist_ok=True)
+            try:
+                path.chmod(0o700)
+            except OSError:
+                pass
+        self._sdk_roots_ready = True
+
+    def create(self, actor: str, *, title: str = "", source: str = "chat") -> dict:
+        placeholder = str(self.workspaces)
+        created = self.store.create(actor, title=title, workspace=placeholder, source=source)
+        root = account_session_dir(self.data_dir, actor, created["id"], create=True)
+        Workspace(root)
+        with self.store.tx() as db:
+            db.execute("UPDATE chat_session SET workspace = ? WHERE id = ?", (str(root), created["id"]))
+        return self.get(actor, created["id"])
+
+    def list(self, actor: str, query: str = "", source: str | None = None) -> list[dict]:
+        return self.store.list(actor, query, source=source)
+
+    def builder_session(self, actor: str, template_id: str) -> str:
+        """Both template entry points reuse one private studio conversation."""
+        with self._builder_lock:
+            with self.store.tx(False) as db:
+                row = db.execute(
+                    "SELECT id FROM chat_session WHERE actor=? AND builder_id=? ORDER BY updated_at DESC LIMIT 1",
+                    (actor, template_id),
+                ).fetchone()
+            if row:
+                return row[0]
+            sid = self.create(actor, title="模板设计对话", source="builder")["id"]
+            self.store.set_builder(actor, sid, template_id)
+            return sid
+
+    def set_flags(self, actor: str, session_id: str, *, pinned=None, archived=None, builder_sandbox=None) -> None:
+        self.store.set_flags(actor, session_id, pinned=pinned, archived=archived, builder_sandbox=builder_sandbox)
+
+    def rewind(self, actor: str, session_id: str, seq: int) -> dict:
+        with self._lock:
+            if self._running.get(session_id):
+                raise ValueError("这一轮还在回复，先停止再改")
+        self.store.rewind(actor, session_id, seq)
+        return self.get(actor, session_id)
+
+    def get(self, actor: str, session_id: str) -> dict:
+        item = self.store.get(actor, session_id)
+        item["usage"] = load_usage(item.get("usage")) or None
+        if item["usage"] and not item["usage"].get("context_source") and item["usage"].get("context_tokens"):
+            item["usage"] = {**item["usage"], "context_tokens": None, "ratio": None, "context_source": "unknown"}
+        item["tags"] = load_usage_list(item.get("tags"))
+        item["pinned"] = bool(item.get("pinned"))
+        item["archived"] = bool(item.get("archived"))
+        item["builder_sandbox"] = bool(item.get("builder_sandbox"))
+        item["source"] = item.get("source") or "chat"
+        workspace = Workspace(item["workspace"])
+        item["files"] = workspace.list()
+        item["skills"] = [
+            {k: v for k, v in skill.items() if k != "body"}
+            for skill in self.skills.resolve_all(actor, workspace=workspace)
+        ]
+        session_cred = self._credential(actor, item.get("model_preset"))
+        item["model_configured"] = session_cred is not None or self._model_override is not None
+        item["model"] = self.settings.public_model(actor, item.get("model_preset"))
+        item["browser"] = self.browser.status()
+        item["sdk_available"] = sdk_available()
+        item["runtime"] = item.get("runtime") or "docker"
+        work_id = item.get("work_id")
+        work_kind = item.get("work_kind")
+        item["work"] = None
+        if work_id and work_kind and self.work is not None:
+            try:
+                item["work"] = self.work.read(actor, work_kind, work_id)
+                if getattr(self, "workbench", None):
+                    recs = self.skills.work_skills(actor, item["work"], workspace=workspace)
+                    names = [s["name"] for s in recs]
+                    item["work"]["recommended_skills"] = names
+                    item["work"]["related_cases"] = self.workbench.related_cases(
+                        actor, work_kind, work_id, item["work"].get("intent") or "", limit=3
+                    )
+                    item["skills"] = [{k:v for k,v in s.items() if k!="body"} for s in recs] + [s for s in item["skills"] if s["name"] not in names]
+            except Exception as exc:
+                item["work"] = {"order_id": work_id, "kind": work_kind, "error": str(exc)}
+        with self._lock:
+            item["active_turn_id"] = self._running.get(session_id)
+            item["pending_permissions"] = [dict(v) for v in self._permission_meta.values()
+                                           if v.get("session_id") == session_id and v.get("turn_id") == item["active_turn_id"]]
+            active_rt = self._active_runtimes.get(session_id)
+        item["active_tasks"] = active_rt.active_tasks(session_id) if active_rt is not None and callable(getattr(active_rt, "active_tasks", None)) else []
+        latest = self._maybe_close_orphan(actor, session_id, item)
+        if latest and latest.get("status") == "running" and not item.get("active_turn_id"):
+            item["active_turn_id"] = latest["id"]
+        if not item.get("active_turn_id"):
+            # Re-read messages AFTER observing active_turn_id is empty so a turn that
+            # finished during workspace/skills/browser enrichment can never yield a stale
+            # message list paired with active_turn_id=None.
+            fresh = self.store.get(actor, session_id)
+            item["messages"] = fresh["messages"]
+            item["title"] = fresh["title"]
+            item["updated_at"] = fresh["updated_at"]
+            item["sdk_session_id"] = fresh.get("sdk_session_id")
+            fresh_usage = load_usage(fresh.get("usage")) or None
+            if fresh_usage and not fresh_usage.get("context_source") and fresh_usage.get("context_tokens"):
+                fresh_usage = {**fresh_usage, "context_tokens": None, "ratio": None, "context_source": "unknown"}
+            item["usage"] = fresh_usage
+            with self._lock:
+                restarted = self._running.get(session_id)
+                if restarted:
+                    item["active_turn_id"] = restarted
+        return item
+
+    def _maybe_close_orphan(self, actor: str, session_id: str, item: dict | None = None) -> dict | None:
+        with self._lock:
+            if self._running.get(session_id):
+                return None
+            # run_turn() records the DB row and registers _running[session_id] atomically
+            # under self._lock, so any DB running row seen while _running[session_id] is
+            # absent has no active worker in this process (either pre-restart or after a
+            # failed finalize write).
+            latest = self.store.latest_turn(actor, session_id)
+            if not latest or latest.get("status") != "running":
+                return latest
+            turn_id = latest["id"]
+            should_close = True
+        if should_close:
+            if self._close_orphan(actor, session_id, turn_id):
+                with self._lock:
+                    self._unfinalized_turns.discard(turn_id)
+            if item is not None:
+                item["active_turn_id"] = None
+            return self.store.latest_turn(actor, session_id)
+        return latest
+
+    def _close_orphan(self, actor: str, session_id: str, turn_id: str) -> bool:
+        from pulla.harness.failures import message_for
+
+        text = message_for("interrupted")
+        try:
+            failure = {"text": text, "error_code": "interrupted", "status": "error"}
+            self.store.finish_turn(turn_id, "error", failure, message=failure,
+                                   event=("error", {"message": text, "code": "interrupted"}))
+            return True
+        except Exception:
+            LOGGER.info("could not close orphan turn", exc_info=True)
+            return False
+
+    def rename(self, actor: str, session_id: str, title: str) -> dict:
+        self.store.rename(actor, session_id, title)
+        return self.get(actor, session_id)
+
+    def _sanitize_dialogue(self, item: dict) -> list[dict]:
+        """Keep only human-readable user/assistant text for read-only work-order provenance."""
+        out: list[dict] = []
+        for msg in item.get("messages") or []:
+            role = msg.get("role")
+            if role not in {"user", "assistant"}:
+                continue
+            body = msg.get("body") or {}
+            text = str(body.get("text") or body.get("content") or "").strip()
+            if not text:
+                continue
+            out.append(
+                {
+                    "seq": msg.get("seq"),
+                    "role": role,
+                    "text": text,
+                    "created_at": msg.get("created_at") or "",
+                }
+            )
+        return out
+
+    def _preserve_work_dialogues(self, actor: str, session_id: str, item: dict) -> None:
+        if self.work is None:
+            return
+        targets: set[tuple[str, str]] = set()
+        if item.get("work_kind") and item.get("work_id"):
+            targets.add((str(item["work_kind"]), str(item["work_id"])))
+        try:
+            targets.update(self.work.orders_from_session(actor, session_id))
+        except Exception:
+            pass
+        if not targets:
+            return
+        lines = self._sanitize_dialogue(item)
+        title = str(item.get("title") or "来源对话")
+        for kind, oid in targets:
+            try:
+                if self.work.read_dialogue_snapshot(kind, oid) is None:
+                    self.work.save_dialogue_snapshot(kind, oid, title, lines)
+            except Exception:
+                LOGGER.debug("could not preserve work dialogue for %s/%s", kind, oid, exc_info=True)
+
+    def delete(self, actor: str, session_id: str, *, if_empty=False) -> dict:
+        if if_empty:
+            removed = self.store.delete(actor, session_id, if_empty=True)
+            self._remove_workspace(removed.get("workspace") or "")
+            return {"ok": True, "id": session_id}
+        self.interrupt(actor, session_id)
+        try:
+            snapshot = self.store.get(actor, session_id)
+            self._preserve_work_dialogues(actor, session_id, snapshot)
+        except Missing:
+            pass
+        removed = self.store.delete(actor, session_id)
+        self.store.delete_turns(session_id)
+        self._remove_workspace(removed.get("workspace") or "")
+        state = self.data_dir / "sdk-state" / session_id
+        if state.exists() and self.data_dir.resolve() in state.resolve().parents:
+            shutil.rmtree(state, ignore_errors=True)
+        return {"ok": True, "id": removed["id"]}
+
+    def _remove_workspace(self, path_text: str) -> None:
+        if not path_text:
+            return
+        try:
+            root = Path(path_text).resolve()
+        except OSError:
+            return
+        # Only accounts/<actor>/sessions/<id> (or a legacy sessions/<id>); never shared/.
+        if not removable_session_dir(root, self.data_dir, self.workspaces):
+            return
+        if root.exists():
+            shutil.rmtree(root)
+
+    def set_workspace(self, actor: str, session_id: str, path: str, *, allow_host_path: bool = False) -> dict:
+        import os
+
+        from pulla.accounts.paths import account_browser_dir, account_config_dir, account_root
+
+        item = self.store.get(actor, session_id)
+        default = account_session_dir(self.data_dir, actor, session_id)
+        if not default.exists() and legacy_session_dir(self.data_dir, session_id).exists():
+            default = legacy_session_dir(self.data_dir, session_id)
+        default.mkdir(parents=True, exist_ok=True)
+        text = (path or "").strip()
+        if not text or text in {".", "default"}:
+            root = default
+        else:
+            raw = Path(text).expanduser()
+            current = Path(item["workspace"]).resolve()
+            root = raw.resolve() if raw.is_absolute() else (current / raw).resolve()
+        if not root.exists() or not root.is_dir():
+            raise ValueError("找不到这个目录")
+        data_root = self.data_dir.resolve()
+        own_account = account_root(data_root, actor).resolve()
+        for blocked_rel, msg in (
+            ("secrets", "不能把工作目录设到密钥目录"),
+            ("sdk-config", "不能把工作目录设到运行时配置目录"),
+            ("sdk-state", "不能把工作目录设到运行时状态目录"),
+        ):
+            blocked = (data_root / blocked_rel).resolve()
+            if root == blocked or blocked in root.parents:
+                raise ValueError(msg)
+        for own_blocked in (account_browser_dir(data_root, actor).resolve(), account_config_dir(data_root, actor).resolve()):
+            if root == own_blocked or own_blocked in root.parents:
+                raise ValueError("不能把工作目录设到账号内部目录")
+        # Never allow crossing into another account's directory or the data root itself.
+        if root == data_root or (data_root in root.parents and root != own_account and own_account not in root.parents):
+            raise ValueError("不能把工作目录设到数据根目录或其他账号的目录")
+        home = Path.home().resolve()
+        for blocked in (home / ".ssh", home / ".gnupg", home / ".aws", home / ".claude"):
+            if root == blocked or blocked in root.parents:
+                raise ValueError("不能把工作目录设到敏感目录")
+        if not allow_host_path and os.environ.get("PULLA_ALLOW_HOST_WORKSPACE") != "1":
+            if root != own_account and own_account not in root.parents:
+                raise ValueError("工作目录必须落在你的账号空间内")
+        self.store.set_workspace(actor, session_id, str(root))
+        return self.get(actor, session_id)
+
+    def workspace(self, actor: str, session_id: str) -> Workspace:
+        item = self.store.get(actor, session_id)
+        return Workspace(item["workspace"])
+
+    def write_file(self, actor: str, session_id: str, rel: str, data: bytes) -> dict:
+        if len(data) > MAX_FILE:
+            raise ValueError("文件太大")
+        return self.workspace(actor, session_id).put(rel, data)
+
+    def list_files(self, actor: str, session_id: str, subdir: str = "") -> list[dict]:
+        return self.workspace(actor, session_id).list(subdir)
+
+    def read_file(self, actor: str, session_id: str, rel: str) -> dict:
+        return self.workspace(actor, session_id).read(rel)
+
+    def download_file(self, actor: str, session_id: str, rel: str) -> tuple[bytes, str]:
+        return self.workspace(actor, session_id).download(rel)
+
+    def delete_file(self, actor: str, session_id: str, rel: str) -> dict:
+        return self.workspace(actor, session_id).delete(rel)
+
+    def bind_work(self, actor: str, session_id: str, kind: str, order_id: str) -> dict:
+        if self.work is None:
+            raise ValueError("工单服务尚未接入")
+        view = self.work.read(actor, kind, order_id)
+        self.store.set_work(actor, session_id, order_id, kind)
+        return self.get(actor, session_id) | {"work": view}
+
+    def unbind_work(self, actor: str, session_id: str) -> dict:
+        self.store.set_work(actor, session_id, None, None)
+        return self.get(actor, session_id)
+
+    def turn(self, actor: str, session_id: str, text: str, *, non_interactive: bool = False) -> dict:
+        return self.run_turn(actor, session_id, text, wait=True, non_interactive=non_interactive)
+
+    def start_turn(self, actor: str, session_id: str, text: str, *, include_session=True) -> dict:
+        return self.run_turn(actor, session_id, text, wait=False, include_session=include_session)
+
+    def start_new(self, actor: str, text: str, *, title: str = "", wait: bool = False) -> dict:
+        created = self.create(actor, title=title)
+        return self.run_turn(actor, created["id"], text, wait=wait)
+
+    def run_turn(
+        self,
+        actor: str,
+        session_id: str,
+        text: str,
+        *,
+        wait: bool = True,
+        include_session: bool = True,
+        non_interactive: bool = False,
+    ) -> dict:
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("请先说一句")
+        self._maybe_close_orphan(actor, session_id)
+        turn_id = str(uuid4())
+        with self._lock:
+            if self._running.get(session_id):
+                raise Conflict("这个会话仍在执行，请先停止或等待结束")
+            self.store.record_turn(actor, session_id, turn_id, user_text=text)
+            gen = self._session_generations.get(session_id, 0) + 1
+            self._session_generations[session_id] = gen
+            self._turn_generations[turn_id] = gen
+            self._running[session_id] = turn_id
+            self._pending_supplements[turn_id] = []
+        if wait:
+            return self._execute_turn(actor, session_id, turn_id, text, non_interactive=non_interactive)
+        from contextvars import copy_context
+        turn_context = copy_context()
+        worker = threading.Thread(
+            target=lambda *args, **kwargs: turn_context.run(self._execute_turn, *args, **kwargs),
+            args=(actor, session_id, turn_id, text),
+            kwargs={"non_interactive": non_interactive, "include_session": False},
+            name=f"pulla-turn-{turn_id[:8]}",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except RuntimeError:
+            self._fail_worker(session_id, turn_id)
+            raise
+        return {
+            "turn_id": turn_id,
+            "session_id": session_id,
+            "status": "running",
+            **({"session": self.get(actor, session_id)} if include_session else {}),
+        }
+
+    def _release_turn(self, session_id, turn_id):
+        with self._lock:
+            if self._running.get(session_id) == turn_id:
+                self._running.pop(session_id, None)
+                self._active_runtimes.pop(session_id, None)
+                self._execution_scopes.pop(session_id, None)
+            self._pending_supplements.pop(turn_id, None)
+            self._turn_events.pop(turn_id, None)
+            self._turn_generations.pop(turn_id, None)
+            self._stops.discard(turn_id)
+            for rid, meta in list(self._permission_meta.items()):
+                if meta.get("turn_id") == turn_id:
+                    self._permission_meta.pop(rid, None)
+                    event = self._permission_events.pop(rid, None)
+                    if event:
+                        event.set()
+                    self._permission_decisions.pop(rid, None)
+                    self._permission_answers.pop(rid, None)
+
+    def _fail_worker(self, session_id, turn_id):
+        from pulla.harness.failures import message_for
+        failure = {"text": message_for("internal"), "status": "error", "error_code": "internal"}
+        finalized = False
+        try:
+            for delay in (0.0, 0.1, 0.25):
+                if delay:
+                    time.sleep(delay)
+                try:
+                    self.store.finish_turn(turn_id, "error", failure, message=failure,
+                                           event=("error", {"message": failure["text"], "code": "internal"}))
+                    finalized = True
+                    break
+                except Exception:
+                    LOGGER.warning("failed to persist terminal error state for turn=%s (delay=%s)", turn_id, delay, exc_info=True)
+            if not finalized:
+                with self._lock:
+                    self._unfinalized_turns.add(turn_id)
+        finally:
+            self._release_turn(session_id, turn_id)
+        return failure
+
+    def _execute_turn(self, actor, session_id, turn_id, text, *, non_interactive=False, include_session=True):
+        try:
+            with self._lock:
+                if self._running.get(session_id) == turn_id:
+                    self.store.append_event(turn_id, "status", {"phase": "preparing"})
+            item = self.store.get(actor, session_id)
+            result = self._run_worker(actor, session_id, turn_id, text, item, non_interactive=non_interactive)
+        except Exception:
+            LOGGER.exception("turn lifecycle failed session=%s turn=%s", session_id, turn_id)
+            result = self._fail_worker(session_id, turn_id)
+        finally:
+            self._release_turn(session_id, turn_id)
+        return {**result, "turn_id": turn_id, **({"session": self.get(actor, session_id)} if include_session else {})}
+
+    def _run_worker(
+        self,
+        actor: str,
+        session_id: str,
+        turn_id: str,
+        text: str,
+        item: dict,
+        *,
+        non_interactive: bool = False,
+    ) -> dict:
+        from pulla.sessions.events import TurnEvents
+        events = TurnEvents(self.store, turn_id)
+        runtime = None
+        frozen = None
+        result = {}
+        from pulla.execution import ExecutionScope, CURRENT
+        suspended = threading.Event()
+        scope = ExecutionScope(lambda: self._running.get(session_id) != turn_id or turn_id in self._stops, timeout=1800)
+        scope_token = CURRENT.set(scope)
+        with self._lock:
+            if self._running.get(session_id) == turn_id:
+                self._execution_scopes[session_id] = scope
+                self._turn_events[turn_id] = events
+        try:
+            from pulla.harness.bindings import chat_request  # bindings imports sessions
+
+            scope.check()
+            self._ensure_sdk_roots()
+            workspace = Workspace(item["workspace"])
+            self.skills.materialize(actor, workspace)
+            bound = self.work.read(actor, item["work_kind"], item["work_id"]) if self.work and item.get("work_id") else {}
+            from pulla.execution import run_blocking
+            events.emit("status", {"phase": "tools"})
+            try:
+                frozen = run_blocking(lambda: self.mcp.freeze(actor, work_tools=bound.get("readonly_tools", ()), readonly_only=True)
+                                      if bound or item.get("builder_id") else self.mcp.freeze(actor),
+                                      timeout=MCP_PREPARE_SECONDS, discard=self.mcp.close_freeze)
+            except TimeoutError:
+                scope.check()
+                frozen = {"services": [], "tools": [], "degraded": [{"service": "MCP", "reason": "连接超时"}]}
+                events.emit("notice", {"message": "外部工具连接超时，本轮继续使用已就绪的能力。"})
+            scope.check()
+            turn_cred = self._credential(actor, item.get("model_preset"))
+            runtime = self._runtime(turn_cred)
+            with self._lock:
+                scope.check()
+                self._active_runtimes[session_id] = runtime
+            result = {
+                "text": "",
+                "tool_trace": [],
+                "model_configured": False,
+                "runtime": runtime.name,
+            }
+            work = None
+            if item.get("work_id") and item.get("work_kind"):
+                work = {"order_id": item["work_id"], "kind": item["work_kind"]}
+            request = chat_request(
+                session_id=session_id,
+                actor=actor,
+                text=text,
+                workspace=workspace,
+                skills=self.skills,
+                frozen_mcp=frozen,
+                mcp_service=self.mcp,
+                browser=self.browser,
+                history=_after_compact(_history_without_current(item.get("messages") or [], text), item["workspace"]),
+                credential=turn_cred,
+                runtime_name=runtime.name,
+                sdk_session_id=item.get("sdk_session_id"),
+                data_root=self.data_dir,
+                secrets_root=self.data_dir / "secrets",
+                config_root=self.data_dir / "sdk-config",
+                session_store=self.store,
+                work=work,
+                work_service=self.work,
+                board=getattr(self, "workbench", None),
+                builder_id=item.get("builder_id"),
+                builder_sandbox=bool(item.get("builder_sandbox")),
+                tool_policy=self.settings.tool_policy(actor),
+                command_allows=self.settings.command_allows(actor),
+                non_interactive=non_interactive,
+            )
+
+            request.turn_id = turn_id
+            request.compact_before = bool(request.sdk_session_id and load_usage(item.get("usage")).get("context_source") == "model_request" and (load_usage(item.get("usage")).get("ratio") or 0) >= 0.85)
+            request.session_allows = self.store.session_allows(actor, session_id)
+            request.remember_allow = lambda key: self.store.remember_allow(actor, session_id, key)
+
+            def emit(event: TurnEvent):
+                if suspended.is_set():
+                    return
+                if should_stop():
+                    return
+                if event.type == "compact" and work and (event.data or {}).get("trigger"):
+                    from pulla.executor.attention import focus
+                    attention = focus(self.work.read(actor, work["kind"], work["order_id"]))
+                    self.store.append(actor, session_id, "system", {"kind":"compact_work", "text":"上下文已整理，已自动对齐当前待办步骤。" + attention})
+                payload = event.public()
+                if event.type == "context":
+                    self.record_context(actor, session_id, event.data)
+                events.emit(payload["type"], payload["data"])
+                if event.type == "tool":
+                    name = (event.data or {}).get("name") or ""
+                    if name in {"Browser", "BrowserExecute"} or name.endswith("__Browser") or name.endswith("__BrowserExecute"):
+                        try:
+                            self.store.mark_browser_used(actor, session_id)
+                        except Exception:
+                            pass
+
+            def wait_for_answer(event):
+                from time import monotonic
+                deadline = monotonic() + PERMISSION_TIMEOUT
+                while not event.wait(0.1) and not should_stop():
+                    if monotonic() >= deadline:
+                        suspended.set()
+                        break
+
+            def decide(request_id: str, tool: str, arguments: dict) -> str:
+                if non_interactive:
+                    msg = f"超出自动任务能力边界，需要人工确认：{tool}"
+                    self.store.append_event(
+                        turn_id,
+                        "notice",
+                        {"message": msg, "tool": tool, "non_interactive": True},
+                    )
+                    return PermissionDecision.DENY
+                event = threading.Event()
+                from datetime import UTC, datetime, timedelta
+                from pulla.persist import now as stamp_now
+                expires = (datetime.now(UTC) + timedelta(seconds=PERMISSION_TIMEOUT)).isoformat()
+                with self._lock:
+                    self._permission_events[request_id] = event
+                    self._permission_meta[request_id] = {
+                        "request_id": request_id,
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "tool": tool,
+                        "arguments": arguments if isinstance(arguments, dict) else {},
+                        "created_at": stamp_now(),
+                        "expires_at": expires,
+                    }
+                wait_for_answer(event)
+                if not event.is_set() or should_stop():
+                    with self._lock:
+                        self._permission_meta.pop(request_id, None)
+                        self._permission_events.pop(request_id, None)
+                    return PermissionDecision.DENY
+                with self._lock:
+                    self._permission_meta.pop(request_id, None)
+                    self._permission_events.pop(request_id, None)
+                    return self._permission_decisions.pop(request_id, PermissionDecision.DENY)
+
+            def ask(request_id: str, questions: list[dict], arguments: dict) -> dict | None:
+                if non_interactive:
+                    self.store.append_event(
+                        turn_id,
+                        "notice",
+                        {"message": "超出自动任务能力边界，需要人工回答问题", "tool": "AskUserQuestion", "non_interactive": True},
+                    )
+                    return None
+                event = threading.Event()
+                from datetime import UTC, datetime, timedelta
+                from pulla.persist import now as stamp_now
+                expires = (datetime.now(UTC) + timedelta(seconds=PERMISSION_TIMEOUT)).isoformat()
+                with self._lock:
+                    self._permission_events[request_id] = event
+                    self._permission_meta[request_id] = {
+                        "kind": "question",
+                        "request_id": request_id,
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "tool": "AskUserQuestion",
+                        "questions": questions,
+                        "arguments": arguments if isinstance(arguments, dict) else {},
+                        "created_at": stamp_now(),
+                        "expires_at": expires,
+                    }
+                wait_for_answer(event)
+                if not event.is_set() or should_stop():
+                    with self._lock:
+                        self._permission_meta.pop(request_id, None)
+                        self._permission_events.pop(request_id, None)
+                        self._permission_answers.pop(request_id, None)
+                    return None
+                with self._lock:
+                    self._permission_meta.pop(request_id, None)
+                    self._permission_events.pop(request_id, None)
+                    choice = self._permission_decisions.pop(request_id, PermissionDecision.DENY)
+                    answers = self._permission_answers.pop(request_id, None)
+                if choice == PermissionDecision.DENY or not answers:
+                    return None
+                return answers
+
+            def interact(request_id: str, form: dict, arguments: dict) -> dict | None:
+                if non_interactive:
+                    self.store.append_event(
+                        turn_id,
+                        "notice",
+                        {"message": "超出自动任务能力边界，需要人工填写表单", "tool": "RequestUserInteraction", "non_interactive": True},
+                    )
+                    return None
+                event = threading.Event()
+                from datetime import UTC, datetime, timedelta
+                from pulla.persist import now as stamp_now
+                expires = (datetime.now(UTC) + timedelta(seconds=PERMISSION_TIMEOUT)).isoformat()
+                with self._lock:
+                    self._permission_events[request_id] = event
+                    self._permission_meta[request_id] = {
+                        "kind": "form",
+                        "request_id": request_id,
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "tool": "RequestUserInteraction",
+                        "title": form.get("title") or "请填写信息",
+                        "description": form.get("description") or "",
+                        "fields": form.get("fields") or [],
+                        "confirm_label": form.get("confirm_label") or "提交",
+                        "cancel_label": form.get("cancel_label") or "取消",
+                        "arguments": arguments if isinstance(arguments, dict) else {},
+                        "created_at": stamp_now(),
+                        "expires_at": expires,
+                    }
+                wait_for_answer(event)
+                if not event.is_set() or should_stop():
+                    with self._lock:
+                        self._permission_meta.pop(request_id, None)
+                        self._permission_events.pop(request_id, None)
+                        self._permission_answers.pop(request_id, None)
+                    return None
+                with self._lock:
+                    self._permission_meta.pop(request_id, None)
+                    self._permission_events.pop(request_id, None)
+                    choice = self._permission_decisions.pop(request_id, PermissionDecision.DENY)
+                    answers = self._permission_answers.pop(request_id, None)
+                if choice == PermissionDecision.DENY or answers is None:
+                    return None
+                return answers
+
+            def should_stop() -> bool:
+                with self._lock:
+                    my_gen = self._turn_generations.get(turn_id)
+                    cur_gen = self._session_generations.get(session_id)
+                    superseded = my_gen is not None and cur_gen is not None and my_gen != cur_gen
+                    return suspended.is_set() or superseded or self._running.get(session_id) != turn_id or turn_id in self._stops
+
+            with self._lock:
+                early_supps = self._pending_supplements.pop(turn_id, [])
+            if early_supps:
+                extra = "\n".join(f"[用户补充说明]：{s_text}" for _, s_text in early_supps)
+                request.text = f"{request.text}\n\n{extra}"
+                for s_id, s_text in early_supps:
+                    self.store.append_event(
+                        turn_id, "supplement_user", {"input_id": s_id, "text": s_text, "state": "delivered"}
+                    )
+
+            controller = TurnController(emit=emit, decide=decide, ask=ask, interact=interact, should_stop=should_stop)
+            result = runtime.run(request, controller)
+        except Exception as exc:
+            if scope.cancelled.is_set() or scope.stopped():
+                return {"status": "stopped", "text": "", "tool_trace": []}
+            LOGGER.exception("chat turn %s failed", turn_id)
+            from pulla.harness.failures import classify, message_for
+
+            failure_code = classify(exc)
+            result = {
+                "text": message_for(failure_code),
+                "error_code": failure_code,
+                "status": "error",
+                "tool_trace": [],
+                "model_configured": True,
+                "runtime": getattr(runtime, "name", "docker"),
+            }
+            self.store.append_event(turn_id, "error", {"message": result["text"], "code": result.get("error_code", "internal")})
+        finally:
+            scope.cancel()
+            CURRENT.reset(scope_token)
+            with self._lock:
+                if self._running.get(session_id) == turn_id:
+                    self._active_runtimes.pop(session_id, None)
+            events.close()
+            if frozen and frozen.get("_connections"):
+                threading.Thread(target=self.mcp.close_freeze, args=(frozen,), daemon=True, name="pulla-mcp-close").start()
+
+        was_stopped = self._running.get(session_id) != turn_id or turn_id in self._stops
+        if was_stopped:
+            return {"status": "stopped", "text": "", "tool_trace": []}
+        if suspended.is_set() and not was_stopped:
+            result.update(status="paused", text=PENDING_CONFIRMATION, error_code="confirmation_pending")
+            self.store.append_event(turn_id, "confirmation_pending", {"message": PENDING_CONFIRMATION})
+        status = result.get("status") or ("stopped" if was_stopped else "done")
+        if was_stopped and status == "done":
+            status = "stopped"
+        if status == "stopped" and "已停止" not in (result.get("text") or ""):
+            result["text"] = ((result.get("text") or "") + "\n\n（已停止）").strip()
+        body = {"text": result.get("text") or "", "tool_trace": _compact_trace(result.get("tool_trace") or [])}
+        if status in {"error", "stopped", "paused"}:
+            body["status"] = status
+            if result.get("error_code"):
+                body["error_code"] = result["error_code"]
+            elif status == "stopped":
+                body["error_code"] = "stopped"
+        public = self.mcp.public_freeze(frozen) if frozen is not None else {}
+        sdk_id = None if result.get("reset_sdk_session") else result.get("sdk_session_id") or item.get("sdk_session_id")
+        if not self.store.finish_turn(turn_id, status, result, message=body, session_update=(public, result.get("runtime"), sdk_id)):
+            return {"status": "stopped", "text": "", "tool_trace": []}
+        user_text = ""
+        for message in reversed(item.get("messages") or []):
+            if message.get("role") == "user":
+                user_text = (message.get("body") or {}).get("text") or ""
+                break
+        try:
+            self.store.maybe_autotitle(actor, session_id, user_text, result.get("text") or "")
+            self.store.record_tool_metrics(actor, session_id, turn_id, result.get("tool_trace") or [])
+        except Exception:
+            LOGGER.warning("turn metadata not recorded session=%s turn=%s", session_id, turn_id, exc_info=True)
+        if result.get("usage"):
+            try:
+                self.record_usage(actor, session_id, result["usage"])
+            except Exception:
+                LOGGER.info("usage not recorded", exc_info=True)
+        return {
+            "text": result.get("text") or "",
+            "tool_trace": result.get("tool_trace") or [],
+            "model_configured": result.get("model_configured"),
+            "freeze": public,
+            "runtime": result.get("runtime"),
+            "turn_id": turn_id,
+            "status": status,
+        }
+
+    def interrupt(self, actor: str, session_id: str, turn_id: str | None = None) -> dict:
+        # Validate ownership without loading the entire conversation.
+        self.store.require_session(actor, session_id)
+        with self._lock:
+            running = self._running.get(session_id)
+            if running and turn_id not in {None, "current", running}:
+                raise Conflict("这一轮已经结束，未停止新的回复")
+            if not running:
+                latest = self.store.latest_turn(actor, session_id)
+                if latest and latest["status"] == "running" and turn_id in {None, "current", latest["id"]}:
+                    self.store.finish_turn(latest["id"], "stopped", {"text": "已停止", "error_code": "stopped"},
+                                           event=("stopped", {"message": "已停止"}), preserve_stream=True)
+                return {"ok": True, "session_id": session_id, "turn_id": turn_id, "running": False}
+            self._stops.add(running)
+            scope = self._execution_scopes.get(session_id)
+            runtime = self._active_runtimes.get(session_id)
+            events = self._turn_events.get(running)
+            pending = [(rid, event) for rid, event in self._permission_events.items()
+                       if self._permission_meta.get(rid, {}).get("turn_id") == running]
+            for rid, event in pending:
+                self._permission_decisions[rid] = PermissionDecision.DENY
+                event.set()
+            compacting = running.startswith("compact-")
+            if scope:
+                scope.cancel()
+            if runtime and callable(getattr(runtime, "interrupt", None)):
+                # DockerRuntime revokes this turn's control lease synchronously.
+                try:
+                    runtime.interrupt(session_id)
+                except Exception:
+                    LOGGER.exception("runtime interrupt failed session=%s turn=%s", session_id, running)
+            if events:
+                events.close()
+            self.store.finish_turn(running, "stopped", {"text": "已停止", "error_code": "stopped"},
+                                   event=("stopped", {"message": "已停止"}), preserve_stream=not compacting)
+            if not compacting:
+                self._running.pop(session_id, None)
+                self._active_runtimes.pop(session_id, None)
+                self._execution_scopes.pop(session_id, None)
+        return {"ok": True, "session_id": session_id, "turn_id": running, "running": compacting}
+
+    def supplement(self, actor: str, session_id: str, turn_id: str, text: str) -> dict:
+        """Send a mid-turn follow-up message to the running session without 500s during startup."""
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("补充内容不能为空")
+        self.store.get(actor, session_id)
+        with self._lock:
+            running = self._running.get(session_id)
+            runtime = self._active_runtimes.get(session_id)
+        if not running:
+            raise ValueError("当前没有正在进行的回复；请直接发送新消息")
+        if turn_id and turn_id != "current" and running != turn_id:
+            raise ValueError("这一轮已经结束，请作为新消息发送")
+        input_id = str(uuid4())
+        state = "queued"
+        delivered_live = False
+        if runtime is not None and callable(getattr(runtime, "supplement", None)):
+            try:
+                outcome = runtime.supplement(session_id, text, input_id=input_id)
+                state = str((outcome or {}).get("state") or "queued")
+                delivered_live = True
+            except Exception:
+                LOGGER.info("runtime.supplement could not accept live input for turn %s", running, exc_info=True)
+        if not delivered_live:
+            with self._lock:
+                if running not in self._pending_supplements or self._running.get(session_id) != running:
+                    raise Conflict("本轮正在结束，请直接作为新消息发送")
+                self._pending_supplements[running].append((input_id, text))
+                state = "queued"
+        self.store.append(actor, session_id, "user", {"text": text, "supplement": True, "input_id": input_id})
+        self.store.append_event(running, "supplement_user", {"input_id": input_id, "text": text, "state": state})
+        return {"ok": True, "input_id": input_id, "state": state, "session": self.get(actor, session_id)}
+
+    def cancel_supplement(self, actor, session_id, turn_id, input_id):
+        self.store.get(actor, session_id)
+        with self._lock:
+            if self._running.get(session_id) != turn_id:
+                raise Conflict("本轮已结束")
+            queue = self._pending_supplements.get(turn_id, [])
+            item = next((v for v in queue if v[0] == input_id), None)
+            if item:
+                queue.remove(item)
+            runtime = self._active_runtimes.get(session_id)
+        if not item and not (runtime and getattr(runtime, "cancel_supplement", lambda *_: False)(session_id, input_id)):
+            raise Conflict("此补充已送达或已结束，无法撤回")
+        self.store.remove_supplement(session_id, input_id)
+        self.store.append_event(turn_id, "supplement_user", {"input_id": input_id, "state": "cancelled"})
+        return {"state": "cancelled", "input_id": input_id}
+
+    def stop_task(self, actor: str, session_id: str, task_id: str) -> dict:
+        """Stop one native background task without aborting the entire session."""
+        self.store.get(actor, session_id)
+        with self._lock:
+            running = self._running.get(session_id)
+            runtime = self._active_runtimes.get(session_id)
+        if not running or runtime is None or not callable(getattr(runtime, "stop_task", None)):
+            raise ValueError("当前没有可停止的后台任务")
+        result = runtime.stop_task(session_id, task_id)
+        self.store.append_event(running, "task", {"task_id": task_id, "status": "stopped", "subtype": "task_updated"})
+        return result
+
+    def resolve_permission(
+        self, actor: str, session_id: str, request_id: str, decision: str, *, answers: dict | None = None
+    ) -> dict:
+        self.store.get(actor, session_id)
+        if not decision and isinstance(answers, dict):
+            decision = PermissionDecision.ALLOW
+        allowed = {
+            PermissionDecision.ALLOW,
+            PermissionDecision.ALLOW_SESSION,
+            PermissionDecision.ALLOW_ALWAYS,
+            PermissionDecision.DENY,
+        }
+        if decision not in allowed:
+            raise ValueError("确认结果无效")
+        with self._lock:
+            meta = self._permission_meta.get(request_id)
+            if not meta or meta.get("session_id") != session_id or request_id not in self._permission_events:
+                raise Missing("没有这个待确认请求，或请求已结束")
+            if decision == PermissionDecision.ALLOW_ALWAYS:
+                if not (meta.get("tool") or "").endswith("RequestFileAccess"):
+                    self.settings.add_command_allow(actor, meta.get("tool") or "", meta.get("arguments") or {})
+                decision = PermissionDecision.ALLOW_SESSION
+            self._permission_decisions[request_id] = decision
+            if isinstance(answers, dict):
+                self._permission_answers[request_id] = answers
+            event = self._permission_events.pop(request_id, None)
+            self._permission_meta.pop(request_id, None)
+        if event is not None:
+            event.set()
+        return {"ok": True, "decision": decision}
+
+    def turn_events(self, actor: str, session_id: str, turn_id: str, after: int = 0) -> dict:
+        self._maybe_close_orphan(actor, session_id)
+        item = self.store.get_turn(actor, session_id, turn_id, after)
+        events = item["events"]
+        return {"turn": {"id": item["id"], "status": item["status"], "result": item.get("result")}, "events": events}
+
+    def run_job(self, actor: str, *, prompt: str, session_id: str | None = None, title: str = "") -> tuple[str, str]:
+        name = f"定时任务：{title}" if title else "定时任务"
+        if session_id:
+            try:
+                self.store.get(actor, session_id)
+            except Missing:
+                created = self.create(actor, title=name, source="job")
+                session_id = created["id"]
+        else:
+            created = self.create(actor, title=name, source="job")
+            session_id = created["id"]
+        result = self.turn(actor, session_id, prompt, non_interactive=True)
+        return session_id, result["text"]
+
+
+    # --- folders, tags, usage, manual compact (product items 3 and 5) ---
+    def list_folders(self, actor: str) -> list[dict]:
+        return self.store.list_folders(actor)
+
+    def notifications(self, actor: str) -> dict:
+        """In-app notifications: pending permission cards + finished scheduled jobs / errors."""
+        read_ids = self.store.read_notification_ids(actor)
+        items: list[dict] = []
+        with self._lock:
+            pending = [dict(v) for v in self._permission_meta.values()]
+        for meta in pending:
+            sid = meta.get("session_id") or ""
+            try:
+                sess = self.store.get(actor, sid)
+            except Exception:
+                continue
+            meta_kind = meta.get("kind") or "permission"
+            if meta_kind == "form":
+                notif_title = f"等待填写表单 · {sess.get('title') or '对话'}"
+                notif_body = meta.get("title") or "助手发来一份交互表单"
+            elif meta_kind == "question":
+                notif_title = f"等待你的选择 · {sess.get('title') or '对话'}"
+                notif_body = "助手有几个问题需要你确认"
+            else:
+                notif_title = f"等待工具确认 · {sess.get('title') or '对话'}"
+                notif_body = f"助手请求使用「{meta.get('tool') or '工具'}」"
+            items.append(
+                {
+                    "id": f"perm:{meta['request_id']}",
+                    "kind": "permission",
+                    "session_id": sid,
+                    "builder_id": sess.get("builder_id"),
+                    "title": notif_title,
+                    "body": notif_body,
+                    "created_at": meta.get("created_at") or "",
+                    "read": False,
+                    "urgent": True,
+                }
+            )
+        if getattr(self.skills, "access", None) and self.skills.access.can_manage_skills(actor):
+            try:
+                pending_skills = self.skills.store.list_submissions(status="pending")
+                for sub in pending_skills[:10]:
+                    sub_id = sub.get("id") or ""
+                    items.append(
+                        {
+                            "id": f"skill_review:{sub_id}",
+                            "kind": "skill_review",
+                            "session_id": None,
+                            "title": f"待审技能投稿 · {sub.get('title') or sub.get('name') or '技能'}",
+                            "body": f"{sub.get('actor') or '成员'} 提交了技能「{sub.get('target_name') or sub.get('name')}」待纳入企业技能池",
+                            "created_at": sub.get("created_at") or "",
+                            "read": False,
+                            "urgent": True,
+                        }
+                    )
+            except Exception:
+                LOGGER.debug("could not list pending skill submissions for notifications", exc_info=True)
+        for row in self.store.recent_turns(actor, limit=30):
+            source = row.get("source") or "chat"
+            status = row.get("status") or ""
+            if source != "job" and status != "error":
+                continue
+            nid = f"turn:{row['turn_id']}"
+            if source == "job":
+                kind = "job_done" if status == "done" else "job_error"
+                body = "定时任务已完成，点击查看结果" if status == "done" else "定时任务执行失败，点击查看详情"
+            else:
+                kind = "turn_error"
+                body = "后台回复出错，点击重试或查看"
+            items.append(
+                {
+                    "id": nid,
+                    "kind": kind,
+                    "session_id": row["session_id"],
+                    "title": row.get("title") or "对话",
+                    "body": body,
+                    "created_at": row.get("updated_at") or "",
+                    "read": nid in read_ids,
+                    "urgent": False,
+                }
+            )
+        dismissed = self.store.dismissed_notification_ids(actor)
+        items = [item for item in items if item["id"] not in dismissed]
+        unread = sum(1 for item in items if not item["read"])
+        return {"items": items[:25], "unread": unread}
+
+    def mark_notifications_read(self, actor: str, ids: list[str] | None = None) -> dict:
+        if ids is None:
+            current = self.notifications(actor)["items"]
+            target = [item["id"] for item in current if not item["urgent"] and not item["read"]]
+        else:
+            target = [
+                str(i)
+                for i in ids
+                if str(i)
+                and not str(i).startswith("perm:")
+                and not str(i).startswith("review:")
+                and not str(i).startswith("skill_review:")
+            ]
+        self.store.mark_notifications_read(actor, target)
+        return self.notifications(actor)
+
+    def dismiss_notifications(self, actor: str, ids: list[str]) -> dict:
+        """Dismiss an inbox item without modifying its session, task or permission."""
+        current = {item["id"] for item in self.notifications(actor)["items"]}
+        self.store.dismiss_notifications(actor, [item_id for item_id in ids if item_id in current])
+        return self.notifications(actor)
+
+    def create_folder(self, actor: str, name: str) -> dict:
+        return self.store.create_folder(actor, name)
+
+    def rename_folder(self, actor: str, folder_id: str, name: str) -> dict:
+        return self.store.rename_folder(actor, folder_id, name)
+
+    def delete_folder(self, actor: str, folder_id: str) -> dict:
+        return self.store.delete_folder(actor, folder_id)
+
+    def classify(self, actor: str, session_id: str, payload: dict) -> dict:
+        self.store.set_classification(
+            actor,
+            session_id,
+            folder_id=(payload.get("folder_id") or "") if "folder_id" in payload else None,
+            tags=payload.get("tags") if "tags" in payload else None,
+        )
+        return self.get(actor, session_id)
+
+    def record_context(self, actor: str, session_id: str, usage: dict) -> None:
+        current = dict(load_usage(self.store.get(actor, session_id).get("usage")))
+        current.update(context_tokens=int(usage["context_tokens"]), context_source="model_request",
+                       context_limit=int(usage.get("context_limit") or current.get("context_limit") or CONTEXT_LIMIT))
+        current["ratio"] = round(min(1.0, current["context_tokens"] / current["context_limit"]), 4)
+        self.store.set_usage(actor, session_id, current)
+
+    def record_usage(self, actor: str, session_id: str, usage: dict) -> None:
+        if not usage:
+            return
+        item = self.store.get(actor, session_id)
+        current = load_usage(item.get("usage"))
+        last_in = usage.get("context_tokens")
+        if last_in is None and current.get("context_source") == "model_request":
+            last_in = current.get("context_tokens")
+        totals = {
+            "input_tokens": int(current.get("input_tokens") or 0) + int(usage.get("input_tokens") or 0),
+            "output_tokens": int(current.get("output_tokens") or 0) + int(usage.get("output_tokens") or 0),
+            "cache_tokens": int(current.get("cache_tokens") or 0)
+            + int(usage.get("cache_read_input_tokens") or 0)
+            + int(usage.get("cache_creation_input_tokens") or 0),
+            "context_tokens": last_in,
+            "context_source": "model_request" if last_in is not None else "unknown",
+            "context_limit": int(usage.get("context_limit") or current.get("context_limit") or CONTEXT_LIMIT),
+            "turns": int(current.get("turns") or 0) + 1,
+        }
+        totals["ratio"] = round(min(1.0, last_in / totals["context_limit"]), 4) if last_in is not None and totals["context_limit"] else None
+        self.store.set_usage(actor, session_id, totals)
+
+    def clear_context(self, actor: str, session_id: str) -> dict:
+        """Reset model context and SDK transcript to zero while keeping visual chat log."""
+        item = self.store.get(actor, session_id)
+        with self._lock:
+            if self._running.get(session_id):
+                raise ValueError("这一轮还在回复，先停止再清空上下文")
+        self.store.set_sdk_session(actor, session_id, None)
+        before = load_usage(item.get("usage"))
+        after = dict(before)
+        after["context_tokens"] = 0
+        after["ratio"] = 0
+        self.store.set_usage(actor, session_id, after)
+        self.store.append(
+            actor,
+            session_id,
+            "system",
+            {"kind": "clear", "text": "上下文已清空，以下从新上下文开始。"},
+        )
+        return {"ok": True, "session": self.get(actor, session_id)}
+
+    def compact(self, actor: str, session_id: str, note: str = "") -> dict:
+        from pulla.execution import CURRENT, ExecutionScope
+        self.store.get(actor, session_id)
+        turn_id = "compact-" + str(uuid4())
+        scope = ExecutionScope(lambda: turn_id in self._stops or session_id in self._stops, timeout=60)
+        with self._lock:
+            if self._running.get(session_id):
+                raise Conflict("这一轮还在回复，先停止再整理")
+            self.store.record_turn(actor, session_id, turn_id)
+            self._running[session_id] = turn_id
+            self._execution_scopes[session_id] = scope
+        token = CURRENT.set(scope)
+        status, failure = "done", {}
+        try:
+            result = self._compact(actor, session_id, note, turn_id, scope)
+        except BaseException as exc:
+            status = "stopped" if scope.cancelled.is_set() or scope.stopped() else "error"
+            failure = {"text": "整理已停止" if status == "stopped" else "上下文整理未完成，请重试", "error_code": "interrupted"}
+            if isinstance(exc, InterruptedError):
+                raise ValueError("已停止整理上下文") from None
+            raise
+        finally:
+            scope.cancel()
+            CURRENT.reset(token)
+            self.store.finish_turn(turn_id, status, failure)
+            with self._lock:
+                self._running.pop(session_id, None)
+                self._active_runtimes.pop(session_id, None)
+                self._execution_scopes.pop(session_id, None)
+                self._stops.discard(turn_id)
+                self._stops.discard(session_id)
+        result["session"] = self.get(actor, session_id)
+        return result
+
+    def _compact(self, actor: str, session_id: str, note: str, turn_id: str, scope) -> dict:
+        """Manual /compact: always update .pulla/progress.md; when a live SDK
+        transcript exists, attempt native SDK /compact first so contextWindow
+        and compact_metadata stay accurate, falling back to transcript reset."""
+        from pulla.harness.bindings import chat_request
+        from pulla.sdkhost.progress import PROGRESS_REL, write_progress
+
+        item = self.store.get(actor, session_id)
+        lines = []
+        for message in (item.get("messages") or [])[-12:]:
+            role = "用户" if message.get("role") == "user" else "助手"
+            text = ((message.get("body") or {}).get("text") or "").strip()
+            if text:
+                lines.append(f"- {role}：{text[:600]}")
+        body = (note or "").strip()
+        if lines:
+            body = (body + "\n\n## 最近对话摘录\n" + "\n".join(lines)).strip()
+        binding = None
+        if item.get("work_id") and self.work:
+            from pulla.harness.adapter import after_compaction, HarnessAdapter
+            from pulla.executor.surface import EngineSurface
+            aligned = after_compaction(HarnessAdapter(EngineSurface(self.work)), actor, item["work_id"], kind=item["work_kind"])
+            binding = aligned["view"]
+            body += "\n"+aligned["attention"]
+        write_progress(Path(item["workspace"]), text=body, work=binding)
+        before = load_usage(item.get("usage"))
+        native_meta = None
+        cred = self._credential(actor, item.get("model_preset"))
+        if item.get("sdk_session_id") and self._model_override is None and sdk_available() and cred is not None:
+            try:
+                runtime = self._runtime(cred)
+                with self._lock:
+                    self._active_runtimes[session_id] = runtime
+                workspace = Workspace(item["workspace"])
+                cmd = f"/compact {note.strip()}".strip() if note and note.strip() else "/compact"
+                req = chat_request(
+                    session_id=session_id,
+                    actor=actor,
+                    text=cmd,
+                    work=binding, work_service=self.work,
+                    workspace=workspace,
+                    skills=self.skills,
+                    frozen_mcp={"services": [], "tools": [], "degraded": []},
+                    mcp_service=self.mcp,
+                    browser=self.browser,
+                    history=[],
+                    credential=cred,
+                    runtime_name=runtime.name,
+                    sdk_session_id=item.get("sdk_session_id"),
+                    data_root=self.data_dir,
+                    secrets_root=self.data_dir / "secrets",
+                    config_root=self.data_dir / "sdk-config",
+                    session_store=self.store,
+                    non_interactive=True,
+                )
+                req.turn_id, req.max_seconds = turn_id, 60
+                compacted = runtime.run(req, TurnController(
+                    emit=lambda event: self.store.append_event(turn_id, event.type, event.public()["data"]),
+                    should_stop=lambda: scope.cancelled.is_set() or scope.stopped()))
+                scope.check()
+                if compacted.get("status") == "done" and compacted.get("sdk_session_id"):
+                    native_meta = compacted.get("compacted") or {"trigger": "manual"}
+                    self.store.set_sdk_session(actor, session_id, compacted["sdk_session_id"], runtime=compacted.get("runtime"))
+            except Exception:
+                scope.check()
+                LOGGER.info("native /compact fell back to progress.md reset", exc_info=True)
+                native_meta = None
+        scope.check()
+        attention = ""
+        if item.get("work_id") and self.work:
+            from pulla.executor.attention import focus
+            attention = "上下文已整理，已自动对齐当前待办步骤。" + focus(self.work.read(actor, item["work_kind"], item["work_id"]))
+        after = dict(before)
+        if native_meta:
+            if native_meta.get("post_tokens"):
+                after["context_tokens"] = int(native_meta["post_tokens"])
+                limit = int(after.get("context_limit") or CONTEXT_LIMIT)
+                after["ratio"] = round(min(1.0, after["context_tokens"] / limit), 4) if limit else 0
+            after["compacted_mode"] = "native"
+            after["compact_metadata"] = native_meta
+        else:
+            self.store.set_sdk_session(actor, session_id, None, runtime=item.get("runtime"))
+            after["context_tokens"] = 0
+            after["ratio"] = 0
+            after["compacted_mode"] = "progress"
+        after["compacted_at"] = __import__("pulla.persist", fromlist=["now"]).now()
+        self.store.set_usage(actor, session_id, after)
+        self.store.append(
+            actor,
+            session_id,
+            "system",
+            {
+                "text": attention or ("已整理上下文，后续对话会先读取进度文件。" if not native_meta else "已通过原生压缩整理上下文，进度已同步写入进度文件。"),
+                "kind": "compact",
+                "mode": "native" if native_meta else "progress",
+                "metadata": native_meta,
+                "path": PROGRESS_REL.as_posix(),
+            },
+        )
+        return {
+            "ok": True,
+            "mode": "native" if native_meta else "progress",
+            "metadata": native_meta,
+            "path": PROGRESS_REL.as_posix(),
+            "before": before,
+            "session": self.get(actor, session_id),
+        }
+
+
+CONTEXT_LIMIT = 200000
+
+
+def load_usage(value) -> dict:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value:
+        try:
+            import json
+
+            data = json.loads(value)
+            return data if isinstance(data, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def load_usage_list(value) -> list:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str) and value:
+        try:
+            import json
+
+            data = json.loads(value)
+            return data if isinstance(data, list) else []
+        except ValueError:
+            return []
+    return []

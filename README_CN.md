@@ -1,0 +1,164 @@
+<div align="center">
+
+# Pulla 普拉
+
+### 企业需要 AI，但企业不再需要“聪明人”去预先定义 Workflow。
+
+*源码开放（Source-Available）、可自部署的 Pull 式企业 AI 工作台 —— 真实交付原件、密封企业连接器、人工确认边界，与个人 Agent（MCP）原生互通。*
+
+[![许可证](https://img.shields.io/badge/license-Pulla%20Community%20(Source--Available)-2F5D42?style=flat-square)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.11%2B-1C1917?style=flat-square)](pyproject.toml)
+[![Docker](https://img.shields.io/badge/Docker-Compose-1C1917?style=flat-square)](docker-compose.yml)
+[![MCP](https://img.shields.io/badge/MCP-Server%20%2B%20Apps-2F5D42?style=flat-square)](docs/MCP_SERVER.md)
+[![CI](https://img.shields.io/badge/CI-checks-2F5D42?style=flat-square)](.github/workflows/ci.yml)
+
+[English](README.md) · **简体中文**
+
+[三分钟部署](#三分钟一键部署) · [为什么是 Pulla](#为什么不是又一个-workflow-编排器) · [30 秒看懂流转](#30-秒看懂一张工单如何流转) · [个人 Agent 接入](#用你手头最爱的-agent或用自带工作台) · [界面一览](#界面一览) · [文档导航](#文档导航)
+
+</div>
+
+---
+
+![传统 Workflow 与 Pulla 工单架构对比](docs/assets/architecture-vs-workflow.png)
+
+![Pulla 核心流程演示](docs/assets/demo.gif)
+
+## 三分钟一键部署
+
+### 一行 Docker 一键安装（推荐）
+
+自动编排 **Pulla 主服务 + PostgreSQL 16 + 预构建沙箱镜像**，本地零编译。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | sh
+# 国内高速镜像（阿里云 ACR 加速）：
+curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | MIRROR=cn sh
+```
+
+### 零账号首次体验（3 分钟跑通）
+
+1. 浏览器打开 **`http://localhost:8780`**，创建首位总管理员（登录页与工作台左上角均支持一键切换中英文）。
+2. 在工单大厅点击 **「导入并试跑示范单」** —— **无需先配模型 API Key 也能立刻体验**：
+   - **发版材料交付示范单**：从两份原始素材生成交付物，修改第 1 步原件，亲眼观察下游步骤自动重置。
+   - **费用报销演练单**：拉取本地仿真预算余额，亲自确认 128 元入账并查看真实回执。
+3. 配置你的模型供应商（DeepSeek / OpenAI / Anthropic / OpenRouter / 硅基流动 / 本地 Ollama），随后设计第一份企业模板或导入 [`examples/connectors/`](examples/connectors/README.md) 中的示例连接器包。
+
+<details>
+<summary><strong>标准 Docker Compose 或本地源码开发启动</strong></summary>
+
+**标准 Docker Compose：**
+```sh
+git clone https://github.com/pulla-ai/pulla.git && cd pulla
+cp .env.example .env
+docker compose up -d
+```
+
+**本地源码开发（默认零配置 SQLite）：**
+```sh
+uv sync --extra server --extra harness --extra postgres --extra dev
+npm --prefix web ci && npm --prefix web run build && npm --prefix web run build:mcp-apps
+INSTALL_BROWSER=1 docker/runner/build.sh
+PULLA_DOCKER_IMAGE=pulla-runner:latest uv run --no-sync pulla-server --data var/pulla --static web/dist
+```
+
+升级、PostgreSQL 备份、公开部署安全加固与故障排查详见 [docs/QUICKSTART.md](docs/QUICKSTART.md) 与 [docs/CONTAINER_AND_SECURITY.md](docs/CONTAINER_AND_SECURITY.md)。
+
+</details>
+
+---
+
+## 为什么不是又一个 Workflow 编排器？
+
+公司的真实工作本质上是混沌的。在混沌里用画死分支、堆砌上百条规则去“管住”流程，规则本身只会制造更大的混沌，把 AI 的聪明劲消耗在背诵脆弱 SOP 上。
+
+**Pulla 把企业 AI 从 Push 硬推反转为 Pull 拉动。** 管理员不再预先画死分支、条件和重试线，一张 Pulla 工单只立住三条客观边界：
+
+1. **业务意图** —— 这张工单要解决什么问题、交付什么结论。
+2. **真实文件原件** —— 每一步必须留下哪些打得开的真实文件（而非口头汇报）。
+3. **人工确认边界** —— 哪些不可逆的外部系统写入必须由真人核对拍板。
+
+边界以内的全部探索过程，彻底交还给办理人与 Agent 自由发挥。
+
+| | 传统 Workflow DAG | Pulla Pull 工单 |
+| :--- | :--- | :--- |
+| **预先设计什么** | 节点调用顺序、分支判断与脆弱参数胶水 | 业务意图、必交文件槽与人工确认边界 |
+| **过程由谁解题** | 编排者提前写死执行路径 | 办理人与 Agent 在隔离环境里自由探索 |
+| **上游依据变化时** | 开发者手写复杂的重跑与回滚策略 | 修改上游原件，受影响的下游步骤自动重置 |
+| **最后留下什么** | 零散聊天记录或技术日志 | 可查阅的修订版工单、原件（SHA-256）与系统回执 |
+
+---
+
+## 30 秒看懂一张工单如何流转
+
+无论是 50 步月末结账、采购付款核对，还是版本发布材料交付：
+
+1. **按意图开单** —— 在工作台选用已发布模板，或由个人 Agent 识别业务意图后主动询问开单；开单范围与必交文件一目了然。
+2. **自由解题，交付原件** —— 办理人与助手在单账号隔离容器里查资料、写脚本、用内置浏览器，把真实可打开的文件交进对应步骤（绝不接受空壳或纯口头交付）。
+3. **前改后清，不怕返工** —— 中途发现第 1 步原始口径有误？直接覆盖提交新版本，旧版自动封存快照，受影响的下游步骤自动重置待重做。
+4. **人工拍板写入，归档交接** —— 触发 ERP / CRM / GitHub / 飞书等外部写入前，弹出清晰的 **变更前 → 变更后** 核对卡片；本人确认执行并收回真实回执，同事可在权限内调阅原件继续接力。
+
+---
+
+## 用你手头最爱的 Agent，或用自带工作台
+
+不必强迫工程师和业务骨干放弃自己趁手的 AI 工具。Pulla 在自带完整企业工作台之外，原生提供 **MCP Server + MCP Apps** 能力：
+
+- **直连 Cursor、Claude Code、Codex、Antigravity** —— 在「我的设置 → 外部接入（MCP）」一键生成个人配置，粘贴即可把个人 Agent 接入企业工单体系。
+- **对话内原地弹出确认卡** —— 支持 MCP Apps 的宿主直接在对话里展示工单进度与外部写入确认卡；纯文本终端也会获得同一张工单的网页直链。
+- **内置哲学技能包** —— 支持本地 Skills 的客户端可一键安装 `pulla://skill/SKILL.md`，让外部 Agent 天然遵循“事实坍缩”方式建单与办单，不把工单画成传统流程图。
+- **按办理人身份调用系统** —— 外部连接器支持企业加密凭证槽或办理人本人的系统凭证，权责清晰，绝不泄露共享管理员密钥。
+
+👉 [个人 Agent（MCP）接入指南](docs/MCP_SERVER.md)
+
+---
+
+## 为真实企业落地的核心底座
+
+- **全节点文件铁律** —— 无论是常规交付、自动读取还是外部写入，每个步骤都留下带内容摘要与修订历史的真实文件；彻底去掉形式主义的“审计导出”与免责横幅。
+- **企业连接器（与日常 MCP 池物理隔离）** —— 按业务系统统一管理主机白名单、测试/生产双环境加密凭证与强类型入参（支持 `HTTP`、`MCP`、`Python`），并支持零密钥 `.connector.json` 导出复用；日常对话 MCP 池与工单写入连接器严格分离。
+- **不可逆动作安全护栏** —— 写入前强制本人确认、自带幂等键防重放；遇到外部系统超时回执不明时进入只读对账，绝不盲目重发扣款或重复建单。
+- **轻量企业治理与跨部门隔离** —— 5 类可多选组合的模块管理员（总管理 / 工单模板 / 连接器 / 技能池 / MCP 池）、扁平成员分组、模板标签筛选，以及**严格的跨部门归档隔离**（无权看到的模板，连同事在该模板下的归档与原件也彻底不可见）。
+- **单账号隔离容器与中英一键切换** —— 每位成员拥有独立 Docker 沙箱（`/pulla/*` 虚拟工作区 + 独立 Chromium 浏览器配置），界面支持左上角一键切换 **简体中文 / English**。
+
+> **平价模型就能稳跑长流程，不绑定昂贵旗舰模型。**
+> 推荐直接从 `deepseek-v4.1-flash` 等高性价比模型起步（单供应商卡片支持挂载多模型）。在一项可复现的本地实测中，`deepseek-v4.1-flash` 经 50 次串行请求生成并逐份核对（来源编号 + 期末结余）了 **50 份对账交付原件，全程仅用时 97.6 秒**，工单引擎 100% 验收通过。[复现实测脚本 →](scripts/check-long-order.py)
+
+## 界面一览
+
+**工单交付原件、人工确认与真实外部回执**
+![工单办理与文件交付界面](docs/assets/work-order.png)
+
+**企业连接器 —— 允许域名白名单、加密凭证槽与强类型能力**
+![企业连接器与外部写入确认界面](docs/assets/connector-review.png)
+
+**工单模板设计台 —— 极简 Pull 步骤、真实交付文件与人工确认边界**
+![工单模板设计台与企业归档视图](docs/assets/file-manager.png)
+
+---
+
+## 文档导航
+
+| 文档 | 内容说明 |
+| :--- | :--- |
+| [产品哲学](docs/PHILOSOPHY.md) | 为什么 Pull 优于传统 Workflow、文件铁律与责任归人 |
+| [部署、升级与备份](docs/QUICKSTART.md) | Docker Compose 一键部署、源码启动、数据备份与健康探针 |
+| [个人 Agent 接入（MCP）](docs/MCP_SERVER.md) | Cursor / Claude Code / Codex / Antigravity 接入与 MCP Apps 确认卡 |
+| [企业连接器开发](docs/CONNECTORS.md) | 凭据密封、两层自定义入参与 `.connector.json` 社区包规范 |
+| [账号与权限](docs/ACCOUNTS_AND_PERMISSIONS.md) | 5 类多选模块管理员、扁平分组与跨部门归档严格隔离 |
+| [容器与安全](docs/CONTAINER_AND_SECURITY.md) | 单账号隔离容器、`/pulla/*` 虚拟路径、Socket 代理隔离与 TTL 基线 |
+| [系统架构](docs/ARCHITECTURE.md) | SQLite / PostgreSQL 双后端、Harness 边界与扩展架构 |
+| [版本更新记录](CHANGELOG.md) | 各版本功能变更与升级要点 |
+
+### 参与贡献
+
+最容易上手的贡献方式是在 [`examples/connectors/`](examples/connectors/README.md) 下提交零密钥的 **企业连接器包（`*.connector.json`）**。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+---
+
+## 许可证与上游声明
+
+Pulla 采用 **Source-Available（非 OSI 开源协议）** 形式在 [Pulla 社区许可证 v1.0](LICENSE) 下发布（基于 Apache 2.0，附多租户商业托管/转售限制条款）；企业内部自部署与商用均免费。
+
+- **上游 SDK 与预构建镜像再分发说明**：Pulla 的沙箱执行层与预构建 `pulla-runner` Docker 镜像内嵌了 `claude-agent-sdk` 及对应版本的 Linux Claude Code CLI 二进制文件。该部分组件的使用与再分发受 Anthropic 上游 SDK 许可及 [Anthropic Commercial Terms of Service](https://www.anthropic.com/legal/commercial-terms) 约束；自部署或二次分发镜像的团队需自行确认并遵守 Anthropic 相关条款。
+- **第三方组件**：完整第三方依赖署名与许可清单见 [第三方组件声明](THIRD_PARTY_NOTICES.md)。

@@ -1,0 +1,80 @@
+"""Local TLS business system used by Web and MCP connector acceptance tests."""
+import hmac
+import json
+import ssl
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+
+@pytest.fixture
+def external(tmp_path, monkeypatch):
+    pem, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost", "-days", "1", "-keyout", str(key), "-out", str(pem)],
+                   check=True, capture_output=True)
+    calls = []
+
+    class API(BaseHTTPRequestHandler):
+        def receive(self):
+            raw = self.rfile.read(int(self.headers.get("content-length", "0")))
+            data = json.loads(raw) if raw else {}
+            token = self.headers.get("X-Token", "")
+            calls.append((self.path, data, token))
+            if self.path == "/source":
+                if self.headers.get("X-Application") != "registered-app":
+                    self.send_error(401)
+                    return
+                method = data["method"]
+                if method == "tools/list":
+                    reply = {"tools": [{"name": "inspect", "inputSchema": {"type": "object"},
+                                        "annotations": {"readOnlyHint": True}}]}
+                elif method == "tools/call":
+                    reply = {"structuredContent": {"doc": "ok", "auth": token, "arguments": data["params"]["arguments"]}}
+                else:
+                    reply = {}
+                result = {"jsonrpc": "2.0", "id": data.get("id"), "result": reply}
+            elif self.path == "/mcp":
+                result = {"jsonrpc": "2.0", "id": data.get("id"), "result": {"structuredContent": {"echo": data["params"], "auth": token}}}
+            else:
+                result = {"echo": data, "auth": token, "endpoint": self.path}
+            if self.path.endswith("/lookup"):
+                result["signed"] = self.headers.get("X-Signature") == hmac.digest(token.encode(), b"lookup", "sha256").hex()
+                result["session"] = self.headers.get("Cookie", "")
+            if self.path.endswith("/plain"):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"not json")
+                return
+            if self.path.endswith("/queue"):
+                result = {"status": "pending"}
+            if self.path.startswith("/test/poll"):
+                result = {"status": "done", "received": {"amount": 23}}
+            self.send_response(202 if self.path.endswith("/queue") else 200)
+            if self.path.endswith("/login"):
+                self.send_header("Set-Cookie", "session=transient-session; Path=/; Secure; HttpOnly")
+                result["already_logged_in"] = bool(self.headers.get("Cookie"))
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(result).encode())
+
+        do_POST = do_GET = receive
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), API)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(pem, key)
+    server.socket = tls.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("SSL_CERT_FILE", str(pem))
+    try:
+        yield f"https://localhost:{server.server_port}", calls
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

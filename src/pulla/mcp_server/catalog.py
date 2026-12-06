@@ -1,0 +1,267 @@
+"""Schemas shared by discovery and dispatch. Non-business keys are rejected at the boundary."""
+
+from dataclasses import dataclass
+
+from pulla.mcp_server.ui import uri
+
+S = {"type": "string"}
+O = {"type": "object"}
+I = {"type": "integer"}
+B = {"type": "boolean"}
+
+
+def obj(props, required=()):
+    return {
+        "type": "object",
+        "properties": props,
+        "required": list(required),
+        "additionalProperties": False,
+    }
+
+
+def enum(*values):
+    return {"type": "string", "enum": list(values)}
+
+
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    description: str
+    schema: dict
+    card: str = ""
+    role: str = ""
+
+    def public(self):
+        result = {
+            "name": "pulla_" + self.name,
+            "description": self.description,
+            "inputSchema": self.schema,
+        }
+        if self.card:
+            ui = {"resourceUri": uri(self.card)}
+            if self.name.startswith("app_"):
+                ui["visibility"] = ["app"]
+            result["_meta"] = {"ui": ui}
+        return result
+
+
+ORDER = {"order_id": S, "kind": S}
+STEP = {**ORDER, "step": S}
+FILE = obj({"filename": S, "content_text": S, "content_base64": S}, ["filename"])
+OPEN = {
+    "kind": S,
+    "intent": S,
+    "scope": O,
+    "continues": S,
+    "continues_kind": S,
+    "request_id": S,
+}
+OC, AC, TC, AD = "order-card", "confirm-action", "template-card", "admin-card"
+TOOLS = {
+    t.name: t
+    for t in [
+        Tool("whoami", "检查接入身份、管理权限与可见模板数。", obj({})),
+        Tool(
+            "list_templates",
+            "列出可用工单模板、开单字段、路线和各步必交文件。",
+            obj({}),
+        ),
+        Tool(
+            "open_order",
+            "正式留档、同事交接或外部写入意图匹配已发布模板时，简短说明拟用模板，征得同意后开单。scope 填开单字段，可承接已归档工单。重试请沿用 request_id。",
+            obj(OPEN, ["kind", "intent"]),
+            OC,
+        ),
+        Tool(
+            "get_order",
+            "读取工单进度、已交原件、当前待办与连带重置记录。",
+            obj({**ORDER, "filename": S, "sha256": S}, ["order_id"]),
+            OC,
+        ),
+        Tool(
+            "submit_step",
+            "向指定交付步骤提交原件。每项文件择一提供文本或 Base64，单份最多 10 MiB。读取步骤可用 proposal 提供读取参数。",
+            obj(
+                {
+                    **STEP,
+                    "files": {"type": "array", "items": FILE},
+                    "summary": S,
+                    "proposal": O,
+                },
+                ["order_id", "step"],
+            ),
+            OC,
+        ),
+        Tool(
+            "prepare_action",
+            "填写业务参数，生成外部写入预览，供本人核对并确认。",
+            obj({**STEP, "proposal": O}, ["order_id", "step", "proposal"]),
+            AC,
+        ),
+        Tool(
+            "reconcile_action",
+            "对回执未知的请求进行只读对账。",
+            obj({**STEP, "request_id": S}, ["order_id", "step"]),
+            AC,
+        ),
+        Tool(
+            "search_archive",
+            "检索可见归档单，或传入 order_id 读取详情，附 filename 读取原件。",
+            obj({**ORDER, "q": S, "filename": S, "sha256": S, "limit": I, "offset": I}),
+            OC,
+        ),
+        Tool(
+            "draft_skill",
+            "将已脱敏的工作方法保存为个人技能，可选择提交企业审核。",
+            obj(
+                {
+                    "name": S,
+                    "body": S,
+                    "title": S,
+                    "description": S,
+                    "submit": B,
+                    "note": S,
+                },
+                ["name", "body"],
+            ),
+        ),
+        Tool(
+            "template_draft",
+            "按客观事实坍缩点设计步骤、必交真实文件和本人确认的写入。避免过程式 Workflow，需求不明确时先提问对齐。创建、基于已发布版本起草，或整体更新模板草稿。save 需要 template_id、draft_no、draft。",
+            obj(
+                {
+                    "op": enum("create", "revise", "save"),
+                    "template_id": S,
+                    "title": S,
+                    "draft": O,
+                    "draft_no": I,
+                    "from_version": I,
+                },
+                ["op"],
+            ),
+            TC,
+            "template_admin",
+        ),
+        Tool(
+            "template_insights",
+            "列出模板，或读取草稿与指定版本的重做、跳过情况。",
+            obj({"template_id": S, "version": I}),
+            role="template_admin",
+        ),
+        Tool(
+            "connector_manage",
+            "建改企业系统、登记专供连接器的 HTTP MCP 源，或按系统 ID / slug 保存能力。connector 填系统配置，credentials 按 test/prod 写入共享凭证。source 填 name、url，可附 headers、auth_schema、credentials 和 tools 读写标记。",
+            obj(
+                {"op": enum("list", "get", "create_connector", "update_connector", "register_mcp_source", "save"),
+                 "connector_id": S, "connector_slug": S, "connector": O, "credentials": O, "source": O, "capability": O}
+            ),
+            AD,
+            "connector_admin",
+        ),
+        Tool(
+            "skill_review_queue",
+            "查看待审核投稿或指定投稿的内容差异。",
+            obj({"submission_id": S}),
+            AD,
+            "skill_admin",
+        ),
+        Tool(
+            "app_confirm_action",
+            "本人核对预览后确认执行、修改预览或登记人工核实结论。",
+            obj(
+                {
+                    **STEP,
+                    "revision": I,
+                    "op": enum("confirm", "edit", "resolve"),
+                    "preview_digest": S,
+                    "proposal": O,
+                    "request_id": S,
+                    "outcome": enum("confirmed_done", "confirmed_not_applied"),
+                    "note": S,
+                },
+                ["order_id", "step", "revision", "op"],
+            ),
+            AC,
+        ),
+        Tool(
+            "app_order_control",
+            "本人确认交付、重做、跳过、截断收尾、修改成果标题或承接新单。",
+            obj(
+                {
+                    **STEP,
+                    "revision": I,
+                    "op": enum(
+                        "confirm", "redo", "skip", "close", "rename", "continue"
+                    ),
+                    "reason": S,
+                    "subject": S,
+                    "target_kind": S,
+                    "intent": S,
+                    "scope": O,
+                    "request_id": S,
+                },
+                ["order_id", "revision", "op"],
+            ),
+            OC,
+        ),
+        Tool(
+            "app_publish_template",
+            "本人在线预演或确认发布核对过的模板修订。",
+            obj(
+                {
+                    "template_id": S,
+                    "draft_no": I,
+                    "op": enum("rehearse", "publish"),
+                    "route": S,
+                    "trial": O,
+                },
+                ["template_id", "draft_no", "op"],
+            ),
+            TC,
+            "template_admin",
+        ),
+        Tool(
+            "app_admin_action",
+            "本人试跑测试连接器或审核技能投稿。",
+            obj(
+                {
+                    "op": enum("test", "approve", "reject"),
+                    "connector_id": S,
+                    "name": S,
+                    "parameters": O,
+                    "submission_id": S,
+                    "preview_digest": S,
+                    "note": S,
+                },
+                ["op", "preview_digest"],
+            ),
+            AD,
+            "admin",
+        ),
+    ]
+}
+
+
+def validate(value, schema, field="参数"):
+    types = {
+        "object": dict,
+        "array": list,
+        "boolean": bool,
+        "integer": int,
+        "string": str,
+    }
+    if type(value) is not types[schema["type"]]:
+        raise ValueError(f"{field}的类型不正确")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"{field}的选项无效")
+    if "properties" in schema:
+        for name in schema["required"]:
+            if name not in value:
+                raise ValueError(f"请填写 {name}")
+        for name, v in value.items():
+            if name not in schema["properties"]:
+                raise ValueError("包含未声明的参数")
+            validate(v, schema["properties"][name], name)
+    if "items" in schema:
+        for v in value:
+            validate(v, schema["items"], field)

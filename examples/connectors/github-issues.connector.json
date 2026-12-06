@@ -1,0 +1,146 @@
+{
+  "format": "pulla-connector/v1",
+  "connector": {
+    "slug": "github-issues",
+    "name": "GitHub Issues",
+    "description": "GitHub Issues",
+    "base_url_test": "https://api.github.com",
+    "base_url_prod": "https://api.github.com",
+    "allowed_hosts": [
+      "api.github.com"
+    ],
+    "credential_slot": "github-issues",
+    "credential_fields": [
+      "token"
+    ]
+  },
+  "capabilities": [
+    {
+      "name": "read",
+      "title": "读取 Issue",
+      "description": "读取 Issue",
+      "kind": "capture",
+      "driver": "http_declarative",
+      "default_output_file": "read.json",
+      "param_schema": [
+        {
+          "name": "owner",
+          "label": "仓库所有者",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "repo",
+          "label": "仓库名称",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "number",
+          "label": "Issue 编号",
+          "type": "integer",
+          "required": true
+        }
+      ],
+      "spec": {
+        "method": "GET",
+        "endpoint": "repos/${owner}/${repo}/issues/${number}",
+        "headers": {
+          "Authorization": "Bearer ${cred.token}",
+          "Accept": "application/vnd.github+json"
+        }
+      }
+    },
+    {
+      "name": "create",
+      "title": "创建 Issue",
+      "description": "创建 Issue",
+      "kind": "action",
+      "driver": "http_declarative",
+      "default_output_file": "create.json",
+      "param_schema": [
+        {
+          "name": "owner",
+          "label": "仓库所有者",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "repo",
+          "label": "仓库名称",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "title",
+          "label": "标题",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "message",
+          "label": "正文",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "spec": {
+        "method": "POST",
+        "endpoint": "repos/${owner}/${repo}/issues",
+        "body_template": {
+          "title": "${title}",
+          "body": "${message}"
+        },
+        "headers": {
+          "Authorization": "Bearer ${cred.token}",
+          "Accept": "application/vnd.github+json"
+        }
+      }
+    },
+    {
+      "name": "comment",
+      "title": "评论 Issue",
+      "description": "评论 Issue",
+      "kind": "action",
+      "driver": "http_declarative",
+      "default_output_file": "comment.json",
+      "param_schema": [
+        {
+          "name": "owner",
+          "label": "仓库所有者",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "repo",
+          "label": "仓库名称",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "number",
+          "label": "Issue 编号",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "message",
+          "label": "评论",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "spec": {
+        "method": "POST",
+        "endpoint": "repos/${owner}/${repo}/issues/${number}/comments",
+        "body_template": {
+          "body": "${message}"
+        },
+        "headers": {
+          "Authorization": "Bearer ${cred.token}",
+          "Accept": "application/vnd.github+json"
+        }
+      }
+    }
+  ]
+}

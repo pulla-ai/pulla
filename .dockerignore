@@ -1,0 +1,16 @@
+**
+!src/
+!src/**
+!web/
+!web/**
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+**/__pycache__
+**/node_modules
+**/dist
+**/.DS_Store
+
+!docker/
+!docker/server-entrypoint.py

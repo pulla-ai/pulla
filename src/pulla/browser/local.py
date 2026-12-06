@@ -1,0 +1,579 @@
+"""Local-process browser runtime: one Chrome + worker per account.
+
+``LocalBrowser`` implements the ``BrowserRuntime`` protocol from
+``pulla.browser.runtime``. It owns a private asyncio loop on a daemon thread;
+the synchronous ``call`` used by the turn handlers blocks until the worker
+answers. The SDK host runs these tools in a worker thread, so a long page
+action never freezes the turn loop.
+
+Profile / login state: ``accounts/<actor>/browser`` (from
+``pulla.accounts.account_browser_dir``), shared by every conversation of the
+account. Downloads and screenshots: the calling conversation's folder.
+
+Desktop launch configuration:
+official desktop Chrome with a window (``headless: False``,
+``--window-size=1280,720``), its own user-data-dir, attached over CDP, no
+``--enable-automation``. Headless Chrome is easy for anti-bot checks to spot
+(e.g. 小红书 300012), so it is opt-in only: ``PULLA_BROWSER_HEADLESS=1``.
+The work pane shows frames of the same page and forwards input on takeover;
+the person can also use the real Chrome window directly.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import os
+import shutil
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from pulla.browser.runtime import BROWSER_ACTIONS, BROWSER_TOOLS, BrowserNotReady
+from pulla.browser.session import WORKER, WORKER_DIR, BrowserRuntimeError, BrowserWorker
+
+IDLE_CLOSE_S = 30 * 60
+# Agent calls that only look at state: they never reclaim a human takeover.
+PASSIVE_OPS = frozenset({"status", "tabs", "help", "downloads", "network", "console", "response"})
+
+
+def _active_url(state) -> str:
+    for tab in (state or {}).get("tabs") or []:
+        if tab.get("active"):
+            return tab.get("url") or ""
+    return ""
+MAC_CHROME = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+)
+LINUX_CHROME = ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/opt/google/chrome/chrome")
+
+
+
+def secure_login_snapshot(state_dir) -> None:
+    """Keep storage.json (cookies / login state) owner-only, including older files."""
+    path = Path(state_dir) / "storage.json"
+    if path.is_file():
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+
+
+def secure_existing_snapshots(data_dir) -> None:
+    root = Path(data_dir) / "accounts"
+    if not root.is_dir():
+        return
+    for path in root.glob("*/browser/storage.json"):
+        secure_login_snapshot(path.parent)
+
+
+def _browser_dir(data_dir: Path, actor: str) -> Path:
+    try:
+        from pulla.accounts import account_browser_dir
+    except ImportError:  # Item 9 not present: same layout, plain fallback.
+        import hashlib
+
+        safe = actor if actor.isascii() and actor.replace("-", "").replace("_", "").isalnum() else hashlib.sha256(actor.encode()).hexdigest()[:16]
+        path = Path(data_dir).resolve() / "accounts" / safe / "browser"
+        path.mkdir(parents=True, exist_ok=True)
+    else:
+        path = account_browser_dir(data_dir, actor, create=True)
+    secure_login_snapshot(path)
+    return path
+
+
+def find_chrome(environ=None) -> str | None:
+    environ = os.environ if environ is None else environ
+    configured = environ.get("PULLA_CHROME")
+    if configured:
+        return configured if Path(configured).exists() else None
+    for candidate in (*MAC_CHROME, *LINUX_CHROME):
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
+def find_playwright(environ=None) -> str | None:
+    environ = os.environ if environ is None else environ
+    configured = environ.get("PULLA_PLAYWRIGHT_MODULE")
+    if configured and Path(configured).exists():
+        return configured
+    for name in ("playwright-core", "playwright"):
+        path = WORKER_DIR / "node_modules" / name
+        if (path / "package.json").exists():
+            return str(path)
+    return None
+
+
+def probe(environ=None) -> dict:
+    """What the local host has. No process is started."""
+    environ = os.environ if environ is None else environ
+    node = environ.get("PULLA_NODE") or shutil.which("node", path=environ.get("PATH"))
+    missing = []
+    if not node:
+        missing.append("node")
+    if not find_playwright(environ):
+        missing.append("playwright-core（在 src/pulla/browser/worker 里 npm install）")
+    if not find_chrome(environ):
+        missing.append("Google Chrome")
+    return {"node": node, "chrome": find_chrome(environ), "playwright": find_playwright(environ), "missing": missing}
+
+
+class _Loop:
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self._run, name="pulla-browser-loop", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def submit(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+
+def _timeout(value, default=120.0) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 1 <= value <= 900:
+        raise ValueError("timeout_s 必须是 1 到 900 之间的秒数")
+    return float(value)
+
+
+class LocalBrowser:
+    kind = "local"
+
+    def __init__(self, data_dir, *, environ=None, headless: bool | None = None, worker: Path = WORKER, node: str | None = None):
+        self.data_dir = Path(data_dir)
+        self.environ = dict(os.environ if environ is None else environ)
+        info = probe(self.environ)
+        self.node = node or info["node"]
+        self.chrome = info["chrome"]
+        self.playwright = info["playwright"]
+        self.missing = [] if node else info["missing"]
+        if headless is None:
+            headless = self.environ.get("PULLA_BROWSER_HEADLESS", "0") in {"1", "true", "on"}
+        self.headless = headless
+        self.worker = Path(worker)
+        self._workers: dict[str, BrowserWorker] = {}
+        self._agent_calls: dict[str, object] = {}
+        self._agent_activity: dict[str, dict] = {}
+        self._lock = threading.Lock()
+        self._actor_locks: dict[str, threading.Lock] = {}
+        self._loop: _Loop | None = None
+        self._reaper: threading.Timer | None = None
+        secure_existing_snapshots(self.data_dir)
+
+    def _actor_lock(self, actor: str) -> threading.Lock:
+        with self._lock:
+            return self._actor_locks.setdefault(actor, threading.Lock())
+
+    # -- protocol ---------------------------------------------------------
+    def available(self) -> bool:
+        return not self.missing
+
+    def status(self, actor: str | None = None) -> dict:
+        base = {
+            "available": self.available(),
+            "runtime": "local",
+            "tools": [item["name"] for item in BROWSER_TOOLS],
+            "actions": list(BROWSER_ACTIONS),
+            "headless": self.headless,
+            "view": "frames",
+        }
+        if not self.available():
+            base["reason"] = "浏览器暂时不可用：缺少 " + "、".join(self.missing) + "。"
+            return base
+        if actor:
+            worker = self._workers.get(actor)
+            state = dict(worker.state) if worker else {"started": False, "tabs": [], "control": "agent"}
+            state.pop("downloads", None)
+            if worker is not None:
+                base["runtime"] = getattr(worker, "runtime_kind", base["runtime"])
+            base.update(
+                started=bool(worker and worker.running and state.get("started")),
+                control=state.get("control") or "agent",
+                reason_for_human=state.get("reason") or "",
+                tabs=state.get("tabs") or [],
+                active_tab=state.get("active_tab"),
+                busy=actor in self._agent_calls,
+                activity=self._agent_activity.get(actor),
+            )
+        return base
+
+    def call(self, name: str, arguments: dict | None = None, *, actor: str | None = None, workspace=None):
+        if not actor or workspace is None:
+            raise BrowserNotReady("浏览器调用缺少账号或会话目录。")
+        arguments = dict(arguments or {})
+        if name == "Browser":
+            op = arguments.get("action") or ""
+            if op not in BROWSER_ACTIONS:
+                return {"error": f"不支持的浏览器动作：{op}"}
+            params = arguments.get("params") or {}
+        elif name == "BrowserExecute":
+            op, params = "execute", {"code": arguments.get("code") or ""}
+        else:
+            raise BrowserNotReady(f"未知浏览器工具：{name}")
+        if arguments.get('_file_policy'):
+            params = {**params, '_file_policy': arguments['_file_policy']}
+        try:
+            timeout = _timeout(arguments.get("timeout_s"))
+        except ValueError as exc:
+            return {"error": str(exc)}
+        workspace = str(workspace)
+        from pulla.execution import check_active, register_abort
+        check_active()
+        if op in PASSIVE_OPS:
+            return self._dispatch(actor, op, params, workspace, timeout)
+        owner = object()
+        wait_deadline = time.monotonic() + min(15.0, max(1.0, timeout / 2))
+        while True:
+            check_active()
+            with self._lock:
+                if actor not in self._agent_calls:
+                    self._agent_calls[actor] = owner
+                    self._agent_activity[actor] = {"action": op, "started_at": time.time()}
+                    break
+                active_op = (self._agent_activity.get(actor) or {}).get("action") or "操作"
+            if time.monotonic() >= wait_deadline:
+                raise BrowserRuntimeError(f"另一场对话正在操作本账号浏览器（{active_op}），请稍后重试")
+            time.sleep(0.15)
+        def abort_owned():
+            with self._lock:
+                owned = self._agent_calls.get(actor) is owner
+            if owned: self.cancel(actor, workspace)
+        register_abort(abort_owned)
+        try:
+            return self._dispatch(actor, op, params, workspace, timeout)
+        finally:
+            with self._lock:
+                if self._agent_calls.get(actor) is owner:
+                    self._agent_calls.pop(actor, None)
+                    self._agent_activity.pop(actor, None)
+
+    # -- agent-side control ---------------------------------------------------
+    def cancel(self, actor: str, workspace: str):
+        worker = self._workers.get(actor)
+        if worker and worker.running:
+            self._submit(worker.abort())
+
+    def _ensure_started(self, actor: str, workspace: str):
+        return self._run(actor, "preview", {"start": True}, workspace, 60)
+
+    def for_session(self, *, actor: str, workspace) -> "BoundBrowser":
+        return BoundBrowser(self, actor, workspace)
+
+    # -- view / takeover (HTTP) -------------------------------------------
+    def view(self, actor: str, op: str, params: dict | None = None, *, workspace=None) -> dict:
+        if not self.available():
+            raise BrowserNotReady(self.status()["reason"])
+        params = dict(params or {})
+        workspace = str(workspace or self._scratch(actor))
+        if op == "preview":
+            return self._run(actor, "preview", params, workspace, 15)
+        if op == "ensure_view":
+            return self._run(actor, "ensure_view", {}, workspace, 60)
+        if op == "takeover":
+            self._ensure_started(actor, workspace)
+            return self._run(actor, "takeover", {}, workspace, 10)
+        if op == "release":
+            result = self._run(actor, "release", {}, workspace, 10)
+            return result
+        if op == "input":
+            return self._run(actor, "human", params, workspace, 45)
+        if op == "close":
+            worker = self._workers.pop(actor, None)
+            if worker:
+                self._submit(worker.close()).result(15)
+            return {"closed": True}
+        raise BrowserRuntimeError(f"不支持的浏览器视图操作：{op}")
+
+    def shutdown(self) -> None:
+        if self._loop is None:
+            return
+        for actor in list(self._workers):
+            worker = self._workers.pop(actor)
+            try:
+                self._submit(worker.close()).result(10)
+            except Exception:
+                pass
+
+    # -- internals ----------------------------------------------------------
+    def _scratch(self, actor: str) -> Path:
+        path = _browser_dir(self.data_dir, actor) / "scratch"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _submit(self, coro):
+        with self._lock:
+            if self._loop is None:
+                self._loop = _Loop()
+                self._schedule_reaper()
+        return self._loop.submit(coro)
+
+    def _worker(self, actor: str) -> BrowserWorker:
+        with self._lock:
+            worker = self._workers.get(actor)
+            if worker is None:
+                env = dict(self.environ)
+                if self.playwright:
+                    env["PULLA_PLAYWRIGHT_MODULE"] = self.playwright
+                worker = BrowserWorker(
+                    node=self.node,
+                    state_dir=_browser_dir(self.data_dir, actor),
+                    env=env,
+                    # Same browser_options as the export's Runner.
+                    options={
+                        "headless": self.headless,
+                        "args": ["--window-size=1280,720"],
+                        **({"executable": self.chrome} if self.chrome else {}),
+                    },
+                    worker=self.worker,
+                )
+                self._workers[actor] = worker
+            return worker
+
+    def _run(self, actor, op, params, workspace, timeout):
+        worker = self._worker(actor)
+        future = self._submit(worker.request(op, params, workspace=workspace, timeout=timeout))
+        try:
+            return future.result(timeout + 10)
+        except BrowserRuntimeError as exc:
+            return {"error": str(exc), "state": dict(worker.state)}
+
+    def _dispatch(self, actor, op, params, workspace, timeout):
+        # Blocking by design: the SDK host runs browser/net tools in a worker
+        # thread (sdkhost/tools.py OFFLOAD_TOOLS), so the turn loop stays live.
+        return self._run(actor, op, params, workspace, timeout)
+
+    def _schedule_reaper(self):
+        def reap():
+            now = time.monotonic()
+            for actor, worker in list(self._workers.items()):
+                if worker.running and now - worker.last_used > IDLE_CLOSE_S and worker.state.get("control") != "human":
+                    try:
+                        self._loop.submit(worker.close()).result(15)
+                    except Exception:
+                        pass
+            self._reaper = threading.Timer(60, reap)
+            self._reaper.daemon = True
+            self._reaper.start()
+
+        self._reaper = threading.Timer(60, reap)
+        self._reaper.daemon = True
+        self._reaper.start()
+
+
+class BoundBrowser:
+    """The runtime as one conversation sees it (actor + session folder)."""
+
+    def __init__(self, runtime: LocalBrowser, actor: str, workspace):
+        self.runtime = runtime
+        self.actor = actor
+        # A Workspace object exposes .root; a plain path is used as-is
+        # (PurePath.root is "/", so do not getattr it).
+        self.workspace = Path(workspace) if isinstance(workspace, (str, Path)) else Path(workspace.root)
+
+    def available(self) -> bool:
+        return self.runtime.available()
+
+    def status(self) -> dict:
+        return self.runtime.status(self.actor)
+
+    def call(self, name: str, arguments: dict | None = None):
+        return self.runtime.call(name, arguments, actor=self.actor, workspace=self.workspace)
+
+
+class DockerBrowser(LocalBrowser):
+    """Run the Playwright + official Chrome worker inside each account's container.
+
+    Uses the container's Xvfb + Openbox desktop (headless=False, no host window
+    pops up, official Chrome + stealth extension). Never falls back to launching
+    host Chrome.
+    """
+
+    kind = "docker"
+
+    def __init__(self, data_dir, *, environ=None, manager=None, **kwargs):
+        super().__init__(data_dir, environ=environ, **kwargs)
+        self._manager = manager
+        self._container_ready: dict[str, bool] = {}
+        self._hook_registered = False
+
+    def _browser_active(self, actor: str) -> bool:
+        worker = self._workers.get(actor)
+        if worker is None or not worker.running:
+            return False
+        if actor in self._agent_calls or worker.state.get("control") == "human":
+            return True
+        return (time.monotonic() - worker.last_used) < 300
+
+    def _manager_for(self):
+        if self._manager is not None:
+            mgr = self._manager
+        else:
+            from pulla.container.docker import manager_for
+            mgr = manager_for(self.data_dir)
+        if not self._hook_registered and hasattr(mgr, "register_activity_hook"):
+            mgr.register_activity_hook(self._browser_active)
+            self._hook_registered = True
+        return mgr
+
+    def available(self) -> bool:
+        try:
+            ok, detail = self._manager_for().available()
+            if ok:
+                self.missing = ""
+                return True
+            self.missing = f"云电脑容器不可用：{detail}"
+            return False
+        except Exception as exc:
+            self.missing = f"云电脑容器不可用：{exc}"
+            return False
+
+    def status(self, actor: str | None = None) -> dict:
+        out = super().status(actor)
+        out["runtime"] = "docker"
+        out["view"] = "vnc"
+        return out
+
+    def _ensure_started(self, actor: str, workspace: str):
+        # Container mode uses x11vnc live display; ensure Chrome + page exist
+        # without invoking CDP page.screenshot() or page.evaluate().
+        return self._run(actor, "ensure_view", {}, workspace, 60)
+
+    def vnc_command(self, actor: str) -> list[str] | None:
+        if not self._can_use_container(actor):
+            return None
+        manager = self._manager_for()
+        manager.touch(actor)
+        manager.ensure_desktop(actor)
+        return manager.vnc_bridge_command(actor)
+
+    def _can_use_container(self, actor: str) -> bool:
+        manager = self._manager_for()
+        try:
+            name = manager.ensure(actor)
+        except Exception:
+            return False
+        if self._container_ready.get(name):
+            return True
+        ready = manager.has_browser_worker(actor)
+        if ready:
+            self._container_ready[name] = True
+        return ready
+
+    def _container_workspace(self, actor: str, workspace: str) -> str:
+        """Translate a host workspace/scratch path to the container's /pulla/* mount."""
+        from pulla.container.docker import CONTAINER_BROWSER_DIR, CONTAINER_SESSIONS_DIR
+
+        text = str(workspace or "").strip()
+        if not text:
+            return f"{CONTAINER_BROWSER_DIR}/scratch"
+        if text.startswith("/pulla/"):
+            return text
+        paths = self._manager_for().paths(actor)
+        try:
+            resolved = Path(text).resolve()
+        except OSError:
+            return f"{CONTAINER_BROWSER_DIR}/scratch"
+        for host_root, container_root in (
+            (paths["sessions"].resolve(), CONTAINER_SESSIONS_DIR),
+            (paths["browser"].resolve(), CONTAINER_BROWSER_DIR),
+        ):
+            try:
+                rel = resolved.relative_to(host_root)
+                return f"{container_root}/{rel.as_posix()}" if rel.parts else container_root
+            except ValueError:
+                continue
+        return f"{CONTAINER_BROWSER_DIR}/scratch"
+
+    def _host_path_for(self, actor: str, container_path: str) -> str | None:
+        """Map a container /pulla/* or browser path back to the host path for vision image blocks."""
+        from pulla.container.docker import CONTAINER_BROWSER_DIR, CONTAINER_SESSIONS_DIR, CONTAINER_SHARED_DIR
+
+        text = str(container_path or "").strip()
+        if not text:
+            return None
+        paths = self._manager_for().paths(actor)
+        mappings = (
+            (CONTAINER_SESSIONS_DIR, paths["sessions"].resolve()),
+            (CONTAINER_BROWSER_DIR, paths["browser"].resolve()),
+            (CONTAINER_SHARED_DIR, paths["shared"].resolve()),
+            ("/pulla/files", paths["shared"].resolve()),
+            ("/pulla/projects", paths["projects"].resolve()),
+            ("/pulla/downloads", paths["downloads"].resolve()),
+        )
+        for prefix, host_root in mappings:
+            if text == prefix or text.startswith(prefix + "/"):
+                rel = text[len(prefix):].lstrip("/")
+                candidate = (host_root / rel).resolve() if rel else host_root
+                if candidate == host_root or host_root in candidate.parents:
+                    return str(candidate)
+        return None
+
+    def _run(self, actor, op, params, workspace, timeout):
+        self._manager_for().touch(actor)
+        result = super()._run(actor, op, params, self._container_workspace(actor, workspace), timeout)
+        if isinstance(result, dict) and str(result.get("mime") or "").startswith("image/") and result.get("path"):
+            host_path = self._host_path_for(actor, str(result["path"]))
+            if host_path:
+                result = {**result, "_host_path": host_path}
+        return result
+
+    def _worker(self, actor: str) -> BrowserWorker:
+        with self._lock:
+            worker = self._workers.get(actor)
+            if worker is not None:
+                return worker
+        with self._actor_lock(actor):
+            with self._lock:
+                worker = self._workers.get(actor)
+                if worker is not None:
+                    return worker
+            if not self._can_use_container(actor):
+                raise BrowserRuntimeError("云电脑容器浏览器不可用，请确认 Docker 与容器镜像正常运行")
+            manager = self._manager_for()
+            if not manager.ensure_desktop(actor):
+                raise BrowserRuntimeError("云电脑容器虚拟桌面（Xvfb :99）启动失败，请重启云电脑容器后重试")
+            from pulla.container.docker import CONTAINER_BROWSER_DIR
+
+            host_browser_dir = _browser_dir(self.data_dir, actor)
+            worker = BrowserWorker(
+                command=manager.browser_exec_command(actor),
+                launcher=lambda: manager.managed_browser_command(actor),
+                state_dir=Path(CONTAINER_BROWSER_DIR),
+                host_state_dir=host_browser_dir,
+                env={**self.environ, "DISPLAY": ":99", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/pulla/bus",
+                     "PULLA_PLAYWRIGHT_MODULE": "/opt/pulla/browser/node_modules/playwright-core"},
+                options={
+                    "headless": self.headless,
+                    "args": ["--window-size=1280,720"],
+                },
+                runtime_kind="docker",
+            )
+            with self._lock:
+                self._workers[actor] = worker
+            return worker
+
+
+def default_browser(data_dir, environ=None):
+    """Server default: always DockerBrowser (containerized Chrome + VNC).
+    ``PULLA_BROWSER=off`` turns it off."""
+    from pulla.browser.runtime import UnavailableBrowser
+    from pulla.container.docker import runtime_mode
+
+    environ = os.environ if environ is None else environ
+    runtime_mode(environ)
+    mode = str(environ.get("PULLA_BROWSER", "")).strip().lower()
+    if mode in {"off", "0", "false", "none"}:
+        return UnavailableBrowser()
+    runtime: LocalBrowser = DockerBrowser(data_dir, environ=environ)
+    if not runtime.available():
+        fallback = UnavailableBrowser()
+        fallback.missing = runtime.missing
+        return fallback
+    return runtime

@@ -1,0 +1,64 @@
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*
+!/web/src/components/work/CredentialSlotCard.vue
+secrets*
+!/src/pulla/secrets.py
+id_rsa*
+id_ed25519*
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Node / frontend
+node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+
+# Build artifacts (regenerable)
+dist/
+build/
+out/
+coverage/
+target/
+
+# Local data, sessions, databases
+var/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+/*-data/
+.pulla/
+.claude/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+Thumbs.db
+.upload-tmp/
+*.sqlite-*
+mobile_ui_check.md

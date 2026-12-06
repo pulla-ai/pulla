@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: pulla
+      POSTGRES_USER: pulla
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a generated database password}
+    volumes:
+      - database:/var/lib/postgresql/data
+    networks: [database]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pulla -d pulla"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  pulla:
+    image: ${PULLA_IMAGE_REGISTRY:?Set the image registry}/pulla:${PULLA_VERSION:-latest}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PULLA_BIND:-127.0.0.1}:${PULLA_PORT:-8780}:8780"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${PULLA_HOST_DATA_DIR:?Set an absolute host directory}:/data/pulla
+    environment:
+      PULLA_MCP_STRICT_CARD_PAIRING: ${PULLA_MCP_STRICT_CARD_PAIRING:-0}
+      PULLA_MCP_PUBLIC_URL: ${PULLA_MCP_PUBLIC_URL:-}
+      PULLA_DATABASE_URL: postgresql://pulla:${POSTGRES_PASSWORD}@postgres/pulla
+      PULLA_DOCKER_IMAGE: ${PULLA_RUNNER_IMAGE:-${PULLA_IMAGE_REGISTRY}/pulla-runner:${PULLA_VERSION:-latest}}
+      PULLA_DOCKER_IDLE_SECONDS: ${PULLA_DOCKER_IDLE_SECONDS:-1800}
+      PULLA_DOCKER_MAX_AGE_SECONDS: ${PULLA_DOCKER_MAX_AGE_SECONDS:-0}
+      PULLA_DOCKER_PIDS_LIMIT: ${PULLA_DOCKER_PIDS_LIMIT:-256}
+      PULLA_RUNNER_ALLOW_HOST_GATEWAY: ${PULLA_RUNNER_ALLOW_HOST_GATEWAY:-1}
+      DOCKER_HOST: ${PULLA_DOCKER_HOST:-}
+      PULLA_HOST_DATA_DIR: ${PULLA_HOST_DATA_DIR}
+      PULLA_RUNNER_NETWORK: ${PULLA_RUNNER_NETWORK:-bridge}
+      PULLA_RUNNER_UID: ${PULLA_RUNNER_UID:-1000}
+      PULLA_RUNNER_GID: ${PULLA_RUNNER_GID:-1000}
+      PULLA_SECRET_KEY: ${PULLA_SECRET_KEY:?Set a generated secret key}
+      PULLA_SECURE_COOKIE: ${PULLA_SECURE_COOKIE:-0}
+      PULLA_CORS_ORIGINS: ${PULLA_CORS_ORIGINS:-}
+    networks: [database, frontend]
+networks:
+  database:
+    internal: true
+  frontend: {}
+volumes:
+  database: {}

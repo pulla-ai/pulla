@@ -1,0 +1,499 @@
+import { CardHost, cardMsg as L, isCardEn, type Data, type Result } from "./host";
+import "./card.css";
+
+document.documentElement.lang = isCardEn() ? "en" : "zh-CN";
+
+const host = new CardHost();
+const main = document.querySelector("main")!,
+  status = document.querySelector<HTMLElement>('[role="status"]')!;
+let data: Data = {},
+  busy = false;
+// Strict-mode deployments bind Web approval to this card instance.
+function randomId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+const cardKey = randomId();
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  parent: Element,
+  text?: string,
+) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  parent.append(node);
+  return node;
+}
+function button(
+  parent: Element,
+  text: string,
+  fn: () => void,
+  primary = false,
+) {
+  const b = el("button", parent, text);
+  b.type = "button";
+  if (primary) b.className = "primary";
+  b.onclick = () => {
+    if (!busy) fn();
+  };
+  return b;
+}
+function link(parent: Element, url: string, title: string) {
+  let target: URL;
+  try {
+    target = new URL(url);
+  } catch {
+    return;
+  }
+  if (!["https:", "http:"].includes(target.protocol)) return;
+  const a = el("a", parent, title);
+  a.href = target.href;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  if (host.getHostCapabilities().openLinks)
+    a.onclick = (e) => {
+      e.preventDefault();
+      void host.openLink(a.href).catch(showError);
+    };
+}
+function showError(e: unknown) {
+  status.textContent = e instanceof Error ? e.message : String(e);
+}
+function view(value: unknown) {
+  return typeof value === "string" ? value : JSON.stringify(value, null, 2);
+}
+function details(parent: Element, title: string, content: unknown) {
+  const d = el("details", parent);
+  el("summary", d, title);
+  el("pre", d, view(content));
+  return d;
+}
+function field(parent: Element, title: string, initial = "", multi = false) {
+  const l = el("label", parent, title),
+    input = multi ? el("textarea", l) : el("input", l);
+  input.value = initial;
+  return input;
+}
+function jsonInput(input: HTMLInputElement | HTMLTextAreaElement) {
+  try {
+    const v = JSON.parse(input.value || "{}");
+    if (v && typeof v === "object" && !Array.isArray(v)) return v;
+  } catch {}
+  throw new Error(L("请输入有效的参数对象", "Please enter a valid JSON parameter object"));
+}
+function result(r: Result) {
+  if (r.isError)
+    throw new Error(r.content?.map((c) => c.text).join("\n") || L("操作未完成", "Operation did not complete"));
+  return r.structuredContent ?? {};
+}
+async function call(name: string, args: Data, label: string, mutating = false) {
+  if (busy) return;
+  busy = true;
+  status.textContent = L("正在办理…", "Working…");
+  main.setAttribute("aria-busy", "true");
+  try {
+    const next = result(
+      await host.callServerTool(
+        name,
+        args,
+        name.startsWith("app_") ? { "io.pulla/card-key": cardKey } : undefined,
+      ),
+    );
+    if (next.needs_pairing) {
+      status.textContent = next.message + " ";
+      link(status, next.web_url, L("前往 Pulla 授权这张卡", "Authorize this card in Pulla"));
+      return;
+    }
+    data = next;
+    render();
+    status.textContent = mutating ? (isCardEn() ? label + " completed" : label + "已完成") : "";
+    if (mutating) {
+      const doneText = isCardEn() ? label + " completed" : label + "已完成";
+      const revText = next.order_id
+        ? " · " + next.order_id + (isCardEn() ? " · Rev " : " · 修订 ") + next.revision
+        : "";
+      const text = doneText + revText;
+      const caps = host.getHostCapabilities();
+      if (caps.updateModelContext?.text)
+        await host.updateModelContext(text).catch(() => {});
+      else if (caps.message?.text) await host.sendMessage(text).catch(() => {});
+    }
+  } catch (e) {
+    showError(e);
+  } finally {
+    busy = false;
+    main.removeAttribute("aria-busy");
+  }
+}
+function action(
+  parent: Element,
+  label: string,
+  name: string,
+  args: () => Data,
+  primary = false,
+  mutation = true,
+) {
+  button(
+    parent,
+    label,
+    () => {
+      try {
+        void call(name, args(), label, mutation);
+      } catch (e) {
+        showError(e);
+      }
+    },
+    primary,
+  );
+}
+function section(title: string) {
+  const sec = el("section", main);
+  el("h2", sec, title);
+  return sec;
+}
+function orderRef() {
+  return { kind: data.kind, order_id: data.order_id };
+}
+function orderControl(
+  parent: Element,
+  label: string,
+  op: string,
+  step?: string,
+  extra: () => Data = () => ({}),
+) {
+  action(
+    parent,
+    label,
+    "app_order_control",
+    () => ({
+      ...orderRef(),
+      op,
+      revision: data.revision,
+      ...(step ? { step } : {}),
+      ...extra(),
+    }),
+    op === "confirm",
+  );
+}
+function confirmCard() {
+  const preview = data.preview,
+    frozen = data.frozen;
+  if (preview) {
+    const sec = section(L("外部写入预览", "External Write Preview"));
+    const step = (data.steps ?? []).find((s: Data) => s.id === preview.step);
+    const prepared = preview.prepared ?? {};
+    el("p", sec, step?.label || preview.step);
+    const target = [preview.target?.system, preview.target?.identifier].filter(Boolean).join(" · ");
+    if (target) el("strong", sec, target);
+    if (preview.current_snapshot != null) {
+      el("h3", sec, L("变更前 · 同系统快照", "Before · Current Snapshot"));
+      el("pre", sec, view(preview.current_snapshot));
+    } else {
+      el("p", sec, L("无同系统前置快照", "No prior system snapshot"));
+    }
+    el("h3", sec, L("变更后", "After"));
+    el("pre", sec, view(prepared.after ?? prepared.change ?? prepared.proposal ?? prepared.summary ?? {}));
+    if (preview.prior_executions?.count)
+      details(sec, L("此前写入记录", "Prior Write History"), preview.prior_executions);
+    const args = () => ({
+      ...orderRef(),
+      step: preview.step,
+      revision: data.revision,
+      preview_digest: preview.preview_digest,
+    });
+    action(
+      sec,
+      L("确认执行", "Confirm & Execute"),
+      "app_confirm_action",
+      () => ({ ...args(), op: "confirm" }),
+      true,
+    );
+    const editable: string[] | undefined = prepared.editable;
+    if (!editable || editable.length) {
+      const d = el("details", sec);
+      el("summary", d, L("调整业务参数", "Adjust Parameters"));
+      const values = prepared.proposal ?? prepared.after ?? {};
+      const proposal = editable
+        ? Object.fromEntries(
+            editable.filter((k) => k in values).map((k) => [k, values[k]]),
+          )
+        : values;
+      const input = field(d, L("业务参数", "Parameters"), view(proposal), true);
+      action(d, L("更新预览", "Update Preview"), "app_confirm_action", () => ({
+        ...args(),
+        op: "edit",
+        proposal: jsonInput(input),
+      }));
+    }
+  }
+  const pending = frozen ? [frozen] : (data.unresolved_receipts ?? []);
+  for (const p of pending) {
+    const sec = section(L("回执待核实", "Receipt Pending Verification"));
+    el("p", sec, p.message || p.request);
+    const args = () => ({ ...orderRef(), step: p.step, request_id: p.request });
+    action(sec, L("查回执", "Check Receipt"), "reconcile_action", args, false, false);
+    const outcome = el("select", el("label", sec, L("核实结论", "Verification Result")));
+    for (const [val, text] of [
+      ["confirmed_done", L("已执行", "Applied")],
+      ["confirmed_not_applied", L("未执行", "Not Applied")],
+    ])
+      el("option", outcome, text).value = val;
+    const note = field(sec, L("核实依据", "Evidence / Notes"));
+    action(sec, L("登记人工核实结论", "Record Manual Verification"), "app_confirm_action", () => ({
+      ...args(),
+      op: "resolve",
+      outcome: outcome.value,
+      note: note.value,
+      revision: data.revision,
+    }));
+  }
+}
+function order() {
+  const sep = L("、", ", ");
+  if (data.items) {
+    if (!data.items.length) el("p", main, L("没有找到可见的归档工单。", "No visible archived work orders found."));
+    for (const row of data.items)
+      action(
+        main,
+        row.subject || row.intent || row.order_id,
+        "search_archive",
+        () => ({ kind: row.kind, order_id: row.order_id }),
+        false,
+        false,
+      );
+    return;
+  }
+  el("h1", main, data.subject || data.intent || L("工单进度", "Work Order Progress"));
+  el("p", main, data.goal_met ? L("已归档", "Archived") : data.next || L("正在办理", "In Progress"));
+  if (data.last_cascade)
+    el("p", main, L("连带重置 · ", "Cascade reset · ") + data.last_cascade.cleared_labels.join(sep));
+  if (data.can_approve !== false) confirmCard();
+  for (const s of data.steps ?? []) {
+    const row = el("article", main);
+    el("h3", row, s.label);
+    const states: Data = {
+      done: L("已完成", "Done"),
+      grey: L("待前序交付", "Waiting"),
+      skipped: L("已跳过", "Skipped"),
+      todo: L("待办理", "To Do"),
+      closed: L("已收尾", "Closed"),
+    };
+    el(
+      "span",
+      row,
+      s.waiting_confirm ? L("待本人确认", "Pending Confirm") : states[s.state] || s.state,
+    ).className = "state";
+    if (s.expected_files?.length)
+      el("p", row, L("必交 · ", "Required · ") + s.expected_files.join(sep));
+    for (const f of s.files ?? [])
+      action(
+        row,
+        L("查看 ", "View ") + f.filename,
+        "get_order",
+        () => ({ ...orderRef(), filename: f.filename, sha256: f.sha256 }),
+        false,
+        false,
+      );
+    if (data.can_approve === false) continue;
+    if (s.waiting_confirm && s.kind !== "action")
+      orderControl(row, L("确认步骤交付", "Confirm Deliverable"), "confirm", s.id);
+    if (["done", "skipped"].includes(s.state) || s.waiting_confirm)
+      orderControl(row, L("重做此步骤", "Redo Step"), "redo", s.id);
+    if (s.optional && s.state === "todo")
+      orderControl(row, L("跳过可选步骤", "Skip Optional Step"), "skip", s.id);
+    if (s.state === "todo" && !data.goal_met)
+      orderControl(row, L("从此步截断收尾", "Close from Here"), "close", s.id);
+  }
+  if (data.file) {
+    const sec = section(data.file.filename);
+    if (data.file.content_text !== undefined)
+      el("pre", sec, data.file.content_text);
+    else el("p", sec, L("二进制原件可在工单网页下载。", "Download binary artifacts from the Pulla web UI."));
+  }
+  if (data.can_write !== false) {
+    const d = el("details", main);
+    el("summary", d, L("修改成果标题", "Rename Deliverable"));
+    const input = field(d, L("成果标题", "Deliverable Title"), data.subject);
+    orderControl(d, L("保存标题", "Save Title"), "rename", undefined, () => ({
+      subject: input.value,
+    }));
+  }
+  if (data.goal_met) {
+    const sec = section(L("承接新工单", "Continue with New Order"));
+    const intent = field(sec, L("新单意图", "New Order Intent"));
+    const kind = field(sec, L("新单模板标识", "Target Template ID"), data.kind),
+      scope = field(sec, L("开单字段", "Opening Fields"), "{}", true);
+    const id = randomId();
+    orderControl(sec, L("基于此单开单", "Create Follow-up Order"), "continue", undefined, () => ({
+      target_kind: kind.value,
+      intent: intent.value,
+      scope: jsonInput(scope),
+      request_id: id,
+    }));
+  }
+}
+function template() {
+  const sep = L("、", ", ");
+  el("h1", main, data.title || data.draft?.title || L("工单模板草稿", "Work Order Template Draft"));
+  el("p", main, L("草稿修订 ", "Draft Rev ") + data.draft_no);
+  for (const s of data.draft?.slots ?? []) {
+    const row = el("article", main);
+    el("h3", row, s.label);
+    el("p", row, (s.expected_files ?? []).join(sep));
+    if (s.connector_tool) el("small", row, s.connector_tool);
+  }
+  const sec = section(L("发布检查", "Publish Check"));
+  if (data.issues?.length) for (const i of data.issues) el("p", sec, i.message);
+  else el("p", sec, L("已具备发布条件", "Ready to publish"));
+  const args = () => ({ template_id: data.id, draft_no: data.draft_no });
+  if (data.draft?.routes?.length) {
+    const route = el("select", el("label", sec, L("预演路线", "Rehearsal Route")));
+    for (const r of data.draft.routes)
+      el("option", route, r.label || r.id).value = r.id;
+    action(sec, L("在线预演", "Run Rehearsal"), "app_publish_template", () => ({
+      ...args(),
+      op: "rehearse",
+      route: route.value,
+    }));
+  }
+  if (data.ready && !data.publication)
+    action(
+      sec,
+      L("确认发布新版本", "Publish New Version"),
+      "app_publish_template",
+      () => ({ ...args(), op: "publish" }),
+      true,
+    );
+  if (data.publication) el("p", sec, L("已发布 v", "Published v") + data.publication.version);
+  if (data.rehearsal) {
+    const demo = data.rehearsal,
+      area = section(L("预演进度", "Rehearsal Progress"));
+    el("p", area, demo.next || L("预演完成", "Rehearsal complete"));
+    const states: Data = {
+      done: L("已完成", "Done"),
+      todo: L("待办理", "To Do"),
+      grey: L("待前序交付", "Waiting"),
+      skipped: L("已跳过", "Skipped"),
+    };
+    for (const s of demo.steps) {
+      el("p", area, s.label + " · " + (states[s.state] || s.state));
+      if (s.state !== "todo") continue;
+      const op = demo.frozen
+        ? "reconcile"
+        : demo.preview
+          ? "submit"
+          : s.waiting_confirm
+            ? "confirm"
+            : s.kind === "action"
+              ? "prepare"
+              : s.kind === "capture"
+                ? "capture"
+                : "deliver";
+      action(
+        area,
+        isCardEn() ? `Rehearse "${s.label}"` : "预演「" + s.label + "」",
+        "app_publish_template",
+        () => ({
+          ...args(),
+          op: "rehearse",
+          route: demo.route,
+          trial: {
+            op,
+            order_id: demo.order_id,
+            step: s.id,
+            revision: demo.revision,
+            token: demo.preview?.token,
+          },
+        }),
+      );
+    }
+  }
+}
+function admin() {
+  if (data.mode === "skill_review") {
+    el("h1", main, data.title || L("企业技能审核", "Enterprise Skill Review"));
+    if (data.items) {
+      if (!data.items.length) el("p", main, L("暂无待审核投稿。", "No pending skill submissions."));
+      for (const i of data.items)
+        action(
+          main,
+          i.title || i.name,
+          "skill_review_queue",
+          () => ({ submission_id: i.id }),
+          false,
+          false,
+        );
+      return;
+    }
+    el("p", main, data.actor + " · " + data.target_name);
+    el("pre", main, data.diff || data.body);
+    if (data.status === "pending") {
+      const note = field(main, L("审核意见", "Review Note"));
+      for (const [op, label] of [
+        ["approve", L("通过发布", "Approve & Publish")],
+        ["reject", L("退回", "Reject")],
+      ])
+        action(
+          main,
+          label,
+          "app_admin_action",
+          () => ({
+            op,
+            submission_id: data.id,
+            preview_digest: data.preview_digest,
+            note: note.value,
+          }),
+          op === "approve",
+        );
+    } else el("p", main, data.status === "approved" ? L("已发布", "Published") : L("已处理", "Processed"));
+  } else {
+    el("h1", main, data.name || L("企业连接器", "Enterprise Connectors"));
+    for (const c of data.connectors ?? [])
+      action(
+        main,
+        c.name,
+        "connector_manage",
+        () => ({ op: "get", connector_id: c.id }),
+        false,
+        false,
+      );
+    if (data.connectors?.length === 0) el("p", main, L("暂无企业连接器。", "No enterprise connectors yet."));
+    if (data.credential_fields?.length && !data.credentials.test?.configured)
+      link(el("p", main), data.web_url, L("前往 Pulla 安全录入测试凭证", "Configure test credentials in Pulla"));
+    for (const c of data.capabilities ?? []) {
+      const sec = section(c.title || c.name);
+      el("p", sec, c.description || c.name);
+      if (c.param_schema?.length) details(sec, L("参数说明", "Parameters Schema"), c.param_schema);
+      const args = field(sec, L("测试参数", "Test Parameters"), "{}", true);
+      action(sec, L("测试环境试跑", "Run in Test Env"), "app_admin_action", () => ({
+        op: "test",
+        connector_id: data.id,
+        name: c.name,
+        parameters: jsonInput(args),
+        preview_digest: c.preview_digest,
+      }));
+    }
+    if (data.trial) details(main, L("试跑请求与回执", "Trial Request & Receipt"), data.trial).open = true;
+  }
+}
+function render() {
+  main.replaceChildren();
+  if (data.mode) admin();
+  else if (data.draft) template();
+  else order();
+  if (data.web_url) {
+    const footer = el("section", main);
+    link(footer, data.web_url, L("在 Pulla 网页查看", "Open in Pulla Web"));
+  }
+}
+void host
+  .connect((r) => {
+    try {
+      data = result(r);
+      status.textContent = "";
+      render();
+    } catch (e) {
+      showError(e);
+    }
+  }, () => { status.textContent = L("正在加载…", "Loading…"); })
+  .catch(showError);

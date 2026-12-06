@@ -1,0 +1,60 @@
+{
+  "format": "pulla-connector/v1",
+  "connector": {
+    "slug": "httpbin-demo",
+    "name": "HTTP 回显示例",
+    "description": "HTTP 回显示例",
+    "base_url_test": "https://httpbin.org",
+    "base_url_prod": "https://httpbin.org",
+    "allowed_hosts": [
+      "httpbin.org"
+    ],
+    "credential_slot": "httpbin-demo",
+    "credential_fields": []
+  },
+  "capabilities": [
+    {
+      "name": "read",
+      "title": "读取回显",
+      "description": "读取回显",
+      "kind": "capture",
+      "driver": "http_declarative",
+      "default_output_file": "read.json",
+      "param_schema": [
+        {
+          "name": "message",
+          "label": "测试文字",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "spec": {
+        "method": "GET",
+        "endpoint": "get?message=${message}"
+      }
+    },
+    {
+      "name": "post",
+      "title": "确认发送回显",
+      "description": "确认发送回显",
+      "kind": "action",
+      "driver": "http_declarative",
+      "default_output_file": "post.json",
+      "param_schema": [
+        {
+          "name": "message",
+          "label": "测试文字",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "spec": {
+        "method": "POST",
+        "endpoint": "post",
+        "body_template": {
+          "message": "${message}"
+        }
+      }
+    }
+  ]
+}

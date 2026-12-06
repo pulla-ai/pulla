@@ -1,0 +1,484 @@
+<script setup lang="ts">
+import { domainText } from "../../workApi";
+import TemplateAccess from "../TemplateAccess.vue";
+import MiniLampStrip from "../work/MiniLampStrip.vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { useRouter } from "vue-router";
+import { api, formatTime, type TemplateSummary } from "../../api";
+import { t } from "../../i18n";
+import { designSession } from "../../workApi";
+
+const emit = defineEmits<{ open: [id: string] }>();
+const router = useRouter();
+
+const manageImplementations = ref(false);
+const items = ref<TemplateSummary[]>([]);
+const error = ref("");
+const notice = ref("");
+const loading = ref(false);
+const busyId = ref("");
+const statusFilter = ref<"all" | "published" | "draft" | "disabled">("all");
+const openMenuId = ref("");
+const confirmDeleteId = ref("");
+const importInput = ref<HTMLInputElement | null>(null);
+
+
+
+const counts = computed(() => ({
+  all: items.value.length,
+  published: items.value.filter((i) => i.status === "published").length,
+  draft: items.value.filter((i) => i.status === "draft").length,
+  disabled: items.value.filter((i) => i.status === "disabled").length,
+}));
+
+const query = ref(""), tag = ref(""), editingAccess = ref<TemplateSummary>();
+const tags = computed(() => [...new Set(items.value.flatMap(item => item.tags || []))]);
+const filtered = computed(() => {
+  return items.value.filter(i => (statusFilter.value === "all" || i.status === statusFilter.value) &&
+    (!tag.value || i.tags?.includes(tag.value)) &&
+    [i.title,i.kind,i.domain,...(i.tags || [])].join(" ").toLowerCase().includes(query.value.trim().toLowerCase()));
+});
+
+async function load() {
+  loading.value = true;
+  error.value = "";
+  try {
+    items.value = (await api.listTemplates()).templates;
+  } catch (item) {
+    error.value = item instanceof Error ? item.message : t("studio.list.loadFailed");
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function openDesign(tid?: string, version?: number, friction = false) {
+  openMenuId.value = "";
+  error.value = "";
+  try {
+    if (tid) emit("open", tid);
+    await router.push(await designSession(tid, version, friction));
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+function openVersions(item: TemplateSummary) {
+  openMenuId.value = "";
+  void router.push(`/admin/templates/${item.id}/versions`);
+}
+
+function displayTemplateTitle(title?: string | null): string {
+  if (!title || title === "\u672a\u547d\u540d\u6a21\u677f") return t("studio.common.untitledTemplate");
+  return title;
+}
+
+function structureSummary(item: TemplateSummary): string {
+  const steps = item.lamps?.length || 0;
+  const routes = item.route_count || 0;
+  const orders = item.order_count || 0;
+  const stepText = steps === 1 ? t("studio.list.stepSingle") : t("studio.list.stepPlural", { count: steps });
+  const routeText = routes === 1 ? t("studio.list.routeSingle") : t("studio.list.routePlural", { count: routes });
+  const orderText = orders === 1 ? t("studio.list.orderSingle") : t("studio.list.orderPlural", { count: orders });
+  return `${stepText} · ${routeText} · ${orderText}`;
+}
+
+async function duplicate(item: TemplateSummary) {
+  openMenuId.value = "";
+  busyId.value = item.id;
+  error.value = "";
+  notice.value = "";
+  try {
+    const created = await api.duplicateTemplate(item.id);
+    await load();
+    notice.value = t("studio.list.duplicatedNotice", { title: created.title });
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : t("studio.list.duplicateFailed");
+  } finally {
+    busyId.value = "";
+  }
+}
+
+async function exportPack(item: TemplateSummary) {
+  openMenuId.value = "";
+  error.value = "";
+  try {
+    const data = await api.exportTemplate(item.id);
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${item.kind || item.id}.pulla-template.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : t("studio.list.exportFailed");
+  }
+}
+
+async function onImportFile(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  error.value = "";
+  notice.value = "";
+  try {
+    const text = await file.text();
+    let declaration: any = text;
+    try {
+      declaration = JSON.parse(text);
+    } catch {
+      /* Let backend parse YAML text if not JSON. */
+    }
+    const created = await api.importTemplatePack(declaration);
+    await load();
+    notice.value = t("studio.list.importedNotice", { title: created.title });
+    await openDesign(created.id);
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : t("studio.list.importFailed");
+  }
+}
+
+async function toggleStatus(item: TemplateSummary) {
+  openMenuId.value = "";
+  busyId.value = item.id;
+  error.value = "";
+  notice.value = "";
+  try {
+    const updated =
+      item.status === "published" ? await api.disableTemplate(item.id) : await api.enableTemplate(item.id);
+    items.value = items.value.map((row) => (row.id === item.id ? updated : row));
+    notice.value =
+      updated.status === "published"
+        ? t("studio.list.enabledNotice", { title: updated.title })
+        : t("studio.list.disabledNotice", { title: updated.title });
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : t("studio.list.actionFailed");
+  } finally {
+    busyId.value = "";
+  }
+}
+
+async function remove(item: TemplateSummary) {
+  openMenuId.value = "";
+  confirmDeleteId.value = "";
+  const name = displayTemplateTitle(item.title);
+  const count = item.order_count || 0;
+  busyId.value = item.id;
+  error.value = "";
+  notice.value = "";
+  try {
+    const res = await api.deleteTemplate(item.id);
+    items.value = items.value.filter((row) => row.id !== item.id);
+    notice.value =
+      res.mode === "archived"
+        ? t("studio.list.archivedNotice", { name, count: res.order_count || count })
+        : t("studio.list.deletedNotice", { name });
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : t("studio.list.deleteFailed");
+  } finally {
+    busyId.value = "";
+  }
+}
+
+function badgeOf(item: TemplateSummary): { cls: string; text: string } {
+  if (item.status === "published") return { cls: "done", text: t("studio.list.badgePublished", { version: item.current_version ?? 1 }) };
+  if (item.status === "disabled") {
+    return {
+      cls: "disabled",
+      text: item.current_version
+        ? t("studio.list.badgeDisabledVersion", { version: item.current_version })
+        : t("studio.list.badgeDisabled"),
+    };
+  }
+  return { cls: "draft", text: t("studio.list.badgeDraft") };
+}
+
+function toggleMenu(id: string) {
+  confirmDeleteId.value = "";
+  openMenuId.value = openMenuId.value === id ? "" : id;
+}
+
+function onDocClick(event: MouseEvent) {
+  if (!openMenuId.value) return;
+  const target = event.target as HTMLElement | null;
+  if (!target?.closest(".card-menu-wrap")) {
+    openMenuId.value = "";
+    confirmDeleteId.value = "";
+  }
+}
+
+onMounted(() => {
+  void api.me().then(me => manageImplementations.value = me.is_admin).catch(() => {});
+  void load();
+  document.addEventListener("mousedown", onDocClick);
+});
+onUnmounted(() => {
+  document.removeEventListener("mousedown", onDocClick);
+});
+</script>
+
+<template>
+  <section class="page templates-page">
+    <div class="page-head">
+      <div>
+        <h1 class="title">{{ t("studio.list.title") }}</h1>
+        <p>{{ t("studio.list.subtitle") }}</p>
+      </div>
+      <div class="toolbar">
+        <input ref="importInput" type="file" accept=".json,.yaml,.yml" hidden @change="onImportFile" />
+        <button v-if="manageImplementations" class="btn ghost" type="button" @click="importInput?.click()">{{ t("studio.list.importBtn") }}</button>
+        <button class="btn primary" type="button" @click="openDesign()">{{ t("studio.list.newBtn") }}</button>
+      </div>
+    </div>
+
+    <TemplateAccess v-if="editingAccess" :title="editingAccess.title" :path="'/api/templates/'+editingAccess.id+'/access'" @close="editingAccess=undefined" @saved="load" />
+    <div v-if="items.length" class="toolbar"><input v-model="query" type="search" :placeholder="t('studio.list.searchPlaceholder')"><button v-for="itemTag in tags" :key="itemTag" class="btn compact" :aria-pressed="tag===itemTag" :class="{warm:tag===itemTag}" @click="tag=tag===itemTag?'':itemTag">{{ itemTag }}</button></div>
+    <div v-if="items.length" class="templates-filter-row">
+      <div class="segmented" role="tablist" :aria-label="t('studio.list.filterAria')">
+        <button
+          type="button"
+          class="seg-btn"
+          :class="{ active: statusFilter === 'all' }"
+          @click="statusFilter = 'all'"
+        >
+          {{ t("studio.list.filterAll", { count: counts.all }) }}
+        </button>
+        <button
+          type="button"
+          class="seg-btn"
+          :class="{ active: statusFilter === 'published' }"
+          @click="statusFilter = 'published'"
+        >
+          {{ t("studio.list.filterPublished", { count: counts.published }) }}
+        </button>
+        <button
+          type="button"
+          class="seg-btn"
+          :class="{ active: statusFilter === 'draft' }"
+          @click="statusFilter = 'draft'"
+        >
+          {{ t("studio.list.filterDraft", { count: counts.draft }) }}
+        </button>
+        <button
+          v-if="counts.disabled"
+          type="button"
+          class="seg-btn"
+          :class="{ active: statusFilter === 'disabled' }"
+          @click="statusFilter = 'disabled'"
+        >
+          {{ t("studio.list.filterDisabled", { count: counts.disabled }) }}
+        </button>
+      </div>
+    </div>
+
+    <p v-if="error" class="error">{{ error }}</p>
+    <p v-if="notice" class="notice-bar">{{ notice }}</p>
+
+    <div v-if="loading && !items.length" class="card-block empty-card">{{ t("studio.list.loading") }}</div>
+    <div v-else-if="!filtered.length" class="card-block empty-card">
+      <strong>{{ items.length ? t("studio.list.emptyFilteredTitle") : t("studio.list.emptyAllTitle") }}</strong>
+      <p class="hint">
+        {{
+          items.length
+            ? t("studio.list.emptyFilteredHint")
+            : t("studio.list.emptyAllHint")
+        }}
+      </p>
+    </div>
+
+    <div v-else class="lamp-card-grid">
+      <article
+        v-for="item in filtered"
+        :key="item.id"
+        class="entity-card"
+        :class="{ 'is-disabled': item.status === 'disabled' }"
+        @click="openDesign(item.id)"
+      >
+        <header class="entity-head">
+          <div class="entity-title-wrap">
+            <h2 class="entity-title" :title="displayTemplateTitle(item.title)">
+              {{ displayTemplateTitle(item.title) }}
+            </h2>
+            <div class="entity-meta">
+              <span class="domain-chip">{{ domainText(item.domain) }}</span><span v-for="itemTag in item.tags" :key="itemTag" class="pill">{{ itemTag }}</span>
+            </div>
+          </div>
+
+          <div class="entity-head-right" @click.stop>
+            <span class="status-chip" :class="'st-' + badgeOf(item).cls">
+              <i class="status-dot" />{{ badgeOf(item).text }}
+            </span>
+            <button v-if="item.kind" type="button" class="btn ghost compact" @click="editingAccess=item">{{ t("studio.list.accessAndTags") }}</button>
+            <div class="card-menu-wrap">
+              <button
+                type="button"
+                class="btn ghost icon-btn menu-dots"
+                :aria-expanded="openMenuId === item.id"
+                :aria-label="t('studio.list.moreActionsAria')"
+                :disabled="busyId === item.id"
+                @click="toggleMenu(item.id)"
+              >
+                ⋯
+              </button>
+              <div v-if="openMenuId === item.id" class="card-menu" role="menu">
+                <button
+                  v-if="item.status === 'published'"
+                  type="button"
+                  role="menuitem"
+                  @click="toggleStatus(item)"
+                >
+                  {{ t("studio.list.disableTemplate") }}
+                </button>
+                <button
+                  v-else-if="item.status === 'disabled' && item.current_version"
+                  type="button"
+                  role="menuitem"
+                  @click="toggleStatus(item)"
+                >
+                  {{ t("studio.list.enableTemplate") }}
+                </button>
+                <button
+                  v-if="item.current_version"
+                  type="button"
+                  role="menuitem"
+                  @click="openVersions(item)"
+                >
+                  {{ t("studio.common.versionsAndFriction") }}
+                </button>
+                <button v-if="manageImplementations" type="button" role="menuitem" @click="duplicate(item)">{{ t("studio.list.duplicate") }}</button>
+                <button v-if="manageImplementations" type="button" role="menuitem" @click="exportPack(item)">{{ t("studio.list.exportDeclaration") }}</button>
+                <div v-if="confirmDeleteId === item.id" class="menu-confirm-box" @click.stop>
+                  <p>
+                    {{
+                      (item.order_count || 0) > 0
+                        ? t("studio.list.confirmArchiveMsg", { count: item.order_count || 0 })
+                        : t("studio.list.confirmDeleteMsg")
+                    }}
+                  </p>
+                  <div class="menu-confirm-actions">
+                    <button type="button" class="btn ghost compact" @click="confirmDeleteId = ''">{{ t("studio.common.cancel") }}</button>
+                    <button type="button" class="btn danger compact" :disabled="busyId === item.id" @click="remove(item)">
+                      {{ (item.order_count || 0) > 0 ? t("studio.list.confirmArchiveBtn") : t("studio.list.confirmDeleteBtn") }}
+                    </button>
+                  </div>
+                </div>
+                <button
+                  v-else-if="manageImplementations"
+                  type="button"
+                  role="menuitem"
+                  class="danger"
+                  @click.stop="confirmDeleteId = item.id"
+                >
+                  {{ (item.order_count || 0) > 0 ? t("studio.list.archiveMenuBtn") : t("studio.list.deleteMenuBtn") }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </header>
+
+        <p v-if="item.connector_unverified" class="connector-advisory">{{ t("studio.list.connectorUnverified") }}</p>
+        <MiniLampStrip :lamps="item.lamps" />
+        <div class="template-structure">{{ structureSummary(item) }}</div>
+        <footer class="entity-foot" @click.stop>
+          <span class="entity-foot-meta">{{ formatTime(item.updated_at) }}</span>
+          <div class="card-foot-btns">
+            <button v-if="item.current_version" type="button" class="btn compact" @click="openDesign(item.id, item.current_version, true)">{{ t("studio.list.draftNext") }}</button>
+            <button type="button" class="btn soft compact" @click="openDesign(item.id)">
+              {{ t("studio.list.editTemplate") }}
+            </button>
+          </div>
+        </footer>
+      </article>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.templates-filter-row {
+  margin-bottom: 16px;
+}
+.domain-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: var(--seal-soft, #efeae0);
+  color: var(--seal, #3a352e);
+  font-weight: 500;
+}
+.entity-head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.card-menu-wrap {
+  position: relative;
+}
+.menu-dots {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+}
+.card-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 20;
+  min-width: 170px;
+  padding: 5px;
+  border-radius: 11px;
+  background: #fff;
+  border: 1px solid var(--line);
+  box-shadow: 0 12px 32px -8px rgba(24, 21, 17, 0.22);
+  display: grid;
+  gap: 2px;
+}
+.card-menu button {
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.status-chip, .domain-chip {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.card-menu button:hover {
+  background: var(--paper, #f6f3ed);
+}
+.card-menu button.danger {
+  color: var(--danger);
+}
+.card-menu button.danger:hover {
+  background: #fbeae9;
+}
+.entity-card.is-disabled {
+  opacity: 0.78;
+}
+.card-foot-btns {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.template-structure { font-size: 12.5px; color: var(--muted); margin: 8px 0 12px; }
+.entity-foot { margin-top: auto; flex-wrap: nowrap; } .card-foot-btns { flex-wrap: nowrap; white-space: nowrap; }
+.entity-foot-meta { min-width: 0; }
+@media (max-width: 640px) {
+  .entity-head {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+}
+</style>

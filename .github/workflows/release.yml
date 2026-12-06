@@ -1,0 +1,88 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+env:
+  BUILDX_NO_DEFAULT_ATTESTATIONS: '1'
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [server, runner, slim]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        env:
+          COMPONENT: ${{ matrix.component }}
+          ACR_HOST: ${{ secrets.ALIYUN_ACR_REGISTRY }}
+          ACR_SPACE: ${{ secrets.ALIYUN_ACR_NAMESPACE }}
+          ACR_READY: ${{ secrets.ALIYUN_ACR_USERNAME != '' && secrets.ALIYUN_ACR_PASSWORD != '' }}
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          image=pulla-runner; context=var/runner-build/context; tags="latest ${GITHUB_REF_NAME#v}"; browser=1
+          if [[ "$COMPONENT" == server ]]; then image=pulla; context=.; fi
+          if [[ "$COMPONENT" == slim ]]; then tags="slim ${GITHUB_REF_NAME#v}-slim"; browser=0; fi
+          registries=("ghcr.io/$owner")
+          if [[ -n "$ACR_HOST" && -n "$ACR_SPACE" && "$ACR_READY" == true ]]; then
+            registries+=("$ACR_HOST/$ACR_SPACE")
+            echo 'acr=true' >> "$GITHUB_OUTPUT"
+          fi
+          echo "context=$context" >> "$GITHUB_OUTPUT"
+          echo "browser=$browser" >> "$GITHUB_OUTPUT"
+          { echo 'tags<<END'; for registry in "${registries[@]}"; do for tag in $tags; do echo "$registry/$image:$tag"; done; done; echo END; } >> "$GITHUB_OUTPUT"
+      - if: steps.meta.outputs.acr == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.ALIYUN_ACR_REGISTRY }}
+          username: ${{ secrets.ALIYUN_ACR_USERNAME }}
+          password: ${{ secrets.ALIYUN_ACR_PASSWORD }}
+      - if: matrix.component != 'server'
+        run: scripts/prepare-runner-context.sh var/runner-build/context amd64 arm64
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ steps.meta.outputs.context }}
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta.outputs.tags }}
+          push: true
+          provenance: false
+          sbom: false
+          build-args: INSTALL_BROWSER=${{ steps.meta.outputs.browser }}
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+      - if: matrix.component == 'server' && steps.meta.outputs.acr == 'true'
+        env:
+          ACR_HOST: ${{ secrets.ALIYUN_ACR_REGISTRY }}
+          ACR_SPACE: ${{ secrets.ALIYUN_ACR_NAMESPACE }}
+        run: |
+          mapfile -t refs < <(docker buildx imagetools inspect --raw postgres:16-alpine | python3 -c "import json, sys; idx = json.load(sys.stdin); print('\n'.join('postgres:16-alpine@' + m['digest'] for m in idx['manifests'] if m.get('platform', {}).get('os') == 'linux' and m.get('platform', {}).get('architecture') in ('amd64', 'arm64') and not m.get('annotations', {}).get('vnd.docker.reference.type')))")
+          docker buildx imagetools create -t "$ACR_HOST/$ACR_SPACE/postgres:16-alpine" "${refs[@]}"
+  announce:
+    needs: images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf 'Back up the data directory, deployment secret and database. Set PULLA_VERSION=%s in your install directory and rerun install.sh. See docs/QUICKSTART.md.\n' "${GITHUB_REF_NAME#v}" > "$RUNNER_TEMP/upgrade.md"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --notes-file "$RUNNER_TEMP/upgrade.md" install.sh docker-compose.yml

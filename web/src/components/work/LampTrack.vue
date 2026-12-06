@@ -1,0 +1,1483 @@
+<script setup lang="ts">
+import { downloadFile } from "../../api";
+import { computed, ref, watch } from "vue";
+import { RouterLink } from "vue-router";
+import { api, formatTime, request } from "../../api";
+import { t } from "../../i18n";
+import {
+  del,
+  exportPath,
+  orderPath,
+  post,
+  progressText,
+  sharePath,
+  type Artifact,
+  type Lamp,
+  type Order,
+  type WorkCard,
+} from "../../workApi";
+import ActionComparison from "./ActionComparison.vue";
+import ParameterInput from "../connectors/ParameterInput.vue";
+import { historyActionLabel, isBusinessHistory } from "../../utils/evidence";
+import MarkdownText from "../MarkdownText.vue";
+import ConfirmButton from "../ConfirmButton.vue";
+import ArtifactPreview from "./ArtifactPreview.vue";
+import WorkSubject from "./WorkSubject.vue";
+import PriorExecutionNotice from "./PriorExecutionNotice.vue";
+
+const props = defineProps<{
+  order: Order;
+  card?: WorkCard | null;
+  sid?: string;
+  expanded?: boolean;
+  trial?: string;
+}>();
+const emit = defineEmits<{ changed: [relay?: string]; result: [value: Order]; deleted: [] }>();
+
+const snapshot = ref<Order | null>(null);
+const selected = ref("");
+const summary = ref("");
+const reason = ref("");
+const files = ref<File[]>([]);
+const editActionOpen = ref(false);
+const editPreviewToken = ref("");
+const editComment = ref("");
+const editedParameters = ref<Record<string, any>>({});
+const editableFields = computed(() => {
+  const p = displayOrder.value.preview?.prepared;
+  return p?.parameters?.filter((f: { name: string }) => p.editable?.includes(f.name)) || [];
+});
+const editStatus = ref("");
+const manualOpen = ref<Record<string, boolean>>({});
+const rejectOpen = ref<Record<string, boolean>>({});
+const relightOpen = ref<Record<string, boolean>>({});
+const relightReason = ref("");
+const resolveOpen = ref<Record<string, boolean>>({});
+const resolveOutcome = ref<"confirmed_done" | "confirmed_not_applied">("confirmed_done");
+const resolveNote = ref("");
+const resolveTargetReq = ref("");
+const goalMenuOpen = ref(false);
+const cascade = ref(-1);
+const history = ref<Record<string, any>[] | null>(null);
+const historyStep = ref("");
+const moreHistory = ref(false);
+const draft = ref<{ name: string; body: string; title: string; description?: string; warning?: string } | null>(null);
+const notice = ref("");
+const error = ref("");
+const busy = ref(false);
+const relightBanner = ref<{ prevRev: number; label: string; cleared: string[]; rev?: number } | null>(null);
+const dismissedCascadeRev = ref<number | null>(null);
+const lastSeenStates = ref<Record<string, string>>({});
+
+const displayOrder = computed(() => snapshot.value || props.order);
+const activeCascade = computed(() => {
+  if (relightBanner.value) return relightBanner.value;
+  const lc = displayOrder.value.last_cascade;
+  if (!lc || dismissedCascadeRev.value === lc.revision) return null;
+  return {
+    prevRev: lc.prev_revision,
+    label: lc.step_label || lc.step,
+    cleared: lc.cleared_labels?.length ? lc.cleared_labels : lc.cleared,
+    rev: lc.revision,
+  };
+});
+const isHistorical = computed(() => Boolean(snapshot.value));
+const readOnly = computed(() => isHistorical.value || (displayOrder.value.can_write === false && displayOrder.value.can_approve === false));
+const current = computed(() => displayOrder.value.steps.find((s) => s.state === "todo"));
+const root = computed(() => orderPath(props.order.kind, props.order.order_id));
+const selectedLamp = computed(() => displayOrder.value.steps.find((s) => s.id === selected.value));
+const litCount = computed(() => displayOrder.value.steps.filter((s) => s.state === "done").length);
+const archivedFileNames = computed(() => {
+  const names: string[] = [];
+  for (const s of displayOrder.value.steps || []) {
+    for (const f of s.files || []) {
+      if (f.filename && !names.includes(f.filename)) names.push(f.filename);
+    }
+  }
+  return names;
+});
+const unresolvedReceipts = computed(() =>
+  (displayOrder.value.unresolved_receipts || []).filter((u) => u.status === "unresolved"),
+);
+const stepLabelMap = computed(() => {
+  const map: Record<string, string> = {};
+  for (const s of [...props.order.steps, ...(props.order.closed_steps || []), ...(props.order.not_reached_steps || [])]) {
+    map[s.id] = s.label;
+  }
+  return map;
+});
+
+watch(
+  () => [props.order.order_id, props.order.revision],
+  ([newId, newRev], prev) => {
+    const [oldId, oldRev] = prev || [undefined, undefined];
+    const prevSteps = oldId === newId ? lastSeenStates.value : {};
+    const nextSteps: Record<string, string> = {};
+    let firstDroppedIdx = -1;
+    for (let idx = 0; idx < (props.order.steps || []).length; idx++) {
+      const s = props.order.steps[idx];
+      nextSteps[s.id] = s.state;
+      if (
+        oldId === newId &&
+        oldRev !== newRev &&
+        (prevSteps[s.id] === "done" || prevSteps[s.id] === "skipped") &&
+        (s.state === "todo" || s.state === "grey") &&
+        firstDroppedIdx < 0
+      ) {
+        firstDroppedIdx = Math.max(0, idx - 1);
+      }
+    }
+    lastSeenStates.value = nextSteps;
+    if (firstDroppedIdx >= 0) {
+      cascade.value = firstDroppedIdx;
+      setTimeout(() => {
+        cascade.value = -1;
+      }, 1200);
+    }
+    if (oldId !== newId) {
+      relightBanner.value = null;
+      dismissedCascadeRev.value = null;
+    }
+    snapshot.value = null;
+    selected.value = current.value?.id || props.order.steps.at(-1)?.id || "";
+    summary.value = "";
+    reason.value = "";
+    relightReason.value = "";
+    files.value = [];
+    editActionOpen.value = false;
+    editComment.value = "";
+    editStatus.value = "";
+    manualOpen.value = {};
+    rejectOpen.value = {};
+    relightOpen.value = {};
+    resolveOpen.value = {};
+    resolveNote.value = "";
+    resolveTargetReq.value = "";
+    goalMenuOpen.value = false;
+  },
+  { immediate: true },
+);
+
+function downstreamLabels(stepId: string): string[] {
+  const idx = displayOrder.value.steps.findIndex((s) => s.id === stepId);
+  if (idx < 0) return [];
+  return displayOrder.value.steps
+    .slice(idx + 1)
+    .filter((s) => ["done", "skipped"].includes(s.state) || s.waiting_confirm)
+    .map((s) => s.label);
+}
+
+function openActionEdit() {
+  editPreviewToken.value = displayOrder.value.preview?.token || "";
+  const prepared = (displayOrder.value.preview?.prepared || {}) as Record<string, any>;
+  const change = prepared.change && typeof prepared.change === "object" ? prepared.change : prepared;
+  editedParameters.value = Object.fromEntries(editableFields.value.map((f: {name:string}) => [f.name, prepared.after?.[f.name]]));
+  editComment.value = String(change.comment || prepared.summary || "");
+  editStatus.value = change.status ? String(change.status) : "";
+  editActionOpen.value = !editActionOpen.value;
+}
+
+function editedActionProposal() {
+  const prepared = (displayOrder.value.preview?.prepared || {}) as Record<string, any>;
+  if (prepared.parameters) return editedParameters.value;
+  const change = prepared.change && typeof prepared.change === "object" ? { ...prepared.change } : {};
+  const next: Record<string, unknown> = {
+    ...change,
+    comment: editComment.value.trim(),
+  };
+  if (editStatus.value.trim()) next.status = editStatus.value.trim();
+  return next;
+}
+
+function relayTextFor(op: string, s: Lamp, body: Record<string, unknown>): string | undefined {
+  const r = String(body.reason || "").trim();
+  if (op === "confirm") return t("work.track.relayConfirm", { label: s.label });
+  if (op === "submit") return t("work.track.relaySubmit", { label: s.label });
+  if (op === "skip") return t("work.track.relaySkip", { label: s.label });
+  if (op === "redo") {
+    const target = s.kind === "action" ? t("work.track.relayTargetPreview") : t("work.track.relayTargetFiles");
+    return r
+      ? t("work.track.relayRedoWithReason", { label: s.label, reason: r, target })
+      : t("work.track.relayRedo", { label: s.label, target });
+  }
+  if (op === "reconcile") return t("work.track.relayReconcile", { label: s.label });
+  if (op === "resolve-pending") return t("work.track.relayResolvePending", { label: s.label });
+  if (op === "close") return t("work.track.relayClose", { label: s.label });
+  if (op === "restore") return t("work.track.relayRestore", { label: s.label });
+  return undefined;
+}
+
+const stateLabels = computed<Record<string, string>>(() => ({
+  grey: t("work.track.state.grey"),
+  todo: t("work.track.state.todo"),
+  waiting: t("work.track.state.waiting"),
+  pending: t("work.track.state.pending"),
+  done: t("work.track.state.done"),
+  skipped: t("work.track.state.skipped"),
+}));
+
+const kindLabels = computed<Record<string, string>>(() => ({
+  delivery: t("work.track.kind.delivery"),
+  capture: t("work.track.kind.capture"),
+  action: t("work.track.kind.action"),
+}));
+
+function lampState(s: Lamp): string {
+  if (displayOrder.value.frozen?.step === s.id) return "pending";
+  if (!isHistorical.value && (displayOrder.value.preview?.step === s.id || s.waiting_confirm)) return "waiting";
+  return s.state || "grey";
+}
+
+function pretty(value: unknown) {
+  return typeof value === "string" ? value : JSON.stringify(value, null, 2);
+}
+
+async function perform(
+  op: string,
+  s: Lamp,
+  payload: Record<string, unknown> = {},
+  opts?: { silent?: boolean },
+) {
+  if (busy.value || isHistorical.value) return;
+  busy.value = true;
+  error.value = "";
+  notice.value = "";
+  if (op === "redo") {
+    cascade.value = props.order.steps.findIndex((item) => item.id === s.id);
+    setTimeout(() => {
+      cascade.value = -1;
+    }, 900);
+  }
+  try {
+    if (props.trial) {
+      const value = await post<Order>(props.trial, {
+        op,
+        order_id: props.order.order_id,
+        step: s.id,
+        revision: props.order.revision,
+        ...payload,
+      });
+      emit("result", value);
+    } else {
+      const body: Record<string, unknown> = {
+        step: s.id,
+        revision: props.order.revision,
+        reason: reason.value,
+        ...payload,
+      };
+      if (op === "deliver") {
+        const attached: Artifact[] = [];
+        for (const file of files.value) {
+          const res = await request<{ sha256: string }>(root.value + "/artifacts", {
+            method: "POST",
+            body: file,
+            headers: { "Content-Type": "application/octet-stream" },
+          });
+          attached.push({ filename: file.name, sha256: res.sha256, type: file.type });
+        }
+        Object.assign(body, { files: attached });
+      }
+      const prevRev = props.order.revision;
+      const clearedBefore = op === "redo" || op === "deliver" ? downstreamLabels(s.id) : [];
+      const path =
+        op === "confirm"
+          ? "/confirm"
+          : ["prepare", "reconcile", "submit", "resolve-pending"].includes(op)
+            ? "/actions/" + s.id + "/" + op
+            : "/steps/" + s.id + "/" + op;
+      const res = await post<Record<string, any>>(root.value + path, body);
+      if (op === "reconcile") {
+        const checked = res.unresolved_receipts?.find((u: {request:string}) => u.request === payload.request_id);
+        notice.value = (checked?.status === "unresolved" || res.frozen)
+          ? t("work.track.reconcileStillPending")
+          : checked?.status === "failed"
+            ? t("work.track.reconcileFailed")
+            : t("work.track.reconcileDone");
+      }
+      relightOpen.value = {};
+      relightReason.value = "";
+      resolveOpen.value = {};
+      resolveNote.value = "";
+      resolveTargetReq.value = "";
+      goalMenuOpen.value = false;
+      const clearedFromServer = Array.isArray(res?.cleared)
+        ? (res.cleared as string[]).map((id) => stepLabelMap.value[id] || id)
+        : [];
+      const finalCleared = clearedFromServer.length ? clearedFromServer : clearedBefore;
+      if (op === "redo" || (op === "deliver" && finalCleared.length)) {
+        relightBanner.value = { prevRev, label: s.label, cleared: finalCleared };
+      } else {
+        relightBanner.value = null;
+      }
+      emit("changed", opts?.silent ? undefined : relayTextFor(op, s, body));
+    }
+  } catch (e) {
+    const status = (e as { status?: number }).status;
+    const msg = e instanceof Error ? e.message : t("work.operationFailed");
+    if (status === 409) {
+      notice.value = t("work.track.conflictNotice", { msg });
+    } else {
+      error.value = msg;
+    }
+    emit("changed");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function confirmRelight(s: Lamp, silent = false) {
+  await perform("redo", s, { reason: relightReason.value.trim() }, { silent });
+}
+
+async function submitResolvePending(s: Lamp, reqId = "") {
+  const noteText = resolveNote.value.trim();
+  if (!noteText) {
+    error.value = t("work.track.resolveNoteRequired");
+    return;
+  }
+  await perform("resolve-pending", s, {
+    outcome: resolveOutcome.value,
+    note: noteText,
+    ...(reqId ? { request_id: reqId } : {}),
+  });
+}
+
+function stubLamp(stepId: string): Lamp {
+  const found =
+    displayOrder.value.steps.find((s) => s.id === stepId) ||
+    displayOrder.value.closed_steps?.find((s) => s.id === stepId) ||
+    displayOrder.value.not_reached_steps?.find((s) => s.id === stepId);
+  if (found) return found;
+  return {
+    id: stepId,
+    label: stepLabelMap.value[stepId] || stepId,
+    description: "",
+    state: "closed",
+    kind: "action",
+    optional: false,
+    stoppable: false,
+    waiting_confirm: false,
+    needs_confirm: true,
+    missing: "",
+    evidence: {},
+    files: [],
+  };
+}
+
+function openUnresolvedManual(u: { step: string; request: string }) {
+  resolveTargetReq.value = resolveTargetReq.value === u.request ? "" : u.request;
+  resolveOutcome.value = "confirmed_done";
+  resolveNote.value = "";
+}
+
+async function deleteOrder() {
+  if (busy.value || props.trial || isHistorical.value) return;
+  busy.value = true;
+  error.value = "";
+  try {
+    await del(root.value);
+    emit("deleted");
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : t("work.operationFailed");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function openSnapshot(rev: number) {
+  if (rev === props.order.revision) {
+    snapshot.value = null;
+    history.value = null;
+    return;
+  }
+  busy.value = true;
+  error.value = "";
+  try {
+    const view = await request<Order>(`${root.value}?revision=${rev}`);
+    snapshot.value = view;
+    history.value = null;
+    selected.value = view.steps.find((s) => s.state === "todo")?.id || view.steps.at(-1)?.id || "";
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : t("work.operationFailed");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function declineSkip() {
+  try {
+    await post("/api/work/open/cancel", { session_id: props.sid, revision: props.card?.revision });
+    emit("changed", t("work.track.relayContinueStep"));
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : t("work.operationFailed");
+  }
+}
+
+async function loadHistory(step = "", more = false) {
+  try {
+    if (!more && history.value && historyStep.value === step) {
+      history.value = null;
+      return;
+    }
+    historyStep.value = step;
+    const query = new URLSearchParams({ step, limit: "30" });
+    if (more && history.value?.length) query.set("before", String(history.value.at(-1)?.revision));
+    const { events } = await request<{ events: Record<string, any>[] }>(root.value + "/history?" + query);
+    moreHistory.value = events.length === 30;
+    history.value = more ? [...(history.value || []), ...events] : events;
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : t("work.operationFailed");
+  }
+}
+
+const distilling = ref(false);
+const draftSaving = ref(false);
+const draftError = ref("");
+
+async function distill() {
+  if (distilling.value) return;
+  distilling.value = true;
+  try {
+    error.value = "";
+    draftError.value = "";
+    draft.value = await post(root.value + "/distill-skill");
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : t("work.operationFailed");
+  } finally {
+    distilling.value = false;
+  }
+}
+
+async function saveSkill() {
+  if (!draft.value || draftSaving.value) return;
+  const cleanName = String(draft.value.name || "").trim();
+  const cleanBody = String(draft.value.body || "").trim();
+  if (!cleanName || !cleanBody) {
+    draftError.value = t("work.track.skillFieldsRequired");
+    return;
+  }
+  draftSaving.value = true;
+  draftError.value = "";
+  try {
+    const saved = await api.saveSkill({
+      name: cleanName,
+      title: String(draft.value.title || "").trim(),
+      description: String(draft.value.description || "").trim(),
+      body: cleanBody,
+    });
+    notice.value = t("work.track.skillSaved", { title: saved.title || saved.name, name: saved.name });
+    draft.value = null;
+  } catch (e) {
+    draftError.value = e instanceof Error ? e.message : t("work.operationFailed");
+  } finally {
+    draftSaving.value = false;
+  }
+}
+
+function closeFrom(s: Lamp) {
+  void perform("close", s);
+}
+
+function proposal() {
+  let data: Record<string, unknown>;
+  try {
+    data = JSON.parse(summary.value);
+  } catch {
+    data = { comment: summary.value };
+  }
+  return { proposal: data };
+}
+</script>
+
+<template>
+  <section class="run-stage" :class="{ wide: expanded }">
+    <WorkSubject v-if="!trial" class="run-subject" :order="displayOrder" :editable="!isHistorical && displayOrder.can_write !== false"
+      @renamed="emit('result', $event); emit('changed')" />
+    <div v-if="isHistorical" class="run-banner historical" role="status">
+      <strong>{{ t("work.track.historicalTitle", { rev: displayOrder.revision }) }}</strong>
+      <span>{{ t("work.track.historicalHint", { rev: props.order.revision }) }}</span>
+      <button class="btn ghost compact" style="margin-left: auto" type="button" @click="snapshot = null">
+        {{ t("work.track.backToCurrent") }}
+      </button>
+    </div>
+    <div v-else-if="displayOrder.role === 'viewer'" class="run-banner historical" role="status">
+      <strong>{{ t("work.track.viewerTitle") }}</strong>
+      <span>{{ t("work.track.viewerDesc", { owner: displayOrder.owner || t("work.track.colleagueFallback") }) }}</span>
+    </div>
+    <div
+      v-else
+      class="run-banner"
+      :class="{ frozen: displayOrder.frozen, done: displayOrder.goal_met && !displayOrder.frozen }"
+      role="status"
+    >
+      <strong>
+        {{ displayOrder.frozen ? t("work.track.bannerFrozen") : displayOrder.goal_met ? t("work.track.bannerDone") : t("work.track.bannerActive") }}
+      </strong>
+      <span>
+        <template v-if="displayOrder.frozen">{{ displayOrder.frozen.message }}</template>
+        <template v-else-if="displayOrder.goal_met">
+          {{ t("work.track.archivedTitle", { title: displayOrder.subject || displayOrder.intent }) }}<template v-if="archivedFileNames.length">{{ t("work.track.archivedFiles", { files: archivedFileNames.slice(0, 4).join(t("work.listSep")) }) }}{{ archivedFileNames.length > 4 ? t("work.track.archivedFilesMore", { count: archivedFileNames.length }) : "" }}</template>
+        </template>
+        <template v-else>{{ displayOrder.next || t("work.track.defaultNext") }}</template>
+      </span>
+      <button
+        v-if="!trial && !isHistorical && !displayOrder.frozen && displayOrder.can_write !== false && (displayOrder.steps.length > 1 || displayOrder.closed_steps?.length || displayOrder.not_reached_steps?.length)"
+        type="button"
+        class="btn ghost compact"
+        style="margin-left: auto; flex-shrink: 0"
+        @click="goalMenuOpen = !goalMenuOpen"
+      >
+        {{ goalMenuOpen ? t("work.track.hideGoalAdjust") : t("work.track.adjustGoal") }}
+      </button>
+    </div>
+
+    <div v-if="goalMenuOpen && !trial && !readOnly" class="goal-adjust-bar">
+      <p class="muted" style="margin: 0 0 6px; font-size: 12px">
+        {{ t("work.track.goalAdjustDesc") }}
+      </p>
+      <div class="trial-btns" style="flex-wrap: wrap">
+        <template v-for="(s, idx) in displayOrder.steps" :key="'cut-' + s.id">
+          <ConfirmButton
+            v-if="idx > 0 && s.state !== 'done' && s.state !== 'skipped'"
+            :label="t('work.track.cutAfter', { label: displayOrder.steps[idx - 1].label })"
+            btn-class="btn ghost compact"
+            :confirm-text="t('work.track.confirmCut')"
+            :message="t('work.track.cutMessage', { step: s.label, prev: displayOrder.steps[idx - 1].label })"
+            @confirm="closeFrom(s)"
+          />
+        </template>
+        <button
+          v-for="s in [...(displayOrder.closed_steps || []), ...(displayOrder.not_reached_steps || [])]"
+          :key="'res-' + s.id"
+          type="button"
+          class="btn soft compact"
+          :disabled="busy"
+          @click="perform('restore', s)"
+        >
+          {{ t("work.track.restoreStep", { label: s.label }) }}
+        </button>
+      </div>
+    </div>
+
+    <div v-for="u in (displayOrder.unresolved_receipts || []).filter(u => u.files?.length)" :key="u.request" class="unresolved-strip"><strong>{{ t("work.track.reconciledReceipt", { step: stepLabelMap[u.step] || u.step }) }}</strong><ArtifactPreview v-for="f in u.files" :key="f.sha256" :file="f" :root="root" /></div>
+    <div v-if="!trial && !isHistorical && unresolvedReceipts.length" class="unresolved-strip" role="alert">
+      <strong>{{ t("work.track.unresolvedHeading", { count: unresolvedReceipts.length }) }}</strong>
+      <div v-for="u in unresolvedReceipts" :key="u.request" class="unresolved-row">
+        <span>
+          {{ t("work.track.unresolvedItem", { step: stepLabelMap[u.step] || u.step }) }} <code>{{ u.request }}</code>
+          <template v-if="u.sent_at">{{ t("work.track.unresolvedSentAt", { time: formatTime(u.sent_at) }) }}</template>{{ t("work.track.unresolvedTail") }}
+        </span>
+        <div v-if="!readOnly" class="trial-btns" style="margin-top: 4px">
+          <button
+            type="button"
+            class="btn soft compact"
+            :disabled="busy"
+            @click="perform('reconcile', stubLamp(u.step), { request_id: u.request })"
+          >
+            {{ t("work.track.reconcileBtn") }}
+          </button>
+          <button type="button" class="btn ghost compact" :disabled="busy" @click="openUnresolvedManual(u)">
+            {{ resolveTargetReq === u.request ? t("work.track.hideManualResolve") : t("work.track.openManualResolve") }}
+          </button>
+        </div>
+        <div v-if="resolveTargetReq === u.request" class="manual-box" style="margin-top: 6px">
+          <label class="field">
+            {{ t("work.track.resolveOutcomeLabel") }}
+            <select v-model="resolveOutcome">
+              <option value="confirmed_done">{{ t("work.track.resolveDoneOpt") }}</option>
+              <option value="confirmed_not_applied">{{ t("work.track.resolveNotAppliedOpt") }}</option>
+            </select>
+          </label>
+          <label class="field">
+            {{ t("work.track.resolveNoteLabel") }}
+            <input v-model="resolveNote" :placeholder="t('work.track.resolveNotePlaceholder')" />
+          </label>
+          <button
+            type="button"
+            class="btn primary sm"
+            :disabled="busy || !resolveNote.trim()"
+            @click="submitResolvePending(stubLamp(u.step), u.request)"
+          >
+            {{ t("work.track.submitResolve") }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="displayOrder.continues || displayOrder.continued_by?.length" class="lineage-bar">
+      <RouterLink
+        v-if="displayOrder.continues"
+        class="lineage-chip"
+        :to="{ path: '/ledger', query: { kind: displayOrder.continues.kind, order: displayOrder.continues.order_id } }"
+      >
+        {{ t("work.track.continuesFrom", { target: displayOrder.continues.subject || displayOrder.continues.intent || displayOrder.continues.order_id.slice(0, 8) }) }}
+      </RouterLink>
+      <RouterLink
+        v-for="child in displayOrder.continued_by || []"
+        :key="child.order_id"
+        class="lineage-chip"
+        :to="{ path: '/ledger', query: { kind: child.kind, order: child.order_id } }"
+      >
+        {{ t("work.track.continuedBy", { target: child.subject || child.intent || child.order_id.slice(0, 8) }) }}
+      </RouterLink>
+    </div>
+
+    <p v-if="error" class="error run-alert" role="alert">{{ error }}</p>
+    <p v-if="notice" class="notice-bar run-alert">{{ notice }}</p>
+    <div v-if="activeCascade && !isHistorical && !trial" class="relight-timemachine-bar" role="status">
+      <span>
+        {{ t("work.track.cascadePrefix", { label: activeCascade.label }) }} <strong>r{{ activeCascade.prevRev }}</strong> {{ t("work.track.cascadeArchived") }}<template v-if="activeCascade.cleared.length">{{ t("work.track.cascadeCleared", { steps: activeCascade.cleared.join(t("work.listSep")) }) }}</template>
+      </span>
+      <div style="display: flex; gap: 6px; align-items: center">
+        <button type="button" class="btn ghost compact" @click="openSnapshot(activeCascade.prevRev)">
+          {{ t("work.track.viewOldVersion") }}
+        </button>
+        <button
+          type="button"
+          class="btn ghost compact"
+          :aria-label="t('work.track.dismissNotice')"
+          @click="
+            relightBanner = null;
+            if (activeCascade.rev != null) dismissedCascadeRev = activeCascade.rev;
+          "
+        >
+          ✕
+        </button>
+      </div>
+    </div>
+
+    <div class="run-body" :class="{ 'split-wide': expanded && selectedLamp }">
+      <div class="lamp-canvas mode-trial run-canvas">
+        <div class="lamp-column">
+          <template v-for="(s, i) in displayOrder.steps" :key="s.id">
+            <div
+              v-if="i"
+              class="connector"
+              :class="{
+                lit: ['done', 'skipped'].includes(lampState(displayOrder.steps[i - 1])),
+                charging:
+                  !isHistorical &&
+                  ['done', 'skipped'].includes(lampState(displayOrder.steps[i - 1])) &&
+                  ['todo', 'waiting'].includes(lampState(s)),
+              }"
+            />
+            <article
+              class="lamp-pod"
+              :class="[
+                'st-' + lampState(s),
+                {
+                  'sealed-pod': s.kind !== 'delivery',
+                  selected: selected === s.id,
+                  cascading: cascade >= 0 && i > cascade,
+                },
+              ]"
+              :style="{ '--cascade-delay': cascade >= 0 && i > cascade ? (i - cascade) * 100 + 'ms' : '0ms' }"
+              @click="selected = selected === s.id ? '' : s.id"
+            >
+              <div class="bulb-col">
+                <span class="bulb" :class="'kind-' + (s.kind || 'delivery')">
+                  {{ lampState(s) === "done" ? "✓" : lampState(s) === "skipped" ? "↷" : i + 1 }}
+                </span>
+              </div>
+
+              <div class="pod-main">
+                <div class="pod-top">
+                  <strong class="pod-title">{{ s.label }}</strong>
+                  <span class="pod-state-label">{{ stateLabels[lampState(s)] }}</span>
+                </div>
+
+                <p class="pod-desc">{{ s.skip_reason || s.missing || s.description }}</p>
+
+                <div class="pod-badges">
+                  <span v-if="s.kind !== 'delivery'" class="badge seal">{{ kindLabels[s.kind] }}</span>
+                  <span v-if="s.needs_confirm && s.kind !== 'action'" class="badge confirm">{{ t("work.track.badgeConfirm") }}</span>
+                  <span v-if="s.optional" class="badge soft">{{ t("work.track.badgeOptional") }}</span>
+                  <span v-if="s.stoppable" class="badge good">{{ t("work.track.badgeStoppable") }}</span>
+                  <span v-if="s.skill" class="badge soft">💡 {{ s.skill }}</span>
+                </div>
+
+                <!-- Always show active waiting/pending or selected pod details -->
+                <div
+                  v-if="selected === s.id || (!isHistorical && ['waiting', 'pending', 'todo'].includes(lampState(s)))"
+                  class="pod-detail"
+                  @click.stop
+                >
+                  <!-- Historical read-only view -->
+                  <div v-if="readOnly" class="done-detail">
+                    <div v-if="s.receipt_summary || s.evidence?.summary" class="fact-md">
+                      <MarkdownText :source="String(s.receipt_summary || s.evidence.summary)" />
+                    </div>
+                    <ArtifactPreview
+                      v-for="f in s.files"
+                      :key="f.sha256 + f.filename"
+                      :root="root"
+                      :file="f"
+                      :revision="displayOrder.revision"
+                      :initially-open="s.kind === 'capture' && selected === s.id && !expanded"
+                    />
+                  </div>
+
+                  <!-- Pending receipt (thermodynamic irreversibility: no blind redo/resubmit) -->
+                  <div v-else-if="lampState(s) === 'pending'" class="trial-box">
+                    <p>
+                      {{ t("work.track.pendingPrefix") }}<template v-if="displayOrder.frozen?.request"> (<code>{{ displayOrder.frozen.request }}</code>)</template>{{ t("work.track.pendingSuffix") }}
+                    </p>
+                    <div class="trial-btns" style="flex-wrap: wrap">
+                      <button class="btn primary sm" :disabled="busy" @click="perform('reconcile', s)">
+                        {{ t("work.track.reconcileReadOnly") }}
+                      </button>
+                      <ConfirmButton
+                        v-if="!trial"
+                        :label="t('work.track.abortAndRemove')"
+                        btn-class="btn sm"
+                        :confirm-text="t('work.track.confirmRemove')"
+                        :message="t('work.track.abortAndRemoveMsg', { label: s.label })"
+                        @confirm="closeFrom(s)"
+                      />
+                      <button
+                        v-if="!trial"
+                        class="btn ghost sm"
+                        type="button"
+                        :disabled="busy"
+                        @click="resolveOpen[s.id] = !resolveOpen[s.id]"
+                      >
+                        {{ resolveOpen[s.id] ? t("work.track.hideResolvePending") : t("work.track.openManualResolve") }}
+                      </button>
+                    </div>
+                    <div v-if="!trial && resolveOpen[s.id]" class="manual-box">
+                      <label class="field">
+                        {{ t("work.track.resolvePendingOutcomeLabel") }}
+                        <select v-model="resolveOutcome">
+                          <option value="confirmed_done">{{ t("work.track.resolvePendingDoneOpt") }}</option>
+                          <option value="confirmed_not_applied">{{ t("work.track.resolvePendingNotAppliedOpt") }}</option>
+                        </select>
+                      </label>
+                      <label class="field">
+                        {{ t("work.track.resolvePendingNoteLabel") }}
+                        <input v-model="resolveNote" :placeholder="t('work.track.resolvePendingNotePlaceholder')" />
+                      </label>
+                      <button
+                        class="btn primary sm"
+                        type="button"
+                        :disabled="busy || !resolveNote.trim()"
+                        @click="submitResolvePending(s)"
+                      >
+                        {{ t("work.track.submitManualResolve") }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- Waiting human gate / action preview confirm -->
+                  <div v-else-if="lampState(s) === 'waiting' && !displayOrder.frozen" class="trial-box">
+                    <template v-if="s.kind === 'action'">
+                      <PriorExecutionNotice :prior="displayOrder.preview?.prior_executions" />
+                      <p class="gate-lead">{{ t("work.track.gateActionLead") }}</p>
+                      <ActionComparison v-if="displayOrder.preview" :preview="displayOrder.preview" />
+                      <div class="trial-btns" style="margin-top: 10px">
+                        <button
+                          class="btn primary sm"
+                          :disabled="busy"
+                          @click="perform('submit', s, { token: displayOrder.preview?.token })"
+                        >
+                          {{ t("work.track.confirmExecute") }}
+                        </button>
+                        <button
+                          v-if="!trial && (!displayOrder.preview?.prepared?.parameters || editableFields.length)"
+                          class="btn sm"
+                          type="button"
+                          :disabled="busy"
+                          @click="openActionEdit"
+                        >
+                          {{ editActionOpen ? t("work.track.cancelEdit") : t("work.track.editAndExecute") }}
+                        </button>
+                        <button class="btn sm" type="button" :disabled="busy" @click="rejectOpen[s.id] = !rejectOpen[s.id]; editActionOpen = false">
+                          {{ rejectOpen[s.id] ? t("work.track.cancelReturn") : t("work.track.returnForEdit") }}
+                        </button>
+                      </div>
+                      <div v-if="editActionOpen && !trial" class="manual-box">
+                        <template v-if="displayOrder.preview?.prepared?.parameters">
+                          <label v-for="f in editableFields" :key="f.name" class="field">{{ f.label }}
+                            <ParameterInput v-model="editedParameters[f.name]" :field="f" />
+                          </label>
+                        </template>
+                        <template v-else><label class="field">
+                          {{ t("work.track.editCommentLabel") }}
+                          <textarea v-model="editComment" rows="3" :placeholder="t('work.track.editCommentPlaceholder')" />
+                        </label>
+                        <label class="field">
+                          {{ t("work.track.editStatusLabel") }}
+                          <input v-model="editStatus" :placeholder="t('work.track.editStatusPlaceholder')" />
+                        </label></template>
+                        <button
+                          class="btn primary sm"
+                          type="button"
+                          :disabled="busy || (!displayOrder.preview?.prepared?.parameters && !editComment.trim() && !editStatus.trim())"
+                          @click="perform('submit', s, { proposal: editedActionProposal(), token: editPreviewToken })"
+                        >
+                          {{ t("work.track.editAndExecute") }}
+                        </button>
+                      </div>
+                    </template>
+                    <template v-else>
+                      <p class="gate-lead">{{ t("work.track.gateDeliveryLead") }}</p>
+                      <div v-if="s.receipt_summary || s.evidence?.summary" class="fact-md">
+                        <MarkdownText :source="String(s.receipt_summary || s.evidence.summary)" />
+                      </div>
+                      <ArtifactPreview v-for="f in s.files" :key="f.sha256 + f.filename" :root="root" :file="f" :initially-open="s.kind === 'capture' && selected === s.id && !expanded" />
+                      <div class="trial-btns" style="margin-top: 10px">
+                        <button class="btn primary sm" :disabled="busy" @click="perform('confirm', s)">
+                          {{ t("work.track.confirmComplete") }}
+                        </button>
+                        <button
+                          class="btn sm"
+                          type="button"
+                          @click="rejectOpen[s.id] = !rejectOpen[s.id]"
+                        >
+                          {{ rejectOpen[s.id] ? t("work.track.cancelReturn") : t("work.track.returnForEdit") }}
+                        </button>
+                      </div>
+                    </template>
+                      <div v-if="rejectOpen[s.id]" class="manual-box">
+                        <label class="field">
+                          {{ t("work.track.returnReasonLabel") }}
+                          <input v-model="reason" :placeholder="t('work.track.returnReasonPlaceholder')" />
+                        </label>
+                        <div class="trial-btns" style="flex-wrap: wrap">
+                          <button
+                            class="btn danger sm"
+                            :disabled="busy || !reason.trim()"
+                            @click="perform('redo', s)"
+                          >
+                            {{ t("work.track.returnAndRevise") }}
+                          </button>
+                          <button
+                            class="btn sm"
+                            type="button"
+                            :disabled="busy || !reason.trim()"
+                            @click="perform('redo', s, {}, { silent: true })"
+                          >
+                            {{ t("work.track.returnManual") }}
+                          </button>
+                        </div>
+                      </div>
+                  </div>
+
+                  <!-- Active todo lamp -->
+                  <div v-else-if="lampState(s) === 'todo' && !displayOrder.frozen" class="trial-box">
+                    <div
+                      v-if="card?.type === 'skip' && card.step === s.id && card.revision === displayOrder.revision"
+                      class="skip-proposal"
+                    >
+                      <p>{{ t("work.track.skipProposal", { reason: card.reason || "" }) }}</p>
+                      <div class="trial-btns">
+                        <button
+                          class="btn warm sm"
+                          :disabled="busy"
+                          @click="perform('skip', s, { reason: card.reason })"
+                        >
+                          {{ t("work.track.approveSkip") }}
+                        </button>
+                        <button class="btn ghost sm" type="button" @click="declineSkip">{{ t("work.track.continueStep") }}</button>
+                      </div>
+                    </div>
+
+                    <template v-if="s.kind === 'capture'">
+                      <p>{{ t("work.track.captureDesc") }}</p>
+                      <div class="trial-btns">
+                        <button class="btn warm sm" :disabled="busy" @click="perform('capture', s)">
+                          {{ t("work.track.captureNow") }}
+                        </button>
+                        <button
+                          v-if="s.optional"
+                          class="btn sm"
+                          :disabled="busy"
+                          @click="perform('skip', s, { reason: t('work.track.skipBySelf') })"
+                        >
+                          {{ t("work.track.skipStep") }}
+                        </button>
+                      </div>
+                    </template>
+
+                    <template v-else-if="s.kind === 'action'">
+                      <p>{{ t("work.track.actionDesc") }}</p>
+                      <div class="trial-btns">
+                        <button
+                          class="btn sm"
+                          type="button"
+                          @click="manualOpen[s.id] = !manualOpen[s.id]"
+                        >
+                          {{ manualOpen[s.id] ? t("work.track.hideManualProposal") : t("work.track.manualPreview") }}
+                        </button>
+                        <button
+                          v-if="s.optional"
+                          class="btn ghost sm"
+                          :disabled="busy"
+                          @click="perform('skip', s, { reason: t('work.track.skipBySelf') })"
+                        >
+                          {{ t("work.track.skipStep") }}
+                        </button>
+                      </div>
+                      <div v-if="manualOpen[s.id]" class="manual-box">
+                        <label class="field">
+                          {{ t("work.track.proposalLabel") }}
+                          <textarea
+                            v-model="summary"
+                            rows="3"
+                            :placeholder="t('work.track.proposalPlaceholder')"
+                          />
+                        </label>
+                        <button class="btn warm sm" :disabled="busy" @click="perform('prepare', s, proposal())">
+                          {{ t("work.track.generatePreview") }}
+                        </button>
+                      </div>
+                    </template>
+
+                    <template v-else>
+                      <p>{{ t("work.track.deliveryDesc") }}</p>
+                      <div class="trial-btns">
+                        <button
+                          class="btn sm"
+                          type="button"
+                          @click="manualOpen[s.id] = !manualOpen[s.id]"
+                        >
+                          {{ manualOpen[s.id] ? t("work.track.hideManualDelivery") : t("work.track.manualDelivery") }}
+                        </button>
+                        <button
+                          v-if="s.optional"
+                          class="btn ghost sm"
+                          :disabled="busy"
+                          @click="
+                            perform('skip', s, {
+                              reason: card?.revision === displayOrder.revision ? card.reason : t('work.track.skipBySelf'),
+                            })
+                          "
+                        >
+                          {{ t("work.track.skipStep") }}
+                        </button>
+                      </div>
+                      <div v-if="manualOpen[s.id]" class="manual-box">
+                        <label class="field">
+                          {{ t("work.track.deliverySummaryLabel") }}
+                          <textarea v-model="summary" rows="3" :placeholder="t('work.track.deliverySummaryPlaceholder')" />
+                        </label>
+                        <label v-if="!trial" class="field">
+                          {{ t("work.track.archivedOriginalsLabel") }}
+                          <input
+                            type="file"
+                            multiple
+                            @change="files = Array.from(($event.target as HTMLInputElement).files || [])"
+                          />
+                        </label>
+                        <small v-if="s.expected_files?.length" class="muted">
+                          {{ t("work.track.expectedFiles", { files: s.expected_files.join(t("work.listSep")) }) }}
+                        </small>
+                        <button
+                          class="btn primary sm"
+                          :disabled="busy || (!summary.trim() && !files.length)"
+                          @click="perform('deliver', s, { data: summary ? { summary } : {} })"
+                        >
+                          {{ t("work.track.submitDelivery") }}
+                        </button>
+                      </div>
+                    </template>
+                  </div>
+
+                  <!-- Done / Skipped / Grey expanded evidence -->
+                  <div v-else-if="selected === s.id" class="done-detail">
+                    <div v-if="s.receipt_summary || s.evidence?.summary" class="fact-md">
+                      <MarkdownText :source="String(s.receipt_summary || s.evidence.summary)" />
+                    </div>
+                    <ArtifactPreview v-for="f in s.files" :key="f.sha256 + f.filename" :root="root" :file="f" :initially-open="s.kind === 'capture' && selected === s.id && !expanded" />
+                  </div>
+
+                  <!-- Secondary lamp actions (hidden in historical snapshot mode) -->
+                  <div v-if="!trial && !isHistorical && selected === s.id" class="pod-foot-links">
+                    <button
+                      v-if="(s.state === 'done' || s.state === 'skipped') && displayOrder.can_approve !== false"
+                      class="relight"
+                      type="button"
+                      :disabled="busy || !!displayOrder.frozen"
+                      @click="
+                        relightOpen[s.id] = !relightOpen[s.id];
+                        relightReason = '';
+                      "
+                    >
+                      {{ relightOpen[s.id] ? t("work.track.cancelRedo") : t("work.track.redoStep") }}
+                    </button>
+                    <button class="link-btn" type="button" @click="loadHistory(s.id)">{{ t("work.track.stepHistory") }}</button>
+                    <ConfirmButton
+                      v-if="s.state !== 'done' && s.state !== 'skipped' && displayOrder.can_write !== false"
+                      :label="t('work.track.removeStepAndAfter')"
+                      btn-class="link-btn"
+                      :confirm-text="t('work.track.confirmRemove')"
+                      :message="t('work.track.removeStepMsg', { label: s.label })"
+                      @confirm="closeFrom(s)"
+                    />
+                  </div>
+
+                  <!-- Safe confirmation box before cascade relight -->
+                  <div v-if="!trial && !isHistorical && relightOpen[s.id]" class="manual-box">
+                    <p class="relight-warn">
+                      {{ t("work.track.redoWarnPrefix", { label: s.label }) }}<template v-if="downstreamLabels(s.id).length"
+                        >{{ t("work.track.redoWarnDownstream") }}<strong>{{ downstreamLabels(s.id).join(t("work.listSep")) }}</strong></template
+                      >{{ t("work.track.redoWarnSuffix") }}
+                    </p>
+                    <label class="field">
+                      {{ t("work.track.redoReasonLabel") }}
+                      <input v-model="relightReason" :placeholder="t('work.track.redoReasonPlaceholder')" />
+                    </label>
+                    <div class="trial-btns" style="flex-wrap: wrap">
+                      <button class="btn danger sm" type="button" :disabled="busy" @click="confirmRelight(s, false)">
+                        {{ t("work.track.returnAndRevise") }}
+                      </button>
+                      <button class="btn sm" type="button" :disabled="busy" @click="confirmRelight(s, true)">
+                        {{ t("work.track.returnManual") }}
+                      </button>
+                      <button class="btn ghost sm" type="button" @click="relightOpen[s.id] = false">{{ t("work.cancel") }}</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </article>
+          </template>
+        </div>
+
+        <div
+          v-if="!trial && !readOnly && (displayOrder.closed_steps?.length || displayOrder.not_reached_steps?.length)"
+          class="restore-strip"
+        >
+          <button
+            v-for="s in [...displayOrder.closed_steps, ...displayOrder.not_reached_steps]"
+            :key="s.id"
+            class="btn sm"
+            :disabled="busy"
+            @click="perform('restore', s)"
+          >
+            {{ t("work.track.restoreToStep", { label: s.label }) }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Wide-mode right inspector -->
+      <aside v-if="expanded && selectedLamp" class="run-inspector">
+        <div class="inspector-head">
+          <h3>{{ selectedLamp.label }}</h3>
+          <span class="pod-state-label">{{ stateLabels[lampState(selectedLamp)] }}</span>
+        </div>
+        <p class="muted" style="margin: 4px 0 12px; font-size: 13px">
+          {{ selectedLamp.skip_reason || selectedLamp.description }}
+        </p>
+        <div v-if="selectedLamp.receipt_summary || selectedLamp.evidence?.summary" class="fact-md">
+          <MarkdownText :source="String(selectedLamp.receipt_summary || selectedLamp.evidence.summary)" />
+        </div>
+        <ArtifactPreview
+          v-for="f in selectedLamp.files"
+          :key="f.sha256 + f.filename"
+          :root="root"
+          :file="f"
+          :revision="isHistorical ? displayOrder.revision : undefined"
+          :initially-open="selectedLamp.kind === 'capture'"
+        />
+      </aside>
+    </div>
+
+    <div v-if="displayOrder.recommended_skills?.length" class="skills-strip">
+      {{ t("work.track.recommendedSkills", { skills: displayOrder.recommended_skills.join(t("work.listSep")) }) }}
+    </div>
+
+    <footer class="run-foot">
+      <div class="run-foot-left">
+        <small class="muted">{{ progressText(litCount, displayOrder.steps.filter(s => s.state === "skipped").length, displayOrder.steps.length) }}</small>
+        <button v-if="!trial" class="link-btn" type="button" @click="loadHistory()">{{ t("work.track.history") }}</button>
+        <template v-if="!trial && !isHistorical">
+          <span
+            v-if="displayOrder.frozen"
+            class="muted"
+            style="font-size: 12px"
+            :title="t('work.track.frozenDeleteTitle')"
+          >
+            {{ t("work.track.frozenNoDelete") }}
+          </span>
+          <ConfirmButton
+            v-else-if="displayOrder.can_write !== false"
+            :label="t('work.track.deleteOrder')"
+            btn-class="link-btn danger"
+            :confirm-text="t('work.track.confirmDeleteOrder')"
+            :message="t('work.track.deleteOrderMsg')"
+            @confirm="deleteOrder"
+          />
+        </template>
+      </div>
+      <div v-if="displayOrder.goal_met && !trial && !isHistorical" class="run-foot-actions">
+        <button v-if="displayOrder.can_write !== false" class="btn soft sm" :disabled="distilling" :aria-busy="distilling" @click="distill">{{ distilling ? t("work.track.distilling") : t("work.track.distillSkill") }}</button>
+        <button
+          class="btn primary sm"
+          type="button" @click="downloadFile(exportPath(displayOrder.kind, displayOrder.order_id), t('work.exportFilename', { id: displayOrder.order_id.slice(0, 8) })).catch(e => error = e instanceof Error ? e.message : t('work.downloadFailed'))">{{ t("work.exportResult") }}</button>
+      </div>
+    </footer>
+
+    <!-- History Modal with Time-Travel -->
+    <div
+      v-if="history"
+      class="modal-mask"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="t('work.track.historyModalAria')"
+      @click.self="history = null"
+      @keydown.escape="history = null"
+    >
+      <div class="modal-panel modal-wide">
+        <header class="modal-head">
+          <div>
+            <h3 class="modal-title">{{ t("work.track.history") }}</h3>
+            <p class="muted" style="margin: 2px 0 0; font-size: 12px">{{ t("work.track.historyModalHint") }}</p>
+          </div>
+          <button class="btn ghost icon-btn" type="button" :aria-label="t('work.close')" @click="history = null">✕</button>
+        </header>
+        <div class="modal-body history-list">
+          <p v-if="!history.length" class="muted">{{ t("work.track.noHistory") }}</p>
+          <article v-for="h in history.filter(isBusinessHistory)" :key="h.revision + ':' + h.at" class="business-history-row">
+            <time class="muted">{{ formatTime(h.at) }}</time>
+            <span class="history-description">{{ h.by || t("work.system") }} · {{ historyActionLabel(h, stepLabelMap) }}<template v-if="h.stage"> · {{ stepLabelMap[h.stage] || h.stage }}</template></span>
+            <button type="button" class="btn ghost compact" @click="openSnapshot(h.revision)">{{ t("work.track.viewRevision", { rev: h.revision }) }}</button>
+          </article>
+          <button v-if="moreHistory" class="btn ghost sm" type="button" @click="loadHistory(historyStep, true)">
+            {{ t("work.track.loadMoreHistory") }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Distilled Skill Draft Modal -->
+    <div
+      v-if="draft"
+      class="modal-mask"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="t('work.track.distillModalAria')"
+      @click.self="draft = null"
+      @keydown.escape="draft = null"
+    >
+      <div class="modal-panel">
+        <header class="modal-head">
+          <h3 class="modal-title">{{ t("work.track.distillModalTitle") }}</h3>
+          <button class="btn ghost icon-btn" type="button" :aria-label="t('work.close')" @click="draft = null">✕</button>
+        </header>
+        <div class="modal-body">
+          <p v-if="draft.warning" class="muted" style="margin: 0 0 8px; font-size: 12px">{{ draft.warning }}</p>
+          <p v-if="draftError" class="error" style="margin: 0 0 8px">{{ draftError }}</p>
+          <div class="form-grid-2">
+            <label class="field">{{ t("work.track.skillNameLabel") }}<input v-model="draft.name" /></label>
+            <label class="field">{{ t("work.track.skillTitleLabel") }}<input v-model="draft.title" /></label>
+          </div>
+          <label class="field">{{ t("work.track.skillBodyLabel") }}<textarea v-model="draft.body" rows="10" /></label>
+        </div>
+        <footer class="modal-foot">
+            <button class="btn ghost" type="button" :disabled="draftSaving" @click="draft = null">{{ t("work.cancel") }}</button>
+            <button
+              class="btn primary"
+              type="button"
+              :disabled="draftSaving || !draft.name?.trim() || !draft.body?.trim()"
+              @click="saveSkill"
+            >
+              {{ draftSaving ? t("work.track.savingSkill") : t("work.track.saveToPersonalPool") }}
+            </button>
+        </footer>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped src="./lamp-canvas.css"></style>
+<style scoped>
+.run-subject {
+  flex-shrink: 0;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--card);
+}
+.run-stage {
+  --ink: #1e1b18;
+  --ink-soft: #3b3630;
+  --muted: #6e685f;
+  --muted-light: #999184;
+  --line: #e7e1d6;
+  --line-strong: #d8d0c2;
+  --canvas: #f3eee5;
+  --card: #ffffff;
+  --surface-soft: #faf7f2;
+  --brand: #8a4b12;
+  --brand-soft: #f4e6d3;
+  --seal: #3a352e;
+  --seal-soft: #efeae0;
+  --good: #256c42;
+  --good-soft: #e6f3eb;
+  --confirm: #c97a16;
+  --confirm-soft: #fbf1df;
+  --pending: #2d5f7c;
+  --pending-soft: #e8f2f7;
+  --danger: #b4372f;
+  --lamp-off: #d2cbc0;
+  --shadow-pod: 0 2px 8px rgba(30, 27, 24, 0.04), 0 8px 24px -12px rgba(30, 27, 24, 0.1);
+  --shadow-pod-active: 0 6px 20px -6px rgba(138, 75, 18, 0.2), 0 0 0 1.5px rgba(138, 75, 18, 0.35);
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  background: var(--canvas);
+}
+.run-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  background: linear-gradient(90deg, #f9ecda, #f5ead9);
+  border-bottom: 1px solid #e6cfa9;
+  font-size: 12.5px;
+  color: #6e3b0e;
+}
+.run-banner strong {
+  flex-shrink: 0;
+}
+.run-banner.frozen {
+  background: var(--pending-soft);
+  border-bottom-color: #c6dce8;
+  color: var(--pending);
+}
+.run-banner.done {
+  background: var(--good-soft);
+  border-bottom-color: #c2e0cd;
+  color: var(--good);
+}
+.run-banner.historical {
+  background: #fdf4dc;
+  border-bottom-color: #e4c986;
+  color: #7c510a;
+}
+.goal-adjust-bar {
+  flex: 0 0 auto;
+  padding: 10px 16px;
+  background: var(--surface-soft);
+  border-bottom: 1px solid var(--line);
+}
+.unresolved-strip {
+  flex: 0 0 auto;
+  padding: 10px 16px;
+  background: #fdf2ee;
+  border-bottom: 1px solid #e6bfb4;
+  color: #7a291f;
+  font-size: 12.5px;
+  display: grid;
+  gap: 8px;
+}
+.unresolved-row {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid #eccbc1;
+  color: var(--ink);
+}
+.lineage-bar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 16px;
+  background: var(--surface-soft);
+  border-bottom: 1px solid var(--line);
+}
+.lineage-chip {
+  font-size: 12px;
+  color: var(--brand);
+  background: var(--brand-soft);
+  padding: 2px 9px;
+  border-radius: 999px;
+  text-decoration: none;
+}
+.lineage-chip:hover {
+  text-decoration: underline;
+}
+.run-alert {
+  margin: 8px 14px 0;
+}
+.run-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.run-body.split-wide {
+  display: grid;
+  grid-template-columns: minmax(280px, 48%) minmax(0, 1fr);
+}
+.run-canvas {
+  padding: 20px 16px 28px;
+}
+.run-inspector {
+  overflow-y: auto;
+  padding: 18px 20px;
+  background: #fff;
+  border-left: 1px solid var(--line);
+}
+.inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.inspector-head h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.pod-detail {
+  margin-top: 8px;
+}
+.gate-lead {
+  font-weight: 500;
+  color: var(--ink) !important;
+}
+.manual-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line-strong);
+  display: grid;
+  gap: 8px;
+}
+.relight-warn {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #7c3a10;
+}
+.skip-proposal {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid #ecd1a2;
+}
+.done-detail {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #f0ebe2;
+}
+.fact-md {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid #ede6da;
+  font-size: 13px;
+}
+.fact-list {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 10px;
+  margin: 8px 0 0;
+  font-size: 12.5px;
+}
+.fact-list dt {
+  color: var(--muted);
+}
+.fact-list dd {
+  margin: 0;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+.raw-details {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.raw-details summary {
+  cursor: pointer;
+}
+.raw-details pre {
+  margin: 6px 0 0;
+  padding: 8px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid var(--line);
+  max-height: 200px;
+  overflow: auto;
+  font: 11.5px/1.45 ui-monospace, monospace;
+  color: var(--ink);
+}
+.pod-foot-links {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid #f0ebe2;
+}
+.pod-foot-links .relight {
+  padding: 0;
+}
+.restore-strip {
+  margin-top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: center;
+}
+.skills-strip {
+  flex: 0 0 auto;
+  padding: 6px 16px;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--surface-soft);
+  border-top: 1px solid var(--line);
+}
+.run-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  background: #fff;
+  border-top: 1px solid var(--line);
+}
+.run-foot-left,
+.run-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.history-list {
+  display: grid;
+  gap: 10px;
+}
+.history-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+}
+.history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.history-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.approval-holder-notice {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: #fdf4e4;
+  border: 1px solid #e7c894;
+  color: #7c4410;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+</style>

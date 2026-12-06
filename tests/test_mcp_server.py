@@ -1,0 +1,976 @@
+"""Exercise public MCP and ordinary Web identities against the same application."""
+
+import base64
+import hashlib
+import json
+import secrets
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+from connector_endpoint import external as external
+from starlette.testclient import TestClient
+
+from pulla.server.app import create_app
+from pulla.work.declaration import load_pack
+from pulla.work.handlers import HandlerRegistry
+from pulla.work.pack import ActionResult
+from pulla.work.registry import Registry
+
+
+BODY = {
+    "kind": "document_release",
+    "title": "文件发布",
+    "visibility": "enterprise_archive",
+    "goals": {"standard": "归档资料"},
+    "slots": [
+        {
+            "id": "file",
+            "label": "资料",
+            "kind": "delivery",
+            "description": "提交资料",
+            "expected_files": ["brief.md"],
+        },
+        {
+            "id": "record",
+            "label": "登记资料",
+            "kind": "action",
+            "handler": "record",
+            "description": "登记资料",
+            "expected_files": ["receipt.json"],
+        },
+    ],
+    "routes": [
+        {
+            "id": "standard",
+            "label": "交付",
+            "steps": ["file", "record"],
+            "confirm": ["file"],
+        }
+    ],
+}
+
+
+class RegistryAction:
+    def __init__(self):
+        self.receipts = []
+        self.delayed = False
+
+    def prepare(self, doc, proposal):
+        return {"after": proposal, "summary": "登记资料"}
+
+    def execute(self, doc, prepared, request):
+        self.receipts.append(request)
+        return ActionResult(
+            "pending" if self.delayed else "done", request, {"receipt": request}
+        )
+
+    def reconcile(self, doc, request):
+        return ActionResult("done", request, {"receipt": request})
+
+
+def bearer(token):
+    return {"Authorization": "Bearer " + token}
+
+
+class Site:
+    def __init__(self, root, *, strict=False):
+        self.effect = RegistryAction()
+        handlers = HandlerRegistry().register_action("record", self.effect)
+        self.app = create_app(
+            root,
+            handlers=handlers,
+            registry=Registry([load_pack(BODY, handlers=handlers)]),
+            include_issue_triage=False,
+            environ={"PULLA_MCP_PUBLIC_URL": "https://office.example", **({"PULLA_MCP_STRICT_CARD_PAIRING": "1"} if strict else {})},
+        )
+        self.web = TestClient(self.app)
+        self.accounts = self.app.state.harness.accounts
+        self.sessions = {
+            "owner": self.web.post(
+                "/api/auth/setup",
+                json={"name": "owner", "password": "temporary-password"},
+            ).json()["token"]
+        }
+        for actor in ["editor", "staff", "peer"]:
+            self.accounts.set_password(actor, "temporary-password")
+            self.sessions[actor] = self.accounts.issue(actor)
+        self.accounts.update_member(
+            "editor", {"roles": ["template_admin", "skill_admin", "connector_admin"]}
+        )
+        self.web.cookies.clear()
+
+    def create(self, actor, **kw):
+        res = self.web.post(
+            "/api/me/tokens", headers=bearer(self.sessions[actor]), json=kw
+        )
+        assert res.status_code == 201, res.text
+        return res.json()
+
+    def rpc(self, token, method, params=None, **kw):
+        return self.web.post(
+            "/mcp",
+            headers=bearer(token),
+            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+            **kw,
+        )
+
+    def tool(self, token, name, args=None, *, key=None, error=False):
+        p = {"name": "pulla_" + name, "arguments": args or {}}
+        if key:
+            p["_meta"] = {"io.pulla/card-key": key}
+        response = self.rpc(token, "tools/call", p).json()
+        assert "result" in response, response
+        r = response["result"]
+        assert bool(r.get("isError")) == error, r.get("content")
+        return r["content"][0]["text"] if error else r["structuredContent"]
+
+    def authorize(self, actor, pat, name, args):
+        key = secrets.token_hex(32)
+        challenge = self.tool(pat, name, args, key=key)
+        assert challenge["needs_pairing"]
+        url = "/api/me/mcp-cards/" + challenge["web_url"].rsplit("/", 1)[1]
+        assert (
+            self.web.post(url, headers=bearer(pat), json={"approve": True}).status_code
+            == 401
+        )
+        assert (
+            self.web.post(
+                url, headers=bearer(self.sessions["peer"]), json={"approve": True}
+            ).status_code
+            == 404
+        )
+        assert (
+            self.web.get(url, headers=bearer(self.sessions[actor])).json()["approved"]
+            is False
+        )
+        assert self.web.post(
+            url, headers=bearer(self.sessions[actor]), json={"approve": True}
+        ).json()["approved"]
+        return key
+
+
+@pytest.fixture
+def site(tmp_path, backend):
+    return Site(tmp_path)
+
+
+def test_upgrade_existing_accounts_for_mcp(site):
+    from pulla.auth import AccountStore
+
+    accounts = site.accounts
+    with accounts.tx() as db:
+        db.execute("DROP TABLE mcp_card_grant")
+        db.execute("DROP TABLE personal_access_token")
+        db.execute(
+            "DELETE FROM schema_migrations WHERE module=? AND version>=2",
+            (AccountStore.__module__,),
+        )
+
+    reopened = AccountStore(accounts.path)
+    assert reopened.verify("staff", "temporary-password")
+    token = reopened.create_pat("staff", "升级验证", 30, False)
+    assert reopened.resolve_pat(token["token"])["actor"] == "staff"
+    assert site.tool(token["token"], "whoami")["actor"] == "staff"
+    assert len(AccountStore(accounts.path).list_pats("staff")) == 1
+
+
+def test_existing_shared_connector_and_chat_source_survive_upgrade(site):
+    templates = site.app.state.templates
+    source = site.app.state.harness.mcp.store
+    connector = templates.connectors.save_system("owner", {
+        "slug": "shared-erp", "name": "Shared ERP", "credential_fields": ["application"],
+        "credentials": {"prod": {"application": "previous-shared-value"}},
+    })
+    source.upsert_enterprise("owner", {"name": "regular-source", "transport": "http"})
+    # Recreate the populated schema immediately before personal fields and private sources.
+    for store, table, column in (
+        (templates.store, "enterprise_connector", "personal_credential_fields"),
+        (source, "enterprise_mcp", "connector_only"),
+    ):
+        with store.tx() as db:
+            db.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+            db.execute("DELETE FROM schema_migrations WHERE module=? AND version=2", (type(store).__module__,))
+        for _ in range(2):
+            reopened = type(store)(store.path)
+            with reopened.tx(False) as db:
+                assert db.execute("SELECT COUNT(*) AS n FROM schema_migrations WHERE module=? AND version=2",
+                                  (type(store).__module__,)).fetchone()["n"] == 1
+    restored = templates.connectors.get(connector["id"])
+    assert restored["personal_credential_fields"] == [] and restored["credential_fields"] == ["application"]
+    assert restored["credentials"]["prod"]["keys"] == ["application"]
+    assert source.get_enterprise("regular-source")["status"] == "published"
+    assert any(item["name"] == "regular-source" for item in source.list_enterprise())
+
+
+def test_credentials_transport_scope_and_lifecycle(site):
+    s = site
+    pat = s.create("staff", label="workstation")
+    token = pat["token"]
+    assert token.startswith("pulla_pat_") and pat["prefix"] == token[:14]
+    listed = s.web.get("/api/me/tokens", headers=bearer(s.sessions["staff"])).json()[
+        "tokens"
+    ]
+    assert len(listed) == 1 and "digest" not in listed[0] and "token" not in listed[0]
+    with s.accounts.tx(False) as db:
+        row = dict(
+            db.execute(
+                "SELECT * FROM personal_access_token WHERE id=?", (pat["id"],)
+            ).fetchone()
+        )
+        assert (
+            token not in str(row)
+            and row["digest"] == hashlib.sha256(token.encode()).hexdigest()
+        )
+    assert s.web.get("/api/me", headers=bearer(token)).status_code == 401
+    assert s.rpc(s.sessions["staff"], "ping").status_code == 401
+    assert s.web.post("/mcp", json={}).headers["www-authenticate"] == "Bearer"
+    assert s.web.get("/mcp").status_code == s.web.delete("/mcp").status_code == 405
+    assert (
+        s.web.post(
+            "/mcp",
+            headers={**bearer(token), "Origin": "https://untrusted.example"},
+            json={},
+        ).status_code
+        == 403
+    )
+    assert (
+        s.web.post(
+            "/mcp",
+            headers=bearer(token),
+            content="{}",
+        ).status_code
+        == 415
+    )
+    hello = s.rpc(
+        token,
+        "initialize",
+        {
+            "clientInfo": {"name": "Example Client", "version": "1"},
+            "protocolVersion": "2025-11-25",
+        },
+    )
+    assert hello.json()["result"]["protocolVersion"] == "2025-11-25"
+    stamp = s.accounts.list_pats("staff")[0]
+    assert stamp["last_client"] == "Example Client" and stamp["last_used_at"]
+    assert (
+        s.rpc(token, "ping").json()["result"] == {}
+        and s.accounts.list_pats("staff")[0] == stamp
+    )
+    n = s.web.post(
+        "/mcp",
+        headers=bearer(token),
+        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+    )
+    assert n.status_code == 202 and not n.content
+    assert (
+        s.web.post(
+            "/api/me/tokens",
+            headers=bearer(s.sessions["staff"]),
+            json={"allow_admin": True},
+        ).status_code
+        == 403
+    )
+    assert (
+        s.web.delete(
+            "/api/me/tokens/" + pat["id"], headers=bearer(s.sessions["peer"])
+        ).status_code
+        == 404
+    )
+    assert (
+        s.web.delete(
+            "/api/me/tokens/" + pat["id"], headers=bearer(s.sessions["staff"])
+        ).status_code
+        == 204
+    )
+    assert s.rpc(token, "ping").status_code == 401
+    expired = s.create("staff")
+    with s.accounts.tx() as db:
+        db.execute(
+            "UPDATE personal_access_token SET expires_at=? WHERE id=?",
+            ("2000-01-01", expired["id"]),
+        )
+    assert s.rpc(expired["token"], "ping").status_code == 401
+    old = s.create("staff")["token"]
+    s.accounts.set_password("staff", "changed-password")
+    assert s.rpc(old, "ping").status_code == 401
+    bulk = s.create("peer")["token"]
+    assert (
+        s.web.delete(
+            "/api/admin/accounts/peer/tokens", headers=bearer(s.sessions["editor"])
+        ).status_code
+        == 403
+    )
+    assert (
+        s.web.delete(
+            "/api/admin/accounts/peer/tokens", headers=bearer(s.sessions["owner"])
+        ).json()["revoked"]
+        == 1
+    )
+    assert s.rpc(bulk, "ping").status_code == 401
+    old = s.create("peer")["token"]
+    with s.accounts.tx() as db:
+        db.execute("DELETE FROM account WHERE name=?", ("peer",))
+    s.accounts.set_password("peer", "new-account-password")
+    assert s.rpc(old, "ping").status_code == 401
+
+
+def test_saved_config_reopens_only_for_its_web_owner(site):
+    from pulla.auth import AccountStore
+
+    created = site.create("staff", label="桌面 Agent")
+    endpoint = f"/api/me/tokens/{created['id']}/config"
+    def open_as(actor):
+        return site.web.post(endpoint, headers=bearer(site.sessions[actor]))
+
+    for actor in ("peer", "owner"):
+        assert open_as(actor).status_code == 404
+    assert site.web.post(endpoint).status_code == 401
+    assert site.web.post(endpoint, headers=bearer(created["token"])).status_code == 401
+    opened = open_as("staff")
+    assert opened.status_code == 200 and "no-store" in opened.headers["cache-control"]
+    assert opened.json()["token"] == created["token"] and opened.json()["endpoint"] == "https://office.example/mcp"
+    assert AccountStore(site.accounts.path).pat_config("staff", created["id"])["token"] == created["token"]
+    assert site.accounts.list_pats("staff")[0]["last_used_at"] is None
+    with site.accounts.tx(False) as db:
+        record = dict(db.execute("SELECT * FROM personal_access_token WHERE id=?", (created["id"],)).fetchone())
+        assert record["sealed_token"] and not record["config_digest"] and created["token"] not in str(record)
+    site.accounts.revoke_pats("staff", created["id"])
+    assert open_as("staff").status_code == 404
+    with site.accounts.tx(False) as db:
+        assert db.execute("SELECT sealed_token FROM personal_access_token WHERE id=?", (created["id"],)).fetchone()[0] is None
+
+
+def test_legacy_config_remains_usable_across_refresh_and_revocation(site):
+    from pulla.auth import AccountStore
+
+    accounts = site.accounts
+    originals = [site.create("staff") for _ in range(3)]
+    # Recreate the digest-only schema with real, already issued credentials.
+    with accounts.tx() as db:
+        db.execute("DROP INDEX idx_pat_config_digest")
+        db.execute("ALTER TABLE personal_access_token DROP COLUMN config_digest")
+        db.execute("ALTER TABLE personal_access_token DROP COLUMN sealed_token")
+        db.execute("DELETE FROM schema_migrations WHERE module=? AND version=3", (AccountStore.__module__,))
+    reopened = AccountStore(accounts.path)
+    with reopened.tx(False) as db:
+        assert db.execute("SELECT COUNT(*) FROM personal_access_token WHERE sealed_token IS NULL").fetchone()[0] == 3
+    for operation, old in zip(("revoke", "expire", "password"), originals, strict=True):
+        endpoint = f"/api/me/tokens/{old['id']}/config"
+        def open_config(_):
+            response = site.web.post(endpoint, headers=bearer(site.sessions["staff"]))
+            assert response.status_code == 200
+            return response.json()["token"]
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first, again = executor.map(open_config, (1, 2))
+        assert first == again and first != old["token"]
+        assert site.accounts.pat_config("staff", old["id"])["token"] == first
+        for value in (first, old["token"]):
+            assert site.rpc(value, "ping").status_code == 200
+            assert accounts.resolve_pat(value)["id"] == old["id"]
+        if operation == "revoke":
+            accounts.revoke_pats("staff", old["id"])
+        elif operation == "expire":
+            with accounts.tx() as db:
+                db.execute("UPDATE personal_access_token SET expires_at=? WHERE id=?", ("2000-01-01", old["id"]))
+        else:
+            accounts.set_password("staff", "changed-password")
+            site.sessions["staff"] = accounts.issue("staff")
+        assert site.web.post(endpoint, headers=bearer(site.sessions["staff"])).status_code == 404
+        for value in (first, old["token"]):
+            assert site.rpc(value, "ping").status_code == 401
+
+
+def test_live_roles_prompts_apps_and_resources(site):
+    s = site
+    editor = s.create("editor", allow_admin=True)["token"]
+    personal = s.create("editor")["token"]
+    staff = s.create("staff")["token"]
+
+    def tools(token):
+        return {
+            t["name"]: t for t in s.rpc(token, "tools/list").json()["result"]["tools"]
+        }
+
+    for pat in [staff, personal]:
+        assert "pulla_template_draft" not in tools(pat)
+        assert "pulla_app_admin_action" not in tools(pat)
+        for name in ["template_draft", "connector_manage"]:
+            assert "权限" in s.tool(pat, name, error=True)
+    admin = tools(editor)
+    assert "pulla_template_draft" in admin and "pulla_connector_manage" in admin
+    assert (
+        admin["pulla_prepare_action"]["_meta"]["ui"]["resourceUri"]
+        == "ui://pulla/confirm-action.html"
+    )
+    for name, t in admin.items():
+        if name.startswith("pulla_app_"):
+            assert t["_meta"]["ui"]["visibility"] == ["app"]
+    s.accounts.update_member("editor", {"roles": ["skill_admin"]})
+    assert "pulla_connector_manage" not in tools(editor)
+    assert "权限" in s.tool(
+        editor, "app_admin_action", {"op": "test", "preview_digest": "none"}, error=True
+    )
+    resources = s.rpc(staff, "resources/list").json()["result"]["resources"]
+    assert len(resources) == 5
+    skill = {"name": "Pulla Skill", "uri": "pulla://skill/SKILL.md", "mimeType": "text/markdown"}
+    assert skill in resources
+    doc, = s.rpc(staff, "resources/read", {"uri": skill["uri"]}).json()["result"]["contents"]
+    assert doc["mimeType"] == "text/markdown"
+    root = Path(__file__).resolve().parents[1]
+    assert doc["text"].encode() == (root / "skills/pulla/SKILL.md").read_bytes()
+    for locale in ("settings.en.ts", "settings.zh.ts"):
+        assert "pulla://skill/SKILL.md" in (root / "web/src/i18n/locales" / locale).read_text()
+    assert "pulla:template-philosophy" in str(s.rpc(staff, "prompts/list").json())
+    assert "必交" in str(s.rpc(staff, "prompts/get", {"name": "pulla:template-philosophy"}).json())
+    for r in (r for r in resources if r != skill):
+        doc = s.rpc(staff, "resources/read", {"uri": r["uri"]}).json()["result"][
+            "contents"
+        ][0]
+        assert (
+            doc["mimeType"] == "text/html;profile=mcp-app"
+            and doc["_meta"]["ui"]["prefersBorder"] is False
+        )
+        assert (
+            len(doc["text"].encode()) < 100_000
+            and "<script" in doc["text"]
+            and 'src="http' not in doc["text"]
+        )
+    s.tool(
+        staff,
+        "draft_skill",
+        {"name": "brief-guide", "body": "List the original files.", "submit": True},
+    )
+    assert "skill:brief-guide" in str(s.rpc(staff, "prompts/list").json())
+    assert "skill:brief-guide" not in str(s.rpc(personal, "prompts/list").json())
+    queue = s.tool(editor, "skill_review_queue")["items"]
+    review = s.tool(editor, "skill_review_queue", {"submission_id": queue[0]["id"]})
+    args = {
+        "submission_id": review["id"],
+        "op": "approve",
+        "preview_digest": review["preview_digest"],
+    }
+    key = None
+    assert s.tool(editor, "app_admin_action", args, key=key)["status"] == "approved"
+    s.tool(editor, "app_admin_action", args, key=key, error=True)
+    assert "original files" in str(
+        s.rpc(personal, "prompts/get", {"name": "skill:brief-guide"}).json()
+    )
+
+
+@pytest.mark.parametrize("delayed", [False, "reconcile", "manual"])
+def test_physical_files_single_dispatch_reconciliation_and_archive(site, delayed):
+    s = site
+    s.effect.delayed = bool(delayed)
+    pat = s.create("staff")["token"]
+    w = s.tool(
+        pat,
+        "open_order",
+        {"kind": BODY["kind"], "intent": "交付文件", "request_id": "client-request"},
+    )
+    ref = {"kind": w["kind"], "order_id": w["order_id"]}
+    assert "原件" in s.tool(
+        pat, "get_order", {**ref, "filename": "missing.md"}, error=True
+    )
+    assert "brief.md" in s.tool(
+        pat, "submit_step", {**ref, "step": "file", "files": []}, error=True
+    )
+    s.tool(pat, "prepare_action", {**ref, "step": "record", "proposal": {}}, error=True)
+    w = s.tool(
+        pat,
+        "submit_step",
+        {
+            **ref,
+            "step": "file",
+            "files": [
+                {
+                    "filename": "brief.md",
+                    "content_base64": base64.b64encode(b"original").decode(),
+                }
+            ],
+        },
+    )
+    assert (
+        s.tool(pat, "get_order", {**ref, "filename": "brief.md"})["file"][
+            "content_text"
+        ]
+        == "original"
+    )
+    control = {**ref, "step": "file", "op": "confirm", "revision": w["revision"]}
+    key = None
+    s.tool(pat, "app_order_control", control)
+    prepared = s.tool(
+        pat,
+        "prepare_action",
+        {**ref, "step": "record", "proposal": {"value": "before edit"}},
+    )
+    assert not s.effect.receipts and prepared["web_url"].startswith(
+        "https://office.example/ledger?"
+    )
+    args = {
+        **ref,
+        "step": "record",
+        "revision": prepared["revision"],
+        "op": "confirm",
+        "preview_digest": prepared["preview"]["preview_digest"],
+    }
+    s.tool(
+        pat,
+        "app_confirm_action",
+        {**args, "proposal": {"value": "unreviewed"}},
+        key=key,
+        error=True,
+    )
+    for invalid in ("", "stale"):
+        s.tool(
+            pat,
+            "app_confirm_action",
+            {
+                **args,
+                "op": "edit",
+                "preview_digest": invalid,
+                "proposal": {"value": "unreviewed"},
+            },
+            key=key,
+            error=True,
+        )
+    edited = s.tool(
+        pat,
+        "app_confirm_action",
+        {**args, "op": "edit", "proposal": {"value": "after edit"}},
+        key=key,
+    )
+    assert (
+        not s.effect.receipts
+        and edited["preview"]["prepared"]["after"]["value"] == "after edit"
+    )
+    s.tool(pat, "app_confirm_action", args, key=key, error=True)
+    args.update(
+        revision=edited["revision"], preview_digest=edited["preview"]["preview_digest"]
+    )
+    s.tool(
+        pat,
+        "app_confirm_action",
+        {**args, "preview_digest": "stale"},
+        key=key,
+        error=True,
+    )
+
+    def confirm(_):
+        response = s.rpc(
+            pat,
+            "tools/call",
+            {
+                "name": "pulla_app_confirm_action",
+                "arguments": args,
+                "_meta": {"io.pulla/card-key": key},
+            },
+        ).json()["result"]
+        return not response.get("isError", False)
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(confirm, range(2))) == [False, True]
+    assert len(s.effect.receipts) == 1
+    if delayed:
+        frozen = s.tool(pat, "get_order", ref)
+        assert frozen["frozen"]
+        check = {**ref, "step": "record", "request_id": s.effect.receipts[0]}
+        if delayed == "manual":
+            resolve = {
+                **check,
+                "op": "resolve",
+                "revision": frozen["revision"],
+                "outcome": "confirmed_done",
+                "note": "核对外部台账后确认已登记",
+            }
+            s.tool(
+                pat,
+                "app_confirm_action",
+                {**resolve, "request_id": ""},
+                key=key,
+                error=True,
+            )
+            s.tool(pat, "app_confirm_action", resolve, key=key)
+        else:
+            s.tool(pat, "reconcile_action", check)
+    assert (
+        s.tool(pat, "search_archive", {**ref, "filename": "brief.md"})["file"][
+            "content_text"
+        ]
+        == "original"
+    )
+    assert (
+        s.tool(pat, "search_archive", {"q": "交付"})["total"] == 1
+        and len(s.effect.receipts) == 1
+    )
+    peer = s.create("peer")["token"]
+    assert s.tool(peer, "search_archive", ref)["goal_met"]
+    s.accounts.save_policy(
+        BODY["kind"],
+        {"access_mode": "scoped", "allowed_actors": ["staff"], "allowed_groups": []},
+    )
+    assert not s.tool(peer, "list_templates")["templates"]
+    assert not s.tool(peer, "search_archive", {"q": "交付"})["items"]
+    for tool, params in [
+        ("get_order", ref),
+        ("search_archive", {"order_id": w["order_id"]}),
+        ("open_order", {"kind": w["kind"], "intent": "x"}),
+    ]:
+        s.tool(peer, tool, params, error=True)
+    group = s.accounts.change_group(
+        None, "POST", {"name": "资料归档组", "members": ["peer"]}
+    )["id"]
+    s.accounts.save_policy(
+        BODY["kind"], {"access_mode": "scoped", "allowed_groups": [group]}
+    )
+    assert s.tool(peer, "search_archive", ref)["goal_met"]
+    s.accounts.update_member("peer", {"groups": []})
+    assert not s.tool(peer, "search_archive", {"q": "交付"})["items"]
+
+
+def test_card_controls_keep_revisions_and_lineage(site):
+    s = site
+    name = "support_files"
+    steps = [
+        {
+            **BODY["slots"][0],
+            "id": ident,
+            "optional": ident == "middle",
+            "expected_files": [ident + ".md"],
+        }
+        for ident in ("first", "middle", "last")
+    ]
+    s.app.state.templates.registry.register(
+        load_pack(
+            {
+                **BODY,
+                "kind": name,
+                "slots": steps,
+                "routes": [
+                    {
+                        "id": "standard",
+                        "label": "归档",
+                        "steps": ["first", "middle", "last"],
+                        "confirm": [],
+                    }
+                ],
+            }
+        )
+    )
+    pat = s.create("staff")["token"]
+    order = s.tool(pat, "open_order", {"kind": name, "intent": "归档测试"})
+    ref = {"kind": name, "order_id": order["order_id"]}
+    first = {
+        "step": "first",
+        "files": [{"filename": "first.md", "content_text": "第一份资料"}],
+    }
+    order = s.tool(pat, "submit_step", {**ref, **first})
+    rename = {**ref, "op": "rename", "subject": "资料包", "revision": order["revision"]}
+    key = None
+    order = s.tool(pat, "app_order_control", rename, key=key)
+    assert order["subject"] == "资料包"
+    s.tool(pat, "app_order_control", rename, key=key, error=True)
+    for op, step in [("skip", "middle"), ("redo", "first")]:
+        order = s.tool(
+            pat,
+            "app_order_control",
+            {**ref, "op": op, "step": step, "revision": order["revision"]},
+            key=key,
+        )
+    assert "middle" in order["last_cascade"]["cleared"]
+    order = s.tool(pat, "submit_step", {**ref, **first})
+    done = s.tool(
+        pat,
+        "app_order_control",
+        {**ref, "op": "close", "step": "middle", "revision": order["revision"]},
+        key=key,
+    )
+    assert done["goal_met"]
+    args = {
+        **ref,
+        "op": "continue",
+        "revision": done["revision"],
+        "intent": "承接资料",
+        "request_id": "continue-once",
+    }
+    next_order = s.tool(pat, "app_order_control", args, key=key)
+    assert next_order["order_id"] != ref["order_id"]
+    assert (
+        s.tool(pat, "app_order_control", args, key=key)["order_id"]
+        == next_order["order_id"]
+    )
+
+
+def test_template_rehearsal_publish_and_connector_directory(site):
+    s = site
+    pat = s.create("editor", allow_admin=True)["token"]
+    consumer = s.create("peer")["token"]
+    t = s.tool(pat, "template_draft", {"op": "create", "title": "技术资料"})
+    draft = {
+        **BODY,
+        "title": "技术资料",
+        "kind": "technical_docs",
+        "slots": [BODY["slots"][0]],
+        "routes": [
+            {"id": "standard", "label": "正常归档", "steps": ["file"], "confirm": []}
+        ],
+    }
+    fresh = s.tool(
+        pat,
+        "template_draft",
+        {
+            "op": "save",
+            "template_id": t["id"],
+            "draft_no": t["draft_no"],
+            "draft": draft,
+        },
+    )
+    args = {"template_id": t["id"], "draft_no": fresh["draft_no"], "op": "publish"}
+    assert fresh["ready"]
+    key = None
+    assert (
+        s.tool(pat, "app_publish_template", {**args, "op": "rehearse"}, key=key)[
+            "rehearsal"
+        ]["status"]
+        == "in_progress"
+    )
+    s.tool(pat, "app_publish_template", {**args, "draft_no": 0}, key=key, error=True)
+    assert (
+        s.tool(pat, "app_publish_template", args, key=key)["publication"]["version"]
+        == 1
+    )
+    s.tool(pat, "app_publish_template", args, key=key, error=True)
+    assert any(
+        t["kind"] == "technical_docs"
+        for t in s.tool(consumer, "list_templates")["templates"]
+    )
+    assert (
+        s.tool(pat, "template_insights", {"template_id": t["id"]})["friction"]["orders"]
+        == 0
+    )
+    examples = Path(__file__).resolve().parents[1] / "examples" / "connectors"
+    bundle = json.loads(next(examples.glob("*.connector.json")).read_text())
+    directory = s.app.state.templates.connectors
+    installed = directory.import_pack("editor", bundle, True)
+    detail = s.tool(
+        pat, "connector_manage", {"op": "get", "connector_id": installed["id"]}
+    )
+    assert (
+        detail["capabilities"]
+        and detail["mode"] == "connector"
+        and "spec" not in detail["capabilities"][0]
+    )
+    cap = {
+        **bundle["capabilities"][0],
+        "name": "inline", "driver": "http_declarative", "kind": "capture",
+        "spec": {"endpoint": "https://" + bundle["connector"]["allowed_hosts"][0] + "/lookup", "method": "GET",
+                 "headers": {"Authorization": "literal-credential"}},
+    }
+    saved = s.tool(pat, "connector_manage", {"op": "save", "connector_slug": installed["slug"], "capability": cap})
+    assert any(c["name"].endswith(".inline") for c in saved["capabilities"])
+    assert "literal-credential" not in str(saved)
+
+
+def test_connector_test_card_executes_in_test_environment(site):
+    from pulla.packs.onboarding import Finance, install_templates
+
+    s = site
+    templates = s.app.state.templates
+    install_templates(templates)
+    pat = s.create("editor", allow_admin=True)["token"]
+    listed = s.tool(pat, "connector_manage")["connectors"]
+    cid = next(c["id"] for c in listed if c["slug"] == "demo-finance")
+    detail = s.tool(pat, "connector_manage", {"op": "get", "connector_id": cid})
+    cap = next(c for c in detail["capabilities"] if c["name"] == "demo-finance.book")
+    args = {
+        "op": "test",
+        "connector_id": cid,
+        "name": cap["name"],
+        "preview_digest": cap["preview_digest"],
+    }
+    key = None
+    s.tool(
+        pat,
+        "app_admin_action",
+        {**args, "preview_digest": "stale"},
+        key=key,
+        error=True,
+    )
+    finished = s.tool(pat, "app_admin_action", args, key=key)
+    result = finished["trial"]["result"]
+    assert result["receipt"]["amount_yuan"] == 128
+    assert next(c for c in finished["capabilities"] if c["name"] == cap["name"])[
+        "verified_at"
+    ]
+    for environment, expected in [("test", 1), ("prod", 0)]:
+        store = Finance(
+            templates.forge.secrets.root.parent / f"demo_finance_{environment}.sqlite"
+        )
+        with store.tx(False) as db:
+            assert (
+                db.execute(
+                    "SELECT COUNT(*) FROM demo_booking WHERE request=? AND order_id LIKE ?",
+                    (result["request_id"], environment + "/%"),
+                ).fetchone()[0]
+                == expected
+            )
+
+
+def test_connector_migration_owner_credentials_and_one_click_dispatch(site, external, monkeypatch):
+    s = site
+    base, calls = external
+    s.accounts.update_member("editor", {"roles": ["connector_admin"]})
+    connector_pat = s.create("editor", allow_admin=True)["token"]
+    s.accounts.update_member("owner", {"roles": ["super_admin"]})
+    manager = s.create("owner", allow_admin=True)["token"]
+    personal = {name: s.create(name)["token"] for name in ("staff", "peer", "owner")}
+    system = {"slug": "kingdee", "name": "业务系统", "allowed_hosts": ["localhost"], "base_url_test": base + "/test",
+              "base_url_prod": base + "/prod", "credential_fields": ["application"], "personal_credential_fields": ["user_token"]}
+    credentials = {"test": {"application": "shared-test"}, "prod": {"application": "shared-prod"}}
+    create = {"op": "create_connector", "connector": system, "credentials": credentials}
+    s.tool(personal["staff"], "connector_manage", create, error=True)
+    result = s.tool(connector_pat, "connector_manage", create)
+    cid = result["id"]
+    assert "shared-test" not in str(result) and result["credentials"]["test"]["keys"] == ["application"]
+    update = {"op": "update_connector", "connector_slug": "kingdee"}
+    s.tool(connector_pat, "connector_manage", {**update, "connector": {"personal_credential_fields": ["application"]}}, error=True)
+    s.tool(connector_pat, "connector_manage", {**update, "connector": {"description": "验收系统"}})
+
+    def me(actor, method="get", path="", **kwargs):
+        return getattr(s.web, method)("/api/me/connector-credentials" + path, headers=bearer(s.sessions[actor]), **kwargs)
+
+    def put(actor, env, value):
+        response = me(actor, "put", "/" + cid, json={"environment": env, "credentials": {"user_token": value}})
+        assert response.status_code == 200 and value not in response.text
+        assert response.json()["credentials"][env] == {"keys": ["user_token"], "configured": True}
+
+    assert me("staff").headers["cache-control"] == "no-store"
+    assert me("staff", "put", "/" + cid, json={"actor": "peer", "environment": "prod", "credentials": {}}).status_code == 400
+    assert me("staff", "put", "/" + cid, json={"environment": "prod", "credentials": {"application": "other"}}).status_code == 400
+    assert me("staff", "delete", "/" + cid).status_code == 400
+    put("editor", "test", "tester-identity")
+    put("staff", "prod", "staff-identity")
+    assert not me("peer").json()["connectors"][0]["credentials"]["prod"]["configured"]
+    put("peer", "prod", "peer-identity")
+    cap = {"name": "record", "title": "登记收据", "kind": "action", "driver": "http_declarative",
+           "default_output_file": "receipt.json", "param_schema": [],
+           "spec": {"endpoint": "record?api_key=literal-option", "method": "POST", "sync_receipt": True,
+                    "headers": {"X-Token": "${cred.user_token}", "Authorization": "Bearer inline-example"},
+                    "body_template": {"application": "${cred.application}"}}}
+    detail = s.tool(connector_pat, "connector_manage", {"op": "save", "connector_slug": "kingdee", "capability": cap})
+    trial = {"op": "test", "connector_id": cid, "name": "kingdee.record", "preview_digest": detail["capabilities"][0]["preview_digest"]}
+    checked = s.tool(connector_pat, "app_admin_action", trial)
+    assert "tester-identity" not in str(checked) and "literal-option" not in str(checked)
+    assert calls[-1] == ("/test/record?api_key=literal-option", {"application": "shared-test"}, "tester-identity")
+    assert me("editor", "delete", "/" + cid + "?environment=test").json()["credentials"]["test"]["keys"] == []
+    assert "系统凭证" in s.tool(connector_pat, "app_admin_action", {**trial, "preview_digest": checked["capabilities"][0]["preview_digest"]}, error=True)
+
+    init = s.rpc(manager, "initialize", {"protocolVersion": "2025-11-25", "clientInfo": {"name": "test"}}).json()["result"]
+    assert 0 < len(init["instructions"]) <= 250
+    assert all(x in init["instructions"] for x in ("坍缩", "Workflow", "pulla_list_templates"))
+    t = s.tool(manager, "template_draft", {"op": "create", "title": "登记回执"})
+    draft = {"kind": "personal_receipt", "title": "登记回执", "goals": {"full": "登记完毕"},
+             "slots": [{"id": "record", "kind": "action", "label": "登记", "description": "确认后登记",
+                        "expected_files": ["receipt.json"], "connector_tool": "kingdee.record", "input_bindings": {}}],
+             "routes": [{"id": "full", "label": "登记", "steps": ["record"]}]}
+    saved = s.tool(manager, "template_draft", {"op": "save", "template_id": t["id"], "draft_no": t["draft_no"], "draft": draft})
+    assert saved["ready"], saved["issues"]
+    publication = s.tool(manager, "app_publish_template", {"op": "publish", "template_id": t["id"], "draft_no": saved["draft_no"]})
+    assert publication["publication"]["version"] == 1
+    for actor in ("staff", "peer", "owner"):
+        pat = personal[actor]
+        order = s.tool(pat, "open_order", {"kind": draft["kind"], "intent": "登记一份真实回执"})
+        ref = {"kind": draft["kind"], "order_id": order["order_id"], "step": "record"}
+        preview = s.tool(pat, "prepare_action", {**ref, "proposal": {}})
+        args = {**ref, "op": "confirm", "revision": preview["revision"], "preview_digest": preview["preview"]["preview_digest"]}
+        count = len(calls)
+        if actor == "owner":
+            msg = s.tool(pat, "app_confirm_action", args, error=True)
+            assert "user_token" in msg and "https://office.example/me/settings?tab=credentials" in msg
+            assert len(calls) == count
+            # The same preview remains executable after the owner supplies their own credential.
+            put(actor, "prod", "owner-identity")
+        if actor == "peer":
+            # A rotation immediately after confirmation must not invalidate an already logged dispatch.
+            box = s.app.state.templates.forge.secrets
+            get_json = box.get_json
+            reads = []
+            def read_once(key):
+                if key.startswith("work-prod-kingdee--actor--"):
+                    reads.append(key)
+                    if len(reads) > 1:
+                        return {}
+                return get_json(key)
+            with monkeypatch.context() as patch:
+                patch.setattr(box, "get_json", read_once)
+                finished = s.tool(pat, "app_confirm_action", args)
+            assert len(reads) == 1
+        else:
+            finished = s.tool(pat, "app_confirm_action", args)
+        assert calls[-1] == ("/prod/record?api_key=literal-option", {"application": "shared-prod"}, actor + "-identity")
+        assert actor + "-identity" not in str(finished)
+        s.tool(pat, "app_confirm_action", args, error=True)
+        assert len(calls) == count + 1
+    assert me("staff", "delete", "/" + cid + "?environment=prod").json()["credentials"]["prod"]["keys"] == []
+    assert me("peer").json()["connectors"][0]["credentials"]["prod"]["configured"]
+    box = s.app.state.templates.forge.secrets
+    files = list(box.root.glob("work-*--actor--*.json"))
+    assert files and all("identity" not in f.read_text() for f in files)
+
+
+def test_private_mcp_source_discovery_and_sealed_execution(site, external):
+    s = site
+    base, calls = external
+    s.accounts.update_member("editor", {"roles": ["connector_admin"]})
+    pat = s.create("editor", allow_admin=True)["token"]
+    def manage(op, **args):
+        return s.tool(pat, "connector_manage", {"op": op, **args})
+    source = {"name": "accounting", "url": base + "/source", "headers": {"X-Application": "registered-app"},
+              "auth_schema": [{"key": "token", "header": "X-Token"}], "credentials": {"token": "source-identity"}}
+    registered = manage("register_mcp_source", source=source)
+    assert [t["name"] for t in registered["tools"]] == ["inspect"]
+    assert "source-identity" not in str(registered) and "registered-app" not in str(registered)
+    mcp = s.app.state.harness.mcp
+    assert not mcp.catalog("staff")
+    assert s.web.post("/api/mcp/subscriptions", headers=bearer(s.sessions["staff"]), json={"service": "accounting"}).status_code >= 400
+    assert not mcp.freeze("staff", work_tools=["mcp__accounting__inspect"])["tools"]
+    assert manage("register_mcp_source", source={"name": "accounting", "url": source["url"]})["tools"] == registered["tools"]
+    cid = manage("create_connector", connector={"slug": "accounts", "name": "财务"})["id"]
+    cap = {"name": "inspect", "kind": "capture", "driver": "mcp_sealed", "default_output_file": "record.json",
+           "spec": {"service": "accounting", "capture": "inspect", "mcp_arg_map": {"request_type": "lookup"}}}
+    saved = manage("save", connector_id=cid, capability=cap)
+    result = s.tool(pat, "app_admin_action", {"op": "test", "connector_id": cid, "name": "accounts.inspect",
+                    "preview_digest": saved["capabilities"][0]["preview_digest"]})
+    assert result["trial"]["result"]["doc"] == "ok" and "source-identity" not in str(result)
+    assert calls[-1][1]["method"] == "tools/call" and calls[-1][2] == "source-identity"
+
+
+def test_opt_in_strict_card_requires_web_approval_for_this_pat(tmp_path, backend):
+    s = Site(tmp_path, strict=True)
+    pat = s.create("staff")["token"]
+    order = s.tool(pat, "open_order", {"kind": BODY["kind"], "intent": "留档"})
+    ref = {"kind": order["kind"], "order_id": order["order_id"]}
+    order = s.tool(pat, "submit_step", {**ref, "step": "file", "files": [{"filename": "brief.md", "content_text": "交付原件"}]})
+    args = {**ref, "step": "file", "op": "confirm", "revision": order["revision"]}
+    assert "本人" in s.tool(pat, "app_order_control", args, error=True)
+    key = s.authorize("staff", pat, "app_order_control", args)
+    other = s.create("staff")["token"]
+    assert s.tool(other, "app_order_control", args, key=key)["needs_pairing"]
+    s.tool(pat, "app_order_control", args, key=key)
+    s.tool(pat, "app_order_control", args, key=key, error=True)
+
+
+def test_file_limits_and_rejected_content():
+    from pulla.mcp_server.orders import FILE_LIMIT, uploads
+
+    assert (
+        len(uploads([{"filename": "max", "content_text": "x" * FILE_LIMIT}])["max"])
+        == FILE_LIMIT
+    )
+    for f in [
+        {"filename": "large", "content_text": "x" * (FILE_LIMIT + 1)},
+        {"filename": "wrong", "content_base64": "??"},
+        {"filename": "both", "content_base64": "Zg==", "content_text": "f"},
+    ]:
+        with pytest.raises(ValueError):
+            uploads([f])

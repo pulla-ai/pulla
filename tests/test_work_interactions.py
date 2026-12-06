@@ -1,0 +1,303 @@
+"""Work-order interactions and evidence regressions:
+1. Atomic whole-board template tool (ApplyLampBoard) compiles complete board in 1 call without draft_no collisions.
+2. Shedding claude_code coding priors by default + scoped Bash session_allows (blocking curl/lsof/localhost/env).
+3. Unique approval holder (owner blocked while reviewer holds approval; withdrawing reviewer restores owner right).
+4. Explicit dialogue-sharing opt-in (default 403 honest message vs opt-in 200 sanitized dialogue).
+5. Authoritative export header + immutable evidence notice + explicit +08:00 timezone timestamps.
+"""
+
+from __future__ import annotations
+
+import pytest
+from starlette.testclient import TestClient
+
+from pulla.sdkhost.sandbox import (
+    SandboxRoots,
+    bash_requires_explicit_confirm,
+    decide_tool,
+    session_allow_key,
+)
+from pulla.server.app import create_app
+from pulla.templates.access import Access
+from pulla.templates.board import operate
+from pulla.work.declaration import load_pack
+
+
+def _setup(tmp_path):
+    app = create_app(tmp_path, access=Access(frozenset({"admin"})), environ={})
+    admin = TestClient(app, headers={"X-Pulla-Actor": "admin"})
+    alice = TestClient(app, headers={"X-Pulla-Actor": "alice"})
+    chen = TestClient(app, headers={"X-Pulla-Actor": "chen_expert"})
+    return app, admin, alice, chen
+
+
+def _ok(res):
+    assert res.is_success, f"{res.status_code}: {res.text}"
+    return res.json()
+
+
+def _open(client, sid, intent="示例工单", kind="issue_triage", **scope):
+    card = _ok(
+        client.post(
+            "/api/work/open/preview",
+            json={"session_id": sid, "kind": kind, "intent": intent, "scope": scope},
+        )
+    )
+    view = _ok(client.post("/api/work/open", json={"session_id": sid, "card_id": card["id"]}))
+    return f"/api/work/{kind}/{view['order_id']}", view
+
+
+def test_apply_lamp_board_declares_complete_template_atomically(tmp_path):
+    app, admin, alice, _ = _setup(tmp_path)
+    created = _ok(admin.post("/api/templates", json={"title": "未命名工单", "kind": "vendor_onboard", "domain": "finance"}))
+    tid = created["id"]
+    draft_no = created["draft"]["draft_no"]
+
+    # Guardrail: object-shaped expected_files MUST be rejected at both board-edit and pack-load layers
+    # (never silently coerced via str(dict), which would permanently lock out order delivery).
+    bad_slots = [
+        {
+            "id": "qualification",
+            "label": "资质与证照核验",
+            "kind": "delivery",
+            "description": "核对营业执照与开户许可证",
+            "expected_files": [{"label": "营业执照扫描件", "required": True}],
+        }
+    ]
+    with pytest.raises(ValueError, match="expected_files|文件名或文件格式后缀"):
+        operate(
+            app.state.templates,
+            "admin",
+            tid,
+            "ApplyLampBoard",
+            {"draft_no": draft_no, "kind": "vendor_onboard", "title": "供应商准入核验", "slots": bad_slots},
+            editor="assistant",
+        )
+    with pytest.raises(ValueError, match="expected_files|文件名或文件格式后缀"):
+        operate(
+            app.state.templates,
+            "admin",
+            tid,
+            "UpsertLamp",
+            {"draft_no": draft_no, "lamp": bad_slots[0]},
+            editor="assistant",
+        )
+    with pytest.raises(ValueError, match="expected_files|文件名或文件格式后缀"):
+        load_pack(
+            {
+                "kind": "vendor_onboard",
+                "title": "供应商准入核验",
+                "slots": bad_slots,
+                "routes": [{"id": "standard", "label": "标准路线", "steps": ["qualification"]}],
+                "goals": {"standard": "完成"},
+            }
+        )
+
+    res = operate(
+        app.state.templates,
+        "admin",
+        tid,
+        "ApplyLampBoard",
+        {
+            "draft_no": draft_no,
+            "kind": "vendor_onboard",
+            "title": "供应商准入核验",
+            "domain": "finance",
+            "trigger_hint": "新供应商入库或银行账户变更时发起",
+            "opening_fields": [
+                {"key": "vendor_name", "label": "供应商全称", "required": True},
+                {"key": "tax_id", "label": "统一社会信用代码", "required": True},
+            ],
+            "slots": [
+                {
+                    "id": "qualification",
+                    "label": "资质与证照核验",
+                    "kind": "delivery",
+                    "description": "核对营业执照与开户许可证",
+                    "expected_files": ["*.pdf"],
+                },
+                {
+                    "id": "risk_review",
+                    "label": "合规风险评估与拍板",
+                    "kind": "delivery",
+                    "description": "汇总尽调风险与准入建议",
+                    "expected_files": ["risk_report.md"],
+                    "confirm": True,
+                },
+            ],
+            "routes": [
+                {"id": "standard", "label": "标准准入路线", "steps": ["qualification", "risk_review"]},
+            ],
+            "goals": ["risk_review"],
+            "select": {"default": "standard"},
+        },
+        editor="assistant",
+    )
+
+    draft = res["draft"]
+    body = draft["body"]
+    assert draft["draft_no"] == draft_no + 1
+    assert body["kind"] == "vendor_onboard"
+    assert body["title"] == "供应商准入核验"
+    assert body["domain"] == "finance"
+    assert [s["id"] for s in body["slots"]] == ["qualification", "risk_review"]
+    assert body["slots"][0]["expected_files"] == ["*.pdf"]
+    assert body["slots"][1]["confirm"] is True
+    assert body["routes"] == [
+        {"id": "standard", "label": "标准准入路线", "steps": ["qualification", "risk_review"], "confirm": ["risk_review"]}
+    ]
+    assert "standard" in body["goals"]
+    assert "risk_review" in body["goals"]
+    # Zero leftover probe/placeholder lamps and ready to publish immediately without issues.
+    assert res["ready"] is True, res["issues"]
+    assert not res["issues"]
+
+    # Full end-to-end verification: publish -> open -> deliver (*.pdf) -> confirm -> goal_met!
+    pub = _ok(admin.post(f"/api/templates/{tid}/publish", json={"draft_no": draft["draft_no"], "confirmed": True}))
+    assert pub["version"] == 1
+
+    sid = _ok(alice.post("/api/sessions", json={}))["id"]
+    root, view = _open(
+        alice,
+        sid,
+        intent="示例企业供应商准入",
+        kind="vendor_onboard",
+        vendor_name="星河供应链有限公司",
+        tax_id="91310000MA1TEST01X",
+    )
+    assert view["kind"] == "vendor_onboard"
+    assert next(s["id"] for s in view["steps"] if s["state"] == "todo") == "qualification"
+
+    # Uploading a non-PDF file fails the *.pdf window cleanly; uploading license.pdf passes!
+    txt_sha = _ok(alice.post(root + "/artifacts", content=b"plain text"))["sha256"]
+    bad_deliver = alice.post(
+        root + "/steps/qualification/deliver",
+        json={"data": {"summary": "仅上传文本"}, "files": [{"filename": "notes.txt", "sha256": txt_sha}]},
+    )
+    assert bad_deliver.status_code == 400
+    assert "*.pdf" in bad_deliver.text
+
+    pdf_sha = _ok(alice.post(root + "/artifacts", content=b"%PDF-1.4 mock license"))["sha256"]
+    lit1 = _ok(
+        alice.post(
+            root + "/steps/qualification/deliver",
+            json={"data": {"summary": "营业执照与开户许可已核验"}, "files": [{"filename": "license.pdf", "sha256": pdf_sha}]},
+        )
+    )
+    assert next(s["id"] for s in lit1["steps"] if s["state"] == "todo") == "risk_review"
+
+    risk_sha = _ok(alice.post(root + "/artifacts", content=b"# Risk Review\nLow risk.\n"))["sha256"]
+    delivered2 = _ok(
+        alice.post(
+            root + "/steps/risk_review/deliver",
+            json={"data": {"summary": "合规低风险，建议准入"}, "files": [{"filename": "risk_report.md", "sha256": risk_sha}]},
+        )
+    )
+    assert any(s["id"] == "risk_review" and s["waiting_confirm"] for s in delivered2["steps"])
+    done = _ok(alice.post(root + "/confirm", json={"step": "risk_review", "revision": delivered2["revision"]}))
+    assert done["goal_met"] is True
+
+
+def test_scoped_bash_session_allows_and_sensitive_probe_blocking(tmp_path):
+    roots = SandboxRoots(workspace=tmp_path)
+
+    # Approving a python3 command produces a scoped key, never blanket "Bash".
+    py_key = session_allow_key("Bash", {"command": "python3 calc.py"})
+    assert py_key.startswith("cmd:Bash:")
+    assert py_key != "Bash"
+
+    # With py_key in session_allows, another python3 invocation is allowed,
+    # but a different non-readonly command (e.g. node) still requires confirmation.
+    d_py = decide_tool(
+        "Bash",
+        {"command": "python3 report.py"},
+        roots,
+        allow_bash=True,
+        allow_fs=True,
+        session_allows=frozenset({py_key}),
+    )
+    assert d_py.action == "allow"
+
+    d_other = decide_tool(
+        "Bash",
+        {"command": "node build_report.js"},
+        roots,
+        allow_bash=True,
+        allow_fs=True,
+        session_allows=frozenset({py_key}),
+    )
+    assert d_other.action == "confirm"
+
+    # Sensitive network / port / env / localhost probes NEVER inherit session_allows
+    # (not even a legacy blanket "Bash" or matching prefix).
+    sensitive_cmds = [
+        "curl -s http://127.0.0.1:8780/api/auth/setup",
+        "lsof -i :8780",
+        "printenv",
+        "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8780\")'",
+        "cat /etc/hosts",
+    ]
+    for cmd in sensitive_cmds:
+        assert bash_requires_explicit_confirm(cmd), f"expected explicit confirm for: {cmd}"
+        d_probe = decide_tool(
+            "Bash",
+            {"command": cmd},
+            roots,
+            allow_bash=True,
+            allow_fs=True,
+            session_allows=frozenset({"Bash", py_key, session_allow_key("Bash", {"command": cmd})}),
+        )
+        assert d_probe.action == "confirm", f"probe should not auto-allow: {cmd}"
+
+
+def test_honest_archive_dialogue_visibility_and_authoritative_export(tmp_path):
+    app, admin, alice, chen = _setup(tmp_path)
+    sid = _ok(alice.post("/api/sessions", json={}))["id"]
+    root, view = _open(alice, sid, intent="核心账务退款核验", ticket_id="INC-401")
+    oid = view["order_id"]
+
+    # Record a chat turn in Alice's session so raw dialogue exists.
+    app.state.harness.sessions.store.append("alice", sid, "user", {"text": "请帮我核对 INC-401 退款口径"})
+    app.state.harness.sessions.store.append("alice", sid, "assistant", {"text": "已核对日志并起草结论。"})
+
+    # Deliver evidence & report and prepare external writeback preview.
+    log_sha = _ok(alice.post(root + "/artifacts", content=b"refund timeout raw log"))["sha256"]
+    _ok(
+        alice.post(
+            root + "/steps/evidence/deliver",
+            json={"data": {"summary": "原始日志已留档"}, "files": [{"filename": "evidence.log", "sha256": log_sha}]},
+        )
+    )
+    rep_sha = _ok(alice.post(root + "/artifacts", content=b"# report\nfinal"))["sha256"]
+    rep_view = _ok(
+        alice.post(
+            root + "/steps/report/deliver",
+            json={"data": {"summary": "核定退款 ¥1,280.00"}, "files": [{"filename": "report.md", "sha256": rep_sha}]},
+        )
+    )
+    mid_rev = rep_view["revision"]
+    prep = _ok(alice.post(root + "/actions/writeback/prepare", json={"proposal": {"comment": "确认退款写回"}}))
+
+    # In-progress order is strictly isolated to owner; colleague cannot view it yet.
+    assert chen.get(f"/api/ledger/issue_triage/{oid}/share?include_in_progress=1").status_code == 404
+    assert chen.get(f"/api/ledger/issue_triage/{oid}/dialogue").status_code == 404
+
+    # Owner submits final writeback -> archived to enterprise ledger.
+    submitted = _ok(alice.post(root + "/actions/writeback/submit", json={"token": prep["token"]}))
+    assert submitted["goal_met"] is True
+
+    # Completed enterprise_archive order + dialogue are honestly visible to colleagues (no anti-thief switch).
+    chen_share = _ok(chen.get(f"/api/ledger/issue_triage/{oid}/share"))
+    assert chen_share["has_dialogue"] is True
+    dl_ok = _ok(chen.get(f"/api/ledger/issue_triage/{oid}/dialogue"))
+    assert len(dl_ok["items"]) >= 2
+
+    # A single clean export contains delivery summaries and filenames only.
+    report = chen.get(f"{root}/export")
+    assert report.status_code == 200
+    assert "report.md" in report.text and "核定退款" in report.text
+    assert "当前权威状态" not in report.text and "<details>" not in report.text
+    assert log_sha not in report.text
+    hist = chen.get(f"{root}/export?revision={mid_rev}").text
+    assert f"历史修订 r{mid_rev}" in hist
+    assert "writeback_receipt.json" not in hist

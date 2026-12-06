@@ -1,0 +1,188 @@
+{
+  "kind": "issue_triage",
+  "version": 1,
+  "title": "问题排查与回执",
+  "domain": "support",
+  "trigger_hint": "当用户需要正式排查一个问题单、沉淀证据报告或向外部工单系统写回结论时开单；单纯询问状态或概念解释时不开单。",
+  "opening_fields": [
+    {
+      "name": "ticket_id",
+      "type": "text",
+      "label": "原单编号",
+      "required": false
+    },
+    {
+      "name": "with_fix",
+      "type": "boolean",
+      "label": "是否需要登记修复记录",
+      "default": false
+    }
+  ],
+  "goals": {
+    "report": "排查报告与建议",
+    "verified": "写回并核验"
+  },
+  "hooks": {
+    "normalize": "issue_triage.normalize"
+  },
+  "slots": [
+    {
+      "id": "snapshot",
+      "label": "原单快照",
+      "description": "读取标题、描述、评论、状态和负责人。",
+      "kind": "capture",
+      "handler": "issue_triage.read_ticket",
+      "tool": "ReadTicketSnapshot",
+      "expected_files": [
+        "snapshot.json"
+      ]
+    },
+    {
+      "id": "evidence",
+      "label": "补充证据与材料",
+      "description": "交付日志、截图或查询样本。",
+      "kind": "delivery",
+      "optional": true,
+      "expected_files": [
+        "evidence"
+      ]
+    },
+    {
+      "id": "report",
+      "label": "排查报告与建议",
+      "description": "写明结论、证据和建议回复。",
+      "kind": "delivery",
+      "stoppable": true,
+      "expected_files": [
+        "report.md"
+      ]
+    },
+    {
+      "id": "fix_log",
+      "label": "修复与验证记录",
+      "description": "登记修复方式、变更号与验证结果。",
+      "kind": "delivery",
+      "optional": true,
+      "expected_files": [
+        "fix_log"
+      ]
+    },
+    {
+      "id": "writeback",
+      "label": "回执写回",
+      "description": "核对变更后，由本人确认后写回。",
+      "kind": "action",
+      "handler": "issue_triage.write_ticket",
+      "tool": "PrepareWorkAction",
+      "expected_files": [
+        "writeback_receipt.json"
+      ]
+    },
+    {
+      "id": "verified",
+      "label": "写回读回核验",
+      "description": "核对同一次写回的实际结果。",
+      "kind": "capture",
+      "handler": "issue_triage.verify_writeback",
+      "stoppable": true,
+      "expected_files": [
+        "verify_receipt.json"
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "id": "local",
+      "label": "无原单本地调查",
+      "steps": [
+        "evidence",
+        "report"
+      ],
+      "available_when": {
+        "falsy": "ticket_id"
+      },
+      "confirm": [
+        "report"
+      ]
+    },
+    {
+      "id": "with_fix",
+      "label": "含修复记录并回执",
+      "steps": [
+        "snapshot",
+        "evidence",
+        "report",
+        "fix_log",
+        "writeback",
+        "verified"
+      ],
+      "available_when": {
+        "all": [
+          {
+            "truthy": "ticket_id"
+          },
+          {
+            "truthy": "with_fix"
+          }
+        ]
+      },
+      "confirm": []
+    },
+    {
+      "id": "standard",
+      "label": "常规排查并回执",
+      "steps": [
+        "snapshot",
+        "evidence",
+        "report",
+        "writeback",
+        "verified"
+      ],
+      "available_when": {
+        "all": [
+          {
+            "truthy": "ticket_id"
+          },
+          {
+            "falsy": "with_fix"
+          }
+        ]
+      },
+      "confirm": []
+    }
+  ],
+  "select": [
+    {
+      "route": "local",
+      "when": {
+        "falsy": "ticket_id"
+      }
+    },
+    {
+      "route": "with_fix",
+      "when": {
+        "all": [
+          {
+            "truthy": "ticket_id"
+          },
+          {
+            "truthy": "with_fix"
+          }
+        ]
+      }
+    },
+    {
+      "route": "standard",
+      "when": {
+        "all": [
+          {
+            "truthy": "ticket_id"
+          },
+          {
+            "falsy": "with_fix"
+          }
+        ]
+      }
+    }
+  ]
+}

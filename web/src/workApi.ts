@@ -1,0 +1,324 @@
+import { request } from "./api";
+import type { Parameter } from "./connectors";
+import { t, type MessageKey } from "./i18n";
+
+const domainKeys: Record<string, MessageKey> = {
+  general: "work.domain.general",
+  support: "work.domain.support",
+  ops: "work.domain.ops",
+  finance: "work.domain.finance",
+  hr: "work.domain.hr",
+  ecommerce: "work.domain.ecommerce",
+  marketing: "work.domain.marketing",
+  data: "work.domain.data",
+  customer: "work.domain.customer",
+  customer_service: "work.domain.customer_service",
+  customer_success: "work.domain.customer_success",
+  supply: "work.domain.supply",
+  factory: "work.domain.factory",
+  brand: "work.domain.brand",
+  it: "work.domain.it",
+  management: "work.domain.management",
+};
+export function domainText(code?: string) {
+  if (!code) return t("work.domain.general");
+  const key = domainKeys[code];
+  return key ? t(key) : code;
+}
+
+export interface Field {
+  name: string;
+  label: string;
+  type: string;
+  required?: boolean;
+  default?: unknown;
+  options?: string[];
+}
+export interface TemplateLampPreview {
+  id: string;
+  label: string;
+  kind: string;
+  confirm?: boolean;
+  optional?: boolean;
+  stoppable?: boolean;
+  expected_files?: string[];
+}
+export function routeLabel(label: string, steps?: number) {
+  const name = label.replace(/\s*[\uFF08(]\d+\s*(?:\u6B65|\u8282\u70B9|steps?)[\uFF09)]\s*$/i, "");
+  if (steps === undefined) return name;
+  return steps === 1
+    ? t("work.routeStepSingle", { name, count: steps })
+    : t("work.routeSteps", { name, count: steps });
+}
+
+export interface CatalogueItem {
+  connector_unverified?: boolean;
+  tags?: string[]; route_lengths?: Record<string,number>;
+  connector_names?: string[];
+  kind: string;
+  title: string;
+  domain: string;
+  version: number;
+  trigger_hint?: string;
+  route_count?: number;
+  route_labels?: Record<string, string>;
+  default_route_label?: string;
+  lamps?: TemplateLampPreview[];
+  opening_fields: Field[];
+}
+export interface Collaborator {
+  actor: string;
+  is_admin: boolean;
+  is_self: boolean;
+}
+export interface RelatedCase {
+  kind: string;
+  order_id: string;
+  title?: string;
+  intent: string;
+  owner?: string;
+  updated?: string;
+  matches?: SearchMatch[];
+}
+export interface OrderBrief {
+  kind: string;
+  order_id: string;
+  intent: string;
+  subject?: string;
+  status?: string;
+  owner?: string;
+}
+export interface WorkCard {
+  brief?: string;
+  domain?: string;
+  type: string;
+  id: string;
+  card_id?: string;
+  note?: string;
+  kind?: string;
+  title?: string;
+  intent?: string;
+  scope?: Record<string, unknown>;
+  goal?: string;
+  route_type?: string;
+  routes?: Record<string, string[]>;
+  route_labels?: Record<string, string>;
+  labels?: Record<string, string>;
+  steps?: string[];
+  expected_files?: Record<string, string[]>;
+  choices?: { value: string; label: string }[];
+  step?: string;
+  reason?: string;
+  revision?: number;
+  order_id?: string;
+  continues?: OrderBrief;
+  slot?: string;
+  environment?: "test" | "prod";
+  keys?: string[];
+  configured_keys?: string[];
+  description?: string;
+}
+export interface Artifact {
+  filename: string;
+  sha256: string;
+  type?: string;
+}
+export interface Lamp {
+  id: string;
+  label: string;
+  description: string;
+  state: string;
+  kind: string;
+  optional: boolean;
+  stoppable: boolean;
+  waiting_confirm: boolean;
+  needs_confirm: boolean;
+  missing: string;
+  receipt_summary?: string;
+  evidence: Record<string, unknown>;
+  files: Artifact[];
+  skip_reason?: string;
+  expected_files?: string[];
+  confirmed_by?: string;
+  skill?: string;
+  method?: { skill: string; hint: string };
+}
+export interface Order {
+  result_summary?: string;
+  kind: string;
+  title: string;
+  intent: string;
+  subject?: string;
+  order_id: string;
+  status: string;
+  revision: number;
+  current_revision?: number;
+  historical?: boolean;
+  can_write?: boolean;
+  can_approve?: boolean;
+  owner?: string;
+  role?: "owner" | "enterprise" | string;
+  origin_session_id?: string;
+  has_dialogue?: boolean;
+  continues?: OrderBrief;
+  continued_by?: OrderBrief[];
+  related_cases?: RelatedCase[];
+  template_version: number;
+  goal_met: boolean;
+  next: string;
+  frozen?: { step: string; request?: string; sent_at?: string; message: string };
+  last_cascade?: {
+    revision: number;
+    prev_revision: number;
+    step: string;
+    step_label: string;
+    cleared: string[];
+    cleared_labels: string[];
+    action: string;
+    reason?: string;
+  } | null;
+  unresolved_receipts?: { step: string; request: string; sent_at?: string; status: string; files?: Artifact[]; resolved_at?: string }[];
+  steps: Lamp[];
+  closed_steps: Lamp[];
+  not_reached_steps: Lamp[];
+  recommended_skills?: string[];
+  preview?: { step: string; token: string; prepared: Record<string, unknown> & { parameters?: Parameter[]; editable?: string[] }; target?: { system: string; identifier: string }; current_snapshot?: Record<string,unknown> | null; prior_executions?: PriorExecutions | null };
+  history_count?: number;
+}
+export interface LedgerLamp {
+  id: string;
+  label: string;
+  kind: string;
+  state: string;
+  waiting_confirm?: boolean;
+  optional?: boolean;
+}
+export interface SearchMatch {
+  source: "lamp" | "file" | "intent";
+  step?: string;
+  label: string;
+  filename?: string;
+  snippet: string;
+}
+export interface LedgerRow {
+  tags?: string[]; opening_values?: Record<string,unknown>;
+  kind: string;
+  title?: string;
+  order_id: string;
+  version: number;
+  owner: string;
+  role?: string;
+  intent: string;
+  subject?: string;
+  result_summary?: string;
+  confirmed_by?: string | null;
+  continues_summary?: string | null;
+  continued_count?: number;
+  domain: string;
+  status: string;
+  updated: string;
+  revision?: number;
+  lamps?: LedgerLamp[];
+  lit_count?: number;
+  done_count?: number;
+  skipped_count?: number;
+  total_count?: number;
+  can_write?: boolean;
+  can_approve?: boolean;
+  can_delete?: boolean;
+  origin_session_id?: string;
+  origin_session_alive?: boolean;
+  matches?: SearchMatch[];
+}
+export interface PriorExecutions {
+  count: number;
+  summary: string;
+  at: string;
+}
+
+export function progressText(done: number, skipped: number, total: number) {
+  return skipped
+    ? t("work.progressWithSkipped", { done, skipped, total })
+    : t("work.progress", { done, total });
+}
+export interface DialogueLine {
+  seq?: number;
+  role: "user" | "assistant";
+  text: string;
+  created_at?: string;
+}
+export interface WorkDialogue {
+  title: string;
+  items: DialogueLine[];
+  archived: boolean;
+  saved_at?: string;
+}
+export interface ArtifactTextPage {
+  sha256: string;
+  size: number;
+  kind: string;
+  binary: boolean;
+  text: string;
+  next_offset: number | null;
+}
+
+export const post = <T>(path: string, body: unknown = {}) =>
+  request<T>(path, { method: "POST", body: JSON.stringify(body) });
+export const del = <T>(path: string) => request<T>(path, { method: "DELETE" });
+
+export const orderPath = (kind: string, oid: string) =>
+  "/api/work/" + encodeURIComponent(kind) + "/" + encodeURIComponent(oid);
+export const sharePath = (kind: string, oid: string) =>
+  "/api/ledger/" + encodeURIComponent(kind) + "/" + encodeURIComponent(oid) + "/share";
+export const ledgerHistoryPath = (kind: string, oid: string) =>
+  "/api/ledger/" + encodeURIComponent(kind) + "/" + encodeURIComponent(oid) + "/history";
+export const ledgerDialoguePath = (kind: string, oid: string) =>
+  "/api/ledger/" + encodeURIComponent(kind) + "/" + encodeURIComponent(oid) + "/dialogue";
+export const exportPath = (kind: string, oid: string, revision?: number) => {
+  const qs = new URLSearchParams();
+  if (revision !== undefined) qs.set("revision", String(revision));
+  return orderPath(kind, oid) + "/export?" + qs.toString();
+};
+
+export async function designSession(
+  tid?: string,
+  version?: number,
+  friction = false,
+  sourceSessionId?: string,
+  opts?: { title?: string; brief?: string; domain?: string },
+) {
+  const s = await post<{ template_id: string; session_id: string }>("/api/builder/studio", {
+    template_id: tid,
+    from_version: version,
+    friction,
+    source_session_id: sourceSessionId,
+    ...(opts?.title ? { title: opts.title } : {}),
+    ...(opts?.brief ? { brief: opts.brief } : {}),
+    ...(opts?.domain ? { domain: opts.domain } : {}),
+  });
+  return "/admin/templates/" + s.template_id + "/studio/" + s.session_id;
+}
+
+export function actionPreviewRows(prepared?: Record<string, any>) {
+  if (!prepared || typeof prepared !== "object") return [] as { label: string; value: string; content?: string }[];
+  const rows: { label: string; value: string; content?: string }[] = [];
+  if (Array.isArray(prepared.parameters)) {
+    for (const field of prepared.parameters) {
+      if (!Object.hasOwn(prepared.after || {}, field.name)) continue;
+      const value = prepared.after[field.name];
+      rows.push(field.type === "file" ? { label: field.label, value: value.filename, content: value.content } :
+        { label: field.label, value: typeof value === "string" ? value : JSON.stringify(value) });
+    }
+    return rows;
+  }
+  const change = prepared.change && typeof prepared.change === "object" ? prepared.change : prepared;
+  if (prepared.key) rows.push({ label: t("work.preview.targetKey"), value: String(prepared.key) });
+  if (change.comment) rows.push({ label: t("work.preview.comment"), value: String(change.comment) });
+  if (change.status) rows.push({ label: t("work.preview.status"), value: String(change.status) });
+  if (change.assignee) rows.push({ label: t("work.preview.assignee"), value: String(change.assignee) });
+  if (!rows.length && prepared.after && typeof prepared.after === "object") {
+    for (const [label,value] of Object.entries(prepared.after)) rows.push({label,value:typeof value === "string" ? value : JSON.stringify(value)});
+  }
+  if (!rows.length && prepared.summary) rows.push({ label: t("work.preview.summary"), value: String(prepared.summary) });
+  return rows;
+}

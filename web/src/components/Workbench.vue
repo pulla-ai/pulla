@@ -1,0 +1,631 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { RouterLink, useRouter } from "vue-router";
+import { api, type ChatSessionDetail, type WorkSummary } from "../api";
+import { t } from "../i18n";
+import { designSession, type Order } from "../workApi";
+import BrowserPane from "./BrowserPane.vue";
+import SessionPane from "./SessionPane.vue";
+import LampTrack from "./work/LampTrack.vue";
+import OpeningCard from "./work/OpeningCard.vue";
+
+const router = useRouter();
+const props = defineProps<{ sessionId: string }>();
+const emit = defineEmits<{ deleted: []; created: [id: string]; changed: [] }>();
+
+const pane = ref<InstanceType<typeof SessionPane>>();
+const session = ref<ChatSessionDetail | null>(null);
+const active = ref("");
+const wide = ref(false);
+const panelWidth = ref(Number(localStorage.getItem("pulla.workbench.width")) || 0);
+const browserSeen = ref(false);
+const workSeen = ref(false);
+const admin = ref(false);
+const opening = ref(false);
+const preselectedTemplate = ref("");
+const error = ref("");
+const works = ref<WorkSummary[]>([]);
+const drafts = ref<{ id: string; title: string }[]>([]);
+const chooseDraft = ref("");
+const handoff = ref(false);
+
+const work = computed(() => session.value?.work as Order | undefined);
+const attention = computed(() => Boolean(work.value?.frozen || work.value?.steps?.some((s) => s.waiting_confirm)));
+
+function state() {
+  try {
+    return JSON.parse(localStorage.getItem("pulla.workbench." + props.sessionId) || "{}");
+  } catch {
+    return {};
+  }
+}
+
+function show(value: string) {
+  active.value = value;
+  if (value && window.innerWidth < 1440) {
+    pane.value?.closeFiles();
+  }
+  if (value === "browser") browserSeen.value = true;
+  if (value === "work") workSeen.value = true;
+  if (props.sessionId) {
+    localStorage.setItem(
+      "pulla.workbench." + props.sessionId,
+      JSON.stringify({
+        active: value,
+        wide: wide.value,
+        workSeen: workSeen.value,
+        browserSeen: browserSeen.value,
+      }),
+    );
+  }
+}
+
+function resize() {
+  wide.value = !wide.value;
+  panelWidth.value = 0;
+  localStorage.removeItem("pulla.workbench.width");
+  show(active.value);
+}
+
+function startPanelResize(event: MouseEvent) {
+  event.preventDefault();
+  const startX = event.clientX;
+  const panelEl = (event.currentTarget as HTMLElement)?.nextElementSibling as HTMLElement | null;
+  const startW = panelWidth.value || panelEl?.getBoundingClientRect().width || (wide.value ? 640 : 420);
+  document.body.style.cursor = "col-resize";
+  document.body.style.userSelect = "none";
+  const onMove = (e: MouseEvent) => {
+    const shellWidth = panelEl?.parentElement?.clientWidth || window.innerWidth;
+    const maxW = Math.max(300, shellWidth - 306);
+    const next = Math.max(300, Math.min(maxW, startW + (startX - e.clientX)));
+    panelWidth.value = Math.round(next);
+    wide.value = next >= 560;
+  };
+  const onUp = () => {
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+    if (panelWidth.value) localStorage.setItem("pulla.workbench.width", String(panelWidth.value));
+    window.removeEventListener("mousemove", onMove);
+    window.removeEventListener("mouseup", onUp);
+  };
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mouseup", onUp);
+}
+
+function onFilesOpen() {
+  if (window.innerWidth < 1440 && active.value) show("");
+}
+function onOpeningChanged(message?: string) {
+  opening.value = false;
+  preselectedTemplate.value = "";
+  try { if (props.sessionId) sessionStorage.removeItem("pulla.ephemeral_open." + props.sessionId); } catch {}
+  onWorkChanged(message);
+}
+
+function resetPanelWidth() {
+  panelWidth.value = 0;
+  wide.value = false;
+  localStorage.removeItem("pulla.workbench.width");
+}
+
+watch(
+  () => props.sessionId,
+  (sid) => {
+    session.value = null;
+    opening.value = false;
+    preselectedTemplate.value = "";
+    handoff.value = false;
+    const s = state();
+    active.value = window.innerWidth <= 768 ? "" : s.active || "";
+    workSeen.value = !!s.workSeen;
+    browserSeen.value = !!s.browserSeen;
+    wide.value = !!s.wide;
+    if (sid) {
+      try {
+        const queuedKind = sessionStorage.getItem("pulla.open_template." + sid);
+        if (queuedKind) {
+          sessionStorage.removeItem("pulla.open_template." + sid);
+          preselectedTemplate.value = queuedKind;
+          opening.value = true;
+          show("work");
+        }
+      } catch {}
+    }
+  },
+  { immediate: true },
+);
+
+let queued = false;
+function updated(detail: ChatSessionDetail) {
+  if (detail.id !== props.sessionId) return;
+  if (detail.builder_id) {
+    void router.replace("/admin/templates/" + detail.builder_id + "/studio/" + detail.id);
+    return;
+  }
+  const old = session.value;
+  session.value = detail;
+  const bound = detail.work_id || detail.builder_id;
+  if (
+    (bound && ((old && bound !== (old.work_id || old.builder_id)) || !workSeen.value)) ||
+    detail.work_card?.type === "opening"
+  ) {
+    if (window.innerWidth > 768) show("work");
+  }
+  if (window.innerWidth > 768 && detail.browser_used && !browserSeen.value) show("browser");
+  if (queued) {
+    queued = false;
+    void openWorkbench();
+  }
+  if (!old || detail.updated_at !== old.updated_at || detail.title !== old.title) emit("changed");
+}
+
+async function sync() {
+  await pane.value?.syncWork();
+}
+
+async function onWorkChanged(relay?: string) {
+  if (relay) await pane.value?.relayWork(relay);
+  else await sync();
+}
+
+async function onOpeningCancel(msg?: string) {
+  opening.value = false;
+  preselectedTemplate.value = "";
+  const sid = props.sessionId;
+  let isEphemeral = false;
+  if (sid) {
+    try {
+      isEphemeral = sessionStorage.getItem("pulla.ephemeral_open." + sid) === "1";
+      sessionStorage.removeItem("pulla.ephemeral_open." + sid);
+    } catch {}
+  }
+  const hasMessages = Boolean(session.value?.messages?.length);
+  if (sid && isEphemeral && !hasMessages && !work.value) {
+    try {
+      await api.deleteSession(sid, true);
+      emit("deleted");
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  if (msg) await onWorkChanged(msg);
+  else await sync();
+}
+
+async function openWorkbench() {
+  try {
+    if (!props.sessionId) {
+      const created = await api.createSession();
+      await pane.value?.uploadPending(created.id);
+      queued = true;
+      emit("created", created.id);
+      return;
+    }
+    show("work");
+    if (!work.value) {
+      works.value = (await api.listWorks()).works;
+      if (admin.value) drafts.value = (await api.listTemplates()).templates;
+    }
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : t("work.operationFailed");
+  }
+}
+
+async function launchTemplate(kind: string, title: string) {
+  error.value = "";
+  try {
+    const created = await api.createSession(t("work.workbench.sessionHandleTitle", { title }));
+    await pane.value?.uploadPending(created.id);
+    try {
+      sessionStorage.setItem("pulla.open_template." + created.id, kind);
+    } catch {}
+    emit("created", created.id);
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : t("work.operationFailed");
+  }
+}
+
+async function design() {
+  try {
+    await pane.value?.uploadPending(props.sessionId);
+    await router.push(await designSession(chooseDraft.value, undefined, false, props.sessionId));
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : t("work.operationFailed");
+  }
+}
+
+async function bind(w: WorkSummary) {
+  try {
+    updated(await api.bindWork(props.sessionId, w.kind, w.order_id || w.id || ""));
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : t("work.operationFailed");
+  }
+}
+
+let timer: ReturnType<typeof setInterval>;
+let lastFocusSync = 0;
+function onWindowFocus() {
+  if (document.hidden || !props.sessionId || !work.value) return;
+  const nowTs = Date.now();
+  if (nowTs - lastFocusSync < 3000) return;
+  lastFocusSync = nowTs;
+  void sync();
+}
+onMounted(() => {
+  api
+    .me()
+    .then((r) => (admin.value = r.can_design_templates))
+    .catch(() => {});
+  window.addEventListener("focus", onWindowFocus);
+  document.addEventListener("visibilitychange", onWindowFocus);
+  timer = setInterval(async () => {
+    if (!session.value?.browser?.available) return;
+    try {
+      const result = await api.browserStatus();
+      if (result.control === "human" && !handoff.value) show("browser");
+      handoff.value = result.control === "human";
+    } catch {}
+  }, 2000);
+});
+onUnmounted(() => {
+  clearInterval(timer);
+  window.removeEventListener("focus", onWindowFocus);
+  document.removeEventListener("visibilitychange", onWindowFocus);
+});
+</script>
+
+<template>
+  <main class="shell chat-shell">
+    <SessionPane
+      :opening-in-panel="active === 'work'"
+      ref="pane"
+      :session-id="sessionId"
+      @updated="updated"
+      @changed="emit('changed')"
+      @deleted="emit('deleted')"
+      @created="emit('created', $event)"
+      @browser="show('browser')"
+      @handoff="show('browser')"
+      @workbench="openWorkbench"
+      @launch-template="launchTemplate"
+      @files-open="onFilesOpen"
+    />
+
+    <div
+      v-if="active"
+      class="pane-resizer"
+      :title="t('work.workbench.resizeTitle')"
+      @mousedown="startPanelResize"
+      @dblclick="resetPanelWidth"
+    />
+    <aside
+      v-if="active"
+      class="work-panel"
+      :class="{ expanded: wide }"
+      :style="panelWidth ? { '--work-panel-width': panelWidth + 'px' } : undefined"
+    >
+      <header class="wb-head">
+        <div class="wb-top">
+          <div v-if="workSeen && browserSeen" class="segmented">
+            <button
+              type="button"
+              class="seg-btn"
+              :class="{ active: active === 'work' }"
+              :aria-pressed="active === 'work'"
+              @click="show('work')"
+            >
+              {{ t("work.workbench.tabWork") }}
+            </button>
+            <button
+              type="button"
+              class="seg-btn"
+              :class="{ active: active === 'browser' }"
+              :aria-pressed="active === 'browser'"
+              @click="show('browser')"
+            >
+              {{ t("work.workbench.tabBrowser") }}
+            </button>
+          </div>
+          <span v-else class="wb-kicker">{{ active === "browser" ? t("work.workbench.tabBrowser") : t("work.workbench.tabWork") }}</span>
+          <div class="wb-controls">
+            <button class="btn ghost compact" type="button" @click="resize">{{ wide ? t("work.workbench.standard") : t("work.workbench.expand") }}</button>
+            <button class="btn ghost icon-btn" type="button" :aria-label="t('work.workbench.closeAria')" @click="show('')">✕</button>
+          </div>
+        </div>
+        <div v-if="active === 'work'" class="wb-title-block">
+          <h2>{{ work?.title || t("work.workbench.defaultTitle") }}</h2>
+          <p v-if="work" class="muted">
+            {{ work.subject || work.intent }} · v{{ work.template_version }} · {{ work.order_id?.slice(0, 8) }}
+          </p>
+        </div>
+
+        <!-- Auto-surfaced Related Archived Cases & Methods (Hands-free Flywheel) -->
+        <details
+          v-if="active === 'work' && (work?.related_cases?.length || work?.recommended_skills?.length)"
+          class="wb-related-strip"
+        >
+          <summary>
+            <template v-if="work?.related_cases?.length">
+              {{ t("work.workbench.relatedCases", { count: work.related_cases.length }) }}
+            </template>
+            <template v-if="work?.recommended_skills?.length">
+              <template v-if="work?.related_cases?.length"> · </template>
+              {{ t("work.workbench.relatedMethods", { count: work.recommended_skills.length }) }}
+            </template>
+          </summary>
+          <ul v-if="work?.related_cases?.length" class="wb-related-list">
+            <li v-for="rc in work.related_cases" :key="rc.order_id">
+              <RouterLink :to="{ path: '/ledger', query: { kind: rc.kind, order: rc.order_id } }">
+                <strong>{{ rc.intent }}</strong>
+                <span class="muted"> · {{ rc.owner }}</span>
+              </RouterLink>
+            </li>
+          </ul>
+          <p v-if="work?.recommended_skills?.length" class="muted" style="margin: 6px 0 0; font-size: 11.5px">
+            {{ t("work.workbench.recommendedMethods", { skills: work.recommended_skills.join(t("work.listSep")) }) }}
+          </p>
+        </details>
+      </header>
+
+      <BrowserPane embedded v-if="active === 'browser'" :status="session?.browser" @close="show('')" />
+
+      <div v-else class="wb-body" :class="{ 'wb-run-body': Boolean(work?.steps) }">
+        <LampTrack
+          v-if="work?.steps"
+          :order="work"
+          :sid="sessionId"
+          :expanded="wide"
+          :card="session?.work_card"
+          @changed="onWorkChanged"
+          @deleted="sync"
+        />
+        <OpeningCard
+          v-else-if="opening || session?.work_card?.type === 'opening'"
+          :sid="sessionId"
+          :card="session?.work_card"
+          :initial-kind="preselectedTemplate"
+          @changed="onOpeningChanged"
+          @cancel="onOpeningCancel"
+        />
+        <div v-else class="wb-empty-stack">
+          <article class="wb-guide-card primary-guide">
+            <h3>{{ t("work.workbench.startTitle") }}</h3>
+            <p class="muted">{{ t("work.workbench.startDesc") }}</p>
+            <button class="btn primary" type="button" @click="opening = true">{{ t("work.workbench.startBtn") }}</button>
+          </article>
+
+          <article v-if="works.length" class="wb-guide-card">
+            <h3>{{ t("work.workbench.resumeTitle") }}</h3>
+            <p class="muted">{{ t("work.workbench.resumeDesc") }}</p>
+            <select @change="bind(works[Number(($event.target as HTMLSelectElement).value)])">
+              <option selected disabled>{{ t("work.workbench.selectOrder") }}</option>
+              <option v-for="(w, i) in works" :key="w.order_id || w.id || i" :value="i">
+                {{ w.intent || w.title || t("work.workbench.unnamedOrder") }}
+              </option>
+            </select>
+          </article>
+
+          <article v-if="admin" class="wb-guide-card">
+            <h3>{{ t("work.workbench.designTitle") }}</h3>
+            <p class="muted">{{ t("work.workbench.designDesc") }}</p>
+            <div class="wb-design-row">
+              <select v-model="chooseDraft">
+                <option value="">{{ t("work.workbench.newBlankTemplate") }}</option>
+                <option v-for="d in drafts" :key="d.id" :value="d.id">{{ d.title || t("work.workbench.unnamedTemplate") }}</option>
+              </select>
+              <button class="btn soft" type="button" @click="design">
+                {{ chooseDraft ? t("work.workbench.continueDesign") : t("work.workbench.newTemplate") }}
+              </button>
+            </div>
+          </article>
+        </div>
+        <p v-if="error" class="error">{{ error }}</p>
+      </div>
+    </aside>
+
+    <aside v-else-if="workSeen || browserSeen" class="pane-dock lamp-dock">
+      <button v-if="workSeen" type="button" class="dock-btn" :class="{ urgent: attention }" @click="show('work')">
+        <i v-if="attention" class="attention" :aria-label="t('work.workbench.attentionAria')" />
+        <span>{{ t("work.workbench.dockWork") }}</span>
+      </button>
+      <button v-if="browserSeen" type="button" class="dock-btn" @click="show('browser')">
+        <span>{{ t("work.workbench.dockBrowser") }}</span>
+      </button>
+    </aside>
+  </main>
+</template>
+
+<style scoped>
+.wb-head {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 12px 16px;
+  background: var(--card, #fff);
+  border-bottom: 1px solid var(--line);
+}
+.wb-top {
+  flex-wrap: wrap;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.wb-kicker {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+}
+.wb-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.wb-title-block h2 {
+  margin: 8px 0 0;
+  font-size: 17px;
+  font-weight: 650;
+}
+.wb-title-block p {
+  margin: 3px 0 0;
+  font-size: 12px;
+}
+.wb-collab-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.wb-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f3ede2;
+  color: var(--ink);
+  font-size: 11.5px;
+}
+.wb-pill.reviewer {
+  background: #fbf1df;
+  color: #8a4b12;
+  font-weight: 500;
+}
+.wb-pill.muted-pill {
+  background: #ece8e0;
+  color: var(--muted);
+}
+.wb-collab-box {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  background: #faf7f2;
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 10px;
+}
+.wb-collab-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wb-collab-notice {
+  margin: 8px 0 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: #edf6ee;
+  color: #246134;
+  font-size: 12px;
+}
+.wb-related-strip {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: #fbf7f0;
+  border: 1px dashed #e3d2b8;
+  font-size: 12px;
+}
+.wb-related-strip summary {
+  cursor: pointer;
+  color: #8a4b12;
+  font-weight: 500;
+}
+.wb-related-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 5px;
+}
+.wb-related-list a {
+  color: var(--ink);
+  text-decoration: none;
+  display: block;
+}
+.wb-related-list a:hover strong {
+  color: #8a4b12;
+  text-decoration: underline;
+}
+.wb-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px;
+  background: var(--paper, #f6f3ed);
+}
+.wb-body.wb-run-body {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.wb-empty-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 12px;
+}
+.wb-guide-card {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 16px;
+  display: grid;
+  gap: 10px;
+}
+.wb-guide-card.primary-guide {
+  border-color: #e4d4be;
+  background: linear-gradient(180deg, #fffdf9 0%, #ffffff 100%);
+}
+.wb-guide-card h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+.wb-guide-card p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.wb-guide-card select { width: 100%; min-width: 0; }
+.wb-design-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.wb-design-row select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.dock-btn {
+  width: 34px;
+  padding: 10px 4px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  writing-mode: vertical-rl;
+  letter-spacing: 0.08em;
+  transition: all 140ms ease;
+}
+.dock-btn:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+  background: var(--brand-soft, #f4e6d3);
+}
+.dock-btn.urgent {
+  border-color: rgba(201, 122, 22, 0.55);
+  background: var(--confirm-soft, #fbf1df);
+  color: #8a4b12;
+}
+</style>

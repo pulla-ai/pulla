@@ -1,0 +1,355 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { cloudApi, formatBytes, formatTime, type CloudPythonStatus, type CloudStatus } from "../api";
+import { t } from "../i18n";
+import ConfirmButton from "./ConfirmButton.vue";
+
+const data = ref<CloudStatus | null>(null);
+const py = ref<CloudPythonStatus | null>(null);
+const pyQuery = ref("");
+const pyFilter = ref<"all" | "user">("all");
+const showPyModal = ref(false);
+const pyInput = ref("");
+const pyBusy = ref(false);
+const error = ref("");
+const hint = ref("");
+const busy = ref("");
+const form = ref({ name: "", value: "" });
+const showForm = ref(false);
+let timer: number | undefined;
+
+const dockerMode = computed(() => data.value?.mode === "docker");
+const container = computed(() => data.value?.container);
+const containerExists = computed(() => {
+  const state = container.value?.state;
+  return !!state && !["missing", "unavailable"].includes(state);
+});
+const canControl = computed(() => !!container.value?.docker_available && !busy.value);
+const pillClass = computed(() => ({
+  published: container.value?.state === "running",
+  disabled: container.value?.state !== "running",
+}));
+const stateLabel = computed(() => {
+  const box = container.value;
+  if (!box) return "";
+  if (box.state === "running") return t("sandbox.stateRunning");
+  if (box.state === "sleeping") return t("sandbox.stateSleeping");
+  if (box.state === "restarting") return t("sandbox.stateRestarting");
+  if (box.state === "missing") return t("sandbox.stateMissing");
+  if (box.state === "unavailable") return t("sandbox.stateUnavailable");
+  return box.state_label;
+});
+const disk = computed(() => container.value?.disk);
+const diskCards = computed(() => {
+  const d = disk.value;
+  if (!d) return [];
+  const sessions = d.sessions_total;
+  return [
+    { key: "shared", label: t("sandbox.diskShared"), value: t("sandbox.diskSharedValue", { files: d.shared?.files ?? 0, size: formatBytes(d.shared?.bytes) }) },
+    { key: "sessions", label: t("sandbox.diskSessions"), value: t("sandbox.diskSessionsValue", { count: sessions?.count ?? 0, size: formatBytes(sessions?.bytes) }) },
+    { key: "browser_state", label: t("sandbox.diskBrowserState"), value: formatBytes(d.browser_state?.bytes) },
+    { key: "browser_cache", label: t("sandbox.diskBrowserCache"), value: formatBytes(d.browser_cache?.bytes) },
+    { key: "env_cache", label: t("sandbox.diskEnvCache"), value: formatBytes(d.env_cache?.bytes) },
+    { key: "container", label: t("sandbox.diskContainer"), value: formatBytes(d.container_bytes) },
+    { key: "total", label: t("sandbox.diskTotal"), value: formatBytes(d.total?.bytes) },
+  ];
+});
+const statusNote = computed(() => {
+  const status = data.value;
+  const box = container.value;
+  if (!status) return "";
+  const image = box?.image_present;
+  if (box?.docker_available === false) {
+    return box.docker_error
+      ? t("sandbox.dockerUnavailableDetail", { detail: box.docker_error })
+      : t("sandbox.dockerUnavailable");
+  }
+  if (box?.state === "missing") {
+    return image === false ? t("sandbox.missingNoImage") : t("sandbox.missingReady");
+  }
+  return "";
+});
+
+const filteredPackages = computed(() => {
+  const items = py.value?.packages || [];
+  const q = pyQuery.value.trim().toLowerCase();
+  return items.filter((pkg) => {
+    if (pyFilter.value === "user" && !pkg.user) return false;
+    if (q && !pkg.name.toLowerCase().includes(q)) return false;
+    return true;
+  });
+});
+
+async function loadPython() {
+  try {
+    py.value = await cloudApi.pythonStatus();
+  } catch {
+    // non-fatal when container is offline
+  }
+}
+
+async function load() {
+  try {
+    data.value = await cloudApi.status();
+    error.value = "";
+    await loadPython();
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function act(action: "start" | "sleep" | "restart") {
+  busy.value = action;
+  hint.value = "";
+  error.value = "";
+  try {
+    data.value = await cloudApi.action(action);
+    hint.value = {
+      start: t("sandbox.actionStarted"),
+      sleep: t("sandbox.actionSlept"),
+      restart: t("sandbox.actionRestarted"),
+    }[action];
+    await loadPython();
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    busy.value = "";
+  }
+}
+
+async function installPackages() {
+  const specs = pyInput.value
+    .split(/[\s,，\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!specs.length) {
+    error.value = t("sandbox.pyEmptyError");
+    return;
+  }
+  pyBusy.value = true;
+  error.value = "";
+  hint.value = "";
+  try {
+    py.value = await cloudApi.installPython(specs);
+    pyInput.value = "";
+    showPyModal.value = false;
+    hint.value = t("sandbox.pyInstalled", { specs: specs.join(", ") });
+    await load();
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    pyBusy.value = false;
+  }
+}
+
+async function resetPackages() {
+  pyBusy.value = true;
+  error.value = "";
+  hint.value = "";
+  try {
+    py.value = await cloudApi.resetPython();
+    hint.value = t("sandbox.pyResetDone");
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    pyBusy.value = false;
+  }
+}
+
+async function saveEnv() {
+  const name = form.value.name.trim();
+  if (!name || !form.value.value) {
+    error.value = t("sandbox.envRequired");
+    return;
+  }
+  busy.value = "env";
+  error.value = "";
+  try {
+    const res = await cloudApi.putEnv(name, form.value.value);
+    if (data.value) data.value.env = res.env;
+    form.value = { name: "", value: "" };
+    showForm.value = false;
+    hint.value = t("sandbox.envSaved", { name });
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    busy.value = "";
+  }
+}
+
+async function removeEnv(name: string) {
+  busy.value = "env";
+  try {
+    const res = await cloudApi.deleteEnv(name);
+    if (data.value) data.value.env = res.env;
+    hint.value = t("sandbox.envDeleted", { name });
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    busy.value = "";
+  }
+}
+
+onMounted(() => {
+  load();
+  timer = window.setInterval(load, 15000);
+});
+onUnmounted(() => window.clearInterval(timer));
+</script>
+
+<template>
+  <section class="card-block cloud-computer">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">{{ t("sandbox.title") }}</h2>
+        <p class="hint">
+          {{ t("sandbox.subtitlePrefix") }}<strong>{{ t("sandbox.subtitleHighlight") }}</strong>{{ t("sandbox.subtitleSuffix") }}
+        </p>
+      </div>
+      <div v-if="container" class="card-actions">
+        <span class="pill" :class="pillClass" data-test="cloud-state">{{ stateLabel }}</span>
+        <button class="btn compact" type="button" :disabled="!canControl || container.state === 'running'" @click="act('start')">{{ t("sandbox.wake") }}</button>
+        <button class="btn compact" type="button" :disabled="!canControl || container.state !== 'running'" @click="act('sleep')">{{ t("sandbox.sleep") }}</button>
+        <button class="btn compact" type="button" :disabled="!canControl || container.state === 'missing'" @click="act('restart')">{{ t("sandbox.restart") }}</button>
+      </div>
+    </div>
+    <p v-if="error && !showPyModal" class="error">{{ error }}</p>
+    <p v-if="hint" class="notice-bar">{{ hint }}</p>
+    <p v-if="statusNote" class="hint">{{ statusNote }}</p>
+
+    <dl v-if="container || disk" class="cloud-facts">
+      <template v-if="containerExists && container">
+        <dt>{{ t("sandbox.factContainer") }}</dt>
+        <dd>
+          <code>{{ container.name }}</code>
+          · {{ t("sandbox.factImage") }} <code>{{ container.image }}</code>
+          <span v-if="container.image_present === false"> {{ t("sandbox.imageNotReady") }}</span>
+        </dd>
+        <dt v-if="container.started_at && container.state === 'running'">{{ t("sandbox.factStartedAt") }}</dt>
+        <dd v-if="container.started_at && container.state === 'running'">{{ formatTime(container.started_at) }}</dd>
+        <dt>{{ t("sandbox.factAutoSleep") }}</dt>
+        <dd>{{ container.idle_seconds ? t("sandbox.idleMinutes", { minutes: Math.round(container.idle_seconds / 60) }) : t("sandbox.noAutoSleep") }}</dd>
+      </template>
+      <template v-if="diskCards.length">
+        <dt>{{ t("sandbox.factDisk") }}</dt>
+        <dd>
+          <ul class="cloud-disk">
+            <li v-for="card in diskCards" :key="card.key"><span class="muted">{{ card.label }}</span> {{ card.value }}</li>
+          </ul>
+        </dd>
+      </template>
+    </dl>
+
+    <div class="card-head env-head">
+      <div>
+        <h3 class="card-title">{{ t("sandbox.pyTitle") }}</h3>
+        <p class="hint">
+          <template v-if="py?.running">
+            {{ t("sandbox.pySummary", { version: py.python_version, total: py.total_count, user: py.user_count }) }}
+          </template>
+          <template v-else>
+            {{ py?.reason || t("sandbox.pyDefaultHint") }}
+          </template>
+        </p>
+      </div>
+      <div v-if="dockerMode" class="card-actions">
+        <button class="btn soft compact" type="button" :disabled="pyBusy" @click="error = ''; showPyModal = true">{{ t("sandbox.pyInstallBtn") }}</button>
+        <ConfirmButton
+          v-if="py && py.user_count > 0"
+          :label="t('sandbox.pyResetBtn')"
+          :confirm-text="t('sandbox.pyResetConfirmBtn')"
+          :cancel-text="t('sandbox.cancel')"
+          :message="t('sandbox.pyResetConfirmMsg')"
+          :disabled="pyBusy"
+          @confirm="resetPackages"
+        />
+      </div>
+    </div>
+    <div v-if="py?.running" class="py-box">
+      <div class="py-toolbar">
+        <input v-model="pyQuery" class="py-search" :placeholder="t('sandbox.pySearchPlaceholder')" />
+        <div class="segmented">
+          <button class="seg-btn" :class="{ active: pyFilter === 'all' }" type="button" @click="pyFilter = 'all'">{{ t("sandbox.pyFilterAll", { n: py.total_count }) }}</button>
+          <button class="seg-btn" :class="{ active: pyFilter === 'user' }" type="button" @click="pyFilter = 'user'">{{ t("sandbox.pyFilterUser", { n: py.user_count }) }}</button>
+        </div>
+      </div>
+      <div v-if="!filteredPackages.length" class="muted" style="font-size: 13px; padding: 8px 0">{{ t("sandbox.pyEmptyFilter") }}</div>
+      <ul v-else class="py-list">
+        <li v-for="pkg in filteredPackages" :key="pkg.name" class="py-item">
+          <code>{{ pkg.name }}</code>
+          <span class="muted">{{ pkg.version }}</span>
+          <span v-if="pkg.user" class="tag">{{ t("sandbox.pyUserTag") }}</span>
+        </li>
+      </ul>
+    </div>
+
+    <div class="card-head env-head">
+      <div>
+        <h3 class="card-title">{{ t("sandbox.envTitle") }}</h3>
+        <p class="hint">{{ t("sandbox.envHint") }}</p>
+      </div>
+      <button class="btn compact" type="button" @click="showForm = !showForm">{{ showForm ? t("sandbox.cancel") : t("sandbox.addEnv") }}</button>
+    </div>
+    <form v-if="showForm" class="form-grid" @submit.prevent="saveEnv">
+      <label class="field">{{ t("sandbox.envName") }}<input v-model="form.name" :placeholder="t('sandbox.envNamePlaceholder')" autocomplete="off" spellcheck="false" /></label>
+      <label class="field">{{ t("sandbox.envValue") }}<input v-model="form.value" type="password" autocomplete="new-password" :placeholder="t('sandbox.envValuePlaceholder')" /></label>
+      <div class="form-actions"><button class="btn primary" type="submit" :disabled="busy === 'env'">{{ t("sandbox.save") }}</button></div>
+    </form>
+    <p v-if="data && !data.env.length" class="muted">{{ t("sandbox.envEmpty") }}</p>
+    <ul v-else-if="data" class="plain-list">
+      <li v-for="item in data.env" :key="item.name">
+        <code>{{ item.name }}</code>
+        <span class="muted">{{ t("sandbox.envSet") }}{{ item.updated_at ? ` · ${formatTime(item.updated_at)}` : "" }}</span>
+        <button class="btn ghost compact" type="button" @click="form = { name: item.name, value: '' }; showForm = true">{{ t("sandbox.overwrite") }}</button>
+        <ConfirmButton
+          :label="t('sandbox.delete')"
+          :confirm-text="t('sandbox.deleteConfirmBtn')"
+          :cancel-text="t('sandbox.cancel')"
+          :message="t('sandbox.envDeleteConfirm', { name: item.name })"
+          :disabled="busy === 'env'"
+          @confirm="removeEnv(item.name)"
+        />
+      </li>
+    </ul>
+
+    <div v-if="showPyModal" class="modal-mask" role="dialog" aria-modal="true" :aria-label="t('sandbox.pyModalTitle')" @click.self="showPyModal = false" @keydown.escape="showPyModal = false">
+      <div class="modal-panel">
+        <header class="modal-head">
+          <h3 class="modal-title">{{ t("sandbox.pyModalTitle") }}</h3>
+          <button class="btn ghost icon-btn" type="button" :aria-label="t('sandbox.close')" @click="showPyModal = false">✕</button>
+        </header>
+        <div class="modal-body">
+          <p v-if="error" class="error">{{ error }}</p>
+          <p class="hint">{{ t("sandbox.pyModalHintBefore") }}<code>scipy&gt;=1.14</code>{{ t("sandbox.pyModalHintMid") }}<code>pip install --user</code>{{ t("sandbox.pyModalHintAfter") }}</p>
+          <label class="field">
+            {{ t("sandbox.pyListLabel") }}
+            <textarea v-model="pyInput" rows="4" :placeholder="t('sandbox.pyListPlaceholder')" />
+          </label>
+        </div>
+        <footer class="modal-foot">
+            <button class="btn ghost" type="button" @click="showPyModal = false">{{ t("sandbox.cancel") }}</button>
+            <button class="btn primary" type="button" :disabled="pyBusy || !pyInput.trim()" @click="installPackages">
+              {{ pyBusy ? t("sandbox.installing") : t("sandbox.install") }}
+            </button>
+        </footer>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.cloud-facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 12px 0 4px; font-size: 13px; }
+.cloud-facts dt { color: var(--muted); }
+.cloud-facts dd { margin: 0; word-break: break-all; }
+.cloud-disk { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.cloud-disk li { word-break: break-word; }
+.cloud-disk .muted { margin-right: 8px; }
+.env-head { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.card-actions { display: flex; gap: 6px; align-items: center; }
+.py-box { margin-top: 10px; }
+.py-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.py-search { max-width: 240px; }
+.py-list { list-style: none; margin: 0; padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); max-height: 220px; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px 12px; font-size: 13px; }
+.py-item { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.py-item code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+</style>

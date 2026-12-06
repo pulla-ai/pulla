@@ -1,0 +1,721 @@
+"""Searchable delivery facts. The index is updated with the order revision."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import PurePath
+
+from pulla import blobs
+from pulla.persist import postgres_enabled
+from pulla.work import archive
+from pulla.work.errors import Missing
+
+TEXT_SUFFIXES = {
+    ".txt",
+    ".md",
+    ".markdown",
+    ".csv",
+    ".tsv",
+    ".json",
+    ".jsonl",
+    ".log",
+    ".yaml",
+    ".yml",
+    ".sql",
+    ".xml",
+    ".py",
+    ".sh",
+    ".html",
+    ".htm",
+}
+INDEX_MAX_BYTES = 64 * 1024
+_HEX64 = re.compile(r"^[a-f0-9]{64}$", re.I)
+_UUID = re.compile(r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$", re.I)
+_CASE_ID = re.compile(r"^[a-z]{2,10}(?:[-_][a-z0-9]{1,8})*[-_]\d{2,}$", re.I)
+_TOKEN_SPLIT = re.compile(r"[\s,，。、；;：:/|()（）\[\]【】\"'“”‘’?!？！]+")
+_MIXED_SEG = re.compile(r"[a-z0-9][a-z0-9._-]*|[\u4e00-\u9fff]+", re.I)
+_TECH_KEYS = {"sha256", "hash", "fingerprint", "token", "request_id", "receipt_document", "order_id"}
+
+
+_SECRET_MASK_PATTERNS = (
+    re.compile(r"(?i)\b(sk|ak|pk|rk)-[A-Za-z0-9_\-]{12,}"),
+    re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd|authorization|bearer)\b\s*[:=]\s*\S+"),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{16,}"),
+    re.compile(r"\b[A-Za-z0-9_\-]{32,}\b"),
+)
+
+
+def _mask_secrets(text: str) -> str:
+    out = text or ""
+    for pattern in _SECRET_MASK_PATTERNS:
+        out = pattern.sub("[已隐藏]", out)
+    return out
+
+
+def result_summary(steps):
+    """Use receipts from the active line. Reading a later file alone proves no verification."""
+    done = [step for step in steps if step["state"] == "done"]
+    for index in reversed(range(len(done))):
+        step = done[index]
+        if step["kind"] != "action":
+            continue
+        receipt = step.get("evidence") or {}
+        fields = []
+
+        def collect(data, *, root=False):
+            # Prefer the new values, then top-level fields, then ancillary nested details.
+            for key in sorted(data, key=lambda k: (k not in {"received", "after"}, isinstance(data[k], dict))):
+                value = data[key]
+                if len(fields) >= 3:
+                    return
+                if key in _TECH_KEYS or key in {"request", "previous", "before"} or (root and key == "status") or re.search(r"auth|cookie|token|secret|passw|api.?key", key, re.I):
+                    continue
+                if isinstance(value, dict):
+                    collect(value)
+                elif isinstance(value, (str, int, float)) and str(value).strip():
+                    fields.append(str(value) if key in {"summary", "message", "note"} else f"{key} {value}")
+
+        collect(receipt, root=True)
+        summary = f"已执行「{step['label']}」"
+        if fields:
+            summary += "：" + _mask_secrets(" · ".join(" ".join(f.split()) for f in fields))[:150]
+        if any(s["kind"] == "capture" and s.get("evidence", {}).get("verified") is True for s in done[index + 1:]):
+            summary += "（已读回核验）"
+        return summary
+    return next((" ".join(str(s["evidence"].get("summary") or "").split())[:200]
+                 for s in reversed(done) if s["kind"] == "delivery"), "")
+
+
+def parse_search_tokens(query: str) -> tuple[list[str], list[str]]:
+    """Storage-agnostic query tokenizer returning (semantic_tokens, id_tokens).
+
+    Splits mixed CJK/ASCII queries and separates unique ticket/case IDs
+    (e.g. INC-QH-1002) from semantic business terms so narrow multi-term
+    searches degrade gracefully instead of returning zero hits.
+    """
+    raw = (query or "").strip()
+    if not raw:
+        return [], []
+    semantic: list[str] = []
+    id_tokens: list[str] = []
+    seen_sem: set[str] = set()
+    seen_id: set[str] = set()
+    for part in _TOKEN_SPLIT.split(raw):
+        part = part.strip()
+        if not part:
+            continue
+        low = part.lower()
+        if _CASE_ID.fullmatch(part):
+            if low not in seen_id:
+                seen_id.add(low)
+                id_tokens.append(part)
+            continue
+        subparts = _MIXED_SEG.findall(part) if any("\u4e00" <= ch <= "\u9fff" for ch in part) and any(ch.isascii() and ch.isalnum() for ch in part) else [part]
+        for sub in subparts:
+            sub = sub.strip()
+            if not sub:
+                continue
+            sub_low = sub.lower()
+            if len(sub_low) < 2 and len(raw) >= 2:
+                continue
+            if sub_low not in seen_sem:
+                seen_sem.add(sub_low)
+                semantic.append(sub)
+    return semantic, id_tokens
+
+
+def _query_terms_for_match(query: str) -> list[str]:
+    semantic, id_tokens = parse_search_tokens(query)
+    terms = semantic + id_tokens
+    if not terms and (query or "").strip():
+        return [query.strip()]
+    return terms
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS work_rejection(work_id TEXT, stage TEXT, reason TEXT, at TEXT);
+CREATE INDEX IF NOT EXISTS work_rejection_order ON work_rejection(work_id,at);
+CREATE TABLE IF NOT EXISTS work_ledger_index(
+    id TEXT PRIMARY KEY, owner TEXT, domain TEXT, status TEXT, visibility TEXT,
+    revision INTEGER, version INTEGER, intent TEXT, updated TEXT, subject TEXT DEFAULT '',
+    reviewer TEXT DEFAULT '', viewers TEXT DEFAULT '[]');
+CREATE VIRTUAL TABLE IF NOT EXISTS work_ledger_fts USING fts5(text, tokenize='trigram');
+CREATE TABLE IF NOT EXISTS work_reference (
+    work_id TEXT NOT NULL,
+    ref_type TEXT NOT NULL,
+    ref_id TEXT NOT NULL,
+    label TEXT DEFAULT '',
+    at TEXT NOT NULL,
+    PRIMARY KEY (work_id, ref_type, ref_id)
+);
+"""
+
+
+def _iter_strings(node):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if str(k).lower() in _TECH_KEYS:
+                continue
+            yield from _iter_strings(v)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_strings(item)
+    elif isinstance(node, (str, int, float)) and not isinstance(node, bool):
+        text = str(node).strip()
+        if text and not _HEX64.fullmatch(text):
+            yield text
+
+
+def _snippet(text: str, query: str, radius: int = 44) -> str:
+    clean = " ".join(text.split())
+    at = clean.lower().find(query.lower())
+    if at < 0:
+        return clean[: radius * 2]
+    start = max(0, at - radius)
+    end = min(len(clean), at + len(query) + radius)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(clean) else ""
+    return prefix + clean[start:end] + suffix
+
+
+def _first_hit(text: str, terms: list[str]) -> str | None:
+    low = text.lower()
+    for term in terms:
+        if term.lower() in low:
+            return term
+    return None
+
+
+def _extract_matches(db, doc: dict, view: dict, query: str, limit: int = 3) -> list[dict]:
+    terms = _query_terms_for_match(query)
+    if not terms:
+        return []
+    oid = doc["order_id"]
+    clues: list[dict] = []
+    seen: set[tuple] = set()
+    for step in view.get("steps") or []:
+        sid = step["id"]
+        label = step["label"]
+        for text in _iter_strings(step.get("evidence") or {}):
+            hit = _first_hit(text, terms)
+            if hit:
+                key = ("lamp", sid)
+                if key not in seen:
+                    seen.add(key)
+                    clues.append(
+                        {
+                            "source": "lamp",
+                            "step": sid,
+                            "label": label,
+                            "snippet": _snippet(text, hit),
+                        }
+                    )
+                    break
+        if len(clues) >= limit:
+            return clues
+        for f in step.get("files") or []:
+            fname = str(f.get("filename") or "")
+            sha = str(f.get("sha256") or "")
+            if _first_hit(fname, terms):
+                key = ("file", sid, sha)
+                if key not in seen:
+                    seen.add(key)
+                    clues.append(
+                        {
+                            "source": "file",
+                            "step": sid,
+                            "label": label,
+                            "filename": fname,
+                            "snippet": f"文件名命中：{fname}",
+                        }
+                    )
+            elif PurePath(fname).suffix.lower() in TEXT_SUFFIXES and sha:
+                row = blobs.artifact_prefix(db, oid, sha, INDEX_MAX_BYTES)
+                if row and row[0]:
+                    body = row[0].decode("utf-8", "replace")
+                    hit = _first_hit(body, terms)
+                    if hit:
+                        key = ("file", sid, sha)
+                        if key not in seen:
+                            seen.add(key)
+                            clues.append(
+                                {
+                                    "source": "file",
+                                    "step": sid,
+                                    "label": label,
+                                    "filename": fname,
+                                    "snippet": _snippet(body, hit),
+                                }
+                            )
+            if len(clues) >= limit:
+                return clues
+    intent = doc.get("intent") or ""
+    hit = _first_hit(intent, terms)
+    if not clues and hit:
+        clues.append(
+            {
+                "source": "intent",
+                "label": "本单意图",
+                "snippet": _snippet(intent, hit),
+            }
+        )
+    return clues
+
+
+def index_order(db, doc, pack, updated):
+    oid = doc["order_id"]
+    old = db.execute("SELECT rowid FROM work_ledger_index WHERE id=?", (oid,)).fetchone()
+    if old:
+        db.execute("DELETE FROM work_ledger_fts WHERE rowid=?", old)
+    if doc.get("deleted_at"):
+        db.execute("DELETE FROM work_ledger_index WHERE id=?", (oid,))
+        return
+    status = archive.status(doc)
+    db.execute(
+        """INSERT INTO work_ledger_index(id,owner,domain,status,visibility,revision,version,intent,updated,subject)
+        SELECT id,owner,?,?,?,?,?,?,?,? FROM work WHERE id=?
+        ON CONFLICT(id) DO UPDATE SET owner=excluded.owner, status=excluded.status,
+        revision=excluded.revision, updated=excluded.updated, subject=excluded.subject""",
+        (
+            pack.domain,
+            status,
+            pack.visibility,
+            doc["revision"],
+            pack.version,
+            doc["intent"],
+            updated,
+            doc.get("subject") or doc["intent"],
+            oid,
+        ),
+    )
+    (rowid,) = db.execute("SELECT rowid FROM work_ledger_index WHERE id=?", (oid,)).fetchone()
+    texts = [oid, doc["intent"], doc.get("subject") or ""]
+    texts.extend(str(v) for k, v in doc.get("scope", {}).items() if k not in {"route","goal"})
+    # Index lamp facts and text files for all non-deleted orders; enterprise search
+    # still restricts results to goal_met orders via work_ledger_index.status.
+    for step in doc["line"]:
+        slot = doc["slots"].get(step, {})
+        texts.append(pack.slot(step).label)
+        if slot.get("data"):
+            texts.append(json.dumps(slot.get("data", {}), ensure_ascii=False))
+        for file in slot.get("files", []):
+            texts.append(file["filename"])
+            if PurePath(file["filename"]).suffix.lower() in TEXT_SUFFIXES:
+                row = blobs.artifact_prefix(db, oid, file["sha256"], INDEX_MAX_BYTES)
+                if row and row[0]:
+                    texts.append(row[0].decode("utf8", "replace"))
+    db.execute("INSERT INTO work_ledger_fts(rowid,text) VALUES(?,?)", (rowid, "\n".join(texts)))
+
+
+def _parse_viewers(raw) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(v) for v in raw if v]
+    try:
+        parsed = json.loads(str(raw))
+        if isinstance(parsed, list):
+            return [str(v) for v in parsed if v]
+    except Exception:
+        pass
+    return []
+
+
+class Ledger:
+    def __init__(self, work, access):
+        self.work = work
+        self.access = access
+
+    def search(self, actor, *, scope="enterprise", q="", domain="", kind="", status="", tag="", offset=0, limit=30):
+        if scope not in {"mine", "enterprise"}:
+            raise ValueError("台账范围不正确")
+        offset, limit = max(0, int(offset)), max(1, min(100, int(limit)))
+        where, params = [], []
+        admin = self.access.is_admin(actor)
+        if scope == "mine":
+            where.append("i.owner=?")
+            params.append(actor)
+        else:
+            where.append("i.status='goal_met' AND (i.visibility='enterprise_archive' OR i.owner=? OR ?)")
+            params.extend([actor, admin])
+        for field, value in [("domain", domain), ("status", status)]:
+            if value:
+                where.append(f"i.{field}=?")
+                params.append(value)
+        query = (q or "").strip()
+        semantic_tokens, id_tokens = parse_search_tokens(query)
+        if query:
+            if _UUID.fullmatch(query):
+                where.append("lower(i.id)=lower(?)")
+                params.append(query)
+            else:
+                terms = semantic_tokens + id_tokens or [query]
+                if postgres_enabled():
+                    clause = "f.text ILIKE ? ESCAPE '!'"
+                    params.extend("%" + t.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%" for t in terms)
+                else:
+                    clause = "instr(lower(f.text), lower(?)) > 0"
+                    params.extend(terms)
+                where.append("(" + " OR ".join([clause] * len(terms)) + ")")
+        filtered = "work_ledger_index i"
+        ranking, weights = "0", []
+        if query and not _UUID.fullmatch(query):
+            filtered += " JOIN work_ledger_fts f ON i.rowid=f.rowid"
+            terms = [(query, 100), *((t, 25) for t in id_tokens), *((t, 10) for t in semantic_tokens)]
+            ranking = " + ".join(f"CASE WHEN instr(lower(f.text),lower(?))>0 THEN {weight} ELSE 0 END" for _, weight in terms)
+            weights = [term for term, _ in terms]
+        predicate = " AND ".join(where)
+        candidates, total = [], 0
+        kinds = self.work.kinds()
+        permitted = {name: self.access.can_access_template(actor, name) for name in kinds}
+        tags_by_kind = {}
+        for name in ([kind] if kind else kinds):
+            if name not in permitted or (scope == "enterprise" and not permitted[name]):
+                continue
+            store = self.work.store(name)
+            tags = self.work.template_tags(name, store.pack.tags)
+            if tag and tag not in tags:
+                continue
+            tags_by_kind[name] = tags
+            with store.tx(False) as db:
+                total += db.execute(f"SELECT count(*) FROM {filtered} WHERE {predicate}", params).fetchone()[0]
+                rows = db.execute(
+                    f"SELECT i.id,i.updated,{ranking} AS score FROM {filtered} WHERE {predicate} "
+                    "ORDER BY score DESC,i.updated DESC,i.id DESC LIMIT ?", [*weights, *params, offset + limit],
+                )
+                candidates.extend((score, updated, oid, name) for oid, updated, score in rows)
+
+        candidates.sort(reverse=True)
+        page = [(name, oid) for _, _, oid, name in candidates[offset:offset + limit]]
+        if not page:
+            return {"items": [], "total": total, "more": total > offset + limit}
+        by_kind = {}
+        for name, oid in page:
+            by_kind.setdefault(name, []).append(oid)
+        items, child_counts = {}, {}
+        page_ids = [oid for _, oid in page]
+        page_marks = ",".join("?" for _ in page_ids)
+        for name in kinds:
+            store = self.work.store(name)
+            visible, access_args = self._link_visibility(actor, permitted[name], admin)
+            with store.tx(False) as db:
+                ids = by_kind.get(name)
+                if ids:
+                    marks = ",".join("?" for _ in ids)
+                    # Recheck visibility in the transaction that reads the actual page.
+                    rows = db.execute(
+                        f"SELECT i.*,w.body FROM {filtered} JOIN work w ON w.id=i.id "
+                        f"WHERE i.id IN ({marks}) AND {predicate}", [*ids, *params],
+                    ).fetchall()
+                    confirmations = dict((r[0], r[1]) for r in db.execute(
+                        "SELECT work_id,actor FROM (SELECT work_id,json_extract(body,'$.by') AS actor, "
+                        "row_number() OVER (PARTITION BY work_id ORDER BY revision DESC) AS n FROM event "
+                        f"WHERE work_id IN ({marks}) AND (json_extract(body,'$.action') IN ('user_confirmed','sent') OR "
+                        "(json_extract(body,'$.action')='executed' AND json_extract(body,'$.status')='done') OR "
+                        "(json_extract(body,'$.action')='pending_resolved' AND json_extract(body,'$.outcome')='confirmed_done'))) e "
+                        "WHERE n=1", ids))
+                    reviews = {tuple(r) for r in db.execute(
+                        f"SELECT work_id,step,revision FROM line_review WHERE work_id IN ({marks})", ids)}
+                    for row in rows:
+                        oid = row["id"]
+                        items[name, oid] = self._page_item(db, store, row, actor, permitted[name],
+                                                          tags_by_kind[name], query, confirmations.get(oid), reviews)
+
+                counts = db.execute(
+                    "SELECT json_extract(body,'$.origin.continues') AS parent_id,count(*) FROM work w "
+                    "JOIN work_ledger_index i ON i.id=w.id WHERE body!='' AND json_valid(body) "
+                    f"AND json_extract(body,'$.origin.continues') IN ({page_marks}) AND {visible} GROUP BY 1",
+                    [*page_ids, *access_args])
+                for parent, count in counts:
+                    child_counts[parent] = child_counts.get(parent, 0) + count
+
+        parents = {}
+        for item in items.values():
+            if parent := item.get("continues"):
+                parents.setdefault(parent["kind"], set()).add(parent["order_id"])
+        briefs = {}
+        for name, ids in parents.items():
+            if name not in permitted:
+                continue
+            marks = ",".join("?" for _ in ids)
+            visible, access_args = self._link_visibility(actor, permitted[name], admin)
+            with self.work.store(name).tx(False) as db:
+                for row in db.execute(f"SELECT id AS order_id,intent,subject,status,owner FROM work_ledger_index i "
+                                      f"WHERE id IN ({marks}) AND {visible}", [*ids, *access_args]):
+                    briefs[name, row["order_id"]] = {"kind": name, **dict(row)}
+        for item in items.values():
+            parent = item.get("continues")
+            if parent:
+                parent = briefs.get((parent["kind"], parent["order_id"]))
+                if parent:
+                    item["continues"] = parent
+                else:
+                    item.pop("continues")
+            item["continues_summary"] = (parent["subject"] or parent["intent"]) if parent else None
+            item["continued_count"] = child_counts.get(item["order_id"], 0)
+        return {"items": [items[key] for key in page if key in items], "total": total, "more": total > offset + limit}
+
+    @staticmethod
+    def _link_visibility(actor, permitted, admin):
+        if not permitted:
+            return "i.owner=?", [actor]
+        if admin:
+            return "1=1", []
+        return "(i.owner=? OR (i.status='goal_met' AND i.visibility='enterprise_archive'))", [actor]
+
+    @staticmethod
+    def _page_item(db, store, row, actor, permitted, tags, query, confirmed_by, reviews):
+        oid, owner = row["id"], row["owner"]
+        doc = archive.read_document(db, row["body"])
+        view = store.render(doc)
+        origin = doc.get("origin") or {}
+        frozen = (view.get("frozen") or {}).get("step")
+        lamps = []
+        for s in view["steps"]:
+            state = "pending" if s["id"] == frozen else s["state"]
+            waiting = s.get("waiting_confirm") or (
+                not frozen and state == "todo" and s["kind"] == "action" and (oid, s["id"], doc["revision"]) in reviews)
+            lamps.append({"id": s["id"], "label": s["label"], "kind": s["kind"], "state": state,
+                          "waiting_confirm": bool(waiting), "optional": bool(s.get("optional"))})
+        done = sum(lamp["state"] == "done" for lamp in lamps)
+        item = {
+            "kind": store.kind, "tags": tags, "order_id": oid, "owner": owner, "role": "owner" if owner == actor else "enterprise",
+            "domain": row["domain"], "status": row["status"], "version": row["version"], "intent": row["intent"],
+            "updated": row["updated"], "revision": row["revision"], "subject": view["subject"], "title": view["title"],
+            "opening_values": {k: v for k, v in doc.get("scope", {}).items() if k not in {"route", "goal"}},
+            "result_summary": result_summary(view["steps"]), "confirmed_by": confirmed_by, "continues": None,
+            "lamps": lamps, "lit_count": done, "done_count": done, "total_count": len(lamps),
+            "skipped_count": sum(lamp["state"] == "skipped" for lamp in lamps),
+            "can_write": owner == actor and permitted, "can_approve": owner == actor and permitted and row["status"] != "goal_met",
+            "can_delete": owner == actor and permitted and row["status"] != "pending",
+        }
+        if origin.get("continues"):
+            item["continues"] = {"kind": origin.get("continues_kind") or store.kind, "order_id": origin["continues"]}
+        if owner == actor and origin.get("kind") == "session" and origin.get("session_id"):
+            item["origin_session_id"] = origin["session_id"]
+        if query and (matches := _extract_matches(db, doc, view, query)):
+            item["matches"] = matches
+        return item
+
+    def _visible_owner(self, db, actor: str, kind: str, order_id: str, *, require_goal_met: bool = True) -> str:
+        row = db.execute(
+            "SELECT owner, status, visibility FROM work_ledger_index WHERE id=?",
+            (order_id,),
+        ).fetchone()
+        if not row:
+            raise Missing("没有可见的归档交付单")
+        owner, st, visibility = row
+        if owner != actor and not self.access.can_access_template(actor, kind):
+            raise Missing("没有可见的归档交付单")
+        if require_goal_met:
+            allowed = st == "goal_met" and (
+                actor == owner or visibility == "enterprise_archive" or self.access.is_admin(actor)
+            )
+        else:
+            allowed = actor == owner or (
+                st == "goal_met" and (visibility == "enterprise_archive" or self.access.is_admin(actor))
+            )
+        if not allowed:
+            raise Missing("没有可见的归档交付单")
+        return owner
+
+    def archived(self, actor, kind, order_id, revision=None, *, allow_in_progress: bool = False):
+        store = self.work.store(kind)
+        is_admin = self.access.is_admin(actor)
+        with store.tx(False) as db:
+            owner = self._visible_owner(db, actor, kind, order_id, require_goal_met=not allow_in_progress)
+            doc = store.load(db, owner, order_id)
+            current_rev = doc["revision"]
+            historical = revision is not None and int(revision) != current_rev
+            target_rev = int(revision) if historical else current_rev
+            target = archive.document_at(db, doc, target_rev) if historical else doc
+            view = store.render(target)
+            role = "owner" if owner == actor else "enterprise"
+            origin = doc.get("origin") or {}
+            saved_dialogue = archive.read_dialogue(db, order_id)
+            has_dialogue = bool(
+                origin.get("kind") == "session" and origin.get("session_id")
+            ) or bool(saved_dialogue)
+            writable = owner == actor and not historical and self.access.can_access_template(actor, kind)
+            preview = None
+            if writable and not doc.get("pending"):
+                from pulla.work import line as _line
+                cur_step = _line.current(doc)
+                if cur_step and cur_step in (doc.get("actions") or []):
+                    row = db.execute(
+                        "SELECT body FROM line_review WHERE work_id=? AND step=? AND revision=?",
+                        (order_id, cur_step, doc["revision"]),
+                    ).fetchone()
+                    if row:
+                        preview = store.action_preview(doc, cur_step, json.loads(row[0]))
+                        for s in view["steps"]:
+                            if s["id"] == cur_step:
+                                s["waiting_confirm"] = True
+            result = {
+                "owner": owner,
+                "role": role,
+                "can_write": writable,
+                "can_approve": writable,
+                "current_revision": current_rev,
+                "result_summary": result_summary(view["steps"]),
+                "historical": historical,
+                "has_dialogue": has_dialogue,
+                "preview": preview,
+                **{
+                    k: view[k]
+                    for k in (
+                        "order_id",
+                        "intent",
+                        "subject",
+                        "kind",
+                        "template_version",
+                        "revision",
+                        "title",
+                        "steps",
+                        "closed_steps",
+                        "unresolved_receipts",
+                        "status",
+                        "goal_met",
+                        "frozen",
+                        "history_count",
+                    )
+                },
+            }
+            if origin.get("continues"):
+                result["continues"] = {
+                    "order_id": origin["continues"],
+                    "kind": origin.get("continues_kind") or kind,
+                }
+        return self.work._enrich_lineage(actor, result, allow_enterprise=True, is_admin=is_admin)
+
+    def history(self, actor, kind, order_id, *, before=None, limit=50):
+        store = self.work.store(kind)
+        with store.tx(False) as db:
+            self._visible_owner(db, actor, kind, order_id, require_goal_met=False)
+            return store.events(db, order_id, before=before, limit=limit)
+
+    def origin_info(self, actor, kind, order_id):
+        store = self.work.store(kind)
+        with store.tx(False) as db:
+            owner = self._visible_owner(db, actor, kind, order_id, require_goal_met=False)
+            doc = store.load(db, owner, order_id)
+            saved = archive.read_dialogue(db, order_id)
+            return {
+                "owner": owner,
+                "origin": dict(doc.get("origin") or {}),
+                "saved": saved,
+            }
+
+    def artifact(self, actor, kind, order_id, sha, revision=None):
+        share = self.archived(actor, kind, order_id, revision=revision)
+        for step in [*share["steps"], *share.get("closed_steps", [])]:
+            if sha == step["evidence"].get("receipt_document") or any(
+                f["sha256"] == sha for f in step["files"]
+            ):
+                return self.work.get_artifact(share["owner"], kind, order_id, sha)
+        raise Missing("该原件未列入归档交付单")
+
+    def artifact_text(self, actor, kind, order_id, sha, *, offset=0, limit=32000, revision=None):
+        share = self.archived(actor, kind, order_id, revision=revision)
+        filename = ""
+        found = False
+        for step in [*share["steps"], *share.get("closed_steps", [])]:
+            if sha == step["evidence"].get("receipt_document"):
+                found = True
+                filename = "receipt.json"
+                break
+            for f in step["files"]:
+                if f["sha256"] == sha:
+                    found = True
+                    filename = f.get("filename") or ""
+                    break
+            if found:
+                break
+        if not found:
+            raise Missing("该原件未列入归档交付单")
+        store = self.work.store(kind)
+        with store.tx(False) as db:
+            return archive.read_text_page(db, order_id, sha, offset=offset, limit=limit, filename=filename)
+
+    def friction(self, kind, version):
+        store = self.work.store(kind)
+        with store.tx(False) as db:
+            (total,) = db.execute(
+                "SELECT count(*) FROM work_ledger_index WHERE version = ?", (version,)
+            ).fetchone()
+            rows = db.execute(
+                "SELECT e.body FROM event e JOIN work_ledger_index i ON i.id=e.work_id "
+                "WHERE i.version = ? ORDER BY e.revision",
+                (version,),
+            )
+            steps = {}
+            reason_counts: dict[tuple[str, str], int] = {}
+            reason_order: list[tuple[str, str]] = []
+            for (raw,) in rows:
+                event = json.loads(raw)
+                stage = event.get("stage")
+                if not stage:
+                    continue
+                counts = steps.setdefault(
+                    stage, dict(redo=0, skipped=0, step_closed=0, sent=0, failed=0, pending=0)
+                )
+                action = event["action"]
+                if action == "redo" and event.get("reason"):
+                    cleaned = " ".join(_mask_secrets(str(event["reason"])).split())[:160]
+                    if cleaned:
+                        key = (stage, cleaned)
+                        if key not in reason_counts:
+                            reason_order.append(key)
+                        reason_counts[key] = reason_counts.get(key, 0) + 1
+                if action in counts:
+                    counts[action] += 1
+                if action == "executed" and event.get("status") == "failed":
+                    counts["failed"] += 1
+            for counts in steps.values():
+                counts.update(
+                    redo_rate=counts["redo"] / total if total else 0,
+                    skip_rate=counts["skipped"] / total if total else 0,
+                    failed_rate=counts["failed"] / counts["sent"] if counts["sent"] else 0,
+                    pending_rate=counts["pending"] / counts["sent"] if counts["sent"] else 0,
+                )
+        ranked = sorted(
+            reason_order,
+            key=lambda k: (reason_counts[k], reason_order.index(k)),
+            reverse=True,
+        )
+        reasons = [
+            {"step": stage, "reason": text, "count": reason_counts[(stage, text)]}
+            for stage, text in ranked[:12]
+        ]
+        return {
+            "kind": kind,
+            "version": version,
+            "orders": total,
+            "steps": steps,
+            "redo_reasons": reasons,
+        }
+
+
+_STATUS_CN = {
+    "goal_met": "已交付 · 已归档",
+    "pending": "等待外部回执",
+    "in_progress": "办理中",
+    "open": "办理中",
+}
+def markdown(share, *, events=None):
+    """Export the delivery summary and original file names."""
+    lines = [f"# {share.get('subject') or share.get('intent') or share.get('title') or '工单成果'}", "",
+             f"{_STATUS_CN.get(share.get('status'), '办理中')} · r{share.get('revision') or 1}", ""]
+    if share.get("historical"):
+        lines.extend([f"历史修订 r{share.get('revision')}", ""])
+    for step in share.get("steps") or []:
+        lines.extend([f"## {step.get('label') or step.get('id')}", ""])
+        summary = (step.get("evidence") or {}).get("summary")
+        if summary:
+            lines.extend([str(summary), ""])
+        for file in step.get("files") or []:
+            lines.append(f"- {file.get('filename') or '未命名文件'}")
+        if step.get("skip_reason"):
+            lines.append(f"已跳过：{step['skip_reason']}")
+        lines.append("")
+    return "\n".join(lines)

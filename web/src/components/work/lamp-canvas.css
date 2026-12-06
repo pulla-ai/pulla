@@ -1,0 +1,640 @@
+.lamp-canvas {
+  flex: 1;
+  overflow-y: auto;
+  padding: 32px 24px 48px;
+  background-color: var(--canvas);
+  background-image: radial-gradient(rgba(120, 96, 72, 0.14) 1px, transparent 1px);
+  background-size: 22px 22px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.canvas-subtitle {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 20px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid var(--line);
+  padding: 5px 14px;
+  border-radius: 999px;
+}
+.lamp-column {
+  width: min(460px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+/* Connector Spine + Insert Button */
+.connector {
+  position: relative;
+  width: 2px;
+  height: 30px;
+  background: #d5cdc0;
+  transition: background 280ms ease;
+}
+.connector.lit {
+  background: var(--good);
+  box-shadow: 0 0 8px rgba(37, 108, 66, 0.35);
+}
+.connector.charging {
+  background: linear-gradient(180deg, var(--good), var(--brand));
+}
+.insert-btn {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%) scale(0.82);
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid var(--line-strong);
+  background: var(--card);
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transition: all 160ms;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+}
+.connector:hover .insert-btn {
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
+}
+.insert-btn:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+  background: var(--brand-soft);
+}
+
+/* Tactile Lamp Pod */
+.lamp-pod-wrap {
+  width: 100%;
+  position: relative;
+}
+.lamp-pod {
+  width: 100%;
+  position: relative;
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+  padding: 15px 18px;
+  border-radius: 16px;
+  background: var(--card);
+  border: 1.5px solid #e9e3d8;
+  box-shadow: var(--shadow-pod);
+  cursor: pointer;
+  transition:
+    transform 180ms ease,
+    box-shadow 220ms ease,
+    border-color 220ms ease,
+    opacity 240ms ease,
+    background 220ms ease;
+}
+.lamp-pod:hover {
+  border-color: #d6cbb9;
+  transform: translateY(-1px);
+  box-shadow: 0 6px 20px -10px rgba(30, 27, 24, 0.16);
+}
+.lamp-pod.selected {
+  border-color: var(--brand);
+  box-shadow: var(--shadow-pod-active);
+}
+.lamp-pod.sealed-pod {
+  background: linear-gradient(180deg, #ffffff 0%, #fcfaf6 100%);
+}
+.lamp-pod.dragging {
+  opacity: 0.45;
+  transform: scale(0.98);
+}
+.lamp-pod.drag-over {
+  border-color: var(--brand);
+  box-shadow: 0 -3px 0 0 var(--brand);
+}
+
+/* Agent just updated highlight */
+.lamp-pod.agent-flash {
+  animation: agentGlow 2.2s ease-out;
+}
+@keyframes agentGlow {
+  0% {
+    box-shadow:
+      0 0 0 5px rgba(138, 75, 18, 0.28),
+      var(--shadow-pod);
+    border-color: var(--brand);
+  }
+  100% {
+    box-shadow: var(--shadow-pod);
+  }
+}
+
+/* Physical Luminous Bulb */
+.bulb-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding-top: 1px;
+}
+.bulb {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 600;
+  position: relative;
+  transition: all 260ms var(--cascade-delay, 0ms) ease;
+}
+/* Design mode bulbs */
+.mode-design .bulb.kind-delivery {
+  background: radial-gradient(circle at 35% 30%, #fffdf9, #f3e8d7);
+  border: 2px solid #d5ba94;
+  color: var(--brand);
+  box-shadow:
+    inset 0 2px 4px rgba(255, 255, 255, 0.9),
+    0 0 0 3px rgba(138, 75, 18, 0.06);
+}
+.mode-design .bulb.kind-capture,
+.mode-design .bulb.kind-action {
+  background: radial-gradient(circle at 35% 30%, #524b42, #2b2621);
+  border: 2px solid #2b2621;
+  color: #f4d6a8;
+  box-shadow:
+    inset 0 1px 3px rgba(255, 255, 255, 0.22),
+    0 0 0 3px rgba(58, 53, 46, 0.1);
+}
+.mode-design .lamp-pod.selected .bulb.kind-delivery {
+  background: radial-gradient(circle at 35% 30%, #d48030, var(--brand));
+  border-color: var(--brand);
+  color: #fff;
+  box-shadow: 0 0 0 5px rgba(138, 75, 18, 0.18);
+}
+
+/* Trial (Run) mode 6 states */
+.mode-trial .lamp-pod.st-grey {
+  opacity: 0.64;
+  background: rgba(255, 255, 255, 0.7);
+  box-shadow: none;
+}
+.mode-trial .st-grey .bulb {
+  background: var(--surface-soft);
+  border: 2px solid var(--lamp-off);
+  color: var(--muted-light);
+}
+.mode-trial .lamp-pod.st-todo {
+  border-color: rgba(138, 75, 18, 0.45);
+  box-shadow: 0 8px 24px -10px rgba(138, 75, 18, 0.24);
+}
+.mode-trial .st-todo .bulb {
+  background: radial-gradient(circle at 35% 30%, #d6822f, var(--brand));
+  border: 0;
+  color: #fff;
+  animation: lampBreathe 2.3s ease-in-out infinite;
+}
+.mode-trial .lamp-pod.st-waiting {
+  border-color: rgba(201, 122, 22, 0.55);
+  box-shadow: 0 8px 26px -10px rgba(201, 122, 22, 0.28);
+}
+.mode-trial .st-waiting .bulb {
+  background: radial-gradient(circle at 35% 30%, #efb04a, var(--confirm));
+  border: 0;
+  color: #fff;
+  animation: confirmPulse 1.8s ease-in-out infinite;
+}
+.mode-trial .lamp-pod.st-pending {
+  border-color: rgba(45, 95, 124, 0.5);
+  background: #f9fcfe;
+}
+.mode-trial .st-pending .bulb {
+  background: radial-gradient(circle at 35% 30%, #4d8eb3, var(--pending));
+  border: 0;
+  color: #fff;
+  animation: pendingPulse 2s ease-in-out infinite;
+}
+.mode-trial .lamp-pod.st-done {
+  border-color: #cfe3d6;
+  background: #ffffff;
+}
+.mode-trial .st-done .bulb {
+  background: radial-gradient(circle at 35% 30%, #3ca267, var(--good));
+  border: 0;
+  color: #fff;
+  box-shadow:
+    0 0 0 4px rgba(37, 108, 66, 0.16),
+    0 0 14px rgba(37, 108, 66, 0.28);
+}
+.mode-trial .lamp-pod.st-skipped {
+  opacity: 0.82;
+  background: var(--surface-soft);
+  border-style: dashed;
+}
+.mode-trial .st-skipped .bulb {
+  background: transparent;
+  border: 1.5px dashed #aca497;
+  color: var(--muted);
+}
+
+@keyframes lampBreathe {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 3px rgba(138, 75, 18, 0.14),
+      0 0 10px rgba(138, 75, 18, 0.2);
+  }
+  50% {
+    box-shadow:
+      0 0 0 7px rgba(138, 75, 18, 0.26),
+      0 0 18px rgba(138, 75, 18, 0.35);
+  }
+}
+@keyframes confirmPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 3px rgba(201, 122, 22, 0.18);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(201, 122, 22, 0.32);
+  }
+}
+@keyframes pendingPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 3px rgba(45, 95, 124, 0.15);
+  }
+  50% {
+    box-shadow: 0 0 0 7px rgba(45, 95, 124, 0.28);
+  }
+}
+
+.drag-hint {
+  font-size: 11px;
+  color: var(--muted-light);
+  opacity: 0;
+  cursor: grab;
+  transition: opacity 140ms;
+}
+.mode-design .lamp-pod:hover .drag-hint {
+  opacity: 1;
+}
+
+/* Pod Content */
+.pod-main {
+  min-width: 0;
+}
+.pod-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pod-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pod-state-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.st-todo .pod-state-label {
+  color: var(--brand);
+}
+.st-waiting .pod-state-label {
+  color: var(--confirm);
+}
+.st-pending .pod-state-label {
+  color: var(--pending);
+}
+.st-done .pod-state-label {
+  color: var(--good);
+}
+
+.pod-desc {
+  margin: 4px 0 0;
+  font-size: 12.8px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.pod-badges {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 9px;
+}
+.badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 500;
+}
+.badge.seal {
+  background: var(--seal-soft);
+  color: var(--seal);
+}
+.badge.confirm {
+  background: var(--brand-soft);
+  color: var(--brand);
+}
+.badge.soft {
+  background: #f1ece3;
+  color: var(--muted);
+}
+.badge.good {
+  background: var(--good-soft);
+  color: var(--good);
+}
+.badge.source {
+  background: transparent;
+  border: 1px dashed var(--line-strong);
+  color: var(--muted-light);
+  font-weight: 400;
+}
+
+/* Hover floating micro actions (invisible by default!) */
+.pod-hover-actions {
+  position: absolute;
+  top: -11px;
+  right: 12px;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(3px);
+  transition: all 150ms ease;
+}
+.mode-design .lamp-pod:hover .pod-hover-actions,
+.lamp-pod.agent-flash .pod-hover-actions {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+.micro-pill {
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: #fff;
+  color: var(--ink-soft);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+.micro-pill:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+.micro-pill.undo {
+  background: var(--brand-soft);
+  border-color: rgba(138, 75, 18, 0.35);
+  color: var(--brand);
+}
+.micro-pill.del:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+/* Inline Trial Controls inside Pod */
+.trial-box {
+  margin-top: 12px;
+  padding: 11px 12px;
+  border-radius: 11px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+}
+.st-waiting .trial-box {
+  background: var(--confirm-soft);
+  border-color: #ecd1a2;
+}
+.st-pending .trial-box {
+  background: var(--pending-soft);
+  border-color: #bfd6e4;
+}
+.trial-box p {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  color: var(--ink-soft);
+}
+.trial-btns {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.btn {
+  border: 1px solid var(--line-strong);
+  background: var(--card);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+  transition: all 140ms;
+}
+.btn:hover {
+  background: var(--surface-soft);
+  border-color: #bfb5a4;
+}
+.btn.primary {
+  background: var(--ink);
+  color: #fff;
+  border-color: var(--ink);
+}
+.btn.primary:hover {
+  background: #36302a;
+}
+.btn.warm {
+  background: var(--brand);
+  color: #fff;
+  border-color: var(--brand);
+}
+.btn.warm:hover {
+  background: #743d0e;
+}
+.btn.sm {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+.btn.ghost:hover {
+  background: rgba(0, 0, 0, 0.04);
+  color: var(--ink);
+}
+
+/* Add New Lamp Slot */
+.add-lamp-wrap {
+  position: relative;
+  width: 100%;
+}
+.add-lamp-btn {
+  width: 100%;
+  height: 52px;
+  border-radius: 16px;
+  border: 1.5px dashed #cfc6b7;
+  background: rgba(255, 255, 255, 0.55);
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  font-size: 13.5px;
+  font-weight: 500;
+  transition: all 180ms ease;
+}
+.add-lamp-btn .mini-bulb {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.5px dashed #b9ae9c;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  transition: all 180ms;
+}
+.add-lamp-btn:hover {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--brand);
+  box-shadow: 0 6px 20px -10px rgba(138, 75, 18, 0.25);
+}
+.add-lamp-btn:hover .mini-bulb {
+  border-style: solid;
+  border-color: var(--brand);
+  background: var(--brand);
+  color: #fff;
+}
+.add-menu {
+  margin-top: 8px;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+  padding: 10px;
+  border-radius: 14px;
+  background: #fff;
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-float);
+}
+.add-choice {
+  padding: 10px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  text-align: center;
+  transition: all 140ms;
+}
+.add-choice:hover {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+.add-choice strong {
+  display: block;
+  font-size: 12.5px;
+  color: var(--ink);
+  margin-top: 4px;
+}
+.add-choice small {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.lamp-canvas {
+  min-height: 0;
+  scrollbar-gutter: stable;
+}
+.lamp-column {
+  flex-shrink: 0;
+}
+.lamp-pod {
+  box-sizing: border-box;
+  transition-delay: var(--cascade-delay);
+}
+button.pod-title {
+  font: inherit;
+  font-weight: 650;
+  text-align: left;
+  color: var(--ink);
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.connector {
+  width: 64px;
+  flex-shrink: 0;
+  background: linear-gradient(90deg, transparent calc(50% - 1px), #d5cdc0 0 calc(50% + 1px), transparent 0);
+}
+.connector.lit {
+  background: linear-gradient(
+    90deg,
+    transparent calc(50% - 1px),
+    var(--good) 0 calc(50% + 1px),
+    transparent 0
+  );
+  box-shadow: none;
+}
+.connector:focus-within .insert-btn,
+.lamp-pod:focus-within .pod-hover-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+.relight {
+  background: transparent;
+  border: none;
+  color: var(--good);
+  font-size: 12px;
+  padding: 6px 0 0;
+  cursor: pointer;
+}
+.cascading .bulb {
+  animation: power-down 0.38s var(--cascade-delay) backwards;
+}
+@keyframes power-down {
+  from {
+    background: #348c54;
+    box-shadow: 0 0 16px #7fb997;
+    color: white;
+  }
+  to {
+    background: var(--surface-soft);
+  }
+}
+@media (hover: none) {
+  .insert-btn,
+  .pod-hover-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+@media (max-width: 620px) {
+  .lamp-canvas {
+    padding: 18px 12px 32px;
+  }
+  .lamp-pod {
+    padding: 13px;
+    gap: 8px;
+  }
+}

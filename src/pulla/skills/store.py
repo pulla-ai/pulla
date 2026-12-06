@@ -1,0 +1,503 @@
+"""Enterprise skill versions and account skill inventory."""
+
+from __future__ import annotations
+
+from hashlib import sha256
+
+from pulla import blobs
+from pulla.persist import table_columns
+from pulla.persist import SqliteStore, now, require_name, row_dict
+from pulla.work.errors import Conflict, Missing
+
+
+def _migrate_file_payloads(db):
+    db.execute("ALTER TABLE skill_file ADD COLUMN blob_sha text, ADD COLUMN byte_size bigint")
+    db.execute("ALTER TABLE skill_file ALTER COLUMN data SET DEFAULT ''::bytea")
+    while rows := db.execute("SELECT scope,owner,name,version,path,data FROM skill_file WHERE blob_sha IS NULL LIMIT 16").fetchall():
+        for scope, owner, name, version, path, body in rows:
+            digest = sha256(body).hexdigest()
+            size = blobs.store(db, digest, body)
+            db.execute("UPDATE skill_file SET blob_sha=?,byte_size=?,data=? WHERE scope=? AND owner=? AND name=? AND version=? AND path=?",
+                       (digest, size, b"", scope, owner, name, version, path))
+    db.execute("ALTER TABLE skill_file ALTER COLUMN blob_sha SET NOT NULL, ALTER COLUMN byte_size SET NOT NULL")
+
+
+class SkillStore(SqliteStore):
+    postgres_upgrades = (_migrate_file_payloads,)
+
+    def initialize(self, db):
+        if self._ready:
+            return
+        with self._init_lock:
+            if self._ready:
+                return
+            db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS enterprise_skill_meta (
+                    name TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    current_version INTEGER,
+                    title TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    mandatory INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS enterprise_skill_version (
+                    name TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL,
+                    published_at TEXT NOT NULL,
+                    published_by TEXT NOT NULL,
+                    PRIMARY KEY(name, version)
+                );
+                CREATE TABLE IF NOT EXISTS account_skill (
+                    actor TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    follow_latest INTEGER NOT NULL DEFAULT 0,
+                    pin_version INTEGER,
+                    body TEXT,
+                    title TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    forked_from TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(actor, name)
+                );
+                CREATE TABLE IF NOT EXISTS skill_file (
+                    scope TEXT NOT NULL,
+                    owner TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 0,
+                    path TEXT NOT NULL,
+                    data BLOB NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(scope, owner, name, version, path)
+                );
+                CREATE TABLE IF NOT EXISTS skill_submission (
+                    id TEXT PRIMARY KEY,
+                    actor TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    target_name TEXT NOT NULL,
+                    base_version INTEGER,
+                    title TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    review_note TEXT NOT NULL DEFAULT '',
+                    reviewed_by TEXT,
+                    reviewed_at TEXT,
+                    published_version INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS skill_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    actor TEXT NOT NULL,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    skill_name TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT '',
+                    version INTEGER,
+                    ok INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_skill_usage_name ON skill_usage(skill_name, created_at);
+                CREATE INDEX IF NOT EXISTS idx_skill_usage_actor ON skill_usage(actor, skill_name);
+                """
+            )
+            cols = table_columns(db, "enterprise_skill_meta")
+            if "mandatory" not in cols:
+                db.execute("ALTER TABLE enterprise_skill_meta ADD COLUMN mandatory INTEGER NOT NULL DEFAULT 0")
+            usage_cols = table_columns(db, "skill_usage")
+            for field, dtype in (("order_id","TEXT"), ("work_kind","TEXT"), ("order_completed","INTEGER DEFAULT 0")):
+                if field not in usage_cols:
+                    db.execute(f"ALTER TABLE skill_usage ADD COLUMN {field} {dtype}")
+            self._ready = True
+
+    def publish(
+        self, actor: str, *, name: str, body: str, title: str = "", description: str = "", mandatory: bool | None = None,
+        submission_id=None, review_note="", expected_version=None, files=None,
+    ) -> dict:
+        name = require_name(name, label="技能名")
+        stamp = now()
+        with self.tx() as db:
+            meta = db.execute("SELECT * FROM enterprise_skill_meta WHERE name = ?", (name,)).fetchone()
+            version = (meta["current_version"] or 0) + 1 if meta else 1
+            if expected_version is not None and expected_version != version - 1:
+                raise Conflict("企业版本已更新，请重新核对投稿")
+            if submission_id:
+                reviewed = db.execute("""UPDATE skill_submission SET status='approved', review_note=?,reviewed_by=?,
+                    reviewed_at=?,published_version=?,updated_at=? WHERE id=? AND status='pending' AND target_name=?""",
+                    (review_note, actor, stamp, version, stamp, submission_id, name))
+                if not reviewed.rowcount:
+                    raise Conflict("这条投稿已经处理过")
+            mandatory_val = (
+                (1 if mandatory else 0)
+                if mandatory is not None
+                else (int(meta["mandatory"]) if meta and "mandatory" in meta.keys() else 0)
+            )
+            db.execute(
+                """
+                INSERT INTO enterprise_skill_version(name, version, title, description, body, published_at, published_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (name, version, title, description, body, stamp, actor),
+            )
+            db.execute(
+                """
+                INSERT INTO enterprise_skill_meta(name, status, current_version, title, description, mandatory, updated_at)
+                VALUES (?, 'published', ?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    status='published', current_version=excluded.current_version,
+                    title=excluded.title, description=excluded.description,
+                    mandatory=excluded.mandatory, updated_at=excluded.updated_at
+                """,
+                (name, version, title, description, mandatory_val, stamp),
+            )
+            for path, data in (files or {}).items():
+                self._write_file(db, "enterprise", "", name, version, path, data, stamp)
+        return self.enterprise_version(name, version)
+
+    def record_usage(
+        self,
+        actor: str,
+        *,
+        skill_name: str,
+        session_id: str = "",
+        source: str = "",
+        version: int | None = None,
+        ok: bool = True,
+        order_id=None, work_kind=None, order_completed=False,
+    ) -> None:
+        stamp = now()
+        with self.tx() as db:
+            db.execute(
+                """
+                INSERT INTO skill_usage(actor, session_id, skill_name, source, version, ok, created_at, order_id, work_kind, order_completed)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (actor, session_id or "", skill_name, source or "", version, 1 if ok else 0, stamp, order_id, work_kind, int(order_completed)),
+            )
+
+    def set_order_completed(self, kind, oid, completed):
+        with self.tx() as db:
+            db.execute("UPDATE skill_usage SET order_completed=? WHERE work_kind=? AND order_id=? AND order_completed != ?",
+                       (int(completed), kind, oid, int(completed)))
+
+    def ranked_for(self, kind):
+        with self.tx(False) as db:
+            rows = db.execute("SELECT skill_name, count(DISTINCT order_id) FROM skill_usage WHERE work_kind=? "
+                              "AND ok=1 AND order_completed=1 AND source='enterprise' GROUP BY skill_name "
+                              "ORDER BY 2 DESC,1", (kind,))
+            return [row[0] for row in rows]
+
+    def usage_summary(self, *, actor: str | None = None) -> dict[str, dict]:
+        with self.tx() as db:
+            if actor:
+                rows = db.execute(
+                    """
+                    SELECT skill_name,
+                           COUNT(*) AS loads,
+                           COUNT(DISTINCT CASE WHEN order_completed=1 AND ok=1 AND source=\'enterprise\' THEN order_id END) AS completed,
+                           SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END) AS ok_count,
+                           SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS fail_count,
+                           COUNT(DISTINCT actor) AS unique_actors,
+                           MAX(created_at) AS last_used_at
+                    FROM skill_usage
+                    WHERE actor = ?
+                    GROUP BY skill_name
+                    """,
+                    (actor,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """
+                    SELECT skill_name,
+                           COUNT(*) AS loads,
+                           COUNT(DISTINCT CASE WHEN order_completed=1 AND ok=1 AND source=\'enterprise\' THEN order_id END) AS completed,
+                           SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END) AS ok_count,
+                           SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS fail_count,
+                           COUNT(DISTINCT actor) AS unique_actors,
+                           MAX(created_at) AS last_used_at
+                    FROM skill_usage
+                    GROUP BY skill_name
+                    """
+                ).fetchall()
+        out: dict[str, dict] = {}
+        for row in rows:
+            loads = int(row["loads"] or 0)
+            out[row["skill_name"]] = {
+                "name": row["skill_name"],
+                "usage_count": loads, "completed_orders": row["completed"],
+                "loads": loads,
+                "ok_count": int(row["ok_count"] or 0),
+                "fail_count": int(row["fail_count"] or 0),
+                "unique_actors": int(row["unique_actors"] or 0),
+                "last_used_at": row["last_used_at"],
+            }
+        return out
+
+    def set_mandatory(self, name: str, mandatory: bool) -> dict:
+        name = require_name(name, label="技能名")
+        with self.tx() as db:
+            cur = db.execute(
+                "UPDATE enterprise_skill_meta SET mandatory = ?, updated_at = ? WHERE name = ?",
+                (1 if mandatory else 0, now(), name),
+            )
+            if cur.rowcount == 0:
+                raise Missing("没有这个企业技能")
+        return self.enterprise_meta(name)
+
+    def set_status(self, name: str, status: str) -> dict:
+        name = require_name(name, label="技能名")
+        if status not in {"published", "disabled"}:
+            raise ValueError("状态只能是 published 或 disabled")
+        with self.tx() as db:
+            cur = db.execute(
+                "UPDATE enterprise_skill_meta SET status = ?, updated_at = ? WHERE name = ?",
+                (status, now(), name),
+            )
+            if cur.rowcount == 0:
+                raise Missing("没有这个企业技能")
+        return self.enterprise_meta(name)
+
+    def enterprise_meta(self, name: str) -> dict:
+        with self.tx(write=False) as db:
+            row = db.execute("SELECT * FROM enterprise_skill_meta WHERE name = ?", (name,)).fetchone()
+            if not row:
+                raise Missing("没有这个企业技能")
+            item = row_dict(row)
+            item["mandatory"] = bool(item.get("mandatory"))
+            return item
+
+    def enterprise_version(self, name: str, version: int) -> dict:
+        with self.tx(write=False) as db:
+            row = db.execute(
+                "SELECT * FROM enterprise_skill_version WHERE name = ? AND version = ?",
+                (name, version),
+            ).fetchone()
+            if not row:
+                raise Missing("没有这个企业技能版本")
+            item = row_dict(row)
+            meta = db.execute("SELECT status, current_version, mandatory FROM enterprise_skill_meta WHERE name = ?", (name,)).fetchone()
+        item["status"] = meta["status"] if meta else "published"
+        item["is_current"] = bool(meta and meta["current_version"] == version)
+        item["mandatory"] = bool(meta and meta["mandatory"])
+        return item
+
+    def list_enterprise(self, *, include_disabled=False) -> list[dict]:
+        sql = "SELECT * FROM enterprise_skill_meta"
+        if not include_disabled:
+            sql += " WHERE status = 'published'"
+        sql += " ORDER BY mandatory DESC, updated_at DESC"
+        with self.tx(write=False) as db:
+            rows = db.execute(sql).fetchall()
+        out = []
+        for r in rows:
+            item = row_dict(r)
+            item["mandatory"] = bool(item.get("mandatory"))
+            out.append(item)
+        return out
+
+    def versions(self, name: str) -> list[dict]:
+        with self.tx(write=False) as db:
+            rows = db.execute(
+                "SELECT name, version, title, description, published_at, published_by FROM enterprise_skill_version WHERE name = ? ORDER BY version DESC",
+                (name,),
+            ).fetchall()
+        return [row_dict(r) for r in rows]
+
+    def put_account(self, actor: str, record: dict) -> dict:
+        stamp = now()
+        record = dict(record)
+        record.setdefault("created_at", stamp)
+        record["updated_at"] = stamp
+        record["actor"] = actor
+        record["name"] = require_name(record["name"], label="技能名")
+        with self.tx() as db:
+            db.execute(
+                """
+                INSERT INTO account_skill(
+                    actor, name, source, follow_latest, pin_version, body, title, description,
+                    enabled, forked_from, created_at, updated_at
+                ) VALUES (
+                    :actor, :name, :source, :follow_latest, :pin_version, :body, :title, :description,
+                    :enabled, :forked_from, :created_at, :updated_at
+                )
+                ON CONFLICT(actor, name) DO UPDATE SET
+                    source=excluded.source, follow_latest=excluded.follow_latest,
+                    pin_version=excluded.pin_version, body=excluded.body,
+                    title=excluded.title, description=excluded.description,
+                    enabled=excluded.enabled, forked_from=excluded.forked_from,
+                    updated_at=excluded.updated_at
+                """,
+                {
+                    "follow_latest": 1 if record.get("follow_latest") else 0,
+                    "pin_version": record.get("pin_version"),
+                    "body": record.get("body"),
+                    "title": record.get("title") or "",
+                    "description": record.get("description") or "",
+                    "enabled": 1 if record.get("enabled", True) else 0,
+                    "forked_from": record.get("forked_from"),
+                    "source": record["source"],
+                    "actor": actor,
+                    "name": record["name"],
+                    "created_at": record["created_at"],
+                    "updated_at": record["updated_at"],
+                },
+            )
+        return self.get_account(actor, record["name"])
+
+    def get_account(self, actor: str, name: str) -> dict:
+        with self.tx(write=False) as db:
+            row = db.execute(
+                "SELECT * FROM account_skill WHERE actor = ? AND name = ?",
+                (actor, name),
+            ).fetchone()
+        if not row:
+            raise Missing("账号下没有这个技能")
+        return _account(row)
+
+    def list_account(self, actor: str) -> list[dict]:
+        with self.tx(write=False) as db:
+            rows = db.execute(
+                "SELECT * FROM account_skill WHERE actor = ? ORDER BY updated_at DESC",
+                (actor,),
+            ).fetchall()
+        return [_account(r) for r in rows]
+
+    def delete_account(self, actor: str, name: str):
+        with self.tx() as db:
+            cur = db.execute("DELETE FROM account_skill WHERE actor = ? AND name = ?", (actor, name))
+            if cur.rowcount == 0:
+                raise Missing("账号下没有这个技能")
+
+    # ---- helper files of folder skills (scope: account / enterprise / submission) ----
+
+    def replace_files(self, scope: str, owner: str, name: str, files: dict, version: int = 0):
+        stamp = now()
+        with self.tx() as db:
+            db.execute(
+                "DELETE FROM skill_file WHERE scope = ? AND owner = ? AND name = ? AND version = ?",
+                (scope, owner, name, version),
+            )
+            for path, data in (files or {}).items():
+                self._write_file(db, scope, owner, name, version, path, data, stamp)
+
+    def put_file(self, scope: str, owner: str, name: str, path: str, data: bytes, version: int = 0):
+        with self.tx() as db:
+            self._write_file(db, scope, owner, name, version, path, data, now())
+
+    @staticmethod
+    def _write_file(db, scope, owner, name, version, path, data, stamp):
+        if hasattr(db, "raw"):
+            digest = sha256(data).hexdigest()
+            size = blobs.store(db, digest, data)
+            db.execute(
+                "INSERT INTO skill_file(scope,owner,name,version,path,updated_at,blob_sha,byte_size) VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(scope,owner,name,version,path) DO UPDATE SET "
+                "blob_sha=excluded.blob_sha,byte_size=excluded.byte_size,updated_at=excluded.updated_at",
+                (scope, owner, name, version, path, stamp, digest, size),
+            )
+        else:
+            db.execute(
+                "INSERT INTO skill_file(scope,owner,name,version,path,updated_at,data) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(scope,owner,name,version,path) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at",
+                (scope, owner, name, version, path, stamp, bytes(data)),
+            )
+
+    def delete_file(self, scope: str, owner: str, name: str, path: str, version: int = 0):
+        with self.tx() as db:
+            cur = db.execute(
+                "DELETE FROM skill_file WHERE scope = ? AND owner = ? AND name = ? AND version = ? AND path = ?",
+                (scope, owner, name, version, path),
+            )
+            if cur.rowcount == 0:
+                raise Missing("技能里没有这个文件")
+
+    def files(self, scope: str, owner: str, name: str, version: int = 0) -> dict[str, bytes]:
+        with self.tx(write=False) as db:
+            field = "blob_sha" if hasattr(db, "raw") else "data"
+            rows = db.execute(
+                f"SELECT path, {field} FROM skill_file WHERE scope = ? AND owner = ? AND name = ? AND version = ? ORDER BY path",
+                (scope, owner, name, version),
+            ).fetchall()
+            if field == "blob_sha":
+                return {path: blobs.path_for(db, digest).read_bytes() for path, digest in rows}
+            return {path: bytes(body) for path, body in rows}
+
+    def file_index(self, scope: str, owner: str, name: str, version: int = 0) -> list[dict]:
+        with self.tx(write=False) as db:
+            size = "byte_size" if hasattr(db, "raw") else "length(data)"
+            rows = db.execute(
+                f"SELECT path, {size} AS size, updated_at FROM skill_file WHERE scope = ? AND owner = ? AND name = ? AND version = ? ORDER BY path",
+                (scope, owner, name, version),
+            ).fetchall()
+        return [row_dict(r) for r in rows]
+
+    # ---- personal revisions submitted back to the enterprise pool ----
+
+    def add_submission(self, record: dict) -> dict:
+        stamp = now()
+        record = {**record, "created_at": stamp, "updated_at": stamp}
+        with self.tx() as db:
+            db.execute(
+                """
+                INSERT INTO skill_submission(id, actor, name, target_name, base_version, title, description, body, note,
+                    status, review_note, reviewed_by, reviewed_at, published_version, created_at, updated_at)
+                VALUES (:id, :actor, :name, :target_name, :base_version, :title, :description, :body, :note,
+                    'pending', '', NULL, NULL, NULL, :created_at, :updated_at)
+                """,
+                record,
+            )
+        return self.submission(record["id"])
+
+    def submission(self, submission_id: str) -> dict:
+        with self.tx(write=False) as db:
+            row = db.execute("SELECT * FROM skill_submission WHERE id = ?", (submission_id,)).fetchone()
+        if not row:
+            raise Missing("没有这条提交")
+        return row_dict(row)
+
+    def list_submissions(self, *, actor: str | None = None, status: str | None = None) -> list[dict]:
+        sql = "SELECT id, actor, name, target_name, base_version, title, description, note, status, review_note, reviewed_by, reviewed_at, published_version, created_at, updated_at FROM skill_submission WHERE 1=1"
+        args: list = []
+        if actor:
+            sql += " AND actor = ?"
+            args.append(actor)
+        if status:
+            sql += " AND status = ?"
+            args.append(status)
+        sql += " ORDER BY created_at DESC"
+        with self.tx(write=False) as db:
+            rows = db.execute(sql, args).fetchall()
+        return [row_dict(r) for r in rows]
+
+    def review_submission(self, submission_id: str, *, status: str, reviewer: str, note: str = "", version: int | None = None) -> dict:
+        stamp = now()
+        with self.tx() as db:
+            cur = db.execute(
+                """
+                UPDATE skill_submission SET status = ?, review_note = ?, reviewed_by = ?, reviewed_at = ?,
+                    published_version = ?, updated_at = ? WHERE id = ? AND status = 'pending'
+                """,
+                (status, note, reviewer, stamp, version, stamp, submission_id),
+            )
+            if cur.rowcount == 0:
+                raise Conflict("这条提交已经处理过或不存在")
+        return self.submission(submission_id)
+
+
+def _account(row) -> dict:
+    item = row_dict(row)
+    item["follow_latest"] = bool(item.get("follow_latest"))
+    item["enabled"] = bool(item.get("enabled"))
+    return item
+
+
+# re-export for type checkers
+Conflict, Missing
