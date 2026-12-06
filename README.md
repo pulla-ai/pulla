@@ -36,14 +36,6 @@ curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | sh
 curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | MIRROR=cn sh
 ```
 
-### Your First 3 Minutes
-
-1. Open **`http://localhost:8780`** and create the first Super Administrator (switch between **EN / 中文** right from the top corner).
-2. Click **"Import & try demo orders"** — **works immediately even before configuring a model API key**:
-   - **Release Delivery Demo**: deliver files from two bundled sources, revise step 1, and watch downstream steps reset automatically.
-   - **Expense Booking Demo**: inspect a simulated budget, confirm a 128 CNY write action, and open the verified receipt.
-3. Connect your model provider (DeepSeek / OpenAI / Anthropic / OpenRouter / Ollama), then design your first template or import a ready-made connector pack from [`examples/connectors/`](examples/connectors/README.md).
-
 <details>
 <summary><strong>Standard Docker Compose or Local Source Development</strong></summary>
 
