@@ -36,14 +36,6 @@ curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | sh
 curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | MIRROR=cn sh
 ```
 
-### 零账号首次体验（3 分钟跑通）
-
-1. 浏览器打开 **`http://localhost:8780`**，创建首位总管理员（登录页与工作台左上角均支持一键切换中英文）。
-2. 在工单大厅点击 **「导入并试跑示范单」** —— **无需先配模型 API Key 也能立刻体验**：
-   - **发版材料交付示范单**：从两份原始素材生成交付物，修改第 1 步原件，亲眼观察下游步骤自动重置。
-   - **费用报销演练单**：拉取本地仿真预算余额，亲自确认 128 元入账并查看真实回执。
-3. 配置你的模型供应商（DeepSeek / OpenAI / Anthropic / OpenRouter / 硅基流动 / 本地 Ollama），随后设计第一份企业模板或导入 [`examples/connectors/`](examples/connectors/README.md) 中的示例连接器包。
-
 <details>
 <summary><strong>标准 Docker Compose 或本地源码开发启动</strong></summary>
 
