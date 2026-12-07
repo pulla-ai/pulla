@@ -142,6 +142,7 @@ type PermissionCard = {
   confirm_label?: string;
   cancel_label?: string;
   reason?: string;
+  explicit_confirm?: boolean;
   arguments?: Record<string, unknown>;
   expires_at?: string;
 };
@@ -630,11 +631,12 @@ async function send() {
     error.value = "";
     supplementing.value = true;
     try {
-      if (pendingFiles.value.length) {
+      if (pendingFiles.value.length || uploadedDraftPaths.value.length) {
         message = withAttachments(message, await uploadPending(props.sessionId));
         await refreshFiles();
       }
       const res = await api.supplementTurn(props.sessionId, turnId.value, message);
+      uploadedDraftPaths.value = [];
       if (!queuedSupplements.value.some(q => q.input_id === res.input_id)) queuedSupplements.value.push({ input_id: res.input_id, text: message, state: res.state || "queued" });
       showLocalUser(message);
     } catch (item) {
@@ -678,7 +680,7 @@ async function send() {
   showLocalUser(message);
   follow.value = true;
   try {
-    if (!props.sessionId && (pendingFiles.value.length || pendingModel.value)) {
+    if (!props.sessionId && (pendingFiles.value.length || uploadedDraftPaths.value.length || pendingModel.value)) {
       // Apply the chosen model before any first-turn model request.
       const created = await api.createSession("");
       if (!current()) return;
@@ -688,6 +690,7 @@ async function send() {
       message = withAttachments(message, paths);
       const result = await api.sendChat(created.id, message, true);
       if (!await acknowledge(created.id, result.turn_id)) return;
+      uploadedDraftPaths.value = [];
       if (result.session) {
         detail.value = result.session;
         emit("updated", result.session);
@@ -715,7 +718,7 @@ async function send() {
       return;
     }
     const sid = props.sessionId;
-    if (pendingFiles.value.length) {
+    if (pendingFiles.value.length || uploadedDraftPaths.value.length) {
       message = withAttachments(message, await uploadPending(sid));
       if (!current()) return;
       await refreshFiles();
@@ -723,6 +726,7 @@ async function send() {
     if (!current()) return;
     const result = await api.sendChat(sid, message, true);
     if (!await acknowledge(sid, result.turn_id)) return;
+    uploadedDraftPaths.value = [];
     if (result.turn_id) await pump(sid, result.turn_id);
   } catch (item) {
     if (!current()) return;
@@ -815,6 +819,14 @@ async function stop() {
       if (latest.messages.at(-1)?.role === "assistant") streamText.value = "";
     }
   } catch { /* Preserve the last streamed text. */ }
+}
+
+async function continueTurn() {
+  if (!props.sessionId || busy.value) return;
+  failed.value = null;
+  error.value = "";
+  text.value = t("chat.continueFromProgressPrompt");
+  await send();
 }
 
 async function retry() {
@@ -1009,8 +1021,9 @@ async function removeSession() {
 
 function onFiles(event: Event) {
   const input = event.target as HTMLInputElement;
-  addPending(input.files);
+  const picked = Array.from(input.files || []);
   input.value = "";
+  addPending(picked);
 }
 
 async function loadWorks() {
@@ -1086,12 +1099,51 @@ watch(
   },
   { immediate: true },
 );
-const lastAssistantSeq = computed(() => {
+const lastAssistantTurn = computed(() => {
   const list = turns.value;
-  for (let i = list.length - 1; i >= 0; i--) if (list[i].role === "assistant") return list[i].seq;
+  for (let i = list.length - 1; i >= 0; i--) if (list[i].role === "assistant") return list[i];
   return null;
 });
-const visibleTurns = computed(() => turns.value.filter((item) => item.role === "user" || item.role === "assistant" || item.role === "system"));
+const lastAssistantSeq = computed(() => lastAssistantTurn.value?.seq ?? null);
+const canContinueFailed = computed(() => {
+  if (!failed.value) return false;
+  if (failed.value.code === "budget") return true;
+  if (!["timeout", "interrupted", "stopped"].includes(failed.value.code)) return false;
+  const last = lastAssistantTurn.value;
+  if (!last) return false;
+  if ((last.body?.tool_trace?.length || 0) > 0) return true;
+  return Boolean(displayMessageText(last));
+});
+
+function displayMessageText(item: ChatTurn): string {
+  const raw = (item.body?.text || "").trim();
+  if (!raw) return "";
+  if (failed.value && !busy.value && item.role === "assistant" && item.seq === lastAssistantSeq.value) {
+    const errMsg = (failed.value.message || "").trim();
+    if (errMsg && raw === errMsg) return "";
+    if (errMsg && raw.endsWith("\n\n" + errMsg)) {
+      return raw.slice(0, -(errMsg.length + 2)).trim();
+    }
+  }
+  return item.body?.text || "";
+}
+
+const visibleTurns = computed(() =>
+  turns.value.filter((item) => {
+    if (item.role !== "user" && item.role !== "assistant" && item.role !== "system") return false;
+    if (
+      failed.value &&
+      !busy.value &&
+      item.role === "assistant" &&
+      item.seq === lastAssistantSeq.value &&
+      !displayMessageText(item) &&
+      !(item.body?.tool_trace?.length)
+    ) {
+      return false;
+    }
+    return true;
+  }),
+);
 const usage = computed(() => detail.value?.usage || null);
 const usageKnown = computed(() => usage.value?.context_tokens != null);
 const usagePercent = computed(() => Math.round(((usage.value?.ratio as number) || 0) * 1000) / 10);
@@ -1274,17 +1326,33 @@ async function compactNow() {
   }
 }
 
+function fileIdentity(file: File): string {
+  return `${relativeName(file)}::${file.size}::${file.lastModified}`;
+}
+
 function addPending(list: FileList | File[] | null | undefined) {
   if (!list) return;
-  const arr = Array.from(list);
+  const existingKeys = new Set(pendingFiles.value.map(fileIdentity));
+  const arr = Array.from(list).filter((file) => {
+    const key = fileIdentity(file);
+    if (existingKeys.has(key)) return false;
+    existingKeys.add(key);
+    return true;
+  });
   if (!arr.length) return;
-  if (pendingFiles.value.length+arr.length>256) {error.value=t("chat.maxPendingFiles");return;}
+  if (pendingFiles.value.length + arr.length > 256) {
+    error.value = t("chat.maxPendingFiles");
+    return;
+  }
   pendingFiles.value = [...pendingFiles.value, ...arr];
 }
 
 function removePending(index: number) {
   pendingFiles.value = pendingFiles.value.filter((_, i) => i !== index);
 }
+
+const uploadedDraftPaths = ref<string[]>([]);
+let uploadingPending: Promise<string[]> | null = null;
 
 async function onDrop(event: DragEvent) {
   dragging.value = false;
@@ -1307,14 +1375,30 @@ function onPaste(event: ClipboardEvent) {
 }
 
 async function uploadPending(sessionId: string): Promise<string[]> {
-  await readingDrop;
-  const names: string[] = [];
-  for (const file of pendingFiles.value) {
-    const uploaded = await api.uploadFile(sessionId, file, `uploads/${relativeName(file)}`);
-    names.push(uploaded.path);
+  if (uploadingPending) return uploadingPending;
+  const run = (async () => {
+    await readingDrop;
+    const batch = [...pendingFiles.value];
+    const names = [...uploadedDraftPaths.value];
+    let done = 0;
+    for (const file of batch) {
+      if (batch.length > 1) {
+        status.value = t("chat.uploadingFilesStatus", { done, total: batch.length });
+      }
+      const uploaded = await api.uploadFile(sessionId, file, `uploads/${relativeName(file)}`);
+      names.push(uploaded.path);
+      uploadedDraftPaths.value = [...names];
+      pendingFiles.value = pendingFiles.value.filter((item) => item !== file);
+      done++;
+    }
+    return names;
+  })();
+  uploadingPending = run;
+  try {
+    return await run;
+  } finally {
+    if (uploadingPending === run) uploadingPending = null;
   }
-  pendingFiles.value = [];
-  return names;
 }
 
 function withAttachments(message: string, paths: string[]) {
@@ -1508,6 +1592,7 @@ watch(
     permissions.value = [];
     liveTools.value = [];
     pendingFiles.value = [];
+    uploadedDraftPaths.value = [];
     editingSeq.value = null;
     moreOpen.value = false;
     skillsOpen.value = false;
@@ -1669,8 +1754,8 @@ onUnmounted(() => {
           </ol>
         </details>
         <p v-if="item.role === 'system'" class="muted system-note">{{ item.body.text || t("chat.contextCompactedShort") }}</p>
-        <MarkdownText v-else :source="item.body.text || ''" :highlight="highlight" />
-        <div v-if="item.role !== 'system'" class="message-actions">
+        <MarkdownText v-else-if="displayMessageText(item)" :source="displayMessageText(item)" :highlight="highlight" />
+        <div v-if="item.role !== 'system' && displayMessageText(item)" class="message-actions">
           <button type="button" class="link-btn" @click="copyMessage(item)">{{ copiedSeq === item.seq ? t("chat.copied") : t("chat.copy") }}</button>
           <button v-if="item.role === 'user' && !busy" type="button" class="link-btn" :title="t('chat.editMessageTitle')" @click="editMessage(item)">{{ t("chat.edit") }}</button>
           <button v-if="item.role === 'assistant' && item.seq === lastAssistantSeq && !busy" type="button" class="link-btn" @click="retry">{{ t("chat.regenerate") }}</button>
@@ -1848,13 +1933,13 @@ onUnmounted(() => {
           <pre v-if="cardCommand(card)" class="permission-cmd">{{ cardCommand(card) }}</pre>
           <p v-if="cardReason(card)" class="muted">{{ cardReason(card) }}</p>
           <p v-if="!isFileAccessCard(card)" class="muted" style="font-size: 11.5px; margin: 4px 0 8px">
-            {{ t("chat.permissionScopeHint") }}
+            {{ card.explicit_confirm ? t("chat.explicitConfirmScopeHint") : t("chat.permissionScopeHint") }}
           </p>
           <p v-if="isFileAccessCard(card)" class="muted">{{ t("chat.fileAccessScopeHint") }}</p>
           <div class="composer-row wrap">
             <button class="btn primary" type="button" @click="decide(card.request_id, 'allow')">{{ isFileAccessCard(card) ? t("chat.allowTurn") : t("chat.allowOnce") }}</button>
-            <button class="btn" type="button" @click="decide(card.request_id, 'allow_session')">{{ isFileAccessCard(card) ? t("chat.allowSessionScope") : t("chat.allowSession") }}</button>
-            <button v-if="!isFileAccessCard(card)" class="btn" type="button" :title="t('chat.allowAlwaysTitle')" @click="decide(card.request_id, 'allow_always')">{{ t("chat.allowAlways") }}</button>
+            <button v-if="isFileAccessCard(card) || !card.explicit_confirm" class="btn" type="button" @click="decide(card.request_id, 'allow_session')">{{ isFileAccessCard(card) ? t("chat.allowSessionScope") : t("chat.allowSession") }}</button>
+            <button v-if="!isFileAccessCard(card) && !card.explicit_confirm" class="btn" type="button" :title="t('chat.allowAlwaysTitle')" @click="decide(card.request_id, 'allow_always')">{{ t("chat.allowAlways") }}</button>
             <button class="btn ghost danger" type="button" @click="decide(card.request_id, 'deny')">{{ t("chat.deny") }}</button>
           </div>
         </template>
@@ -1867,10 +1952,19 @@ onUnmounted(() => {
             <pre>{{ failed.detail }}</pre>
           </details>
         </div>
-        <button v-if="failed.code === 'context'" class="btn primary" type="button" :disabled="compacting" @click="compactNow">{{ compacting ? t("chat.compacting") : t("chat.compactContext") }}</button>
-        <button v-else-if="failed.code === 'stream'" class="btn primary" type="button" @click="load">{{ t("chat.reconnect") }}</button>
-        <button v-else-if="failed.code === 'confirmation_pending'" class="btn" @click="relayWork(t('chat.reconfirmPrompt'))">{{ t("chat.reconfirmBtn") }}</button>
-        <button v-else class="btn primary" type="button" @click="retry">{{ t("chat.retry") }}</button>
+        <div class="failure-actions">
+          <button v-if="failed.code === 'context'" class="btn primary" type="button" :disabled="compacting" @click="compactNow">{{ compacting ? t("chat.compacting") : t("chat.compactContext") }}</button>
+          <button v-else-if="failed.code === 'stream'" class="btn primary" type="button" @click="load">{{ t("chat.reconnect") }}</button>
+          <button v-else-if="failed.code === 'confirmation_pending'" class="btn" @click="relayWork(t('chat.reconfirmPrompt'))">{{ t("chat.reconfirmBtn") }}</button>
+          <template v-else-if="failed.code === 'budget'">
+            <button class="btn primary" type="button" @click="continueTurn">{{ t("chat.continueExec") }}</button>
+          </template>
+          <template v-else-if="canContinueFailed">
+            <button class="btn primary" type="button" @click="continueTurn">{{ t("chat.continueExec") }}</button>
+            <button class="btn ghost" type="button" @click="retry">{{ t("chat.retryFromScratch") }}</button>
+          </template>
+          <button v-else class="btn primary" type="button" @click="retry">{{ t("chat.retry") }}</button>
+        </div>
       </div>
     </div>
     <div

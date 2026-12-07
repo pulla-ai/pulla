@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 import threading
 import uuid
@@ -39,8 +40,27 @@ from pulla.harness.failures import classify as classify_failure, message_for as 
 
 LOGGER = logging.getLogger("pulla.sdkhost")
 
-FIRST_RESPONSE_SECONDS = 90
-STREAM_IDLE_SECONDS = 180
+FIRST_RESPONSE_SECONDS = int(os.environ.get("PULLA_FIRST_RESPONSE_SECONDS") or 120)
+STREAM_IDLE_SECONDS = int(os.environ.get("PULLA_STREAM_IDLE_SECONDS") or 300)
+_READONLY_TOOLS = frozenset({
+    "Read",
+    "Glob",
+    "Grep",
+    "LS",
+    "ListWorkspace",
+    "ReadWorkspaceFile",
+    "ReadWork",
+    "ListWorkTemplates",
+    "SearchWorkLedger",
+    "ReadArchivedWork",
+    "ListSkills",
+    "ReadSkill",
+    "InspectGrantedFiles",
+    "CheckCredentialSlot",
+    "ReadLampBoard",
+    "ReadBoardMaterial",
+    "ListSealedLibrary",
+})
 USER_ERROR = "这一轮没能完成，模型没有给出回复。可以点「重试」。"
 _LOOP_JOBS_LOCK = threading.Lock()
 _LOOP_JOBS: ThreadPoolExecutor | None = None
@@ -399,6 +419,7 @@ class SdkRuntime:
                     tool=name,
                     arguments=_public_args(args_dict),
                     reason=decision.reason,
+                    explicit_confirm=bool(getattr(decision, "explicit_confirm", False)),
                 )
                 waiting_for_user += 1
                 try:
@@ -686,6 +707,9 @@ class SdkRuntime:
             runtime=self.name,
             sdk_session_id=None if reset_sdk else sdk_session_id,
         )
+        only_readonly_tools = all(
+            (item.get("name") or "").split("__")[-1] in _READONLY_TOOLS for item in tool_trace
+        )
         return {
             "text": final,
             "status": status,
@@ -698,7 +722,7 @@ class SdkRuntime:
             "compacted": stream_state.get("compacted"),
             "tasks": list(native.tasks.values()),
             "error_code": failure_code if failed else None,
-            "retry_safe": failed and not tool_trace and not text_parts and not stream_state.get("visible"),
+            "retry_safe": failed and only_readonly_tools and not text_parts and not stream_state.get("visible"),
             "stop_reason": stream_state.get("stop_reason"),
         }
 

@@ -83,13 +83,26 @@ _LOOPBACK_HOST_PROBE_RE = re.compile(
     re.I,
 )
 
-# Inline interpreters blocked from auto-run on host; safe inside Docker container
-# envelope unless they trigger sensitive network/env/traversal probes.
+# Network fetch commands blocked from session-level auto-allow on host; safe inside
+# Docker container envelope unless targeting loopback/host probes.
 _HOST_ONLY_DENIED_BASH = re.compile(
     r"""(?ix)
     (^|&&|\|\||;|`|\$\(|\n)\s*
     (
-        curl|wget|
+        curl|wget
+    )
+    \b
+    """,
+)
+
+# Inline script interpreters: never auto-allowed on host on the first call,
+# but non-sensitive workspace invocations CAN honor explicit user "allow_session"
+# once approved in local mode.
+_HOST_INLINE_SCRIPT_BASH = re.compile(
+    r"""(?ix)
+    (^|&&|\|\||;|`|\$\(|\n)\s*
+    (?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*
+    (
         python\s+-c|python3\s+-c|perl\s+-e|ruby\s+-e
     )
     \b
@@ -148,6 +161,7 @@ class ToolDecision:
     action: str  # allow, deny, confirm
     reason: str = ""
     auto: bool = False
+    explicit_confirm: bool = False
 
 
 def _is_relative_to(path: Path, root: Path) -> bool:
@@ -303,7 +317,7 @@ def bash_auto_allowed(command: str) -> bool:
         if "|" in text or ";" in text or "&&" in text:
             return False
     denied = bash_denied(text)
-    if denied:
+    if denied or _HOST_INLINE_SCRIPT_BASH.search(text):
         return False
     lowered = text.lower()
     for prefix in SAFE_BASH_PREFIXES:
@@ -450,9 +464,22 @@ def decide_tool(
             scoped = session_allow_key(name, args)
             if scoped in session_allows:
                 return ToolDecision("allow", "本会话已允许同类命令", auto=True)
+        is_host_inline = (not container_envelope) and bool(_HOST_INLINE_SCRIPT_BASH.search(command))
         if permission_level == "permissive":
             if denied or explicit_confirm:
-                return _apply_policy(ToolDecision("confirm", denied or "涉及网络/环境或工作区外探测，需要逐次确认"), user_policy)
+                return _apply_policy(
+                    ToolDecision(
+                        "confirm",
+                        denied or "涉及网络/环境或工作区外探测，需要逐次确认",
+                        explicit_confirm=bool(explicit_confirm),
+                    ),
+                    user_policy,
+                )
+            if is_host_inline:
+                return _apply_policy(
+                    ToolDecision("confirm", "本机模式下执行脚本需要确认；选「本会话都允许」后本会话同类命令不再逐条询问"),
+                    user_policy,
+                )
             return _apply_policy(ToolDecision("allow", "宽松模式", auto=True), user_policy)
         if container_envelope and is_public_net and not denied and not explicit_confirm:
             return _apply_policy(
@@ -466,7 +493,15 @@ def decide_tool(
             return _apply_policy(ToolDecision("allow", "容器能力包络内工作区命令自动放行", auto=True), user_policy)
         if bash_auto_allowed(command) and not explicit_confirm and permission_level != "strict":
             return _apply_policy(ToolDecision("allow", "沙箱内安全清单", auto=True), user_policy)
-        return _apply_policy(ToolDecision("confirm", denied or "命令需要确认"), user_policy)
+        confirm_reason = denied or (
+            "本机模式下执行脚本需要确认；选「本会话都允许」后本会话同类命令不再逐条询问"
+            if is_host_inline
+            else "命令需要确认"
+        )
+        return _apply_policy(
+            ToolDecision("confirm", confirm_reason, explicit_confirm=bool(explicit_confirm)),
+            user_policy,
+        )
 
     pattern = command_pattern(name, args)
     for item in command_allows or []:

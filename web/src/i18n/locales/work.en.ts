@@ -316,6 +316,7 @@ export const workEn = {
   "work.track.submitDelivery": "Submit Deliverable",
   "work.track.cancelRedo": "Cancel Redo",
   "work.track.redoStep": "↺ Redo Step",
+  "work.track.redoLockedByAction": "Locked: downstream external action \"{actions}\" has already been executed",
   "work.track.stepHistory": "Step History",
   "work.track.removeStepAndAfter": "Remove Step & Subsequent",
   "work.track.removeStepMsg": "Remove \"{label}\" and subsequent steps? The route will be shortened; prior deliverables remain in History and can be restored anytime.",

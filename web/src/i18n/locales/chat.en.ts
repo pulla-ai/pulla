@@ -192,6 +192,10 @@ export const chatEn = {
   "chat.reconnect": "Reconnect",
   "chat.reconfirmPrompt": "Please resume the paused item and request my confirmation again.",
   "chat.reconfirmBtn": "Request Confirmation Again",
+  "chat.continueExec": "Continue",
+  "chat.retryFromScratch": "Restart Turn",
+  "chat.continueFromProgressPrompt": "Please continue from where the previous turn stopped using the existing workspace files and work-order progress, without redoing completed steps.",
+  "chat.uploadingFilesStatus": "Uploading attachments ({done}/{total})…",
   "chat.retry": "Retry",
 
   // Session Pane - Permissions, Questions, Forms, Cards
@@ -215,6 +219,7 @@ export const chatEn = {
   "chat.permissionSubmitFailed": "Unable to submit confirmation",
   "chat.permissionTitle": "Assistant wants to run \"{tool}\"",
   "chat.permissionScopeHint": "Scope: \"Allow Once\" approves only this command; \"Allow in Session\" approves similar workspace commands in this chat, excluding network/port scans, environment variables, or sensitive paths.",
+  "chat.explicitConfirmScopeHint": "This command involves network access, environment variables, or sensitive paths and requires per-call confirmation for safety.",
   "chat.fileAccessScopeHint": "Grants read-only access to the specified files or folders above. You can revoke session grants anytime in Files → File Access.",
   "chat.allowTurn": "Allow This Turn",
   "chat.allowOnce": "Allow Once",

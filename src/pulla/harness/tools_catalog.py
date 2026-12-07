@@ -83,11 +83,25 @@ def tool_title(name: str) -> str:
 
 
 def command_pattern(name: str, arguments: dict | None) -> str:
+    import re
+    import shlex
+
     args = arguments or {}
     command = args.get("command") or args.get("cmd") or args.get("script") or ""
     if isinstance(command, str) and command.strip():
-        token = command.strip().split()[0]
-        return token.rsplit("/", 1)[-1]
+        first = re.split(r"\s*(?:&&|\|\||;|\n|\|)\s*", command.strip(), maxsplit=1)[0].strip()
+        try:
+            tokens = shlex.split(first, posix=True)
+        except ValueError:
+            tokens = first.split()
+        idx = 0
+        # Skip leading environment assignments (e.g. `PYTHONPATH=. python3 ...`)
+        # so session/account command allowances match the actual executable.
+        while idx < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[idx]):
+            idx += 1
+        token = tokens[idx] if idx < len(tokens) else (tokens[0] if tokens else "")
+        if token:
+            return token.rsplit("/", 1)[-1]
     path = args.get("path") or args.get("file_path") or args.get("filePath") or ""
     if isinstance(path, str) and path.strip():
         return short_name(name) + ":" + path.strip()

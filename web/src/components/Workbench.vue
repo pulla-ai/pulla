@@ -11,7 +11,7 @@ import OpeningCard from "./work/OpeningCard.vue";
 
 const router = useRouter();
 const props = defineProps<{ sessionId: string }>();
-const emit = defineEmits<{ deleted: []; created: [id: string]; changed: [] }>();
+const emit = defineEmits<{ deleted: []; created: [id: string]; changed: []; panelOpen: [open: boolean] }>();
 
 const pane = ref<InstanceType<typeof SessionPane>>();
 const session = ref<ChatSessionDetail | null>(null);
@@ -42,6 +42,7 @@ function state() {
 
 function show(value: string) {
   active.value = value;
+  emit("panelOpen", Boolean(value));
   if (value && window.innerWidth < 1440) {
     pane.value?.closeFiles();
   }
@@ -117,6 +118,7 @@ watch(
     handoff.value = false;
     const s = state();
     active.value = window.innerWidth <= 768 ? "" : s.active || "";
+    emit("panelOpen", Boolean(active.value));
     workSeen.value = !!s.workSeen;
     browserSeen.value = !!s.browserSeen;
     wide.value = !!s.wide;

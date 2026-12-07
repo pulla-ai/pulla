@@ -218,6 +218,38 @@ def test_scoped_bash_session_allows_and_sensitive_probe_blocking(tmp_path):
     )
     assert d_py.action == "allow"
 
+    # Local-mode inline `python3 -c` and env-prefixed `PYTHONPATH=. python3 ...`
+    # require confirmation on the first call, but honor explicit session_allows
+    # once approved — while never auto-running without session_allows.
+    d_inline_first = decide_tool(
+        "Bash",
+        {"command": "python3 -c 'import csv; print(123)'"},
+        roots,
+        allow_bash=True,
+        allow_fs=True,
+    )
+    assert d_inline_first.action == "confirm"
+    assert d_inline_first.explicit_confirm is False
+
+    inline_key = session_allow_key("Bash", {"command": "python3 -c 'import csv; print(123)'"})
+    env_key = session_allow_key("Bash", {"command": "PYTHONPATH=. python3 tools/reconcile.py"})
+    assert inline_key == py_key == env_key == "cmd:Bash:python3"
+
+    for approved_cmd in (
+        "python3 -c 'import openpyxl; print(1)'",
+        "PYTHONPATH=tools python3 -c 'print(42)'",
+        "PYTHONPATH=. python3 tools/reconcile.py",
+    ):
+        d_ok = decide_tool(
+            "Bash",
+            {"command": approved_cmd},
+            roots,
+            allow_bash=True,
+            allow_fs=True,
+            session_allows=frozenset({inline_key}),
+        )
+        assert d_ok.action == "allow", f"expected session-allowed for: {approved_cmd}"
+
     d_other = decide_tool(
         "Bash",
         {"command": "node build_report.js"},
@@ -229,11 +261,12 @@ def test_scoped_bash_session_allows_and_sensitive_probe_blocking(tmp_path):
     assert d_other.action == "confirm"
 
     # Sensitive network / port / env / localhost probes NEVER inherit session_allows
-    # (not even a legacy blanket "Bash" or matching prefix).
+    # (not even a legacy blanket "Bash" or matching prefix), and surface explicit_confirm=True.
     sensitive_cmds = [
         "curl -s http://127.0.0.1:8780/api/auth/setup",
         "lsof -i :8780",
         "printenv",
+        "python3 -c 'import os; print(os.environ)'",
         "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8780\")'",
         "cat /etc/hosts",
     ]
@@ -248,6 +281,7 @@ def test_scoped_bash_session_allows_and_sensitive_probe_blocking(tmp_path):
             session_allows=frozenset({"Bash", py_key, session_allow_key("Bash", {"command": cmd})}),
         )
         assert d_probe.action == "confirm", f"probe should not auto-allow: {cmd}"
+        assert d_probe.explicit_confirm is True, f"expected explicit_confirm=True for: {cmd}"
 
 
 def test_honest_archive_dialogue_visibility_and_authoritative_export(tmp_path):

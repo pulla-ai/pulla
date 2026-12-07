@@ -151,7 +151,7 @@ def build_options(
         extra_args={"replay-user-messages": None} if is_chat else {},
         # A runaway tool loop must end on its own; the template assistant only
         # needs a few draft edits per reply (or slightly more during sandbox probing).
-        max_turns=(24 if request.allow_fs else 12) if request.profile == "template" else 60,
+        max_turns=(24 if request.allow_fs else 12) if request.profile == "template" else int(os.environ.get("PULLA_MAX_TURNS") or 100),
         max_budget_usd=request.max_budget_usd,
     )
     if credential.effort:

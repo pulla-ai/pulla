@@ -190,6 +190,10 @@ export const chatZh = {
   "chat.reconnect": "重新连接",
   "chat.reconfirmPrompt": "请继续刚才暂挂的事项，重新向我发起确认。",
   "chat.reconfirmBtn": "重新发起确认",
+  "chat.continueExec": "继续执行",
+  "chat.retryFromScratch": "重新开始本轮",
+  "chat.continueFromProgressPrompt": "请基于当前已保存的文件和工单进度，接着刚才中断的地方继续完成剩余步骤，不要重复已完成的工作。",
+  "chat.uploadingFilesStatus": "正在上传附件（{done}/{total}）…",
   "chat.retry": "重试",
 
   // Session Pane - Permissions, Questions, Forms, Cards
@@ -213,6 +217,7 @@ export const chatZh = {
   "chat.permissionSubmitFailed": "无法提交确认",
   "chat.permissionTitle": "助手想要「{tool}」",
   "chat.permissionScopeHint": "授权范围：「允许本次」仅放行当前指令；「本会话都允许」仅放行本会话内同类工作区命令，不放开跨端口/网络探测、环境变量或敏感目录。",
+  "chat.explicitConfirmScopeHint": "此命令涉及网络、环境变量或敏感路径，出于安全策略仅支持逐次确认。",
   "chat.fileAccessScopeHint": "仅授权上方指定的文件或目录。读取授权不允许修改，可在文件栏的「文件授权」中撤销会话授权。",
   "chat.allowTurn": "仅本轮允许",
   "chat.allowOnce": "允许本次",

@@ -167,6 +167,15 @@ function downstreamLabels(stepId: string): string[] {
     .map((s) => s.label);
 }
 
+function downstreamExecutedActions(stepId: string): string[] {
+  const idx = displayOrder.value.steps.findIndex((s) => s.id === stepId);
+  if (idx < 0) return [];
+  return displayOrder.value.steps
+    .slice(idx + 1)
+    .filter((s) => s.kind === "action" && (s.state === "done" || s.state === "pending" || displayOrder.value.frozen?.step === s.id))
+    .map((s) => s.label);
+}
+
 function openActionEdit() {
   editPreviewToken.value = displayOrder.value.preview?.token || "";
   const prepared = (displayOrder.value.preview?.prepared || {}) as Record<string, any>;
@@ -309,7 +318,11 @@ async function perform(
       } else {
         relightBanner.value = null;
       }
-      emit("changed", opts?.silent ? undefined : relayTextFor(op, s, body));
+      const reachedGoal = Boolean(res?.goal_met);
+      const suppressRelay =
+        Boolean(opts?.silent) ||
+        (reachedGoal && ["confirm", "submit", "skip", "close", "reconcile", "resolve-pending"].includes(op));
+      emit("changed", suppressRelay ? undefined : relayTextFor(op, s, body));
     }
   } catch (e) {
     const status = (e as { status?: number }).status;
@@ -992,18 +1005,27 @@ function proposal() {
 
                   <!-- Secondary lamp actions (hidden in historical snapshot mode) -->
                   <div v-if="!trial && !isHistorical && selected === s.id" class="pod-foot-links">
-                    <button
-                      v-if="(s.state === 'done' || s.state === 'skipped') && displayOrder.can_approve !== false"
-                      class="relight"
-                      type="button"
-                      :disabled="busy || !!displayOrder.frozen"
-                      @click="
-                        relightOpen[s.id] = !relightOpen[s.id];
-                        relightReason = '';
-                      "
-                    >
-                      {{ relightOpen[s.id] ? t("work.track.cancelRedo") : t("work.track.redoStep") }}
-                    </button>
+                    <template v-if="(s.state === 'done' || s.state === 'skipped') && displayOrder.can_approve !== false">
+                      <button
+                        v-if="!downstreamExecutedActions(s.id).length"
+                        class="relight"
+                        type="button"
+                        :disabled="busy || !!displayOrder.frozen"
+                        @click="
+                          relightOpen[s.id] = !relightOpen[s.id];
+                          relightReason = '';
+                        "
+                      >
+                        {{ relightOpen[s.id] ? t("work.track.cancelRedo") : t("work.track.redoStep") }}
+                      </button>
+                      <span
+                        v-else
+                        class="relight-locked"
+                        :title="t('work.track.redoLockedByAction', { actions: downstreamExecutedActions(s.id).join(t('work.listSep')) })"
+                      >
+                        🔒 {{ t("work.track.redoLockedByAction", { actions: downstreamExecutedActions(s.id).join(t("work.listSep")) }) }}
+                      </span>
+                    </template>
                     <button class="link-btn" type="button" @click="loadHistory(s.id)">{{ t("work.track.stepHistory") }}</button>
                     <ConfirmButton
                       v-if="s.state !== 'done' && s.state !== 'skipped' && displayOrder.can_write !== false"
@@ -1016,7 +1038,7 @@ function proposal() {
                   </div>
 
                   <!-- Safe confirmation box before cascade relight -->
-                  <div v-if="!trial && !isHistorical && relightOpen[s.id]" class="manual-box">
+                  <div v-if="!trial && !isHistorical && relightOpen[s.id] && !downstreamExecutedActions(s.id).length" class="manual-box">
                     <p class="relight-warn">
                       {{ t("work.track.redoWarnPrefix", { label: s.label }) }}<template v-if="downstreamLabels(s.id).length"
                         >{{ t("work.track.redoWarnDownstream") }}<strong>{{ downstreamLabels(s.id).join(t("work.listSep")) }}</strong></template
@@ -1415,6 +1437,12 @@ function proposal() {
 }
 .pod-foot-links .relight {
   padding: 0;
+}
+.pod-foot-links .relight-locked {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+  flex: 1 1 100%;
 }
 .restore-strip {
   margin-top: 14px;

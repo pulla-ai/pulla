@@ -314,6 +314,7 @@ export const workZh = {
   "work.track.submitDelivery": "提交交付",
   "work.track.cancelRedo": "取消重新办理",
   "work.track.redoStep": "↺ 重新办理",
+  "work.track.redoLockedByAction": "下游「{actions}」已向外部系统执行写入，不可回退修改此步骤",
   "work.track.stepHistory": "步骤历史",
   "work.track.removeStepAndAfter": "移除此步骤及后续",
   "work.track.removeStepMsg": "移出「{label}」及后续步骤？办理步骤会变短，旧留档保留在历史中，随时可以接回。",

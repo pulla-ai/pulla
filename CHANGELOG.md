@@ -2,6 +2,14 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.2.1] - 2026-12-07
+
+### Fixes & Improvements
+
+- **Local Bash Scoping & Spreadsheet Support**: `command_pattern()` now strips leading `KEY=val` environment assignments and handles inline commands cleanly so session-scoped Bash approvals match the actual executable, while keeping explicit per-call confirmation (`explicit_confirm`) enforced for sensitive network, environment, and localhost probes; bundled `openpyxl>=3.1` in `server` and `dev` extras.
+- **Turn Recovery & Timeout Tuning**: Increased default chat `max_turns` (`60` -> `100`), `FIRST_RESPONSE_SECONDS` (`90s` -> `120s`), and `STREAM_IDLE_SECONDS` (`180s` -> `300s`) with `PULLA_MAX_TURNS` / `PULLA_FIRST_RESPONSE_SECONDS` / `PULLA_STREAM_IDLE_SECONDS` overrides; read-only tool inspection turns are now treated as `retry_safe`, and interrupted/timed-out/budget turns expose a **Continue Execution** action alongside retry.
+- **Attachments, Work-Order Safety & Responsive Layout**: Fixed file picker re-selection and uploaded draft tracking across turns, locked step redo once downstream external `action` steps have executed, suppressed redundant relay turns after goal completion, auto-collapsed the left sidebar on `<1440px` screens when opening the workbench panel, and wrapped composer toolbar controls to prevent overlap.
+
 ## [0.2.0] - 2026-12-07
 
 ### Highlights

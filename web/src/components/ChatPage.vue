@@ -18,6 +18,14 @@ const currentId = computed(() => {
   return id === "new" ? "" : id;
 });
 
+function onWorkbenchPanelOpen(open: boolean) {
+  // On standard laptop viewports (<1440px), auto-collapse the session history sidebar
+  // when the right-hand workbench opens so chat messages and the composer bar never get squeezed or overlapped.
+  if (open && window.innerWidth < 1440 && !collapsed.value) {
+    collapsed.value = true;
+  }
+}
+
 function toggle() {
   collapsed.value = !collapsed.value;
   if (!narrow()) localStorage.setItem("pulla.sidebarCollapsed", collapsed.value ? "1" : "0");
@@ -85,6 +93,6 @@ provide("pulla-rename", {
       @toggle="toggle"
       @compose="openSession('')"
     />
-    <Workbench :session-id="currentId" @deleted="onDeleted" @created="onCreated" @changed="listRef?.load()" />
+    <Workbench :session-id="currentId" @deleted="onDeleted" @created="onCreated" @changed="listRef?.load()" @panel-open="onWorkbenchPanelOpen" />
   </div>
 </template>
