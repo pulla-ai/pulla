@@ -46,6 +46,7 @@ class HarnessApp:
         self.access = access
         self.data_dir = data_dir
         self.work = work
+        self._environ = environ
         db = data_dir / "harness.sqlite"
         self.accounts = accounts or AccountStore(db)
         self.secrets = self.accounts.secrets
@@ -110,12 +111,16 @@ class HarnessApp:
         deadline = time.monotonic() + 2
         while self.sessions._running and time.monotonic() < deadline:
             time.sleep(0.05)
-        from pulla.container.docker import manager_for
-        manager_for(self.data_dir).revoke_turns()
+        from pulla.container.docker import manager_for, runtime_mode
+
+        docker_mode = runtime_mode(self._environ) == "docker"
+        if docker_mode:
+            manager_for(self.data_dir).revoke_turns()
         if callable(getattr(self.browser, "shutdown", None)):
             self.browser.shutdown()
         self.sessions.store.recover_running()
-        manager_for(self.data_dir).shutdown()
+        if docker_mode:
+            manager_for(self.data_dir).shutdown()
 
     def routes(self):
         from starlette.routing import Route

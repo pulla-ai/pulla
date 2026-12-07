@@ -32,19 +32,45 @@ def configure_logging():
 
 
 class InstanceLock:
-    """Only one gateway may own a data directory; kernel releases on crash."""
+    """Only one gateway may own a data directory; OS releases lock on crash."""
     def __init__(self, root):
-        import fcntl
+        import os
+
         root.mkdir(parents=True, exist_ok=True)
-        self.file = (root / '.gateway.lock').open('a+')
+        self._lock_path = root / '.gateway.lock'
+        self.file = self._lock_path.open('a+b')
         try:
-            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.name == 'nt':
+                import msvcrt
+
+                self.file.seek(0)
+                if self.file.read(1) == b'':
+                    self.file.write(b'0')
+                    self.file.flush()
+                self.file.seek(0)
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self.file.close()
             raise RuntimeError("此数据目录已有 Pulla 服务运行，拒绝启动第二个网关") from None
 
     def close(self):
-        self.file.close()
+        import os
+
+        try:
+            if os.name == 'nt':
+                import msvcrt
+
+                try:
+                    self.file.seek(0)
+                    msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        finally:
+            self.file.close()
 
 
 class RequestMiddleware:
@@ -91,19 +117,24 @@ class RequestMiddleware:
 
 
 def health(harness, *, deep=False, actor=None):
-    from pulla.container.docker import manager_for
-    checks = {}
+    from pulla.container.docker import manager_for, runtime_mode
+
+    mode = runtime_mode(getattr(harness, '_environ', None))
+    checks = {'runtime': mode}
     try:
         with harness.sessions.store.tx(write=False) as db:
             checks['database'] = 'ok' if db.execute('SELECT 1').fetchone()[0] == 1 else 'error'
     except Exception:
         checks['database'] = 'error'
-    manager = manager_for(harness.data_dir)
-    ok, _ = manager.available()
-    checks['docker'] = 'ok' if ok else 'unavailable'
-    checks['image'] = 'ok' if ok and manager.image_present() else 'unavailable'
-    from pulla.harness.factory import sdk_available
+    if mode == 'docker':
+        manager = manager_for(harness.data_dir)
+        ok, _ = manager.available()
+        checks['docker'] = 'ok' if ok else 'unavailable'
+        checks['image'] = 'ok' if ok and manager.image_present() else 'unavailable'
+    from pulla.harness.factory import sdk_available, sdk_cli_available
     checks['sdk'] = 'ok' if sdk_available() else 'missing'
+    if mode == 'local':
+        checks['sdk_cli'] = 'ok' if sdk_cli_available() else 'missing'
     credential = harness.settings.credential(actor) if deep else None
     if deep:
         checks['model'] = 'configured_unprobed' if credential and credential.configured else 'unconfigured'
@@ -111,6 +142,8 @@ def health(harness, *, deep=False, actor=None):
         from pulla.settings.presets import probe
         result = probe(credential.base_url, credential.model, credential.api_key, timeout=8)
         checks['model'] = 'ok' if result['ok'] else 'unreachable'
-    ready = all(checks[k] == 'ok' for k in ('database','docker','image','sdk'))
-    if deep and checks['model'] != 'ok': ready = False
-    return {'status':'ok' if ready else 'degraded', 'checks':checks}, 200 if ready else 503
+    required = ('database', 'docker', 'image', 'sdk') if mode == 'docker' else ('database', 'sdk', 'sdk_cli')
+    ready = all(checks[k] == 'ok' for k in required)
+    if deep and checks['model'] != 'ok':
+        ready = False
+    return {'status': 'ok' if ready else 'degraded', 'runtime': mode, 'checks': checks}, 200 if ready else 503

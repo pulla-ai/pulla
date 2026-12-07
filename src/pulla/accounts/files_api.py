@@ -17,7 +17,10 @@ from pulla.container.layout import ROOT, workspace_path, container_path
 
 def filesystem_routes(app):
     def client(request):
-        return ContainerFiles(app.data_dir, app._actor(request))
+        svc = ContainerFiles(app.data_dir, app._actor(request))
+        if getattr(app, '_environ', None) is not None and hasattr(svc, '_environ'):
+            svc._environ = app._environ
+        return svc
 
     async def call(request, op, **args):
         return await run_in_threadpool(partial(client(request).call, op, **args))

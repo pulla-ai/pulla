@@ -27,8 +27,13 @@ from pulla.sessions.workspace import Workspace, WorkspaceError
 from pulla.templates.access import Access
 
 
-def _app(tmp_path):
-    return create_app(tmp_path, access=Access(admins=frozenset({"admin"})), include_issue_triage=False, environ={})
+def _app(tmp_path, environ=None):
+    return create_app(
+        tmp_path,
+        access=Access(admins=frozenset({"admin"})),
+        include_issue_triage=False,
+        environ={} if environ is None else environ,
+    )
 
 
 def test_actor_dirname_is_safe_and_stable():
@@ -245,7 +250,7 @@ def test_browser_usage_splits_login_state_from_cache(tmp_path):
 
 
 def test_overview_and_container_status_share_disk_categories(tmp_path):
-    admin = TestClient(_app(tmp_path), headers={"X-Pulla-Actor": "admin"})
+    admin = TestClient(_app(tmp_path, environ={"PULLA_RUNTIME": "docker"}), headers={"X-Pulla-Actor": "admin"})
     admin.post("/api/files/shared", files={"file": ("note.txt", b"hello")})
     sid = admin.post("/api/sessions", json={}).json()["id"]
     admin.post(f"/api/sessions/{sid}/files", files={"file": ("a.txt", b"session-data")})

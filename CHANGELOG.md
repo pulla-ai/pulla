@@ -2,6 +2,16 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.2.0] - 2026-12-07
+
+### Highlights
+
+- **Docker-Free Lightweight Local Runtime (Personal & Trusted Small Teams)**: Run Pulla directly on macOS 11+, Linux (glibc), and native Windows x86_64 (no Docker or WSL required) with zero-config SQLite, in-process `/pulla/*` account file manager, local Python package inspection/installation (with core dependency protection), automatic local browser runtime setup on first `pulla start` (portable SHA256-verified Node LTS + `playwright-core` + system Chrome/Edge reuse or bundled Chromium, opt-out via `--no-browser`), and default-enabled host `python_isolated` execution via the credential-isolating host RPC bridge (opt-out via `PULLA_ALLOW_HOST_PYTHON_ISOLATED=0` or `config.json`).
+- **Unified `pulla` CLI**: Manage both local and Docker Compose deployments with `pulla start`, `stop`, `restart`, `status`, `logs -f`, `open`, `doctor`, `upgrade`, and `uninstall`.
+- **Pre-Built Wheel & Native Windows Installer**: GitHub Releases now publish a self-contained wheel (`pulla-0.2.0-py3-none-any.whl`) bundling the compiled web UI (`static_dist`) alongside `install.sh` (macOS/Linux) and `install.ps1` (native Windows PowerShell).
+- **Lighter Docker Mode & Safe Upgrades**: Fresh `--docker` installs default to the browser-free `:slim` runner image (`--with-browser` opts into Chromium); upgrading existing v0.1.0 Docker installations automatically preserves `.env` runner flavor and syncs `PULLA_RUNTIME=docker` / `PULLA_VERSION`.
+- **Clearer Security Documentation**: Explicitly documents the trust boundary between single-user local mode and multi-user Docker container isolation across `README.md`, `SECURITY.md`, and `docs/CONTAINER_AND_SECURITY.md`.
+
 ## [0.1.0] - 2026-12-06
 
 ### Highlights

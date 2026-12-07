@@ -24,6 +24,7 @@ def create_app(
     registry: Registry | None = None,
     model=None,
     include_issue_triage: bool = True,
+    include_starter_packs: bool = False,
     static_dir=None,
     clock=None,
     connectors=None,
@@ -52,16 +53,23 @@ def create_app(
     accounts.initial_designers = base_access.designers
     access = Access(admins=base_access.admins, designers=base_access.designers, directory=accounts)
     use_demo = include_issue_triage and registry is None and handlers is None
+    use_starters = include_starter_packs and registry is None
+    initial_packs = []
     if include_issue_triage:
         from pulla.packs.general_delivery import general_delivery_pack
         from pulla.packs.issue_triage.backend import PersistentTicket
 
         backend = PersistentTicket(data_dir / "work" / "issue_triage_source.sqlite")
         handlers = handlers or issue_triage_handlers(backend)
-        registry = registry or Registry([issue_triage_pack(backend), general_delivery_pack()])
+        initial_packs.extend([issue_triage_pack(backend), general_delivery_pack()])
     else:
         handlers = handlers or HandlerRegistry()
-        registry = registry or Registry()
+    if include_starter_packs:
+        from pulla.packs.starters import starter_handlers, starter_packs
+
+        starter_handlers(data_dir / "work" / "starter_ledger.sqlite", registry=handlers)
+        initial_packs.extend(starter_packs(handlers))
+    registry = registry or Registry(initial_packs)
     work = WorkService(data_dir / "work", registry, access=access)
 
     from pulla.server.harness_api import HarnessApp
@@ -94,6 +102,11 @@ def create_app(
 
         templates.seed_builtin(json.loads(DECLARATION_PATH.read_text()))
         templates.seed_builtin(json.loads(GENERAL_DELIVERY_PATH.read_text()))
+    if use_starters:
+        from pulla.packs.starters import starter_declarations
+
+        for decl in starter_declarations():
+            templates.seed_builtin(decl)
 
     from pulla.server.workbench import Workbench, work_routes
     from pulla.server.builder import builder_routes
@@ -374,8 +387,14 @@ def create_app(
     routes.extend(mcp_routes(board, os.environ if environ is None else environ))
 
     if static_dir is None:
-        candidate = Path(__file__).resolve().parents[3] / "web" / "dist"
-        static_dir = candidate if candidate.is_dir() else None
+        dev_dist = Path(__file__).resolve().parents[3] / "web" / "dist"
+        pkg_dist = Path(__file__).resolve().parent / "static_dist"
+        if dev_dist.is_dir():
+            static_dir = dev_dist
+        elif pkg_dist.is_dir():
+            static_dir = pkg_dist
+        else:
+            static_dir = None
 
     if static_dir:
 
@@ -424,13 +443,15 @@ def create_app(
         try:
             if manage_runtime:
                 lock = InstanceLock(data_dir)
-                from pulla.container.docker import manager_for
-                manager = manager_for(data_dir)
-                manager.revoke_turns()
-                with harness.sessions.store.tx(False) as db:
-                    for row in db.execute("SELECT DISTINCT actor FROM chat_session"):
-                        manager.touch(row[0])
-                manager._start_reaper()
+                from pulla.container.docker import manager_for, runtime_mode
+
+                if runtime_mode(environ) == "docker":
+                    manager = manager_for(data_dir)
+                    manager.revoke_turns()
+                    with harness.sessions.store.tx(False) as db:
+                        for row in db.execute("SELECT DISTINCT actor FROM chat_session"):
+                            manager.touch(row[0])
+                    manager._start_reaper()
                 harness.sessions.store.recover_running()
                 harness.start_scheduler()
             yield

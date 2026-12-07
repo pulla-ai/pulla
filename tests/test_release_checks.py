@@ -10,6 +10,8 @@ from pulla.server.app import create_app
 
 
 def test_onboarding_real_files_and_receipt(tmp_path, backend, monkeypatch):
+    from pulla.packs.onboarding import FILES, TITLES, install_templates
+
     monkeypatch.delenv("PULLA_ALLOW_INSECURE_HEADER_AUTH", raising=False)
     app = create_app(tmp_path)
     client = TestClient(app)
@@ -24,83 +26,51 @@ def test_onboarding_real_files_and_receipt(tmp_path, backend, monkeypatch):
     assert setup == client.get("/api/auth/setup").json()
     assert "initial_password_hint" not in setup
 
-    def act(op, **fields):
-        res = client.post("/api/onboarding", json=dict(op=op, **fields))
-        assert res.status_code == 200, res.text
-        return res.json()
+    # Onboarding API exposes the clean 2-step flow (model + start real work) and dismiss.
+    initial = client.get("/api/onboarding/status").json()
+    assert initial == {"visible": True, "model_ok": False, "started": False}
+    started = client.post("/api/onboarding", json={"op": "start"}).json()
+    assert started == {"visible": True, "model_ok": False, "started": True}
 
-    state = act("import")
-    assert not state["model_ok"] and len(state["sources"]) == 2
-    assert (
-        state["orders"][RELEASE]["order_id"]
-        == act("import")["orders"][RELEASE]["order_id"]
-    )
+    # Verify work-order file deliverables, downstream reset, and concurrent confirm locking.
+    work = app.state.work
+    install_templates(app.state.templates)
+    rel_order = work.open("first", RELEASE, TITLES[RELEASE], {"route": "standard", "goal": "standard"}, approved_goal="standard")
     for step in ["changes", "notes", "summary"]:
-        state = act(
-            "deliver",
-            kind=RELEASE,
-            step=step,
-            revision=state["orders"][RELEASE]["revision"],
-            text=step + " document",
-        )
-    order = state["orders"][RELEASE]
-    assert order["goal_met"]
-    step = order["steps"][0]
-    path = (
-        "/api/work/"
-        + RELEASE
-        + "/"
-        + order["order_id"]
-        + "/artifacts/"
-        + step["files"][0]["sha256"]
-        + "/text"
-    )
+        work.put("first", RELEASE, rel_order["order_id"], step, uploads={FILES[step]: (step + " document").encode()})
+    rel_view = work.read("first", RELEASE, rel_order["order_id"])
+    assert rel_view["goal_met"]
+    step0 = rel_view["steps"][0]
+    path = f"/api/work/{RELEASE}/{rel_order['order_id']}/artifacts/{step0['files'][0]['sha256']}/text"
     assert client.get(path).json()["text"] == "changes document"
-    state = act(
-        "deliver",
-        kind=RELEASE,
-        step="changes",
-        revision=order["revision"],
-        text="amended source",
-    )
-    assert not state["orders"][RELEASE]["goal_met"]
-    assert state["orders"][RELEASE]["steps"][1]["state"] == "todo"
-    state = act("budget", kind=EXPENSE, revision=state["orders"][EXPENSE]["revision"])
-    state = act("prepare", kind=EXPENSE, revision=state["orders"][EXPENSE]["revision"])
-    order = state["orders"][EXPENSE]
-    assert not order["goal_met"]
-    bad = client.post(
-        "/api/onboarding",
-        json={
-            "op": "confirm",
-            "kind": EXPENSE,
-            "revision": order["revision"],
-            "token": "invalid",
-        },
-    )
-    assert bad.status_code == 409
+
+    work.put("first", RELEASE, rel_order["order_id"], "changes", uploads={FILES["changes"]: b"amended source"})
+    amended = work.read("first", RELEASE, rel_order["order_id"])
+    assert not amended["goal_met"]
+    assert amended["steps"][1]["state"] == "todo"
+
+    exp_order = work.open("first", EXPENSE, TITLES[EXPENSE], {"route": "standard", "goal": "standard"}, approved_goal="standard")
+    work.capture("first", EXPENSE, exp_order["order_id"], "balance")
+    prepared = work.prepare_action("first", EXPENSE, exp_order["order_id"], "book", {})
 
     def confirm():
-        return client.post(
-            "/api/onboarding",
-            json={
-                "op": "confirm",
-                "kind": EXPENSE,
-                "revision": order["revision"],
-                "token": state["confirm_token"],
-            },
-        ).status_code
+        try:
+            work.submit_action("first", EXPENSE, exp_order["order_id"], "book", token=prepared["token"], user_confirmed=True)
+            return 200
+        except Exception:
+            return 409
 
     with ThreadPoolExecutor(max_workers=2) as tp:
         assert sorted(tp.map(lambda _: confirm(), range(2))) == [200, 409]
-    order = client.get("/api/onboarding/status").json()["orders"][EXPENSE]
-    assert order["goal_met"]
-    assert "DEMO-" in json.dumps(order["steps"][-1]["evidence"])
+    done_exp = work.read("first", EXPENSE, exp_order["order_id"])
+    assert done_exp["goal_met"]
+    assert "DEMO-" in json.dumps(done_exp["steps"][-1]["evidence"])
     with app.state.work.store(EXPENSE).tx(False) as db:
         assert db.execute("SELECT count(*) FROM work").fetchone()[0] == 1
     if backend == "postgres":
         assert list((tmp_path / "work" / "objects").glob("*/*"))
-    assert act("dismiss") == {"visible": False}
+
+    assert client.post("/api/onboarding", json={"op": "dismiss"}).json() == {"visible": False}
     reopened = TestClient(create_app(tmp_path), cookies=client.cookies)
     assert reopened.get("/api/onboarding/status").json() == {"visible": False}
 

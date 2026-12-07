@@ -25,6 +25,7 @@ import asyncio
 import math
 import os
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -48,6 +49,24 @@ MAC_CHROME = (
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
 )
 LINUX_CHROME = ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/opt/google/chrome/chrome")
+
+
+def _windows_chrome_candidates(environ) -> tuple[str, ...]:
+    program_files = environ.get("PROGRAMFILES", r"C:\Program Files")
+    program_files_x86 = environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+    local_app_data = environ.get("LOCALAPPDATA", "")
+    candidates = [
+        rf"{program_files}\Google\Chrome\Application\chrome.exe",
+        rf"{program_files_x86}\Google\Chrome\Application\chrome.exe",
+        rf"{program_files}\Microsoft\Edge\Application\msedge.exe",
+        rf"{program_files_x86}\Microsoft\Edge\Application\msedge.exe",
+    ]
+    if local_app_data:
+        candidates.extend([
+            rf"{local_app_data}\Google\Chrome\Application\chrome.exe",
+            rf"{local_app_data}\Microsoft\Edge\Application\msedge.exe",
+        ])
+    return tuple(candidates)
 
 
 
@@ -84,41 +103,88 @@ def _browser_dir(data_dir: Path, actor: str) -> Path:
     return path
 
 
+def find_node(environ=None) -> str | None:
+    from pulla.browser.install import browser_root, portable_node_path, read_state
+
+    environ = os.environ if environ is None else environ
+    configured = environ.get("PULLA_NODE")
+    if configured:
+        return configured if Path(configured).is_file() else None
+    p_node = portable_node_path(browser_root(environ=environ))
+    if p_node.is_file():
+        return str(p_node)
+    state_node = read_state(environ=environ).get("node_path")
+    if state_node and Path(state_node).is_file():
+        return str(state_node)
+    return shutil.which("node", path=environ.get("PATH"))
+
+
 def find_chrome(environ=None) -> str | None:
+    from pulla.browser.install import browser_root, find_bundled_chromium, read_state
+
     environ = os.environ if environ is None else environ
     configured = environ.get("PULLA_CHROME")
     if configured:
         return configured if Path(configured).exists() else None
-    for candidate in (*MAC_CHROME, *LINUX_CHROME):
+    candidates = _windows_chrome_candidates(environ) if os.name == "nt" else (*MAC_CHROME, *LINUX_CHROME)
+    for candidate in candidates:
         if Path(candidate).exists():
             return candidate
-    return None
+    for exe in ("google-chrome", "chromium", "chromium-browser", "chrome", "msedge"):
+        found = shutil.which(exe, path=environ.get("PATH"))
+        if found:
+            return found
+    state_chrome = read_state(environ=environ).get("chrome_path")
+    if state_chrome and Path(state_chrome).is_file():
+        return str(state_chrome)
+    return find_bundled_chromium(browser_root(environ=environ) / "browsers")
 
 
 def find_playwright(environ=None) -> str | None:
+    from pulla.browser.install import read_state
+
     environ = os.environ if environ is None else environ
     configured = environ.get("PULLA_PLAYWRIGHT_MODULE")
     if configured and Path(configured).exists():
         return configured
-    for name in ("playwright-core", "playwright"):
-        path = WORKER_DIR / "node_modules" / name
-        if (path / "package.json").exists():
-            return str(path)
+    pulla_home = Path(environ.get("PULLA_HOME") or (Path.home() / ".pulla")).expanduser()
+    search_roots = (pulla_home / "browser" / "node_modules", WORKER_DIR / "node_modules")
+    for root in search_roots:
+        for name in ("playwright-core", "playwright"):
+            path = root / name
+            if (path / "package.json").exists():
+                return str(path)
+    state_pw = read_state(environ=environ).get("playwright_path")
+    if state_pw and (Path(state_pw) / "package.json").is_file():
+        return str(state_pw)
     return None
 
 
 def probe(environ=None) -> dict:
     """What the local host has. No process is started."""
+    from pulla.browser.install import read_state
+
     environ = os.environ if environ is None else environ
-    node = environ.get("PULLA_NODE") or shutil.which("node", path=environ.get("PATH"))
+    node = find_node(environ)
+    playwright = find_playwright(environ)
+    chrome = find_chrome(environ)
     missing = []
     if not node:
-        missing.append("node")
-    if not find_playwright(environ):
-        missing.append("playwright-core（在 src/pulla/browser/worker 里 npm install）")
-    if not find_chrome(environ):
-        missing.append("Google Chrome")
-    return {"node": node, "chrome": find_chrome(environ), "playwright": find_playwright(environ), "missing": missing}
+        missing.append("node（运行 pulla setup-browser 自动安装）")
+    if not playwright:
+        missing.append("playwright-core（运行 pulla setup-browser 自动安装）")
+    if not chrome:
+        missing.append("Google Chrome / Edge / 内置 Chromium（运行 pulla setup-browser 自动安装）")
+    state = read_state(environ=environ)
+    return {
+        "node": node,
+        "chrome": chrome,
+        "playwright": playwright,
+        "missing": missing,
+        "node_version": state.get("node_version") or "",
+        "playwright_version": state.get("playwright_version") or "",
+        "chrome_source": state.get("chrome_source") or ("system" if chrome else ""),
+    }
 
 
 class _Loop:
@@ -155,7 +221,13 @@ class LocalBrowser:
         self.playwright = info["playwright"]
         self.missing = [] if node else info["missing"]
         if headless is None:
-            headless = self.environ.get("PULLA_BROWSER_HEADLESS", "0") in {"1", "true", "on"}
+            raw_headless = self.environ.get("PULLA_BROWSER_HEADLESS")
+            if raw_headless is not None and raw_headless.strip() != "":
+                headless = raw_headless.strip().lower() in {"1", "true", "on"}
+            elif sys.platform.startswith("linux") and not self.environ.get("DISPLAY") and not self.environ.get("WAYLAND_DISPLAY"):
+                headless = True
+            else:
+                headless = False
         self.headless = headless
         self.worker = Path(worker)
         self._workers: dict[str, BrowserWorker] = {}
@@ -321,6 +393,10 @@ class LocalBrowser:
                 env = dict(self.environ)
                 if self.playwright:
                     env["PULLA_PLAYWRIGHT_MODULE"] = self.playwright
+                if "PLAYWRIGHT_BROWSERS_PATH" not in env:
+                    from pulla.browser.install import browser_root
+
+                    env["PLAYWRIGHT_BROWSERS_PATH"] = str(browser_root(environ=env) / "browsers")
                 worker = BrowserWorker(
                     node=self.node,
                     state_dir=_browser_dir(self.data_dir, actor),
@@ -561,17 +637,21 @@ class DockerBrowser(LocalBrowser):
 
 
 def default_browser(data_dir, environ=None):
-    """Server default: always DockerBrowser (containerized Chrome + VNC).
-    ``PULLA_BROWSER=off`` turns it off."""
+    """Server default: LocalBrowser in local mode (gracefully degraded if deps missing),
+    DockerBrowser in docker mode. ``PULLA_BROWSER=off`` turns it off."""
     from pulla.browser.runtime import UnavailableBrowser
     from pulla.container.docker import runtime_mode
 
     environ = os.environ if environ is None else environ
-    runtime_mode(environ)
+    rt_mode = runtime_mode(environ)
     mode = str(environ.get("PULLA_BROWSER", "")).strip().lower()
     if mode in {"off", "0", "false", "none"}:
         return UnavailableBrowser()
-    runtime: LocalBrowser = DockerBrowser(data_dir, environ=environ)
+    runtime: LocalBrowser = (
+        LocalBrowser(data_dir, environ=environ)
+        if rt_mode == "local"
+        else DockerBrowser(data_dir, environ=environ)
+    )
     if not runtime.available():
         fallback = UnavailableBrowser()
         fallback.missing = runtime.missing

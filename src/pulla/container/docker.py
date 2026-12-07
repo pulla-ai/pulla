@@ -122,12 +122,14 @@ class ContainerError(RuntimeError):
 
 
 def runtime_mode(environ=None) -> str:
-    """Pulla always runs in containerized (docker) mode; non-container modes are rejected."""
+    """Return active runtime mode: 'local' (default, no Docker) or 'docker' (container isolation)."""
     env = os.environ if environ is None else environ
     value = (env.get("PULLA_RUNTIME") or "").strip().lower()
-    if value and value not in {"docker", "container", "cloud"}:
-        raise ContainerError("Pulla 默认且仅支持容器化启动，不再提供非容器运行模式")
-    return "docker"
+    if not value or value in {"local", "native", "host"}:
+        return "local"
+    if value in {"docker", "container", "cloud"}:
+        return "docker"
+    raise ContainerError(f"不支持的运行模式 PULLA_RUNTIME={value}，请使用 local 或 docker")
 
 
 def _docker_bin(environ) -> str | None:
@@ -474,8 +476,10 @@ class ContainerManager:
     def _create(self, actor: str) -> None:
         paths = self._prepare_dirs(actor)
         name = self.container_name(actor)
-        uid = int(os.environ.get("PULLA_RUNNER_UID", os.getuid()))
-        gid = int(os.environ.get("PULLA_RUNNER_GID", os.getgid()))
+        default_uid = getattr(os, "getuid", lambda: 1000)()
+        default_gid = getattr(os, "getgid", lambda: 1000)()
+        uid = int(os.environ.get("PULLA_RUNNER_UID", default_uid))
+        gid = int(os.environ.get("PULLA_RUNNER_GID", default_gid))
         host_paths = {key: _join_host_path(self.host_data_str, val.relative_to(self.data_dir))
                       for key, val in paths.items() if key != "dirname"}
         args = [

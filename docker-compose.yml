@@ -23,13 +23,14 @@ services:
     ports:
       - "${PULLA_BIND:-127.0.0.1}:${PULLA_PORT:-8780}:8780"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - ${PULLA_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
       - ${PULLA_HOST_DATA_DIR:?Set an absolute host directory}:/data/pulla
     environment:
+      PULLA_RUNTIME: ${PULLA_RUNTIME:-docker}
       PULLA_MCP_STRICT_CARD_PAIRING: ${PULLA_MCP_STRICT_CARD_PAIRING:-0}
       PULLA_MCP_PUBLIC_URL: ${PULLA_MCP_PUBLIC_URL:-}
       PULLA_DATABASE_URL: postgresql://pulla:${POSTGRES_PASSWORD}@postgres/pulla
-      PULLA_DOCKER_IMAGE: ${PULLA_RUNNER_IMAGE:-${PULLA_IMAGE_REGISTRY}/pulla-runner:${PULLA_VERSION:-latest}}
+      PULLA_DOCKER_IMAGE: ${PULLA_RUNNER_IMAGE:-${PULLA_IMAGE_REGISTRY}/pulla-runner:${PULLA_RUNNER_TAG:-${PULLA_VERSION:-latest}}}
       PULLA_DOCKER_IDLE_SECONDS: ${PULLA_DOCKER_IDLE_SECONDS:-1800}
       PULLA_DOCKER_MAX_AGE_SECONDS: ${PULLA_DOCKER_MAX_AGE_SECONDS:-0}
       PULLA_DOCKER_PIDS_LIMIT: ${PULLA_DOCKER_PIDS_LIMIT:-256}

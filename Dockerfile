@@ -10,7 +10,7 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY --from=cli /usr/local/bin/docker /usr/local/bin/docker
 RUN pip install --no-cache-dir uv
-ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1
+ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PULLA_RUNTIME=docker
 COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN --mount=type=cache,id=pulla-uv,target=/root/.cache/uv uv sync --frozen --no-install-project --extra server --extra postgres --extra harness
 COPY src/ src/

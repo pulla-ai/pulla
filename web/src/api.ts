@@ -1463,7 +1463,25 @@ export type CloudContainer = {
     total: UsagePart;
   };
 };
-export type CloudStatus = { mode: "local" | "docker"; enabled: boolean; enable_hint?: string; container: CloudContainer; env: CloudEnvVar[] };
+export type LocalRuntimeInfo = {
+  mode: "local";
+  state: string;
+  state_label: string;
+  python_version: string;
+  python_executable: string;
+  platform: string;
+  data_dir: string;
+  uv_available?: boolean;
+  disk?: CloudContainer["disk"];
+};
+export type CloudStatus = {
+  mode: "local" | "docker";
+  enabled: boolean;
+  enable_hint?: string;
+  container: CloudContainer | null;
+  local?: LocalRuntimeInfo | null;
+  env: CloudEnvVar[];
+};
 
 export type CloudPythonPackage = { name: string; version: string; user: boolean };
 export type CloudPythonStatus = {

@@ -537,7 +537,7 @@ wheels = [
 
 [[package]]
 name = "pulla"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -560,6 +560,7 @@ postgres = [
 server = [
     { name = "cryptography" },
     { name = "python-multipart" },
+    { name = "pyyaml" },
     { name = "starlette" },
     { name = "uvicorn" },
     { name = "websockets" },
@@ -576,6 +577,7 @@ requires-dist = [
     { name = "python-multipart", marker = "extra == 'dev'", specifier = ">=0.0.9" },
     { name = "python-multipart", marker = "extra == 'server'", specifier = ">=0.0.9" },
     { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6" },
+    { name = "pyyaml", marker = "extra == 'server'", specifier = ">=6" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.11" },
     { name = "starlette", marker = "extra == 'dev'", specifier = ">=0.47" },
     { name = "starlette", marker = "extra == 'server'", specifier = ">=0.47" },

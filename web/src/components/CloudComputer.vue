@@ -19,15 +19,17 @@ const showForm = ref(false);
 let timer: number | undefined;
 
 const dockerMode = computed(() => data.value?.mode === "docker");
-const container = computed(() => data.value?.container);
+const localMode = computed(() => data.value?.mode === "local");
+const container = computed(() => data.value?.container ?? null);
+const localInfo = computed(() => data.value?.local ?? null);
 const containerExists = computed(() => {
   const state = container.value?.state;
   return !!state && !["missing", "unavailable"].includes(state);
 });
 const canControl = computed(() => !!container.value?.docker_available && !busy.value);
 const pillClass = computed(() => ({
-  published: container.value?.state === "running",
-  disabled: container.value?.state !== "running",
+  published: localMode.value || container.value?.state === "running",
+  disabled: !localMode.value && container.value?.state !== "running",
 }));
 const stateLabel = computed(() => {
   const box = container.value;
@@ -39,20 +41,23 @@ const stateLabel = computed(() => {
   if (box.state === "unavailable") return t("sandbox.stateUnavailable");
   return box.state_label;
 });
-const disk = computed(() => container.value?.disk);
+const disk = computed(() => (localMode.value ? localInfo.value?.disk : container.value?.disk));
 const diskCards = computed(() => {
   const d = disk.value;
   if (!d) return [];
   const sessions = d.sessions_total;
-  return [
+  const cards = [
     { key: "shared", label: t("sandbox.diskShared"), value: t("sandbox.diskSharedValue", { files: d.shared?.files ?? 0, size: formatBytes(d.shared?.bytes) }) },
     { key: "sessions", label: t("sandbox.diskSessions"), value: t("sandbox.diskSessionsValue", { count: sessions?.count ?? 0, size: formatBytes(sessions?.bytes) }) },
     { key: "browser_state", label: t("sandbox.diskBrowserState"), value: formatBytes(d.browser_state?.bytes) },
     { key: "browser_cache", label: t("sandbox.diskBrowserCache"), value: formatBytes(d.browser_cache?.bytes) },
     { key: "env_cache", label: t("sandbox.diskEnvCache"), value: formatBytes(d.env_cache?.bytes) },
-    { key: "container", label: t("sandbox.diskContainer"), value: formatBytes(d.container_bytes) },
-    { key: "total", label: t("sandbox.diskTotal"), value: formatBytes(d.total?.bytes) },
   ];
+  if (!localMode.value) {
+    cards.push({ key: "container", label: t("sandbox.diskContainer"), value: formatBytes(d.container_bytes) });
+  }
+  cards.push({ key: "total", label: t("sandbox.diskTotal"), value: formatBytes(d.total?.bytes) });
+  return cards;
 });
 const statusNote = computed(() => {
   const status = data.value;
@@ -201,12 +206,16 @@ onUnmounted(() => window.clearInterval(timer));
   <section class="card-block cloud-computer">
     <div class="card-head">
       <div>
-        <h2 class="card-title">{{ t("sandbox.title") }}</h2>
-        <p class="hint">
+        <h2 class="card-title">{{ localMode ? t("sandbox.localTitle") : t("sandbox.title") }}</h2>
+        <p v-if="localMode" class="hint">{{ t("sandbox.localSubtitle") }}</p>
+        <p v-else class="hint">
           {{ t("sandbox.subtitlePrefix") }}<strong>{{ t("sandbox.subtitleHighlight") }}</strong>{{ t("sandbox.subtitleSuffix") }}
         </p>
       </div>
-      <div v-if="container" class="card-actions">
+      <div v-if="localMode" class="card-actions">
+        <span class="pill published" data-test="cloud-state">{{ t("sandbox.localBadge") }}</span>
+      </div>
+      <div v-else-if="container" class="card-actions">
         <span class="pill" :class="pillClass" data-test="cloud-state">{{ stateLabel }}</span>
         <button class="btn compact" type="button" :disabled="!canControl || container.state === 'running'" @click="act('start')">{{ t("sandbox.wake") }}</button>
         <button class="btn compact" type="button" :disabled="!canControl || container.state !== 'running'" @click="act('sleep')">{{ t("sandbox.sleep") }}</button>
@@ -217,8 +226,16 @@ onUnmounted(() => window.clearInterval(timer));
     <p v-if="hint" class="notice-bar">{{ hint }}</p>
     <p v-if="statusNote" class="hint">{{ statusNote }}</p>
 
-    <dl v-if="container || disk" class="cloud-facts">
-      <template v-if="containerExists && container">
+    <dl v-if="localInfo || container || disk" class="cloud-facts">
+      <template v-if="localMode && localInfo">
+        <dt>{{ t("sandbox.localFactRuntime") }}</dt>
+        <dd><code>{{ localInfo.platform }}</code> · Python <code>{{ localInfo.python_version }}</code></dd>
+        <dt>{{ t("sandbox.localFactPython") }}</dt>
+        <dd><code>{{ localInfo.python_executable }}</code></dd>
+        <dt>{{ t("sandbox.localFactDataDir") }}</dt>
+        <dd><code>{{ localInfo.data_dir }}</code></dd>
+      </template>
+      <template v-else-if="containerExists && container">
         <dt>{{ t("sandbox.factContainer") }}</dt>
         <dd>
           <code>{{ container.name }}</code>
@@ -245,17 +262,17 @@ onUnmounted(() => window.clearInterval(timer));
         <h3 class="card-title">{{ t("sandbox.pyTitle") }}</h3>
         <p class="hint">
           <template v-if="py?.running">
-            {{ t("sandbox.pySummary", { version: py.python_version, total: py.total_count, user: py.user_count }) }}
+            {{ localMode ? t("sandbox.pyLocalSummary", { version: py.python_version, total: py.total_count, user: py.user_count }) : t("sandbox.pySummary", { version: py.python_version, total: py.total_count, user: py.user_count }) }}
           </template>
           <template v-else>
             {{ py?.reason || t("sandbox.pyDefaultHint") }}
           </template>
         </p>
       </div>
-      <div v-if="dockerMode" class="card-actions">
+      <div v-if="dockerMode || localMode" class="card-actions">
         <button class="btn soft compact" type="button" :disabled="pyBusy" @click="error = ''; showPyModal = true">{{ t("sandbox.pyInstallBtn") }}</button>
         <ConfirmButton
-          v-if="py && py.user_count > 0"
+          v-if="dockerMode && py && py.user_count > 0"
           :label="t('sandbox.pyResetBtn')"
           :confirm-text="t('sandbox.pyResetConfirmBtn')"
           :cancel-text="t('sandbox.cancel')"
@@ -320,7 +337,14 @@ onUnmounted(() => window.clearInterval(timer));
         </header>
         <div class="modal-body">
           <p v-if="error" class="error">{{ error }}</p>
-          <p class="hint">{{ t("sandbox.pyModalHintBefore") }}<code>scipy&gt;=1.14</code>{{ t("sandbox.pyModalHintMid") }}<code>pip install --user</code>{{ t("sandbox.pyModalHintAfter") }}</p>
+          <p class="hint">
+            <template v-if="localMode">
+              {{ t("sandbox.pyModalHintBefore") }}<code>scipy&gt;=1.14</code>{{ t("sandbox.pyModalHintLocalAfter") }}
+            </template>
+            <template v-else>
+              {{ t("sandbox.pyModalHintBefore") }}<code>scipy&gt;=1.14</code>{{ t("sandbox.pyModalHintMid") }}<code>pip install --user</code>{{ t("sandbox.pyModalHintAfter") }}
+            </template>
+          </p>
           <label class="field">
             {{ t("sandbox.pyListLabel") }}
             <textarea v-model="pyInput" rows="4" :placeholder="t('sandbox.pyListPlaceholder')" />

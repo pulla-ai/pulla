@@ -73,3 +73,12 @@ jobs:
         run: docker compose logs --no-color
       - if: always()
         run: docker compose down -v
+  windows-local:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen --python 3.12 --extra dev --extra server --extra harness
+      - run: uv run --no-sync pytest tests/test_local_runtime.py tests/test_cli.py tests/test_browser_install.py tests/test_container_runtime.py -ra
+      - run: uv run --no-sync pulla --version
+      - run: uv run --no-sync pulla doctor

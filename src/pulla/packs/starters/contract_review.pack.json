@@ -1,0 +1,142 @@
+{
+  "kind": "contract_review",
+  "version": 1,
+  "title": "合同审查与采购立项",
+  "domain": "legal",
+  "tags": [
+    "采购",
+    "法务",
+    "合同"
+  ],
+  "visibility": "enterprise_archive",
+  "trigger_hint": "需要对供应商、外包、SaaS 或合作协议做商务与法务风控审查并正式立项时开单；自动调取历史合作档案，支持仅风控评估或审查后签发立项编号两条路线。",
+  "opening_fields": [
+    {
+      "name": "counterparty",
+      "type": "text",
+      "label": "合作方 / 供应商名称",
+      "required": false
+    },
+    {
+      "name": "amount",
+      "type": "text",
+      "label": "合同金额 / 预算范围",
+      "required": false
+    },
+    {
+      "name": "need_po_issue",
+      "type": "boolean",
+      "label": "是否正式立项并签发编号",
+      "default": true
+    }
+  ],
+  "goals": {
+    "risk_review": "合同风险评审已完成确认并归档",
+    "issue_approval": "合同审查闭环并已正式签发立项回执"
+  },
+  "slots": [
+    {
+      "id": "vendor_profile",
+      "label": "供应商档案",
+      "description": "自动检索企业台账中该合作方的历史立项与合作记录，生成风控关注基线（后续可替换为 SRM/CRM 连接器）。",
+      "kind": "capture",
+      "handler": "starters.contract.read_vendor_profile",
+      "tool": "ReadVendorProfile",
+      "expected_files": [
+        "vendor_profile.json"
+      ]
+    },
+    {
+      "id": "intake_and_check",
+      "label": "要素与比价",
+      "description": "解析上传的合同草案与报价单，提取核心商务要素，并结合联网/浏览器核查相对方资信与市场参考价。",
+      "kind": "delivery",
+      "expected_files": [
+        "contract_brief.md",
+        "vendor_check.md"
+      ]
+    },
+    {
+      "id": "risk_review",
+      "label": "风险评审",
+      "description": "围绕付款风控、知识产权、保密义务、违约责任与退出机制分级标注高/中/低风险与红线修改建议，由负责人确认。",
+      "kind": "delivery",
+      "stoppable": true,
+      "expected_files": [
+        "risk_matrix.md"
+      ]
+    },
+    {
+      "id": "redline_pack",
+      "label": "修订谈判",
+      "description": "整理逐条修订对照说明、待澄清清单与底线让步方案，输出对外沟通谈判包（若原稿无高危条款可跳过）。",
+      "kind": "delivery",
+      "optional": true,
+      "expected_files": [
+        "redline_summary.md",
+        "negotiation_guide.md"
+      ]
+    },
+    {
+      "id": "issue_approval",
+      "label": "立项签发",
+      "description": "核对合作方、金额与风险闭环摘要，经本人确认后签发正式采购立项编号与归档回执（后续可替换为飞书/钉钉/OA 审批连接器）。",
+      "kind": "action",
+      "handler": "starters.contract.issue_procurement_approval",
+      "tool": "PrepareWorkAction",
+      "stoppable": true,
+      "expected_files": [
+        "approval_receipt.json"
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "id": "standard",
+      "label": "审查并正式立项签发",
+      "steps": [
+        "vendor_profile",
+        "intake_and_check",
+        "risk_review",
+        "redline_pack",
+        "issue_approval"
+      ],
+      "available_when": {
+        "truthy": "need_po_issue"
+      },
+      "confirm": [
+        "risk_review"
+      ]
+    },
+    {
+      "id": "review_only",
+      "label": "仅合同风险审查",
+      "steps": [
+        "vendor_profile",
+        "intake_and_check",
+        "risk_review",
+        "redline_pack"
+      ],
+      "available_when": {
+        "falsy": "need_po_issue"
+      },
+      "confirm": [
+        "risk_review"
+      ]
+    }
+  ],
+  "select": [
+    {
+      "route": "standard",
+      "when": {
+        "truthy": "need_po_issue"
+      }
+    },
+    {
+      "route": "review_only",
+      "when": {
+        "falsy": "need_po_issue"
+      }
+    }
+  ]
+}

@@ -26,32 +26,75 @@
 
 ## 三分钟一键部署
 
-### 一行 Docker 一键安装（推荐）
+### 一行免 Docker 安装（个人与轻量小团队推荐）
 
-自动编排 **Pulla 主服务 + PostgreSQL 16 + 预构建沙箱镜像**，本地零编译。
+通过 `uv` 自动安装独立 Python 运行环境、预构建前端、`pulla` CLI、内置浏览器能力与完整连接器，支持 **macOS 11+（Apple Silicon / Intel）、Linux（glibc x86_64 / arm64）、原生 Windows x86_64（无需 WSL、无需 Docker）**：
+
+> 首次 `pulla start` 会自动准备本地浏览器环境（本机已有 Chrome/Edge 时增加约 40–90 秒 / 80–120 MB 磁盘；无系统浏览器时自动下载 Chromium 约 2–4 分钟 / 350–450 MB 磁盘，已启用 `--no-shell` 省去冗余 headless shell；后续启动毫秒级跳过）。不需要浏览器工具可加 `--no-browser`。
+> Windows ARM64、Alpine/musl Linux 与 macOS 11 以下系统请直接使用下方 **Docker 模式**（上游 `claude-agent-sdk` 暂未发布对应平台预编译轮子）。
 
 ```sh
+# macOS / Linux：
 curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | sh
-# 国内高速镜像（阿里云 ACR 加速）：
+# 国内镜像加速：
 curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | MIRROR=cn sh
+```
+
+```powershell
+# Windows（原生 PowerShell，无需 Docker 或 WSL）：
+irm https://raw.githubusercontent.com/pulla-ai/pulla/main/install.ps1 | iex
+```
+
+日常管理命令：
+
+```sh
+pulla start            # 后台启动（http://localhost:8780；加 --no-browser 可跳过浏览器）
+pulla status           # 查看运行模式、PID 与健康状态
+pulla logs -f          # 实时查看日志
+pulla stop             # 停止服务
+pulla doctor           # 环境与依赖自检（含 SDK CLI、浏览器与 python_isolated 状态）
+pulla setup-browser    # 修复或强制重装本地浏览器环境（--force）
+pulla upgrade          # 一键升级到最新版本
+```
+
+> **安全边界说明**：本地模式按账号分目录存放文件，**不构成操作系统或容器级隔离**（Agent 命令与 `python_isolated` 连接器均与当前系统用户同权；连接器凭证仍留在主进程 RPC 桥内，可通过 `PULLA_ALLOW_HOST_PYTHON_ISOLATED=0` 关闭宿主机 Python 连接器），适合**个人桌面与无强隔离诉求的互信小团队**；**多人团队强隔离生产部署**请使用下方 Docker 容器模式（详见 [docs/CONTAINER_AND_SECURITY.md](docs/CONTAINER_AND_SECURITY.md)）。
+
+### 首次打开（3 分钟上手）
+
+1. 浏览器打开 **`http://localhost:8780`**，直接在登录页创建首个管理员账号。
+2. 在「企业设置 → 模型」或「我的设置」中填好模型 API Key 并点击测试连通。
+3. 立即开始对话、设计你的第一张企业工单模板、接入真实业务连接器，或通过 MCP 接入你的 Cursor / Claude Code / Codex。
+
+### 团队 / 生产 Docker 模式
+
+自动编排 **Pulla 主服务 + PostgreSQL 16 + 轻量 `:slim` 沙箱镜像**（如需内置容器浏览器，附加 `--with-browser`）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | sh -s -- --docker
+# 国内高速镜像（阿里云 ACR 加速）：
+curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | MIRROR=cn sh -s -- --docker
+# 附带容器内置浏览器：
+curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | sh -s -- --docker --with-browser
 ```
 
 <details>
 <summary><strong>标准 Docker Compose 或本地源码开发启动</strong></summary>
 
-**标准 Docker Compose：**
+**标准 Docker Compose（从克隆仓库启动）：**
 ```sh
 git clone https://github.com/pulla-ai/pulla.git && cd pulla
-cp .env.example .env
+# 推荐：自动生成随机密钥与可写 ./pulla/data 目录
+sh install.sh --docker
+# 若手动配置：复制 .env.example 为 .env，填入可写绝对路径 PULLA_HOST_DATA_DIR=$PWD/data
+# 以及 PULLA_SECRET_KEY / POSTGRES_PASSWORD（各执行 openssl rand -hex 32），再运行：
 docker compose up -d
 ```
 
-**本地源码开发（默认零配置 SQLite）：**
+**本地源码开发（默认零配置 SQLite + 本地免 Docker 模式）：**
 ```sh
-uv sync --extra server --extra harness --extra postgres --extra dev
+uv sync --extra server --extra harness --extra dev
 npm --prefix web ci && npm --prefix web run build && npm --prefix web run build:mcp-apps
-INSTALL_BROWSER=1 docker/runner/build.sh
-PULLA_DOCKER_IMAGE=pulla-runner:latest uv run --no-sync pulla-server --data var/pulla --static web/dist
+uv run --no-sync pulla start -f
 ```
 
 升级、PostgreSQL 备份、公开部署安全加固与故障排查详见 [docs/QUICKSTART.md](docs/QUICKSTART.md) 与 [docs/CONTAINER_AND_SECURITY.md](docs/CONTAINER_AND_SECURITY.md)。

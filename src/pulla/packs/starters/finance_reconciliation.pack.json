@@ -1,0 +1,143 @@
+{
+  "kind": "finance_reconciliation",
+  "version": 1,
+  "title": "财务对账与月结归档",
+  "domain": "finance",
+  "tags": [
+    "财务",
+    "月结",
+    "对账"
+  ],
+  "visibility": "enterprise_archive",
+  "trigger_hint": "需要核对银行流水、业务明细、往来或发票台账并沉淀月结底稿与关账回执时开单；自动读取上期结转基线，支持仅对账简报或正式关账过账两条路线，修改上游底稿自动重置下游重算。",
+  "opening_fields": [
+    {
+      "name": "period",
+      "type": "text",
+      "label": "会计期间（如 2026-12）",
+      "required": false
+    },
+    {
+      "name": "entity",
+      "type": "text",
+      "label": "核算主体 / 部门",
+      "required": false
+    },
+    {
+      "name": "need_close_voucher",
+      "type": "boolean",
+      "label": "是否执行正式关账登记",
+      "default": true
+    }
+  ],
+  "goals": {
+    "close_report": "试算简报已核对确认并归档",
+    "post_close": "月结底稿已完成复核并正式关账留档"
+  },
+  "slots": [
+    {
+      "id": "source_snapshot",
+      "label": "账期快照",
+      "description": "自动读取核算主体历次已关账期基线与当期所需原始流水清单（后续可在模板中替换为企业 ERP 取数连接器）。",
+      "kind": "capture",
+      "handler": "starters.finance.read_period_snapshot",
+      "tool": "ReadPeriodSnapshot",
+      "expected_files": [
+        "period_snapshot.json"
+      ]
+    },
+    {
+      "id": "reconciliation",
+      "label": "流水勾稽",
+      "description": "结合上传的银行对账单、业务明细与发票表自动核对差异，定位未达账项、重复入账与缺失票据，交付差异底稿与排查清单。",
+      "kind": "delivery",
+      "expected_files": [
+        "reconciliation_diff.xlsx",
+        "diff_items.md"
+      ]
+    },
+    {
+      "id": "adjustments",
+      "label": "调整计提",
+      "description": "针对已确认差异及月末折旧、薪酬、税费等计提/摊销项整理调整分录与口径说明（若本期无调整项可跳过）。",
+      "kind": "delivery",
+      "optional": true,
+      "expected_files": [
+        "adjustment_entries.xlsx",
+        "adjustment_notes.md"
+      ]
+    },
+    {
+      "id": "close_report",
+      "label": "试算简报",
+      "description": "汇总调整后科目余额表，核验借贷平衡与关键指标环比变动，输出月结经营简报并由财务复核确认。",
+      "kind": "delivery",
+      "stoppable": true,
+      "expected_files": [
+        "trial_balance.xlsx",
+        "month_end_report.md"
+      ]
+    },
+    {
+      "id": "post_close",
+      "label": "关账过账",
+      "description": "核对关账前后的账期与主体变更摘要，经财务负责人确认后正式写入月结封账回执（后续可替换为 ERP 关账连接器）。",
+      "kind": "action",
+      "handler": "starters.finance.post_month_close",
+      "tool": "PrepareWorkAction",
+      "stoppable": true,
+      "expected_files": [
+        "close_receipt.json"
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "id": "standard",
+      "label": "标准月结并关账",
+      "steps": [
+        "source_snapshot",
+        "reconciliation",
+        "adjustments",
+        "close_report",
+        "post_close"
+      ],
+      "available_when": {
+        "truthy": "need_close_voucher"
+      },
+      "confirm": [
+        "close_report"
+      ]
+    },
+    {
+      "id": "reconcile_only",
+      "label": "仅对账与试算简报",
+      "steps": [
+        "source_snapshot",
+        "reconciliation",
+        "adjustments",
+        "close_report"
+      ],
+      "available_when": {
+        "falsy": "need_close_voucher"
+      },
+      "confirm": [
+        "close_report"
+      ]
+    }
+  ],
+  "select": [
+    {
+      "route": "standard",
+      "when": {
+        "truthy": "need_close_voucher"
+      }
+    },
+    {
+      "route": "reconcile_only",
+      "when": {
+        "falsy": "need_close_voucher"
+      }
+    }
+  ]
+}

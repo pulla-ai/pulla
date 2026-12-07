@@ -1,6 +1,19 @@
-# Container and data boundaries
+# Runtime, Container and Data Boundaries
 
 The server authenticates account tokens and checks permissions on every business route. Login cookies are HttpOnly and SameSite=Lax. Use HTTPS and set `PULLA_SECURE_COOKIE=1` behind a reverse proxy. Cross-origin access requires explicit origins in `PULLA_CORS_ORIGINS`. Keep development header authentication disabled on a deployment.
+
+## Mode Comparison: Local Mode vs. Docker Mode
+
+| Dimension | Local Mode (`PULLA_RUNTIME=local`) | Docker Mode (`PULLA_RUNTIME=docker`) |
+| :--- | :--- | :--- |
+| **Intended use** | Personal desktops & trusted small teams (no strict isolation) | Multi-user production & shared deployments requiring strong isolation |
+| **Agent command execution** | Runs directly under the host OS user (same host permissions) | Runs inside per-account non-root Docker container with Landlock `file_guard` |
+| **Account directories** | Separated by folder (`accounts/<actor>/`) — **organizational only, not an isolation boundary** | Mounted exclusively into each account's own container (`/pulla/*`) |
+| **Enterprise connectors** | `http_declarative`, `mcp_sealed`, and host-subprocess `python_isolated` (credentials stay in host RPC bridge; disable via `PULLA_ALLOW_HOST_PYTHON_ISOLATED=0` or `config.json`) — only import trusted connector packs | Full support including disposable `--network=none` `python_isolated` containers |
+| **Browser runtime** | Auto-bootstrapped portable Node + `playwright-core` + Chrome/Edge or bundled Chromium (`--no-browser` to skip) | Containerized Chromium + Xvfb + noVNC (`--with-browser`) or browser-free `:slim` |
+| **Python packages** | Shared local venv (core Pulla/server packages protected from UI overwrite) | Isolated per-account `--user` site inside container |
+
+## Docker Mode Details
 
 Each account gets a reusable runner. The active directory is under `/pulla/sessions`. Account files live in `/pulla/shared`, `/pulla/projects` and `/pulla/downloads`. Agent access outside a session requires approval. Users can browse their own container and session files in the file manager. Browser profiles and agent runtime state use dedicated account mounts. The server performs Docker operations via its socket. That socket and other accounts’ mounts must stay out of the runner.
 

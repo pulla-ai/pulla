@@ -17,6 +17,8 @@ from pulla.templates.access import load_access
 
 
 def main(argv=None):
+    import os
+
     parser = argparse.ArgumentParser(description="Pulla 本地服务（会话、能力池、定时任务、工单模板管理）")
     parser.add_argument("--data", default="var/pulla", help="数据目录")
     parser.add_argument("--host", default="127.0.0.1")
@@ -28,34 +30,48 @@ def main(argv=None):
         help="管理员账号，可重复。也可用环境变量 PULLA_ADMINS（逗号分隔）",
     )
     parser.add_argument("--static", default=None, help="可选的前端构建目录")
+    parser.add_argument("--runtime", choices=["local", "docker"], default=None, help="运行模式：local（默认，免 Docker）或 docker")
     args = parser.parse_args(argv)
+    if args.runtime:
+        os.environ["PULLA_RUNTIME"] = args.runtime
     from pulla.container.docker import ContainerError, manager_for, runtime_mode
 
     try:
-        runtime_mode()
+        mode = runtime_mode()
     except ContainerError as exc:
         raise SystemExit(f"启动失败：{exc}") from exc
-    from pulla.harness.factory import sdk_available
+    from pulla.harness.factory import sdk_available, sdk_cli_available
     if not sdk_available():
         raise SystemExit("启动失败：缺少 Claude Agent SDK，请运行 uv sync --extra server --extra harness")
-    mgr = manager_for(Path(args.data))
-    docker_ok, docker_detail = mgr.available(refresh=True)
-    if not docker_ok:
-        raise SystemExit(
-            f"启动失败：Pulla 必须容器化运行，当前 Docker 不可用（{docker_detail}）。"
-            "请先启动 Docker Desktop、OrbStack、Colima 或 Linux Docker Engine。"
+    if mode == "docker":
+        mgr = manager_for(Path(args.data))
+        docker_ok, docker_detail = mgr.available(refresh=True)
+        if not docker_ok:
+            raise SystemExit(
+                f"启动失败：当前配置为 Docker 容器模式，但 Docker 不可用（{docker_detail}）。"
+                "请先启动 Docker Desktop、OrbStack、Colima 或 Linux Docker Engine，或使用 PULLA_RUNTIME=local 本地模式启动。"
+            )
+        if not mgr.image_present():
+            raise SystemExit(
+                f"启动失败：缺少云电脑容器镜像 {mgr.config.image}，请运行 docker pull {mgr.config.image} 或通过项目构建脚本安装。"
+            )
+        try:
+            mgr.validate_cli()
+        except (ContainerError, RuntimeError) as exc:
+            raise SystemExit(f"启动失败：{exc}") from exc
+        print(
+            f"云电脑容器运行时已就绪（context={mgr.config.context or 'default'}，image={mgr.config.image}）"
         )
-    if not mgr.image_present():
-        raise SystemExit(
-            f"启动失败：缺少云电脑容器镜像 {mgr.config.image}，请运行 docker pull {mgr.config.image} 或通过项目构建脚本安装。"
-        )
-    try:
-        mgr.validate_cli()
-    except (ContainerError, RuntimeError) as exc:
-        raise SystemExit(f"启动失败：{exc}") from exc
-    print(
-        f"云电脑容器运行时已就绪（context={mgr.config.context or 'default'}，image={mgr.config.image}）"
-    )
+    else:
+        if not sdk_cli_available():
+            import platform
+
+            raise SystemExit(
+                f"启动失败：当前平台（{platform.system()} {platform.machine()}）缺少 claude-agent-sdk 内置 CLI。"
+                "本地模式仅支持 macOS 11+ (arm64/x86_64)、Linux glibc (x86_64/arm64) 与 Windows x86_64；"
+                "Windows ARM64 / Alpine / 旧版系统请使用 Docker 模式（install.sh --docker 或 install.ps1 -Docker）。"
+            )
+        print("Pulla 本地运行时已就绪（mode=local，免 Docker）")
 
     access = load_access(admins=args.admin or None)
     if args.admin:
@@ -66,6 +82,8 @@ def main(argv=None):
         Path(args.data),
         access=access,
         model=None,
+        include_issue_triage=False,
+        include_starter_packs=True,
         manage_runtime=True,
         browser=default_browser(Path(args.data)),
         static_dir=Path(args.static) if args.static else None,

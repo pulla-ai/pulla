@@ -95,25 +95,28 @@ def _request(tmp_path, actor="alice", workspace=None, **kw):
     )
 
 
-def test_runtime_is_always_docker_and_rejects_local():
-    assert runtime_mode({}) == "docker"
+def test_runtime_mode_supports_local_default_and_docker():
+    assert runtime_mode({}) == "local"
+    assert runtime_mode({"PULLA_RUNTIME": "local"}) == "local"
     assert runtime_mode({"PULLA_RUNTIME": "docker"}) == "docker"
     with pytest.raises(ContainerError):
-        runtime_mode({"PULLA_RUNTIME": "local"})
+        runtime_mode({"PULLA_RUNTIME": "invalid-mode"})
 
 
-def test_factory_always_uses_docker_runtime_by_default(monkeypatch):
+def test_factory_selects_sdk_or_docker_runtime(monkeypatch):
     pytest.importorskip("claude_agent_sdk")
     from pulla.harness.factory import build_runtime
     from pulla.sdkhost.docker_runtime import DockerRuntime
+    from pulla.sdkhost.runtime import SdkRuntime
 
     cred = ModelCredential(api_key="k", base_url="https://example.invalid", model="m")
     monkeypatch.delenv("PULLA_RUNTIME", raising=False)
-    runtime = build_runtime(credential=cred)
-    assert isinstance(runtime, DockerRuntime)
-    monkeypatch.setenv("PULLA_RUNTIME", "local")
-    with pytest.raises(ContainerError):
-        build_runtime(credential=cred)
+    local_rt = build_runtime(credential=cred)
+    assert isinstance(local_rt, SdkRuntime)
+    assert not isinstance(local_rt, DockerRuntime)
+    monkeypatch.setenv("PULLA_RUNTIME", "docker")
+    docker_rt = build_runtime(credential=cred)
+    assert isinstance(docker_rt, DockerRuntime)
 
 
 def test_account_env_values_are_write_only(tmp_path):
@@ -316,7 +319,12 @@ def test_container_api_never_returns_env_values(tmp_path, monkeypatch):
     from pulla.server.app import create_app
     from pulla.templates.access import Access
 
-    app = create_app(tmp_path, access=Access(admins=frozenset({"admin"})), include_issue_triage=False, environ={})
+    app = create_app(
+        tmp_path,
+        access=Access(admins=frozenset({"admin"})),
+        include_issue_triage=False,
+        environ={"PULLA_RUNTIME": "docker"},
+    )
     data_dir = app.state.harness.data_dir
     monkeypatch.setitem(docker_mod._MANAGERS, str(Path(data_dir).resolve()), _manager(Path(data_dir).resolve(), FakeDocker()))
     alice = TestClient(app, headers={"X-Pulla-Actor": "alice"})
@@ -333,25 +341,25 @@ def test_container_api_never_returns_env_values(tmp_path, monkeypatch):
     assert alice.delete("/api/runtime/env/ERP_TOKEN").json()["env"] == []
 
 
-def test_server_main_requires_docker_and_image_at_startup(tmp_path, monkeypatch):
+def test_server_main_requires_docker_and_image_in_docker_mode(tmp_path, monkeypatch):
     import pulla.container.docker as docker_mod
     from pulla.server.__main__ import main
 
-    monkeypatch.delenv("PULLA_RUNTIME", raising=False)
+    monkeypatch.setenv("PULLA_RUNTIME", "docker")
     monkeypatch.setitem(docker_mod._MANAGERS, str(tmp_path.resolve()), _manager(tmp_path, FakeDocker(up=False)))
     with pytest.raises(SystemExit) as exc:
         main(["--data", str(tmp_path)])
-    assert "必须容器化运行" in str(exc.value)
+    assert "Docker 不可用" in str(exc.value)
 
     monkeypatch.setitem(docker_mod._MANAGERS, str(tmp_path.resolve()), _manager(tmp_path, FakeDocker(up=True, image=False)))
     with pytest.raises(SystemExit) as exc:
         main(["--data", str(tmp_path)])
     assert "缺少云电脑容器镜像" in str(exc.value)
 
-    monkeypatch.setenv("PULLA_RUNTIME", "local")
+    monkeypatch.setenv("PULLA_RUNTIME", "unknown-mode")
     with pytest.raises(SystemExit) as exc:
         main(["--data", str(tmp_path)])
-    assert "不再提供非容器运行模式" in str(exc.value)
+    assert "不支持的运行模式" in str(exc.value)
 
 
 def test_entrypoint_and_restart_self_heal_stale_display_sockets(tmp_path):

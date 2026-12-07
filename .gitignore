@@ -30,6 +30,7 @@ htmlcov/
 # Node / frontend
 node_modules/
 web/dist/
+src/pulla/server/static_dist/
 web/.vite/
 *.tsbuildinfo
 

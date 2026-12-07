@@ -26,32 +26,75 @@
 
 ## Quick Start
 
-### One-Line Docker Install (Recommended)
+### One-Line Install — No Docker Required (Personal & Small Trusted Teams)
 
-Includes **Pulla**, **PostgreSQL 16**, and the pre-built **Sandbox Runner** image — no local builds required.
+Installs Pulla into an isolated `uv` environment with pre-built UI, `pulla` CLI, built-in browser automation, and enterprise connectors — on **macOS 11+ (Apple Silicon / Intel), Linux (glibc x86_64 / arm64), and native Windows x86_64 (no WSL)**.
+
+> On first `pulla start`, Pulla automatically prepares its local browser environment (40–90s / ~80–120 MB disk when Chrome/Edge is already installed, or 2–4 min / ~350–450 MB disk if downloading Chromium with `--no-shell`; subsequent starts skip in <1 ms). Pass `--no-browser` if you do not need browser tools.
+> Windows ARM64, Alpine/musl Linux, and macOS < 11 should use **Docker mode** below (upstream `claude-agent-sdk` wheels do not ship binaries for those platforms yet).
 
 ```sh
+# macOS / Linux:
 curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | sh
-# China mirror (ACR acceleration):
+# China mirror:
 curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | MIRROR=cn sh
+```
+
+```powershell
+# Windows (PowerShell — native, no Docker or WSL required):
+irm https://raw.githubusercontent.com/pulla-ai/pulla/main/install.ps1 | iex
+```
+
+Daily lifecycle commands:
+
+```sh
+pulla start            # start in background (http://localhost:8780; add --no-browser to skip browser)
+pulla status           # show runtime mode, PID, and health checks
+pulla logs -f          # stream service logs
+pulla stop             # stop service
+pulla doctor           # verify Python, SDK CLI, browser, and python_isolated policy
+pulla setup-browser    # repair or force-reinstall local browser runtime (--force)
+pulla upgrade          # upgrade to the latest release
+```
+
+> **Security boundary**: Local mode organizes files into per-account directories under your **current OS user permissions** (no OS or container isolation) — ideal for **personal desktops and trusted small teams** without strict multi-tenant isolation requirements. `python_isolated` connectors run in a host Python subprocess by default (credentials still stay in the host RPC bridge; disable with `PULLA_ALLOW_HOST_PYTHON_ISOLATED=0`). For **multi-user production with strict container isolation**, use Docker mode below (see [docs/CONTAINER_AND_SECURITY.md](docs/CONTAINER_AND_SECURITY.md)).
+
+### Your First 3 Minutes
+
+1. Open **`http://localhost:8780`** and create the first administrator account on the login page.
+2. Open **Admin → Settings → Models** (or **My Settings**) to add a model API key and verify connectivity.
+3. Start a chat, design your first enterprise work-order template, or connect your own Cursor / Claude Code / Codex agent via MCP.
+
+### Team / Production Docker Mode
+
+Includes **Pulla**, **PostgreSQL 16**, and the lightweight **`:slim` Sandbox Runner** by default (add `--with-browser` to include containerized Chromium).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | sh -s -- --docker
+# China mirror (ACR acceleration):
+curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | MIRROR=cn sh -s -- --docker
+# Include containerized Chromium browser:
+curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | sh -s -- --docker --with-browser
 ```
 
 <details>
 <summary><strong>Standard Docker Compose or Local Source Development</strong></summary>
 
-**Docker Compose:**
+**Docker Compose (from a cloned repo):**
 ```sh
 git clone https://github.com/pulla-ai/pulla.git && cd pulla
-cp .env.example .env
+# Recommended: auto-generates secrets and a writable ./pulla/data directory
+sh install.sh --docker
+# Or configure manually: copy .env.example -> .env, set PULLA_HOST_DATA_DIR=$PWD/data,
+# PULLA_SECRET_KEY=$(openssl rand -hex 32), and POSTGRES_PASSWORD=$(openssl rand -hex 32), then:
 docker compose up -d
 ```
 
-**Local Source (defaults to zero-config SQLite):**
+**Local Source (defaults to zero-config SQLite + local mode, no Docker needed):**
 ```sh
-uv sync --extra server --extra harness --extra postgres --extra dev
+uv sync --extra server --extra harness --extra dev
 npm --prefix web ci && npm --prefix web run build && npm --prefix web run build:mcp-apps
-INSTALL_BROWSER=1 docker/runner/build.sh
-PULLA_DOCKER_IMAGE=pulla-runner:latest uv run --no-sync pulla-server --data var/pulla --static web/dist
+uv run --no-sync pulla start -f
 ```
 
 See [docs/QUICKSTART.md](docs/QUICKSTART.md) for upgrades, backups, hardening, and PostgreSQL configuration.

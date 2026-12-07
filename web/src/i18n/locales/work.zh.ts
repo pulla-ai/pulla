@@ -20,6 +20,7 @@ export const workZh = {
   "work.domain.support": "工单支持",
   "work.domain.ops": "运维",
   "work.domain.finance": "财务",
+  "work.domain.legal": "法务采购",
   "work.domain.hr": "人事",
   "work.domain.ecommerce": "电商",
   "work.domain.marketing": "营销",

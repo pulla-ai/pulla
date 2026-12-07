@@ -35,7 +35,21 @@ _KEEP = {
     "no_proxy",
     "ALL_PROXY",
     "all_proxy",
+    # Windows runtime & Git Bash support for Claude Code CLI
+    "CLAUDE_CODE_GIT_BASH_PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PATHEXT",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
 }
+_KEEP_UPPER = {k.upper() for k in _KEEP}
 
 _SECRET_NAME = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)", re.I)
 
@@ -54,13 +68,38 @@ _BLOCK = {
 
 def curated_environ(src: dict | None = None) -> dict[str, str]:
     env = src if src is not None else os.environ
+    is_win = os.name == "nt"
     clean: dict[str, str] = {}
     for name, value in env.items():
         if name in _BLOCK or _SECRET_NAME.search(name):
             continue
-        if name in _KEEP and value is not None:
+        allowed = (name.upper() in _KEEP_UPPER) if is_win else (name in _KEEP)
+        if allowed and value is not None:
             clean[name] = str(value)
     return clean
+
+
+def _detect_windows_git_bash(env: dict[str, str]) -> str | None:
+    import shutil
+
+    explicit = env.get("CLAUDE_CODE_GIT_BASH_PATH")
+    if explicit and Path(explicit).is_file():
+        return explicit
+    for candidate in (
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\bin\bash.exe",
+    ):
+        if Path(candidate).is_file():
+            return candidate
+    git_bin = shutil.which("git", path=env.get("PATH") or env.get("Path"))
+    if git_bin:
+        root = Path(git_bin).resolve().parent.parent
+        for rel in ("bin/bash.exe", "usr/bin/bash.exe"):
+            cand = root / rel
+            if cand.is_file():
+                return str(cand)
+    return None
 
 
 def cli_environ(
@@ -75,6 +114,10 @@ def cli_environ(
     PreToolUse hook must still stop bash from dumping this environment.
     """
     env = curated_environ(parent)
+    if os.name == "nt" and not env.get("CLAUDE_CODE_GIT_BASH_PATH"):
+        detected = _detect_windows_git_bash(env)
+        if detected:
+            env["CLAUDE_CODE_GIT_BASH_PATH"] = detected
     env["CLAUDE_CONFIG_DIR"] = str(config_dir)
     env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     # Do not inherit a user-global Claude config.

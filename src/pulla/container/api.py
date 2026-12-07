@@ -12,10 +12,14 @@ def container_routes(app) -> list:
     from starlette.responses import JSONResponse
     from starlette.routing import Route
 
-    from pulla.container.docker import ContainerError, manager_for
+    from pulla.container.docker import ContainerError, manager_for, runtime_mode
     from pulla.container.env import AccountEnv
+    from pulla.container import local_env
 
     env_store = AccountEnv(app.data_dir)
+
+    def _mode() -> str:
+        return runtime_mode(getattr(app, "_environ", None))
 
     def manager():
         return manager_for(app.data_dir)
@@ -30,6 +34,16 @@ def container_routes(app) -> list:
         return {}
 
     def _status(actor: str) -> dict:
+        mode = _mode()
+        if mode == "local":
+            return {
+                "mode": "local",
+                "enabled": True,
+                "enable_hint": "",
+                "local": local_env.status(app.data_dir, actor, sessions=getattr(app, "sessions", None)),
+                "container": None,
+                "env": env_store.names(actor),
+            }
         payload = {"mode": "docker", "enabled": True, "enable_hint": ""}
         try:
             payload["container"] = manager().status(actor, sessions=getattr(app, "sessions", None))
@@ -46,6 +60,8 @@ def container_routes(app) -> list:
 
     async def action(request):
         actor = app._actor(request)
+        if _mode() == "local":
+            return JSONResponse({"error": "当前为本地运行模式，无需启停或重启容器"}, status_code=409)
         verb = request.path_params["action"]
         ops = {"start": "start", "wake": "start", "sleep": "sleep", "stop": "sleep", "restart": "restart"}
         if verb not in ops:
@@ -75,6 +91,8 @@ def container_routes(app) -> list:
         return JSONResponse({"ok": True, "env": env_store.names(actor)})
 
     def _python_status(actor: str) -> dict:
+        if _mode() == "local":
+            return local_env.python_packages(app.data_dir)
         try:
             return manager().python_packages(actor)
         except ContainerError as exc:
@@ -98,13 +116,21 @@ def container_routes(app) -> list:
         payload = await _body(request)
         packages = payload.get("packages")
         try:
-            result = await run_in_threadpool(manager().install_python_packages, actor, packages)
+            if _mode() == "local":
+                result = await run_in_threadpool(local_env.install_python_packages, app.data_dir, packages)
+            else:
+                result = await run_in_threadpool(manager().install_python_packages, actor, packages)
         except ContainerError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
         return JSONResponse(result)
 
     async def python_reset(request):
         actor = app._actor(request)
+        if _mode() == "local":
+            return JSONResponse(
+                {"error": "本地运行模式共享当前 Python 环境，不支持一键重置；如需完全隔离的独立环境，请切换到 Docker 模式"},
+                status_code=409,
+            )
         try:
             result = await run_in_threadpool(manager().reset_python_packages, actor)
         except ContainerError as exc:

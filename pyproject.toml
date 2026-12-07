@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pulla"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-hosted agent work orders with versioned deliverable files and human-confirmed connectors"
 license = { file = "LICENSE" }
 keywords = ["agents", "work-orders", "self-hosted", "enterprise-connectors"]
@@ -31,6 +31,7 @@ dev = [
 harness = ["claude-agent-sdk==0.2.189"]
 server = [
     "cryptography>=43",
+    "pyyaml>=6",
     "starlette>=0.47",
     "uvicorn>=0.32",
     "python-multipart>=0.0.9",
@@ -38,6 +39,7 @@ server = [
 ]
 
 [project.scripts]
+pulla = "pulla.cli:main"
 pulla-server = "pulla.server.__main__:main"
 
 [tool.setuptools.packages.find]
@@ -48,8 +50,10 @@ where = ["src"]
 "pulla.packs.issue_triage" = ["*.json", "*.yaml"]
 "pulla.browser" = ["worker/*.mjs", "worker/package*.json"]
 "pulla.packs.general_delivery" = ["*.json"]
+"pulla.packs.starters" = ["*.json"]
 "pulla.packs.onboarding" = ["samples/*.md"]
 "pulla.skills" = ["builtin/*/SKILL.md"]
+"pulla.server" = ["static_dist/*", "static_dist/assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -70,7 +70,7 @@ watch(count, async () => {
 <template>
   <div v-if="lamps.length" class="lamp-rail-shell" :aria-label="t('work.miniStrip.totalStepsAria', { count: lamps.length })">
     <div ref="railBox" class="mini-rail-box lamp-scroll-box" @scroll="syncScroll">
-      <div class="mini-rail">
+      <div class="mini-rail" :class="{ 'fit-compact': lamps.length <= 5 }">
         <template v-for="(lamp, idx) in lamps" :key="lamp.id || idx">
           <span v-if="idx > 0" class="mini-wire" aria-hidden="true" />
           <div
@@ -142,6 +142,24 @@ watch(count, async () => {
 .mini-wire {
   width: 16px;
   margin-top: 11px;
+}
+.mini-rail.fit-compact {
+  width: 100%;
+  justify-content: space-between;
+}
+.mini-rail.fit-compact .mini-node {
+  width: auto;
+  flex: 0 1 72px;
+  min-width: 56px;
+}
+.mini-rail.fit-compact .mini-label {
+  max-width: 72px;
+}
+.mini-rail.fit-compact .mini-wire {
+  flex: 1 1 8px;
+  width: auto;
+  min-width: 8px;
+  max-width: 24px;
 }
 .mini-node.design-node.has-confirm.kind-delivery .mini-bead {
   border-color: var(--confirm, #c97a16);

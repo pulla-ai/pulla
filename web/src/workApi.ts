@@ -7,6 +7,7 @@ const domainKeys: Record<string, MessageKey> = {
   support: "work.domain.support",
   ops: "work.domain.ops",
   finance: "work.domain.finance",
+  legal: "work.domain.legal",
   hr: "work.domain.hr",
   ecommerce: "work.domain.ecommerce",
   marketing: "work.domain.marketing",

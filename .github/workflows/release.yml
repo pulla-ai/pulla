@@ -74,15 +74,76 @@ jobs:
         run: |
           mapfile -t refs < <(docker buildx imagetools inspect --raw postgres:16-alpine | python3 -c "import json, sys; idx = json.load(sys.stdin); print('\n'.join('postgres:16-alpine@' + m['digest'] for m in idx['manifests'] if m.get('platform', {}).get('os') == 'linux' and m.get('platform', {}).get('architecture') in ('amd64', 'arm64') and not m.get('annotations', {}).get('vnd.docker.reference.type')))")
           docker buildx imagetools create -t "$ACR_HOST/$ACR_SPACE/postgres:16-alpine" "${refs[@]}"
+  wheel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: astral-sh/setup-uv@v6
+      - name: Build web UI & MCP apps
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          npm run build:mcp-apps
+      - name: Bundle static_dist and build wheel
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          rm -rf src/pulla/server/static_dist
+          cp -r web/dist src/pulla/server/static_dist
+          python3 -c '
+          import os, pathlib, re
+          ver = os.environ["RELEASE_VERSION"].lstrip("v")
+          p = pathlib.Path("pyproject.toml")
+          p.write_text(re.sub(r"^version = \"[^\"]+\"", f"version = \"{ver}\"", p.read_text(), count=1, flags=re.M))
+          '
+          uv build --wheel --out-dir dist
+          python3 -c '
+          import glob, zipfile
+          wheels = glob.glob("dist/pulla-*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as z:
+              names = set(z.namelist())
+              assert "pulla/cli.py" in names
+              assert "pulla/server/static_dist/index.html" in names
+          '
+      - name: Smoke-test installed wheel boot and /readyz
+        run: |
+          WHEEL=$(ls dist/pulla-*.whl)
+          uv venv /tmp/pulla-wheel-smoke --python 3.12
+          uv pip install --python /tmp/pulla-wheel-smoke/bin/python "${WHEEL}[server,harness]"
+          export PULLA_HOME=/tmp/pulla-smoke-home
+          export PULLA_BROWSER=off
+          /tmp/pulla-wheel-smoke/bin/pulla --version
+          /tmp/pulla-wheel-smoke/bin/pulla doctor
+          /tmp/pulla-wheel-smoke/bin/pulla start --port 18780
+          curl -fsS http://127.0.0.1:18780/healthz
+          curl -fsS http://127.0.0.1:18780/readyz
+          curl -fsS http://127.0.0.1:18780/ | grep -q 'id="app"'
+          /tmp/pulla-wheel-smoke/bin/pulla stop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pulla-wheel
+          path: dist/pulla-*.whl
   announce:
-    needs: images
+    needs: [images, wheel]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pulla-wheel
+          path: dist
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          printf 'Back up the data directory, deployment secret and database. Set PULLA_VERSION=%s in your install directory and rerun install.sh. See docs/QUICKSTART.md.\n' "${GITHUB_REF_NAME#v}" > "$RUNNER_TEMP/upgrade.md"
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --notes-file "$RUNNER_TEMP/upgrade.md" install.sh docker-compose.yml
+          printf 'Local mode: run `pulla upgrade` (or re-run install.sh / install.ps1).\nDocker mode: back up the data directory, deployment secret and database, set PULLA_VERSION=%s in your install directory and rerun `install.sh --docker`. See docs/QUICKSTART.md.\n' "${GITHUB_REF_NAME#v}" > "$RUNNER_TEMP/upgrade.md"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --notes-file "$RUNNER_TEMP/upgrade.md" dist/pulla-*.whl install.sh install.ps1 docker-compose.yml

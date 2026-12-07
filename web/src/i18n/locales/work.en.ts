@@ -22,6 +22,7 @@ export const workEn = {
   "work.domain.support": "Support",
   "work.domain.ops": "Operations",
   "work.domain.finance": "Finance",
+  "work.domain.legal": "Legal & Procurement",
   "work.domain.hr": "HR",
   "work.domain.ecommerce": "E-commerce",
   "work.domain.marketing": "Marketing",

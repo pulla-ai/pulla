@@ -287,7 +287,12 @@ def test_set_workspace_enforces_account_isolation(tmp_path):
     from starlette.testclient import TestClient
     from pulla.server.app import create_app
 
-    app = create_app(tmp_path, access=Access(admins=frozenset({"admin"})), include_issue_triage=False, environ={})
+    app = create_app(
+        tmp_path,
+        access=Access(admins=frozenset({"admin"})),
+        include_issue_triage=False,
+        environ={"PULLA_RUNTIME": "docker"},
+    )
     alice = TestClient(app, headers={"X-Pulla-Actor": "alice"})
     bob = TestClient(app, headers={"X-Pulla-Actor": "bob"})
 
@@ -320,7 +325,12 @@ def test_supplement_and_stop_task_http_endpoints(tmp_path):
     from starlette.testclient import TestClient
     from pulla.server.app import create_app
 
-    app = create_app(tmp_path, access=Access(admins=frozenset({"admin"})), include_issue_triage=False, environ={})
+    app = create_app(
+        tmp_path,
+        access=Access(admins=frozenset({"admin"})),
+        include_issue_triage=False,
+        environ={"PULLA_RUNTIME": "docker"},
+    )
     alice = TestClient(app, headers={"X-Pulla-Actor": "alice"})
     session = alice.post("/api/sessions", json={"title": "实时补充"}).json()
     sid = session["id"]
@@ -414,7 +424,12 @@ def test_mandatory_enterprise_skill_is_pushed_and_protected(tmp_path):
     from starlette.testclient import TestClient
     from pulla.server.app import create_app
 
-    app = create_app(tmp_path, access=Access(admins=frozenset({"admin"})), include_issue_triage=False, environ={})
+    app = create_app(
+        tmp_path,
+        access=Access(admins=frozenset({"admin"})),
+        include_issue_triage=False,
+        environ={"PULLA_RUNTIME": "docker"},
+    )
     admin = TestClient(app, headers={"X-Pulla-Actor": "admin"})
     alice = TestClient(app, headers={"X-Pulla-Actor": "alice"})
 
@@ -541,18 +556,20 @@ def test_docker_browser_selection_proxy_rewrite_and_native_docker_tools(tmp_path
     assert cmd[:4] == ["/usr/bin/docker", "--context", "test-context", "exec"]
     assert cmd[-1].startswith("/var/lib/pulla-runtime/claude/pulla-browser-") and cmd[-1].endswith("/worker.mjs")
 
-    # default_browser always chooses DockerBrowser (or UnavailableBrowser if Docker is down);
-    # PULLA_BROWSER=off disables it, and PULLA_RUNTIME=local is rejected.
+    # default_browser chooses DockerBrowser in docker mode and LocalBrowser (or graceful fallback) in local mode.
+    from pulla.browser.local import LocalBrowser
     from pulla.browser.runtime import UnavailableBrowser
     from pulla.container.docker import ContainerError
 
-    browser = DockerBrowser(tmp_path, environ={}, manager=mgr)
+    browser = DockerBrowser(tmp_path, environ={"PULLA_RUNTIME": "docker"}, manager=mgr)
     assert isinstance(browser, DockerBrowser)
     assert browser.status("alice")["runtime"] == "docker" and browser.status("alice")["view"] == "vnc"
     off = default_browser(tmp_path, environ={"PULLA_BROWSER": "off"})
     assert isinstance(off, UnavailableBrowser)
+    local_browser = default_browser(tmp_path, environ={"PULLA_RUNTIME": "local", "PATH": ""})
+    assert isinstance(local_browser, (LocalBrowser, UnavailableBrowser))
     with pytest.raises(ContainerError):
-        default_browser(tmp_path, environ={"PULLA_RUNTIME": "local"})
+        default_browser(tmp_path, environ={"PULLA_RUNTIME": "invalid-mode"})
 
     # Docker runtime enables native FS & Bash tools + cloud-computer prompt
     skills = SkillService(SkillStore(tmp_path / "skills.sqlite"), Access(admins=frozenset({"admin"})))
@@ -771,7 +788,12 @@ def test_skill_usage_tracking_and_api_counts(tmp_path):
     from pulla.server.app import create_app
     from pulla.sessions.workspace import Workspace
 
-    app = create_app(tmp_path, access=Access(admins=frozenset({"admin"})), include_issue_triage=False, environ={})
+    app = create_app(
+        tmp_path,
+        access=Access(admins=frozenset({"admin"})),
+        include_issue_triage=False,
+        environ={"PULLA_RUNTIME": "docker"},
+    )
     admin = TestClient(app, headers={"X-Pulla-Actor": "admin"})
     alice = TestClient(app, headers={"X-Pulla-Actor": "alice"})
 
@@ -866,7 +888,12 @@ def test_python_package_spec_validation_and_runtime_python_routes(tmp_path, monk
     # When Docker daemon is unavailable, /api/runtime/python reports docker mode unavailable and 409 on install.
     import pulla.container.docker as docker_mod
 
-    app = create_app(tmp_path, access=Access(admins=frozenset({"admin"})), include_issue_triage=False, environ={})
+    app = create_app(
+        tmp_path,
+        access=Access(admins=frozenset({"admin"})),
+        include_issue_triage=False,
+        environ={"PULLA_RUNTIME": "docker"},
+    )
     down_mgr = ContainerManager(
         app.state.harness.data_dir,
         DockerConfig(bin="/usr/bin/docker", context="test-context"),

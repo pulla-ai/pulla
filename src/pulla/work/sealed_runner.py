@@ -12,8 +12,10 @@ from http.cookiejar import CookieJar
 import json
 import time
 import os
+from pathlib import Path
 import re
 import subprocess
+import sys
 from threading import Timer
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
@@ -42,6 +44,161 @@ _INLINE_SLOT_FILES: ContextVar[dict[str, dict[str, bytes]] | None] = ContextVar(
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         raise ValueError("封印请求不能跳转到其他目标")
+
+
+def host_python_isolated_allowed(environ=None) -> bool:
+    """Return whether python_isolated is allowed to run on the host in local mode.
+
+    Precedence: PULLA_ALLOW_HOST_PYTHON_ISOLATED env > ~/.pulla/config.json > default (True).
+    """
+    env = os.environ if environ is None else environ
+    raw = (env.get("PULLA_ALLOW_HOST_PYTHON_ISOLATED") or "").strip().lower()
+    if raw in {"0", "false", "off", "no"}:
+        return False
+    if raw in {"1", "true", "on", "yes"}:
+        return True
+    pulla_home = Path(env.get("PULLA_HOME") or (Path.home() / ".pulla")).expanduser()
+    cfg_file = pulla_home / "config.json"
+    if cfg_file.is_file():
+        try:
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+            if isinstance(cfg, dict) and isinstance(cfg.get("allow_host_python_isolated"), bool):
+                return cfg["allow_host_python_isolated"]
+        except (OSError, ValueError):
+            pass
+    return True
+
+
+def _clean_host_python_env(tmpdir: str) -> dict[str, str]:
+    clean = {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+        "TMPDIR": tmpdir,
+        "TMP": tmpdir,
+        "TEMP": tmpdir,
+    }
+    if os.name == "nt":
+        for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"):
+            val = os.environ.get(key)
+            if val:
+                clean[key] = val
+    else:
+        clean["PATH"] = "/usr/bin:/bin"
+        clean["LANG"] = "C.UTF-8"
+    return clean
+
+
+_HOST_RLIMIT_PRELUDE = (
+    "import os as _os, sys as _sys\n"
+    "if _os.name != 'nt':\n"
+    "    try:\n"
+    "        import resource as _res\n"
+    "        _res.setrlimit(_res.RLIMIT_FSIZE, (1048576, 1048576))\n"
+    "        if _sys.platform.startswith('linux'):\n"
+    "            _res.setrlimit(_res.RLIMIT_AS, (1073741824, 1073741824))\n"
+    "    except Exception:\n"
+    "        pass\n"
+)
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    import signal
+
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=5)
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+class _PythonExecContext:
+    """Context manager yielding (base_cmd, popen_kwargs, kill_fn) for docker or host python_isolated."""
+
+    def __init__(self, *, mode: str):
+        self.mode = mode
+        self._tmpdir = None
+        self.docker_cmd: list[str] = []
+        self.container_name: str = ""
+
+    def __enter__(self):
+        import tempfile
+        import uuid
+        from pulla.container.docker import DockerConfig
+
+        if self.mode == "local":
+            if not host_python_isolated_allowed():
+                raise Conflict(
+                    "隔离 Python 处理器（python_isolated）在本地模式已被关闭（PULLA_ALLOW_HOST_PYTHON_ISOLATED=0）；"
+                    "请启用该开关、改用 HTTP/MCP 连接器，或切换到 Docker 模式"
+                )
+            self._tmpdir = tempfile.TemporaryDirectory(prefix="pulla-py-isolated-")
+            tmpdir = self._tmpdir.name
+            popen_kw: dict[str, Any] = {
+                "cwd": tmpdir,
+                "env": _clean_host_python_env(tmpdir),
+                "encoding": "utf-8",
+            }
+            if os.name == "nt":
+                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+            else:
+                popen_kw["start_new_session"] = True
+            return [sys.executable, "-I"], popen_kw, _kill_process_tree
+
+        config = DockerConfig.from_env()
+        if not config.bin:
+            raise Conflict("隔离 Python 处理器需要可用的 Docker 运行时")
+        self.container_name = "pulla-sealed-" + uuid.uuid4().hex
+        cmd = [config.bin]
+        if config.context:
+            cmd.extend(["--context", config.context])
+        self.docker_cmd = cmd
+        base_docker = [
+            *cmd,
+            "run",
+            "--name",
+            self.container_name,
+            "--rm",
+            "-i",
+            "--pull=never",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=48",
+            "--memory=128m",
+            "--cpus=1",
+            "--user=65534:65534",
+            "--ulimit",
+            "fsize=1048576:1048576",
+            "--entrypoint",
+            "python3",
+            os.getenv("PULLA_SEALED_IMAGE") or config.image,
+            "-I",
+        ]
+
+        def _kill_docker(proc: subprocess.Popen) -> None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            subprocess.run([*self.docker_cmd, "rm", "-f", self.container_name], capture_output=True, timeout=10)
+
+        return base_docker, {"encoding": "utf-8"}, _kill_docker
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._tmpdir is not None:
+            self._tmpdir.cleanup()
+            self._tmpdir = None
 
 
 _PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_.-]*)\}")
@@ -829,167 +986,149 @@ class SealedHandler:
             raise ValueError("外部接口未返回有效 JSON，请检查接口地址和响应格式") from None
 
     def python(self, phase, payload, credentials, *, doc: dict | None = None):
-        import uuid
-        from pulla.container.docker import DockerConfig
+        from pulla.container.docker import runtime_mode
 
-        config = DockerConfig.from_env()
-        if not config.bin:
-            raise Conflict("隔离 Python 处理器需要可用的 Docker 运行时")
+        mode = runtime_mode()
         use_ctx = _fn_arg_count(self.spec["source"], phase) >= 2
-        name = "pulla-sealed-" + uuid.uuid4().hex
-        cmd = [config.bin]
-        if config.context:
-            cmd.extend(["--context", config.context])
-        base_docker = [
-            *cmd,
-            "run",
-            "--name",
-            name,
-            "--rm",
-            "-i",
-            "--pull=never",
-            "--network=none",
-            "--read-only",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--pids-limit=48",
-            "--memory=128m",
-            "--cpus=1",
-            "--user=65534:65534",
-            "--ulimit",
-            "fsize=1048576:1048576",
-            "--entrypoint",
-            "python3",
-            os.getenv("PULLA_SEALED_IMAGE") or config.image,
-            "-I",
-        ]
-        if not use_ctx:
-            # Legacy 1-arg disposable container execution.
-            wrapper = (
-                "import json,sys; p=json.load(sys.stdin); "
-                "ns={}; exec(compile(p['source'],'handler.py','exec'),ns); "
-                "print(json.dumps(ns[p['phase']](p['payload']),ensure_ascii=False))"
-            )
-            try:
-                out = subprocess.run(
-                    [*base_docker, "-c", wrapper],
-                    input=json.dumps(
-                        dict(source=self.spec["source"], phase=phase, payload=payload)
-                    ),
-                    capture_output=True,
-                    text=True,
-                    timeout=25,
+        with _PythonExecContext(mode=mode) as (base_cmd, popen_kw, kill_fn):
+            prelude = _HOST_RLIMIT_PRELUDE if mode == "local" else ""
+            if not use_ctx:
+                wrapper = (
+                    prelude
+                    + "import json,sys; p=json.load(sys.stdin); "
+                    "ns={}; exec(compile(p['source'],'handler.py','exec'),ns); "
+                    "print(json.dumps(ns[p['phase']](p['payload']),ensure_ascii=False))"
                 )
-            except subprocess.TimeoutExpired:
-                subprocess.run([*cmd, "rm", "-f", name], capture_output=True, timeout=10)
-                raise Conflict("隔离处理器超时")
-            if out.returncode or len(out.stdout) > 1024 * 1024:
-                raise Conflict("隔离处理器执行失败，请检查镜像和契约")
-            return json.loads(out.stdout)
-
-        # Host-mediated RPC proxy mode: zero credentials enter the container!
-        proxy_wrapper = (
-            "import json,sys\n"
-            "def _rpc(msg):\n"
-            "    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + '\\n')\n"
-            "    sys.stdout.flush()\n"
-            "    line = sys.stdin.readline()\n"
-            "    if not line:\n"
-            "        raise RuntimeError('host closed rpc pipe')\n"
-            "    resp = json.loads(line)\n"
-            "    if not resp.get('ok'):\n"
-            "        raise RuntimeError(resp.get('error') or 'rpc failed')\n"
-            "    return resp['data']\n"
-            "class Ctx:\n"
-            "    def hmac_sha256(self, field, message):\n"
-            "        return _rpc({'__pulla_rpc__': 'hmac_sha256', 'field': field, 'message': message})\n"
-            "    def http(self, method, url, *, headers=None, params=None, json=None, body=None, use_credentials=True):\n"
-            "        return _rpc({'__pulla_rpc__': 'http', 'method': method, 'url': url, 'headers': headers, 'params': params, 'json': json, 'body': body, 'use_credentials': use_credentials})\n"
-            "    def call_mcp(self, service, tool, arguments=None):\n"
-            "        return _rpc({'__pulla_rpc__': 'call_mcp', 'service': service, 'tool': tool, 'arguments': arguments or {}})\n"
-            "    def slot_data(self, slot):\n"
-            "        return _rpc({'__pulla_rpc__': 'slot_data', 'slot': slot})\n"
-            "    def slot_files(self, slot):\n"
-            "        return _rpc({'__pulla_rpc__': 'slot_files', 'slot': slot}).get('files', [])\n"
-            "    def read_slot_file(self, slot, filename):\n"
-            "        return _rpc({'__pulla_rpc__': 'read_slot_file', 'slot': slot, 'filename': filename})\n"
-            "init = json.loads(sys.stdin.readline())\n"
-            "ns = {}\n"
-            "exec(compile(init['source'], 'handler.py', 'exec'), ns)\n"
-            "res = ns[init['phase']](init['payload'], Ctx())\n"
-            "sys.stdout.write(json.dumps({'__pulla_result__': res}, ensure_ascii=False) + '\\n')\n"
-            "sys.stdout.flush()\n"
-        )
-        proc = subprocess.Popen(
-            [*base_docker, "-c", proxy_wrapper],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        timed_out = [False]
-
-        def _kill_on_timeout():
-            timed_out[0] = True
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            subprocess.run([*cmd, "rm", "-f", name], capture_output=True, timeout=10)
-
-        from pulla.execution import register_abort, check_active
-        register_abort(_kill_on_timeout)
-        check_active()
-        timer = Timer(25.0, _kill_on_timeout)
-        timer.start()
-        try:
-            assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write(
-                json.dumps({"source": self.spec["source"], "phase": phase, "payload": payload}, ensure_ascii=False)
-                + "\n"
-            )
-            proc.stdin.flush()
-            rpc_count = 0
-            cookies = CookieJar()
-            final_result = None
-            for raw_line in proc.stdout:
-                if len(raw_line) > 1024 * 1024:
-                    raise Conflict("隔离处理器输出超过 1 MiB")
-                line = raw_line.strip()
-                if not line:
-                    continue
-                msg = json.loads(line)
-                if "__pulla_rpc__" in msg:
-                    rpc_count += 1
-                    if rpc_count > MAX_RPC_CALLS:
-                        proc.stdin.write(json.dumps({"ok": False, "error": "超过单次最大受控外调次数限制"}) + "\n")
-                        proc.stdin.flush()
-                        continue
+                proc = subprocess.Popen(
+                    [*base_cmd, "-c", wrapper],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    **popen_kw,
+                )
+                try:
+                    stdout, _ = proc.communicate(
+                        json.dumps(dict(source=self.spec["source"], phase=phase, payload=payload), ensure_ascii=False),
+                        timeout=25,
+                    )
+                except subprocess.TimeoutExpired:
+                    kill_fn(proc)
                     try:
-                        check_active()
-                        data = self._dispatch_rpc(
-                            phase, msg, doc or {"scope": {}, "slots": {}}, credentials, payload.get("request"), cookies=cookies
-                        )
-                        proc.stdin.write(json.dumps({"ok": True, "data": data}, ensure_ascii=False) + "\n")
-                    except Exception as exc:
-                        proc.stdin.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
-                    proc.stdin.flush()
-                elif "__pulla_result__" in msg:
-                    final_result = msg["__pulla_result__"]
-                    break
-            proc.wait(timeout=5)
-            if timed_out[0]:
-                raise Conflict("隔离处理器超时")
-            if proc.returncode or final_result is None:
-                raise Conflict("隔离处理器执行失败，请检查镜像、白名单与契约")
-            return final_result
-        finally:
-            timer.cancel()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    raise Conflict("隔离处理器超时")
+                if proc.returncode or len(stdout) > 1024 * 1024:
+                    raise Conflict("隔离处理器执行失败，请检查代码、依赖和契约")
+                return json.loads(stdout)
+
+            # Host-mediated RPC proxy mode: credentials stay in the host RPC bridge (not injected into payload/env).
+            proxy_wrapper = (
+                prelude
+                + "import json,sys\n"
+                "def _rpc(msg):\n"
+                "    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    line = sys.stdin.readline()\n"
+                "    if not line:\n"
+                "        raise RuntimeError('host closed rpc pipe')\n"
+                "    resp = json.loads(line)\n"
+                "    if not resp.get('ok'):\n"
+                "        raise RuntimeError(resp.get('error') or 'rpc failed')\n"
+                "    return resp['data']\n"
+                "class Ctx:\n"
+                "    def hmac_sha256(self, field, message):\n"
+                "        return _rpc({'__pulla_rpc__': 'hmac_sha256', 'field': field, 'message': message})\n"
+                "    def http(self, method, url, *, headers=None, params=None, json=None, body=None, use_credentials=True):\n"
+                "        return _rpc({'__pulla_rpc__': 'http', 'method': method, 'url': url, 'headers': headers, 'params': params, 'json': json, 'body': body, 'use_credentials': use_credentials})\n"
+                "    def call_mcp(self, service, tool, arguments=None):\n"
+                "        return _rpc({'__pulla_rpc__': 'call_mcp', 'service': service, 'tool': tool, 'arguments': arguments or {}})\n"
+                "    def slot_data(self, slot):\n"
+                "        return _rpc({'__pulla_rpc__': 'slot_data', 'slot': slot})\n"
+                "    def slot_files(self, slot):\n"
+                "        return _rpc({'__pulla_rpc__': 'slot_files', 'slot': slot}).get('files', [])\n"
+                "    def read_slot_file(self, slot, filename):\n"
+                "        return _rpc({'__pulla_rpc__': 'read_slot_file', 'slot': slot, 'filename': filename})\n"
+                "init = json.loads(sys.stdin.readline())\n"
+                "ns = {}\n"
+                "exec(compile(init['source'], 'handler.py', 'exec'), ns)\n"
+                "res = ns[init['phase']](init['payload'], Ctx())\n"
+                "sys.stdout.write(json.dumps({'__pulla_result__': res}, ensure_ascii=False) + '\\n')\n"
+                "sys.stdout.flush()\n"
+            )
+            proc = subprocess.Popen(
+                [*base_cmd, "-c", proxy_wrapper],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                **popen_kw,
+            )
+            timed_out = [False]
+
+            def _kill_on_timeout():
+                timed_out[0] = True
+                kill_fn(proc)
+
+            from pulla.execution import register_abort, check_active
+            register_abort(_kill_on_timeout)
+            check_active()
+            timer = Timer(25.0, _kill_on_timeout)
+            timer.start()
             try:
-                if proc.poll() is None:
-                    proc.kill()
-            except Exception:
-                pass
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(
+                    json.dumps({"source": self.spec["source"], "phase": phase, "payload": payload}, ensure_ascii=False)
+                    + "\n"
+                )
+                proc.stdin.flush()
+                rpc_count = 0
+                cookies = CookieJar()
+                final_result = None
+                for raw_line in proc.stdout:
+                    if len(raw_line) > 1024 * 1024:
+                        raise Conflict("隔离处理器输出超过 1 MiB")
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if "__pulla_rpc__" in msg:
+                        rpc_count += 1
+                        if rpc_count > MAX_RPC_CALLS:
+                            proc.stdin.write(json.dumps({"ok": False, "error": "超过单次最大受控外调次数限制"}) + "\n")
+                            proc.stdin.flush()
+                            continue
+                        try:
+                            check_active()
+                            data = self._dispatch_rpc(
+                                phase, msg, doc or {"scope": {}, "slots": {}}, credentials, payload.get("request"), cookies=cookies
+                            )
+                            proc.stdin.write(json.dumps({"ok": True, "data": data}, ensure_ascii=False) + "\n")
+                        except Exception as exc:
+                            proc.stdin.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
+                        proc.stdin.flush()
+                    elif "__pulla_result__" in msg:
+                        final_result = msg["__pulla_result__"]
+                        break
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    kill_fn(proc)
+                    raise Conflict("隔离处理器退出超时") from None
+                if timed_out[0]:
+                    raise Conflict("隔离处理器超时")
+                if proc.returncode or final_result is None:
+                    raise Conflict("隔离处理器执行失败，请检查代码、白名单与契约")
+                return final_result
+            finally:
+                timer.cancel()
+                try:
+                    if proc.poll() is None:
+                        kill_fn(proc)
+                except Exception:
+                    pass
+
 
     def _allowed_proposal_keys(self) -> set[str]:
         keys = set(self.spec.get("parameters", []))

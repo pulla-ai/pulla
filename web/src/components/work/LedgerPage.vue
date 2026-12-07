@@ -568,7 +568,7 @@ function closeDetail() {
 
 <template>
   <section class="page ledger-page">
-    <Onboarding @imported="refreshCatalogue" />
+    <Onboarding />
     <div class="page-head">
       <div>
         <h1 class="title">{{ t("ledger.title") }}</h1>

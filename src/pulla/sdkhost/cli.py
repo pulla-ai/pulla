@@ -27,7 +27,7 @@ def bundled_cli() -> str | None:
         if path.stat().st_mode & 0o111 or path.suffix == ".exe":
             matches.append(path)
     # Prefer a clearly bundled binary over a generic name deeper in the tree.
-    preferred = [p for p in matches if "claude-code" in str(p) or "cli" in str(p) or p.name == "claude"]
+    preferred = [p for p in matches if "claude-code" in str(p) or "cli" in str(p) or p.name in {"claude", "claude.exe"}]
     chosen = preferred[0] if preferred else (matches[0] if matches else None)
     return str(chosen) if chosen else None
 
