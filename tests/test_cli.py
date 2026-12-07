@@ -148,8 +148,12 @@ def test_cli_start_status_logs_stop_lifecycle(tmp_path, monkeypatch, capsys):
 
     try:
         rc = cli.main(["start", "--no-browser", "--port", str(port), "--data", str(home / "data")])
-        out = capsys.readouterr().out
-        assert rc == 0, out
+        captured = capsys.readouterr()
+        out = captured.out
+        if rc != 0:
+            log_file = cli.log_path(home)
+            log_text = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else ""
+            raise AssertionError(f"rc={rc} stdout={out!r} stderr={captured.err!r} log={log_text!r}")
         assert f"http://localhost:{port}" in out
         assert cli.pid_path(home).is_file()
 

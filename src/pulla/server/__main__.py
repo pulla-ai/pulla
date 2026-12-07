@@ -18,6 +18,15 @@ from pulla.templates.access import load_access
 
 def main(argv=None):
     import os
+    import sys
+
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", None) or "").lower()
+        if enc not in {"utf-8", "utf8"} and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
     parser = argparse.ArgumentParser(description="Pulla 本地服务（会话、能力池、定时任务、工单模板管理）")
     parser.add_argument("--data", default="var/pulla", help="数据目录")

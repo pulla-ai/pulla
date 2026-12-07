@@ -350,6 +350,8 @@ def cmd_start(args, home: Path) -> int:
         server_cmd.extend(["--admin", admin])
     env = dict(os.environ)
     env["PULLA_RUNTIME"] = "local"
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
     no_browser = bool(getattr(args, "no_browser", False))
     browser_disabled = (
         no_browser
@@ -959,7 +961,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _ensure_utf8_stdio() -> None:
+    """Force UTF-8 on non-UTF-8 stdio streams (notably redirected Windows handles)."""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", None) or "").lower()
+        if enc not in {"utf-8", "utf8"} and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv=None) -> int:
+    _ensure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.version or args.command == "version":
