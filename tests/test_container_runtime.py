@@ -128,7 +128,8 @@ def test_account_env_values_are_write_only(tmp_path):
     from pulla.accounts.paths import account_env_path
 
     path = account_env_path(tmp_path, "alice")
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert store.values("alice") == {"ERP_TOKEN": "s3cret-value"}
     assert store.values("bob") == {}
     for bad in ("PATH", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "1ABC", "A-B", "PULLA_X"):
@@ -146,9 +147,9 @@ def test_ensure_creates_one_container_per_account_with_same_path_mounts(tmp_path
     run = next(c for c in fake.calls if c[0] == "run")
     mounts = [run[i + 1] for i, a in enumerate(run) if a == "-v"]
     paths = mgr.paths("alice")
-    assert f"{paths['sessions']}:/pulla/sessions" in mounts
-    assert f"{paths['shared']}:/pulla/shared" in mounts
-    assert f"{paths['browser']}:/var/lib/pulla-runtime/browser" in mounts
+    assert f"{paths['sessions'].as_posix()}:/pulla/sessions" in mounts
+    assert f"{paths['shared'].as_posix()}:/pulla/shared" in mounts
+    assert f"{paths['browser'].as_posix()}:/var/lib/pulla-runtime/browser" in mounts
     assert "--shm-size" in run
     joined = " ".join(mounts)
     assert "/config" not in joined and "secrets" not in joined
@@ -179,8 +180,8 @@ def test_directory_upgrade_preserves_old_layer_and_persistent_files(tmp_path):
     assert (paths["shared"] / "report.md").read_text() == "keep my file"
     assert (paths["home"] / "settings.txt").read_text() == "keep my settings"
     run = next(c for c in fake.calls if c[0] == "run")
-    assert f"{paths['shared']}:/pulla/files" in run
-    assert f"{paths['drive']}:/pulla" in run
+    assert f"{paths['shared'].as_posix()}:/pulla/files" in run
+    assert f"{paths['drive'].as_posix()}:/pulla" in run
     mgr.shutdown()
 
 

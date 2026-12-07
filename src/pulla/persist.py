@@ -10,7 +10,7 @@ import os
 import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 
@@ -29,9 +29,13 @@ def parse_time(value: str) -> datetime:
         text = text[:-1] + "+00:00"
     dt = datetime.fromisoformat(text)
     if dt.tzinfo is None:
-        from zoneinfo import ZoneInfo
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-        dt = dt.replace(tzinfo=ZoneInfo(SHANGHAI))
+        try:
+            tz = ZoneInfo(SHANGHAI)
+        except ZoneInfoNotFoundError:
+            tz = timezone(timedelta(hours=8))
+        dt = dt.replace(tzinfo=tz)
     return dt.astimezone(UTC)
 
 

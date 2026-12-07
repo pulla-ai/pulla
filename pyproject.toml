@@ -25,6 +25,7 @@ dev = [
     "starlette>=0.47",
     "httpx>=0.27",
     "python-multipart>=0.0.9",
+    "tzdata>=2024.1; sys_platform == 'win32'",
     "uvicorn>=0.32",
 ]
 # Harness regression tests also require this extra.
@@ -33,6 +34,7 @@ server = [
     "cryptography>=43",
     "pyyaml>=6",
     "starlette>=0.47",
+    "tzdata>=2024.1; sys_platform == 'win32'",
     "uvicorn>=0.32",
     "python-multipart>=0.0.9",
     "websockets>=14",

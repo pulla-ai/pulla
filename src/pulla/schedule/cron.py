@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import UTC, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-SHANGHAI = ZoneInfo("Asia/Shanghai")
+try:
+    SHANGHAI = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:
+    SHANGHAI = timezone(timedelta(hours=8))
 EVERY = re.compile(r"^every\s+(\d+)\s*([mhd]|min|mins|minute|minutes|h|hour|hours|d|day|days)$", re.I)
 AT = re.compile(r"^at\s+(.+)$", re.I)
 
