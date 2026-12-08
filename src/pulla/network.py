@@ -52,5 +52,5 @@ class _HTTPS(urllib.request.HTTPSHandler):
         return super().do_open(tracked, request, **kwargs)
 
 
-def cancellation_handlers():
-    return _HTTP(), _HTTPS()
+def cancellation_handlers(context=None):
+    return _HTTP(), _HTTPS(context=context)

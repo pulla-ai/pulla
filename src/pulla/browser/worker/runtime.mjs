@@ -28,6 +28,35 @@ async function boundedRead(read, ms = 2000) {
   } finally { clearTimeout(timer) }
 }
 
+// The authoring assistant needs field names and types from a page the administrator opened.
+function contractShape(value, depth = 0) {
+  if (value === null) return 'null'
+  if (depth >= 4) return Array.isArray(value) ? 'array' : typeof value
+  if (Array.isArray(value)) return value.length ? [contractShape(value[0], depth + 1)] : []
+  if (typeof value !== 'object') return typeof value
+  return Object.fromEntries(Object.entries(value).slice(0, 40)
+    .filter(([k]) => /^[\p{L}_][\p{L}\p{N}_.-]{0,63}$/u.test(k))
+    .map(([k, v]) => [k, contractShape(v, depth + 1)]))
+}
+
+function requestContract(response) {
+  const request = response.request()
+  const url = new URL(request.url())
+  const headers = request.headers()
+  const shape = { method: request.method(), url: url.origin + url.pathname,
+    query_fields: [...new Set(url.searchParams.keys())].slice(0, 40),
+    header_names: Object.keys(headers).slice(0, 40), content_type: (headers['content-type'] || '').split(';')[0] }
+  const raw = request.postData()
+  if (raw && raw.length <= 32768) {
+    if (shape.content_type.includes('json')) {
+      try { shape.body_schema = contractShape(JSON.parse(raw)) } catch { /* incomplete JSON */ }
+    } else if (shape.content_type === 'application/x-www-form-urlencoded') {
+      shape.body_fields = [...new Set(new URLSearchParams(raw).keys())].slice(0, 40)
+    }
+  }
+  return shape
+}
+
 const HELP = `Pulla Browser: a persistent, real Playwright environment (one profile per account).
 Browser(action=...) provides open, status, observe, read, act, screenshot, tabs,
 select, close_tab, downloads, network, console, response, dialog, upload, wait, handoff.
@@ -363,6 +392,10 @@ export class BrowserRuntime {
     const entries = []
     for (const record of all.slice().reverse()) {
       const { response, ...item } = record
+      if (params.structure_only && kind === 'network') {
+        if (!response || !['document', 'xhr', 'fetch'].includes(item.type) || record.tab !== (params.tab || this.active)) continue
+        Object.assign(item, requestContract(response))
+      }
       if (item.url?.length > 600) { item.url = item.url.slice(0, 600); item.url_truncated = true }
       if (item.text?.length > 1000) { item.text = item.text.slice(0, 1000); item.text_truncated = true }
       const size = Buffer.byteLength(JSON.stringify(item))
@@ -1179,6 +1212,16 @@ export class BrowserRuntime {
     if (op === 'response') {
       const item = this.requests.find((r) => r.id === p.id)
       if (!item?.response) throw new Error('Response no longer retained; inspect recent network entries.')
+      if (p.structure_only) {
+        if (item.tab !== (p.tab || this.active)) throw new Error('Select the tab that issued this request.')
+        const metadata = requestContract(item.response)
+        const headers = item.response.headers()
+        const size = Number(headers['content-length'])
+        if (size > 0 && size <= 32768 && !headers['content-encoding'] && headers['content-type']?.includes('json')) {
+          try { metadata.response_schema = contractShape(await boundedRead(() => item.response.json())) } catch { /* unavailable body */ }
+        }
+        return { ...metadata, status: item.status, response_type: (headers['content-type'] || '').split(';')[0] }
+      }
       return { url: item.url, status: item.status, ...(await this.limit(await boundedRead(() => item.response.text(), 5000), p.limit, 'network-response')) }
     }
     if (op === 'handoff') { this.control = 'human'; this.reason = p.reason || '请在浏览器中完成操作'; return { ...(await this.state()), waiting_for_user: true, note: '已交给用户，本次调用立即返回，不要循环等待。可 observe/read 查看页面；用户说明完成或页面明确显示所需操作已完成后，下一次操作会自动接回。' } }

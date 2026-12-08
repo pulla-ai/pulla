@@ -1,0 +1,63 @@
+{
+  "format": "pulla-connector/v1",
+  "connector": {
+    "slug": "session-auth-demo",
+    "name": "会话登录与查询",
+    "description": "先登录取得会话 Cookie，再读取业务记录。替换为自己的测试及生产地址。",
+    "allowed_hosts": [
+      "api.example.test"
+    ],
+    "base_url_test": "https://api.example.test/test",
+    "base_url_prod": "https://api.example.test/prod",
+    "allow_insecure_http": false,
+    "skip_tls_verify": false,
+    "credential_slot": "session-auth-demo",
+    "credential_fields": [
+      "token"
+    ],
+    "personal_credential_fields": [],
+    "common_source": "def login(ctx):\n    reply = ctx.http(\"POST\", \"/login\", headers={\"X-Token\": \"${cred.token}\"})\n    if not reply[\"ok\"]:\n        raise ValueError(\"登录失败 \" + str(reply[\"status\"]))\n    print(\"登录成功\")"
+  },
+  "capabilities": [
+    {
+      "name": "lookup",
+      "title": "查询记录",
+      "description": "复用系统登录会话读取记录",
+      "kind": "capture",
+      "driver": "python_isolated",
+      "default_output_file": "lookup.json",
+      "param_schema": [
+        {
+          "name": "record",
+          "label": "记录编号",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "spec": {
+        "timeout_seconds": 25,
+        "source": "from common import login\n\ndef capture(payload, ctx):\n    login(ctx)\n    reply = ctx.http(\"GET\", \"/lookup\", params={\"id\": payload[\"record\"]})\n    if not reply[\"ok\"]:\n        raise ValueError(\"查询失败 \" + str(reply[\"status\"]))\n    return reply[\"data\"]"
+      }
+    },
+    {
+      "name": "summary",
+      "title": "查询汇总",
+      "description": "复用系统登录会话读取汇总",
+      "kind": "capture",
+      "driver": "python_isolated",
+      "default_output_file": "summary.json",
+      "param_schema": [
+        {
+          "name": "record",
+          "label": "记录编号",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "spec": {
+        "timeout_seconds": 25,
+        "source": "from common import login\n\ndef capture(payload, ctx):\n    login(ctx)\n    reply = ctx.http(\"GET\", \"/summary\", params={\"id\": payload[\"record\"]})\n    if not reply[\"ok\"]:\n        raise ValueError(\"查询失败 \" + str(reply[\"status\"]))\n    return reply[\"data\"]"
+      }
+    }
+  ]
+}

@@ -1,0 +1,497 @@
+<script setup lang="ts">
+import { computed, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import { api, request, type ChatSessionDetail } from "../../api";
+import { t } from "../../i18n";
+import BrowserPane from "../BrowserPane.vue";
+import SessionPane from "../SessionPane.vue";
+import EnterpriseConnectors from "./EnterpriseConnectors.vue";
+import type { System } from "../../connectors";
+import { resolveStudioEntry, type StudioSessionItem } from "../../utils/connectorStudioEntry";
+
+const route = useRoute();
+const router = useRouter();
+const base = "/api/connectors/studio";
+
+const sid = computed(() => String(route.params.sessionId || ""));
+const recent = ref<StudioSessionItem[]>([]);
+const systems = ref<Pick<System, "id" | "name">[]>([]);
+const session = ref<ChatSessionDetail>();
+const pane = ref<InstanceType<typeof SessionPane>>();
+const error = ref("");
+const busy = ref(false);
+const browser = ref(false);
+const wide = ref(false);
+const mobileWorkspace = ref(false);
+const revision = ref(0);
+const highlight = ref("");
+const chatWidth = ref(Number(localStorage.getItem("pulla.connectorStudio.chatWidth")) || 0);
+
+const quick = [
+  ["startMcp", "promptMcp"],
+  ["startScript", "promptScript"],
+  ["startWeb", "promptWeb"],
+] as const;
+
+const sandboxOn = computed(() => Boolean(session.value?.builder_sandbox));
+const ready = computed(() => Boolean(session.value && session.value.id === sid.value));
+const studioGridStyle = computed(() =>
+  chatWidth.value > 0 ? { "--studio-chat-width": `min(${chatWidth.value}px, 55%)` } : undefined,
+);
+
+function formatErr(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function startStudioResize(event: MouseEvent) {
+  event.preventDefault();
+  const startX = event.clientX;
+  const leftEl = (event.currentTarget as HTMLElement)?.previousElementSibling as HTMLElement | null;
+  const startW = chatWidth.value || leftEl?.getBoundingClientRect().width || 420;
+  document.body.style.cursor = "col-resize";
+  document.body.style.userSelect = "none";
+  const onMove = (e: MouseEvent) => {
+    const studioWidth = leftEl?.parentElement?.clientWidth || window.innerWidth;
+    const maxW = Math.max(300, studioWidth * 0.55);
+    chatWidth.value = Math.round(Math.max(300, Math.min(maxW, startW + (e.clientX - startX))));
+  };
+  const onUp = () => {
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+    if (chatWidth.value) localStorage.setItem("pulla.connectorStudio.chatWidth", String(chatWidth.value));
+    window.removeEventListener("mousemove", onMove);
+    window.removeEventListener("mouseup", onUp);
+  };
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mouseup", onUp);
+}
+
+function resetStudioWidth() {
+  chatWidth.value = 0;
+  wide.value = false;
+  localStorage.removeItem("pulla.connectorStudio.chatWidth");
+}
+
+let generation = 0;
+
+async function lists() {
+  const [r, s] = await Promise.all([
+    request<{ sessions: typeof recent.value }>(base),
+    request<{ connectors: typeof systems.value }>("/api/connectors?catalog=1"),
+  ]);
+  recent.value = r.sessions;
+  systems.value = s.connectors;
+}
+
+function go(id: string, replace = false) {
+  const targetPath = "/admin/connectors/studio/" + encodeURIComponent(id);
+  return replace ? router.replace(targetPath) : router.push(targetPath);
+}
+
+async function create(target = "", replace = false) {
+  const created = await request<ChatSessionDetail>(base, {
+    method: "POST",
+    body: JSON.stringify({ connector: target }),
+  });
+  return go(created.id, replace);
+}
+
+async function action(fn: () => Promise<unknown>) {
+  if (busy.value) return;
+  busy.value = true;
+  error.value = "";
+  try {
+    await fn();
+  } catch (e) {
+    error.value = formatErr(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+watch(
+  () => route.fullPath,
+  async () => {
+    const gen = ++generation;
+    session.value = undefined;
+    browser.value = false;
+    highlight.value = "";
+    error.value = "";
+    mobileWorkspace.value = false;
+    try {
+      await lists();
+      if (gen !== generation) return;
+      const target = String(route.query.connector || "");
+      if (!sid.value) {
+        const entry = resolveStudioEntry(recent.value, route.query);
+        if (entry.kind === "open") await go(entry.sessionId, true);
+        else await create(entry.connector, true);
+      } else {
+        const detail = await request<ChatSessionDetail>(base + "/" + encodeURIComponent(sid.value));
+        if (gen === generation) {
+          session.value = detail;
+          if (target && detail.connector_id !== target) await focus(target);
+        }
+      }
+    } catch (e) {
+      if (gen === generation) error.value = formatErr(e);
+    }
+  },
+  { immediate: true },
+);
+
+async function focus(id: string) {
+  const current = sid.value;
+  const detail = await request<ChatSessionDetail>(base + "/" + encodeURIComponent(current), {
+    method: "PATCH",
+    body: JSON.stringify({ connector: id }),
+  });
+  if (current === sid.value) {
+    session.value = detail;
+    await lists();
+  }
+}
+
+async function changed(name: string, args: Record<string, unknown>) {
+  const current = sid.value;
+  try {
+    const detail = await request<ChatSessionDetail>(base + "/" + encodeURIComponent(current));
+    if (current !== sid.value) return;
+    session.value = detail;
+    revision.value++;
+    highlight.value = ["SaveConnectorCapability", "TestConnectorCapability"].includes(name) ? String(args.name || "") : "";
+    await lists();
+  } catch (e) {
+    if (current === sid.value) error.value = formatErr(e);
+  }
+}
+
+async function toggleSandbox(on: boolean) {
+  const current = sid.value;
+  const detail = await api.setSessionFlags(current, { builder_sandbox: on });
+  if (current === sid.value) {
+    session.value = detail;
+    if (!on) browser.value = false;
+  }
+}
+
+async function openBrowser() {
+  if (!session.value?.builder_sandbox) await toggleSandbox(true);
+  browser.value = true;
+  mobileWorkspace.value = true;
+}
+</script>
+
+<template>
+  <main v-if="ready && session" class="connector-studio" :class="{ wide, 'show-workspace': mobileWorkspace }" :style="studioGridStyle">
+    <div class="mobile-switch">
+      <RouterLink class="back-link" to="/admin/connectors">← {{ t("connector.author.back") }}</RouterLink>
+      <strong class="mobile-title">{{ session.title || t("connector.author.studio") }}</strong>
+      <button
+        class="btn ghost compact"
+        type="button"
+        :aria-pressed="browser && mobileWorkspace"
+        @click="browser ? (browser = false) : action(openBrowser)"
+      >
+        {{ browser ? t("connector.author.workspace") : t("studio.shell.browserTab") }}
+      </button>
+      <button class="btn compact" type="button" @click="mobileWorkspace = !mobileWorkspace; if (!mobileWorkspace) browser = false">
+        {{ mobileWorkspace ? t("studio.shell.chatTab") : t("connector.author.workspace") }}
+      </button>
+    </div>
+
+    <SessionPane
+      :key="sid"
+      ref="pane"
+      :session-id="sid"
+      studio
+      connector-studio
+      @updated="
+        (d) => {
+          if (d.id === sid) session = d;
+        }
+      "
+      @connector-changed="changed"
+      @workbench="browser = false"
+      @browser="action(openBrowser)"
+      @handoff="action(openBrowser)"
+    >
+      <template #studio-head>
+        <div class="studio-head">
+          <RouterLink class="back-link" to="/admin/connectors">← {{ t("connector.author.back") }}</RouterLink>
+          <div class="studio-head-actions">
+            <button
+              class="btn ghost compact"
+              type="button"
+              :class="{ on: sandboxOn }"
+              :aria-pressed="sandboxOn"
+              :disabled="busy"
+              :title="sandboxOn ? t('studio.shell.sandboxOnTitle') : t('studio.shell.sandboxOffTitle')"
+              @click="action(() => toggleSandbox(!sandboxOn))"
+            >
+              {{ sandboxOn ? t("studio.shell.sandboxOn") : t("studio.shell.sandboxOff") }}
+            </button>
+            <button
+              class="btn ghost compact"
+              type="button"
+              :class="{ on: browser }"
+              :aria-pressed="browser"
+              :disabled="busy"
+              @click="browser ? (browser = false) : action(openBrowser)"
+            >
+              {{ browser ? t("connector.author.workspace") : t("studio.shell.browserTab") }}
+            </button>
+          </div>
+        </div>
+        <div class="cs-controls">
+          <select
+            class="cs-select"
+            :aria-label="t('connector.author.sessions')"
+            :value="sid"
+            @change="go(($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="s in recent" :key="s.id" :value="s.id">{{ s.title }}</option>
+          </select>
+          <button class="btn ghost compact" type="button" :disabled="busy" @click="action(() => create())">
+            + {{ t("connector.author.newSession") }}
+          </button>
+          <select
+            class="cs-select cs-target"
+            :aria-label="t('connector.author.target')"
+            :value="session.connector_id || ''"
+            @change="action(() => focus(($event.target as HTMLSelectElement).value))"
+          >
+            <option value="">{{ t("connector.author.choose") }}</option>
+            <option v-for="s in systems" :key="s.id" :value="s.id">{{ s.name }}</option>
+          </select>
+        </div>
+      </template>
+
+      <template #quick-prompts="{ busy: running }">
+        <div v-if="!session.messages?.some((m) => m.role === 'user')" class="quick-prompts">
+          <button
+            v-for="[k, p] in quick"
+            :key="k"
+            type="button"
+            :disabled="running"
+            @click="
+              pane?.mention(t(`connector.author.${p}`));
+              if (k === 'startWeb') action(openBrowser);
+            "
+          >
+            {{ t(`connector.author.${k}`) }}
+          </button>
+        </div>
+      </template>
+    </SessionPane>
+
+    <div
+      class="pane-resizer studio-resizer"
+      :title="t('connector.author.resizerTitle')"
+      @mousedown="startStudioResize"
+      @dblclick="resetStudioWidth"
+    />
+
+    <div class="studio-stage">
+      <div v-if="error" role="alert" class="error cs-error">{{ error }}</div>
+      <div v-show="!browser" class="cs-workspace-scroll">
+        <EnterpriseConnectors
+          embedded
+          :focus-id="session.connector_id"
+          :revision="revision"
+          :highlight="highlight"
+          @focus="(id) => action(() => focus(id))"
+        />
+      </div>
+      <div v-if="browser" class="studio-browser">
+        <div class="studio-browser-toolbar">
+          <button class="btn ghost compact" type="button" @click="browser = false">{{ t("connector.author.backToWorkspace") }}</button>
+          <strong>{{ t("studio.shell.browserTitle") }}</strong>
+          <button class="btn ghost compact" type="button" @click="wide = !wide; chatWidth = 0">
+            {{ wide ? t("studio.shell.standardSize") : t("studio.shell.expandSize") }}
+          </button>
+        </div>
+        <BrowserPane embedded :status="session.browser" @close="browser = false" />
+      </div>
+    </div>
+  </main>
+
+  <div v-else class="empty cs-empty-state">
+    <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <p v-else class="muted">{{ t("connector.author.openingStudio") }}</p>
+    <RouterLink v-if="error" class="btn ghost" to="/admin/connectors">← {{ t("connector.author.back") }}</RouterLink>
+  </div>
+</template>
+
+<style scoped>
+.connector-studio {
+  display: grid;
+  grid-template-columns: minmax(300px, var(--studio-chat-width, 41%)) 6px minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+.connector-studio.wide {
+  grid-template-columns: minmax(300px, var(--studio-chat-width, 29%)) 6px minmax(0, 1fr);
+}
+.connector-studio > :deep(.chat-pane) {
+  min-width: 0;
+  height: 100%;
+}
+.studio-stage {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--paper, #f6f3ed);
+  border-left: 1px solid var(--line);
+}
+.cs-workspace-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+.studio-browser {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.studio-stage :deep(.browser-pane) {
+  min-height: 0;
+  flex: 1;
+  width: 100%;
+}
+.studio-head,
+.studio-browser-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.studio-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.back-link {
+  font-size: 12.5px;
+  color: var(--muted);
+  text-decoration: none;
+  padding: 3px 6px;
+  border-radius: 7px;
+  margin-left: -6px;
+  transition: background 140ms, color 140ms;
+}
+.back-link:hover {
+  background: var(--paper, #f6f3ed);
+  color: var(--ink);
+}
+.cs-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 8px 0 2px;
+}
+.cs-select {
+  flex: 1 1 120px;
+  min-width: 0;
+  max-width: 15rem;
+  height: 30px;
+  padding: 2px 8px;
+  font-size: 12.5px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+}
+.cs-select.cs-target {
+  background: var(--paper, #faf7f2);
+}
+.studio-browser-toolbar {
+  flex: 0 0 auto;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: #fff;
+  font-size: 13px;
+}
+.studio-browser-toolbar strong {
+  flex: 1;
+  text-align: center;
+}
+.quick-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 10px;
+}
+.quick-prompts button {
+  font: inherit;
+  font-size: 12px;
+  border: 1px solid #e4d4be;
+  border-radius: 999px;
+  background: #fbf7f0;
+  color: #75481f;
+  padding: 5px 11px;
+  cursor: pointer;
+  transition: all 140ms;
+}
+.quick-prompts button:hover:not(:disabled) {
+  background: #f4e6d3;
+  border-color: rgba(138, 75, 18, 0.45);
+}
+.cs-error {
+  margin: 10px 16px 0;
+}
+.cs-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  height: 100%;
+  padding: 32px;
+}
+.mobile-switch {
+  display: none;
+}
+@media (max-width: 850px) {
+  .connector-studio,
+  .connector-studio.wide {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .mobile-switch {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: #faf7f2;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .mobile-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+  }
+  .mobile-switch .btn,
+  .mobile-switch .back-link {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+  .studio-head .back-link {
+    display: none;
+  }
+  .connector-studio:not(.show-workspace) .studio-stage,
+  .connector-studio.show-workspace > :deep(.chat-pane),
+  .studio-resizer {
+    display: none;
+  }
+}
+</style>

@@ -88,6 +88,9 @@ def build_options(
         pass
 
     env = cli_environ(credential, config_dir=config_root)
+    tmp_dir = workspace / ".pulla" / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env["TMPDIR"] = env["TEMP"] = env["TMP"] = str(tmp_dir)
     is_chat = request.profile == "chat"
     allowed: list[str] = []
     disallowed = list(ALWAYS_DISALLOWED)
@@ -148,12 +151,15 @@ def build_options(
         hooks=hooks or {},
         stderr=stderr,
         sandbox=sandbox_settings(allow_bash=request.allow_bash),
-        extra_args={"replay-user-messages": None} if is_chat else {},
+        # NativeSession matches each streamed input UUID against its CLI acknowledgement.
+        extra_args={"replay-user-messages": None},
         # A runaway tool loop must end on its own; the template assistant only
         # needs a few draft edits per reply (or slightly more during sandbox probing).
-        max_turns=(24 if request.allow_fs else 12) if request.profile == "template" else int(os.environ.get("PULLA_MAX_TURNS") or 100),
-        max_budget_usd=request.max_budget_usd,
+        max_turns=(24 if request.allow_fs else 12) if request.profile == "template" else int(os.environ.get("PULLA_MAX_TURNS") or 300),
     )
+    budget_raw = request.max_budget_usd if request.max_budget_usd is not None else os.environ.get("PULLA_MAX_BUDGET_USD")
+    if budget_raw not in (None, ""):
+        kwargs["max_budget_usd"] = float(budget_raw)
     if credential.effort:
         kwargs["effort"] = credential.effort
     if betas:

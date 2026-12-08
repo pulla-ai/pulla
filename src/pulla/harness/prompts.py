@@ -179,6 +179,18 @@ def template_context_block(
     return "\n".join(lines)
 
 
+def opening_context(template: dict, draft: dict) -> str:
+    fields = [{"name": f["name"], "label": f.get("label") or f["name"], "required": bool(f.get("required"))}
+              for f in template.get("opening_fields", [])]
+    context = {"kind": template["kind"], "title": template.get("title"), "trigger_hint": template.get("trigger_hint"),
+               "opening_fields": fields, "routes": template.get("route_labels"), "goals": template.get("goals"),
+               "intent": draft.get("intent"), "scope": draft.get("draft_scope", draft.get("scope")),
+               "missing_fields": draft.get("missing_fields")}
+    return ("用户已选定这份工单模板。收到回复或材料后，立即调用 OpenWork，把已明确的意图、字段或路线增量填入右侧开单草稿。"
+            "只填写有依据的值。根据 missing_fields 用一句话追问尚缺的信息。ready 为 true 时请用户核对右侧内容并点击「确认开单」。"
+            "正式开单始终由用户确认。以下是模板和草稿数据：\n" + json.dumps(context, ensure_ascii=False))
+
+
 def format_catalogue(catalogue: list[dict]) -> str:
     """Format published work-order templates into a concise, attention-friendly directory."""
     if not catalogue:
@@ -208,6 +220,7 @@ def work_context_block(
     view: dict,
     recommended_skills: list[dict] | None = None,
     related_cases: list[dict] | None = None,
+    *, auto_dispatch: bool = False,
 ) -> str:
     """Render a compact, high-signal live pointer for the active work order."""
     if not view or not view.get("order_id"):
@@ -221,6 +234,10 @@ def work_context_block(
         + (f"（已亮：{'、'.join(done_labels)}）" if done_labels else "")
         + (f"（已跳过：{'、'.join(skipped_labels)}）" if skipped_labels else ""),
     ]
+    action_hint = ("引擎将按本会话授权派发，按工具返回的实际回执继续。若仅返回预览，请本人确认。"
+                   if auto_dispatch else "再请本人在右侧步骤卡片确认执行。")
+    if auto_dispatch and any(s.get("kind") == "action" for s in steps):
+        lines.append("本会话已授权全自动执行关联工单的外部写入。只报告实际派发状态，回执未知时冻结并只读对账。")
     if view.get("route_label"):
         lines.append(f"当前办理路线：{view['route_label']}")
     # Surface recent already-available originals right in the model's center of vision,
@@ -293,17 +310,17 @@ def work_context_block(
                             )
                             lines.append(
                                 f"操作方式：调用 PrepareWorkAction(step='{cur['id']}', proposal={{...}}) 生成变更预览，"
-                                f"需传入业务提案字段：{'、'.join(proposal_keys)}{auto_note}，再请本人在右侧步骤卡片确认执行。"
+                                f"需传入业务提案字段：{'、'.join(proposal_keys)}{auto_note}。{action_hint}"
                             )
                         else:
                             auto_note = f"（{'、'.join(auto_bound)}）" if auto_bound else ""
                             lines.append(
                                 f"操作方式：本步骤全部业务参数已由引擎自动绑定{auto_note}，"
-                                f"直接调用 PrepareWorkAction(step='{cur['id']}', proposal={{}}) 生成预览即可，幂等键由引擎自动生成；再请本人在右侧步骤卡片确认执行。"
+                                f"直接调用 PrepareWorkAction(step='{cur['id']}', proposal={{}}) 生成预览即可，幂等键由引擎自动生成。{action_hint}"
                             )
                     else:
                         lines.append(
-                            "操作方式：准备好内容后调用 PrepareWorkAction 生成变更预览（幂等键由引擎自动生成），再请本人在右侧步骤卡片确认执行。"
+                            f"操作方式：准备好内容后调用 PrepareWorkAction 生成变更预览（幂等键由引擎自动生成）。{action_hint}"
                         )
     refs = view.get("references") or []
     if refs:

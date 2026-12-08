@@ -766,6 +766,8 @@ def test_template_rehearsal_publish_and_connector_directory(site):
         "spec": {"endpoint": "https://" + bundle["connector"]["allowed_hosts"][0] + "/lookup", "method": "GET",
                  "headers": {"Authorization": "literal-credential"}},
     }
+    s.tool(pat, "connector_manage", {"op": "save", "connector_slug": installed["slug"], "capability": cap}, error=True)
+    cap["spec"]["headers"] = {"Accept": "application/json"}
     saved = s.tool(pat, "connector_manage", {"op": "save", "connector_slug": installed["slug"], "capability": cap})
     assert any(c["name"].endswith(".inline") for c in saved["capabilities"])
     assert "literal-credential" not in str(saved)
@@ -827,11 +829,14 @@ def test_connector_migration_owner_credentials_and_one_click_dispatch(site, exte
     system = {"slug": "kingdee", "name": "业务系统", "allowed_hosts": ["localhost"], "base_url_test": base + "/test",
               "base_url_prod": base + "/prod", "credential_fields": ["application"], "personal_credential_fields": ["user_token"]}
     credentials = {"test": {"application": "shared-test"}, "prod": {"application": "shared-prod"}}
-    create = {"op": "create_connector", "connector": system, "credentials": credentials}
+    create = {"op": "create_connector", "connector": system}
+    s.tool(connector_pat, "connector_manage", {**create, "credentials": credentials}, error=True)
     s.tool(personal["staff"], "connector_manage", create, error=True)
     result = s.tool(connector_pat, "connector_manage", create)
     cid = result["id"]
-    assert "shared-test" not in str(result) and result["credentials"]["test"]["keys"] == ["application"]
+    assert result["credentials"]["test"]["keys"] == []
+    response = s.web.put("/api/connectors/"+cid, headers=bearer(s.sessions["editor"]), json={"credentials":credentials})
+    assert response.status_code == 200 and "shared-test" not in response.text
     update = {"op": "update_connector", "connector_slug": "kingdee"}
     s.tool(connector_pat, "connector_manage", {**update, "connector": {"personal_credential_fields": ["application"]}}, error=True)
     s.tool(connector_pat, "connector_manage", {**update, "connector": {"description": "验收系统"}})
@@ -854,14 +859,14 @@ def test_connector_migration_owner_credentials_and_one_click_dispatch(site, exte
     put("peer", "prod", "peer-identity")
     cap = {"name": "record", "title": "登记收据", "kind": "action", "driver": "http_declarative",
            "default_output_file": "receipt.json", "param_schema": [],
-           "spec": {"endpoint": "record?api_key=literal-option", "method": "POST", "sync_receipt": True,
-                    "headers": {"X-Token": "${cred.user_token}", "Authorization": "Bearer inline-example"},
+           "spec": {"endpoint": "record?api_key=${cred.application}", "method": "POST", "sync_receipt": True,
+                    "headers": {"X-Token": "${cred.user_token}", "Authorization": "Bearer ${cred.user_token}"},
                     "body_template": {"application": "${cred.application}"}}}
     detail = s.tool(connector_pat, "connector_manage", {"op": "save", "connector_slug": "kingdee", "capability": cap})
     trial = {"op": "test", "connector_id": cid, "name": "kingdee.record", "preview_digest": detail["capabilities"][0]["preview_digest"]}
     checked = s.tool(connector_pat, "app_admin_action", trial)
     assert "tester-identity" not in str(checked) and "literal-option" not in str(checked)
-    assert calls[-1] == ("/test/record?api_key=literal-option", {"application": "shared-test"}, "tester-identity")
+    assert calls[-1] == ("/test/record?api_key=shared-test", {"application": "shared-test"}, "tester-identity")
     assert me("editor", "delete", "/" + cid + "?environment=test").json()["credentials"]["test"]["keys"] == []
     assert "系统凭证" in s.tool(connector_pat, "app_admin_action", {**trial, "preview_digest": checked["capabilities"][0]["preview_digest"]}, error=True)
 
@@ -907,7 +912,7 @@ def test_connector_migration_owner_credentials_and_one_click_dispatch(site, exte
             assert len(reads) == 1
         else:
             finished = s.tool(pat, "app_confirm_action", args)
-        assert calls[-1] == ("/prod/record?api_key=literal-option", {"application": "shared-prod"}, actor + "-identity")
+        assert calls[-1] == ("/prod/record?api_key=shared-prod", {"application": "shared-prod"}, actor + "-identity")
         assert actor + "-identity" not in str(finished)
         s.tool(pat, "app_confirm_action", args, error=True)
         assert len(calls) == count + 1
@@ -925,17 +930,19 @@ def test_private_mcp_source_discovery_and_sealed_execution(site, external):
     pat = s.create("editor", allow_admin=True)["token"]
     def manage(op, **args):
         return s.tool(pat, "connector_manage", {"op": op, **args})
-    source = {"name": "accounting", "url": base + "/source", "headers": {"X-Application": "registered-app"},
-              "auth_schema": [{"key": "token", "header": "X-Token"}], "credentials": {"token": "source-identity"}}
+    cid = manage("create_connector", connector={"slug":"accounts", "name":"财务", "allowed_hosts":["localhost"], "credential_fields":["token"]})["id"]
+    configured = s.web.put("/api/connectors/"+cid, headers=bearer(s.sessions["editor"]), json={"credentials":{"test":{"token":"source-identity"}}})
+    assert configured.status_code == 200
+    source = {"connector_slug":"accounts", "name": "accounting", "url": base + "/source", "headers": {"X-Application": "registered-app"},
+              "auth_schema": [{"key": "token", "header": "X-Token"}]}
     registered = manage("register_mcp_source", source=source)
     assert [t["name"] for t in registered["tools"]] == ["inspect"]
-    assert "source-identity" not in str(registered) and "registered-app" not in str(registered)
+    assert "source-identity" not in str(registered) and registered["config"]["headers"] == {"X-Application":"registered-app"}
     mcp = s.app.state.harness.mcp
     assert not mcp.catalog("staff")
     assert s.web.post("/api/mcp/subscriptions", headers=bearer(s.sessions["staff"]), json={"service": "accounting"}).status_code >= 400
     assert not mcp.freeze("staff", work_tools=["mcp__accounting__inspect"])["tools"]
     assert manage("register_mcp_source", source={"name": "accounting", "url": source["url"]})["tools"] == registered["tools"]
-    cid = manage("create_connector", connector={"slug": "accounts", "name": "财务"})["id"]
     cap = {"name": "inspect", "kind": "capture", "driver": "mcp_sealed", "default_output_file": "record.json",
            "spec": {"service": "accounting", "capture": "inspect", "mcp_arg_map": {"request_type": "lookup"}}}
     saved = manage("save", connector_id=cid, capability=cap)

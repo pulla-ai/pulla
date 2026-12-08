@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from pulla.browser.runtime import UnavailableBrowser
 from pulla.harness.factory import build_runtime, sdk_available
-from pulla.harness.runtime import CONFIRMATION_WAIT_SECONDS, PermissionDecision, TurnController, TurnEvent
+from pulla.harness.runtime import CONFIRMATION_WAIT_SECONDS, PermissionDecision, TurnController, TurnEvent, TurnInputClosed
 from pulla.sessions.store import SessionStore
 from pulla.sessions.workspace import Workspace, MAX_FILE
 from pulla.accounts.paths import account_session_dir, legacy_session_dir, removable_session_dir
@@ -24,6 +24,13 @@ PENDING_CONFIRMATION = "本次确认已暂挂，核对完可随时重新发起�
 LOGGER = logging.getLogger("pulla.sessions")
 USER_ERROR = "这一轮没能完成，模型没有给出回复。可以点「重试」。"
 
+
+class SessionInputClosed(Conflict):
+    """An unaccepted follow-up can be sent as a new turn once the session is idle."""
+
+    def __init__(self, message, status=409):
+        super().__init__(message)
+        self.status = status
 
 
 def _after_compact(history: list, workspace) -> list:
@@ -151,6 +158,7 @@ class SessionService:
         self._lock = threading.Lock()
         self._builder_lock = threading.Lock()
         self._sdk_roots_ready = False
+        self._model_context_limits: dict[str, int] = {}
         self._started_at = __import__("pulla.persist", fromlist=["now"]).now()
 
     def _model(self, actor=None, choice=None):
@@ -175,9 +183,9 @@ class SessionService:
                 pass
         self._sdk_roots_ready = True
 
-    def create(self, actor: str, *, title: str = "", source: str = "chat") -> dict:
+    def create(self, actor: str, *, title: str = "", source: str = "chat", opening_card=None) -> dict:
         placeholder = str(self.workspaces)
-        created = self.store.create(actor, title=title, workspace=placeholder, source=source)
+        created = self.store.create(actor, title=title, workspace=placeholder, source=source, opening_card=opening_card)
         root = account_session_dir(self.data_dir, actor, created["id"], create=True)
         Workspace(root)
         with self.store.tx() as db:
@@ -213,6 +221,7 @@ class SessionService:
 
     def get(self, actor: str, session_id: str) -> dict:
         item = self.store.get(actor, session_id)
+        item.update(self.store.execution.session(actor, session_id))
         item["usage"] = load_usage(item.get("usage")) or None
         if item["usage"] and not item["usage"].get("context_source") and item["usage"].get("context_tokens"):
             item["usage"] = {**item["usage"], "context_tokens": None, "ratio": None, "context_source": "unknown"}
@@ -596,7 +605,7 @@ class SessionService:
         result = {}
         from pulla.execution import ExecutionScope, CURRENT
         suspended = threading.Event()
-        scope = ExecutionScope(lambda: self._running.get(session_id) != turn_id or turn_id in self._stops, timeout=1800)
+        scope = ExecutionScope(lambda: self._running.get(session_id) != turn_id or turn_id in self._stops, timeout=3600)
         scope_token = CURRENT.set(scope)
         with self._lock:
             if self._running.get(session_id) == turn_id:
@@ -613,7 +622,7 @@ class SessionService:
             from pulla.execution import run_blocking
             events.emit("status", {"phase": "tools"})
             try:
-                frozen = run_blocking(lambda: self.mcp.freeze(actor, work_tools=bound.get("readonly_tools", ()), readonly_only=True)
+                frozen = {"services": [], "tools": []} if item.get("source") == "connector_studio" else run_blocking(lambda: self.mcp.freeze(actor, work_tools=bound.get("readonly_tools", ()), readonly_only=True)
                                       if bound or item.get("builder_id") else self.mcp.freeze(actor),
                                       timeout=MCP_PREPARE_SECONDS, discard=self.mcp.close_freeze)
             except TimeoutError:
@@ -656,16 +665,26 @@ class SessionService:
                 work_service=self.work,
                 board=getattr(self, "workbench", None),
                 builder_id=item.get("builder_id"),
+                connector_studio=item.get("source") == "connector_studio",
+                connector_id=item.get("connector_id"),
                 builder_sandbox=bool(item.get("builder_sandbox")),
                 tool_policy=self.settings.tool_policy(actor),
                 command_allows=self.settings.command_allows(actor),
                 non_interactive=non_interactive,
+                turn_id=turn_id,
+                intended_kind=item.get("intended_template_kind"),
+                opening_card=item.get("work_card"),
             )
 
             request.turn_id = turn_id
             request.compact_before = bool(request.sdk_session_id and load_usage(item.get("usage")).get("context_source") == "model_request" and (load_usage(item.get("usage")).get("ratio") or 0) >= 0.85)
             request.session_allows = self.store.session_allows(actor, session_id)
             request.remember_allow = lambda key: self.store.remember_allow(actor, session_id, key)
+
+            explicit_requests: set[str] = set()
+
+            turn_model_name = (turn_cred.model or "").strip() if turn_cred else ""
+            turn_model_preset = str(item.get("model_preset") or "")
 
             def emit(event: TurnEvent):
                 if suspended.is_set():
@@ -677,8 +696,18 @@ class SessionService:
                     attention = focus(self.work.read(actor, work["kind"], work["order_id"]))
                     self.store.append(actor, session_id, "system", {"kind":"compact_work", "text":"上下文已整理，已自动对齐当前待办步骤。" + attention})
                 payload = event.public()
+                if event.type == "permission" and payload["data"].get("explicit_confirm"):
+                    with self._lock:
+                        explicit_requests.add(payload["data"]["request_id"])
                 if event.type == "context":
-                    self.record_context(actor, session_id, event.data)
+                    ctx = self.record_context(
+                        actor,
+                        session_id,
+                        event.data,
+                        model_name=turn_model_name,
+                        model_preset=turn_model_preset,
+                    )
+                    payload["data"] = {**payload["data"], **ctx}
                 events.emit(payload["type"], payload["data"])
                 if event.type == "tool":
                     name = (event.data or {}).get("name") or ""
@@ -717,6 +746,7 @@ class SessionService:
                         "turn_id": turn_id,
                         "tool": tool,
                         "arguments": arguments if isinstance(arguments, dict) else {},
+                        "explicit_confirm": request_id in explicit_requests,
                         "created_at": stamp_now(),
                         "expires_at": expires,
                     }
@@ -896,7 +926,7 @@ class SessionService:
             LOGGER.warning("turn metadata not recorded session=%s turn=%s", session_id, turn_id, exc_info=True)
         if result.get("usage"):
             try:
-                self.record_usage(actor, session_id, result["usage"])
+                self.record_usage(actor, session_id, result["usage"], model_name=turn_model_name)
             except Exception:
                 LOGGER.info("usage not recorded", exc_info=True)
         return {
@@ -960,23 +990,28 @@ class SessionService:
             running = self._running.get(session_id)
             runtime = self._active_runtimes.get(session_id)
         if not running:
-            raise ValueError("当前没有正在进行的回复；请直接发送新消息")
+            raise SessionInputClosed("当前没有正在进行的回复；请直接发送新消息", status=400)
         if turn_id and turn_id != "current" and running != turn_id:
-            raise ValueError("这一轮已经结束，请作为新消息发送")
+            raise SessionInputClosed("这一轮已经结束，请作为新消息发送", status=400)
         input_id = str(uuid4())
         state = "queued"
         delivered_live = False
-        if runtime is not None and callable(getattr(runtime, "supplement", None)):
+        live_input = getattr(runtime, "supplement", None)
+        if callable(live_input):
             try:
-                outcome = runtime.supplement(session_id, text, input_id=input_id)
+                outcome = live_input(session_id, text, input_id=input_id)
                 state = str((outcome or {}).get("state") or "queued")
                 delivered_live = True
+            except TurnInputClosed as exc:
+                raise SessionInputClosed(str(exc)) from exc
             except Exception:
                 LOGGER.info("runtime.supplement could not accept live input for turn %s", running, exc_info=True)
         if not delivered_live:
             with self._lock:
                 if running not in self._pending_supplements or self._running.get(session_id) != running:
-                    raise Conflict("本轮正在结束，请直接作为新消息发送")
+                    if callable(live_input):
+                        raise Conflict("无法确认助手是否收到了这条补充，请核对会话记录")
+                    raise SessionInputClosed("本轮正在结束，请直接作为新消息发送")
                 self._pending_supplements[running].append((input_id, text))
                 state = "queued"
         self.store.append(actor, session_id, "user", {"text": text, "supplement": True, "input_id": input_id})
@@ -1029,6 +1064,8 @@ class SessionService:
             meta = self._permission_meta.get(request_id)
             if not meta or meta.get("session_id") != session_id or request_id not in self._permission_events:
                 raise Missing("没有这个待确认请求，或请求已结束")
+            if meta.get("explicit_confirm") and decision in (PermissionDecision.ALLOW_SESSION, PermissionDecision.ALLOW_ALWAYS):
+                decision = PermissionDecision.ALLOW
             if decision == PermissionDecision.ALLOW_ALWAYS:
                 if not (meta.get("tool") or "").endswith("RequestFileAccess"):
                     self.settings.add_command_allow(actor, meta.get("tool") or "", meta.get("arguments") or {})
@@ -1190,14 +1227,79 @@ class SessionService:
         )
         return self.get(actor, session_id)
 
-    def record_context(self, actor: str, session_id: str, usage: dict) -> None:
-        current = dict(load_usage(self.store.get(actor, session_id).get("usage")))
-        current.update(context_tokens=int(usage["context_tokens"]), context_source="model_request",
-                       context_limit=int(usage.get("context_limit") or current.get("context_limit") or CONTEXT_LIMIT))
-        current["ratio"] = round(min(1.0, current["context_tokens"] / current["context_limit"]), 4)
-        self.store.set_usage(actor, session_id, current)
+    def _resolve_context_limit(
+        self,
+        reported_limit,
+        current: dict,
+        *,
+        model_name: str = "",
+        model_preset: str = "",
+    ) -> tuple[int, bool]:
+        if isinstance(reported_limit, (int, float)) and reported_limit > 0:
+            limit = int(reported_limit)
+            if model_name:
+                self._model_context_limits[model_name] = limit
+            return limit, True
+        cur_limit = current.get("context_limit")
+        cur_verified = bool(current.get("context_limit_verified")) or int(current.get("turns") or 0) > 0
+        if isinstance(cur_limit, (int, float)) and cur_limit > 0 and cur_verified:
+            return int(cur_limit), True
+        cached = self._model_context_limits.get(model_name) if model_name else None
+        if not cached:
+            cached = self.store.known_context_limit(model_name=model_name, model_preset=model_preset)
+            if cached and model_name:
+                self._model_context_limits[model_name] = cached
+        if cached:
+            return int(cached), True
+        if isinstance(cur_limit, (int, float)) and cur_limit > 0:
+            return int(cur_limit), False
+        return CONTEXT_LIMIT, False
 
-    def record_usage(self, actor: str, session_id: str, usage: dict) -> None:
+    def record_context(
+        self,
+        actor: str,
+        session_id: str,
+        usage: dict,
+        *,
+        model_name: str = "",
+        model_preset: str = "",
+    ) -> dict:
+        current = dict(load_usage(self.store.get(actor, session_id).get("usage")))
+        limit, verified = self._resolve_context_limit(
+            usage.get("context_limit"),
+            current,
+            model_name=model_name,
+            model_preset=model_preset,
+        )
+        ctx_tokens = int(usage["context_tokens"])
+        ratio = round(min(1.0, ctx_tokens / limit), 4) if limit else 0
+        current.update(
+            context_tokens=ctx_tokens,
+            context_source="model_request",
+            context_limit=limit,
+            context_limit_verified=verified,
+            ratio=ratio,
+        )
+        if model_name:
+            current["model"] = model_name
+        if "turn_input_tokens" in usage:
+            current["turn_input_tokens"] = int(usage.get("turn_input_tokens") or 0)
+        if "turn_output_tokens" in usage:
+            current["turn_output_tokens"] = int(usage.get("turn_output_tokens") or 0)
+        if "turn_cache_tokens" in usage:
+            current["turn_cache_tokens"] = int(usage.get("turn_cache_tokens") or 0)
+        self.store.set_usage(actor, session_id, current)
+        return {
+            "context_tokens": ctx_tokens,
+            "context_source": "model_request",
+            "context_limit": limit,
+            "ratio": ratio,
+            "turn_input_tokens": int(current.get("turn_input_tokens") or 0),
+            "turn_output_tokens": int(current.get("turn_output_tokens") or 0),
+            "turn_cache_tokens": int(current.get("turn_cache_tokens") or 0),
+        }
+
+    def record_usage(self, actor: str, session_id: str, usage: dict, *, model_name: str = "") -> None:
         if not usage:
             return
         item = self.store.get(actor, session_id)
@@ -1205,17 +1307,29 @@ class SessionService:
         last_in = usage.get("context_tokens")
         if last_in is None and current.get("context_source") == "model_request":
             last_in = current.get("context_tokens")
+        limit, verified = self._resolve_context_limit(
+            usage.get("context_limit"),
+            current,
+            model_name=model_name or str(current.get("model") or ""),
+            model_preset=str(item.get("model_preset") or ""),
+        )
         totals = {
             "input_tokens": int(current.get("input_tokens") or 0) + int(usage.get("input_tokens") or 0),
             "output_tokens": int(current.get("output_tokens") or 0) + int(usage.get("output_tokens") or 0),
             "cache_tokens": int(current.get("cache_tokens") or 0)
             + int(usage.get("cache_read_input_tokens") or 0)
             + int(usage.get("cache_creation_input_tokens") or 0),
+            "turn_input_tokens": 0,
+            "turn_output_tokens": 0,
+            "turn_cache_tokens": 0,
             "context_tokens": last_in,
             "context_source": "model_request" if last_in is not None else "unknown",
-            "context_limit": int(usage.get("context_limit") or current.get("context_limit") or CONTEXT_LIMIT),
+            "context_limit": limit,
+            "context_limit_verified": verified,
             "turns": int(current.get("turns") or 0) + 1,
         }
+        if model_name or current.get("model"):
+            totals["model"] = model_name or str(current.get("model") or "")
         totals["ratio"] = round(min(1.0, last_in / totals["context_limit"]), 4) if last_in is not None and totals["context_limit"] else None
         self.store.set_usage(actor, session_id, totals)
 
@@ -1243,7 +1357,7 @@ class SessionService:
         from pulla.execution import CURRENT, ExecutionScope
         self.store.get(actor, session_id)
         turn_id = "compact-" + str(uuid4())
-        scope = ExecutionScope(lambda: turn_id in self._stops or session_id in self._stops, timeout=60)
+        scope = ExecutionScope(lambda: turn_id in self._stops or session_id in self._stops, timeout=300)
         with self._lock:
             if self._running.get(session_id):
                 raise Conflict("这一轮还在回复，先停止再整理")
@@ -1328,7 +1442,7 @@ class SessionService:
                     session_store=self.store,
                     non_interactive=True,
                 )
-                req.turn_id, req.max_seconds = turn_id, 60
+                req.turn_id, req.max_seconds = turn_id, 300
                 compacted = runtime.run(req, TurnController(
                     emit=lambda event: self.store.append_event(turn_id, event.type, event.public()["data"]),
                     should_stop=lambda: scope.cancelled.is_set() or scope.stopped()))

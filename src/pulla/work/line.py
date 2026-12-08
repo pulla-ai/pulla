@@ -145,9 +145,7 @@ def _clear(doc, steps, *, archive_pending_unresolved: bool = False):
                 if not any(u.get("request") == pending["request"] for u in unresolved):
                     unresolved.append(
                         {
-                            "step": later,
-                            "request": pending["request"],
-                            "sent_at": pending.get("sent_at") or "",
+                            **pending,
                             "status": "unresolved",
                         }
                     )

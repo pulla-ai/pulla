@@ -94,11 +94,9 @@ def parse_curl_command(raw_curl: str, *, kind: str = "action") -> dict[str, Any]
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("请把 URL 中的登录信息移到系统凭证")
     warnings: list[str] = []
-    if parsed.scheme != "https":
-        warnings.append("封印 HTTP 要求使用 HTTPS 地址，已自动将协议建议改为 https://，请确认目标服务支持 HTTPS。")
-        url_base = urlunsplit(("https", parsed.netloc, parsed.path, "", ""))
-    else:
-        url_base = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+    if parsed.scheme == "http":
+        warnings.append("此地址使用明文 HTTP，请在系统设置中明确允许该主机。")
+    url_base = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
     host = parsed.hostname or ""
     if not host:
         raise ValueError("URL 缺少有效主机名")

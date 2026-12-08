@@ -69,6 +69,7 @@ def test_build_options_uses_claude_code_preset_and_enables_tasks_for_chat(tmp_pa
     # Template profile remains narrow and disables Agent/Task.
     tpl_req = _chat_request(tmp_path, profile="template", allow_fs=False, allow_bash=False)
     tpl_opts = build_options(tpl_req, credential=cred)
+    assert "replay-user-messages" in tpl_opts.extra_args
     assert tpl_opts.system_prompt == "Pulla chat prompt"
     assert "Agent" in tpl_opts.disallowed_tools and "Task" in tpl_opts.disallowed_tools
 
@@ -220,14 +221,19 @@ def test_context_uses_latest_main_request_not_turn_totals_or_subagents():
     state, events = {}, []
     def consume(message):
         _consume(message, [], [], lambda kind, **data: events.append((kind, data)), None, state)
-    consume({'type': 'assistant', 'content': [], 'usage': {'input_tokens': 1000, 'cache_read_input_tokens': 20000, 'output_tokens': 100}})
-    consume({'type': 'assistant', 'content': [], 'usage': {'input_tokens': 1200, 'cache_read_input_tokens': 25000, 'output_tokens': 200}})
-    consume({'type': 'assistant', 'parent_tool_use_id': 'child', 'content': [], 'usage': {'input_tokens': 90000}})
+    consume({'type': 'assistant', 'id': 'msg-1', 'content': [], 'usage': {'input_tokens': 1000, 'cache_read_input_tokens': 20000, 'output_tokens': 50}})
+    # Duplicate/updated snapshot of the same request must not double-count turn totals.
+    consume({'type': 'assistant', 'id': 'msg-1', 'content': [], 'usage': {'input_tokens': 1000, 'cache_read_input_tokens': 20000, 'output_tokens': 100}})
+    consume({'type': 'assistant', 'id': 'msg-2', 'content': [], 'usage': {'input_tokens': 1200, 'cache_read_input_tokens': 25000, 'output_tokens': 200}})
+    consume({'type': 'assistant', 'id': 'msg-child', 'parent_tool_use_id': 'child', 'content': [], 'usage': {'input_tokens': 90000, 'output_tokens': 500}})
     consume({'type': 'result', 'usage': {'input_tokens': 219837, 'output_tokens': 1500}, 'modelUsage': {'test': {'contextWindow': 1000000}}})
     assert state['usage']['context_tokens'] == 26400
     assert state['usage']['input_tokens'] == 219837  # billing stays cumulative
     assert state['usage']['context_source'] == 'model_request'
-    assert [data['context_tokens'] for kind, data in events if kind == 'context'] == [21100, 26400]
+    ctx_events = [data for kind, data in events if kind == 'context']
+    assert [data['context_tokens'] for data in ctx_events] == [21050, 21100, 26400]
+    assert ctx_events[1]['turn_input_tokens'] == 1000 and ctx_events[1]['turn_output_tokens'] == 100
+    assert ctx_events[2]['turn_input_tokens'] == 2200 and ctx_events[2]['turn_output_tokens'] == 300
 
 
 def test_sdk_runtime_streams_background_tasks_context_window_and_compact(tmp_path):
@@ -336,7 +342,9 @@ def test_supplement_and_stop_task_http_endpoints(tmp_path):
     sid = session["id"]
 
     # When nothing is running, both return 400 clearly.
-    assert alice.post(f"/api/sessions/{sid}/turns/t1/supplement", json={"text": "补充"}).status_code == 400
+    closed = alice.post(f"/api/sessions/{sid}/turns/t1/supplement", json={"text": "补充"})
+    assert closed.status_code == 400 and closed.json()["code"] == "turn_input_closed"
+    assert not alice.get(f"/api/sessions/{sid}").json()["messages"]
     assert alice.post(f"/api/sessions/{sid}/tasks/task-1/stop").status_code == 400
 
     # Inject a fake active runtime to verify end-to-end HTTP wiring.

@@ -16,12 +16,14 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from threading import Timer
+from threading import Thread
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit
-from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
+from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urljoin, urlsplit
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
+from pulla.work.connector_policy import transport_handlers, transport_url
+from pulla.work.connector_worker import LOG_LIMIT
 from pulla.work.connector_slots import slot_key
 from pulla.work.errors import Conflict, MissingPersonalCredentials
 from pulla.work.file_contract import require_capture_data
@@ -32,18 +34,14 @@ SLOT_NAME = parameters.NAME
 DRIVERS = {"demo_finance", "http_declarative", "mcp_sealed", "python_isolated"}
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 BINDING_SOURCES = {"scope", "proposal", "slot_data", "slot_files", "const"}
-MAX_RPC_CALLS = 20
-MAX_SLOT_FILE_BYTES = 2 * 1024 * 1024
+MAX_RPC_CALLS = 100
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_SLOT_FILE_BYTES = 16 * 1024 * 1024
 
 _BLOB_READER: ContextVar[Callable[[str], bytes] | None] = ContextVar("pulla_sealed_blob_reader", default=None)
 _INLINE_SLOT_FILES: ContextVar[dict[str, dict[str, bytes]] | None] = ContextVar(
     "pulla_sealed_inline_slot_files", default=None
 )
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        raise ValueError("封印请求不能跳转到其他目标")
 
 
 def host_python_isolated_allowed(environ=None) -> bool:
@@ -93,7 +91,7 @@ _HOST_RLIMIT_PRELUDE = (
     "if _os.name != 'nt':\n"
     "    try:\n"
     "        import resource as _res\n"
-    "        _res.setrlimit(_res.RLIMIT_FSIZE, (1048576, 1048576))\n"
+    "        _res.setrlimit(_res.RLIMIT_FSIZE, (16777216, 16777216))\n"
     "        if _sys.platform.startswith('linux'):\n"
     "            _res.setrlimit(_res.RLIMIT_AS, (1073741824, 1073741824))\n"
     "    except Exception:\n"
@@ -264,18 +262,6 @@ def _render_json(value, data, credentials, request_id, optional=frozenset()):
     return value
 
 
-def _validate_https_url(url: str | None, allowed_hosts: list[str], label: str) -> None:
-    parsed = urlsplit(url or "")
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname not in allowed_hosts
-        or parsed.username
-        or parsed.password
-        or parsed.fragment
-    ):
-        raise ValueError(f"{label} 应使用白名单内的 HTTPS 地址")
-
-
 def _fn_arg_count(source: str, phase: str) -> int:
     tree = ast.parse(source)
     for node in tree.body:
@@ -299,6 +285,11 @@ def validate(spec, *, pending_base=False):
         ):
             raise ValueError("credential_slot 应为有效的凭证槽名称字符串")
     spec = dict(spec)
+    timeout = spec.get("timeout_seconds", 25)
+    if type(timeout) is not int or not 5 <= timeout <= 120:
+        raise ValueError("timeout_seconds 应为 5 到 120 的整数秒")
+    if any(type(spec.get(flag, False)) is not bool for flag in ("allow_insecure_http", "skip_tls_verify")):
+        raise ValueError("网络开关应为布尔值")
     if "param_schema" in spec:
         spec["param_schema"] = parameters.schema(spec["param_schema"])
         spec["parameters"] = [field["name"] for field in spec["param_schema"]]
@@ -370,9 +361,11 @@ def validate(spec, *, pending_base=False):
         if not isinstance(source, str) or not source.strip():
             raise ValueError("python_isolated 驱动必须提供 Python 源码字符串 source")
         try:
-            tree = ast.parse(source)
+            tree = ast.parse(source, "source")
+            if spec.get("common_source"):
+                ast.parse(spec["common_source"], "common_source")
         except SyntaxError as exc:
-            raise ValueError(f"Python 源码存在语法错误（第 {exc.lineno} 行）：{exc.msg}") from None
+            raise ValueError(f"Python SyntaxError ({exc.filename or 'source'}, 第 {exc.lineno} 行)：{exc.msg}") from None
         cases = spec.get("contract_cases", [])
         if not isinstance(cases, list):
             raise ValueError("contract_cases 应为契约样例数组")
@@ -412,15 +405,15 @@ def validate(spec, *, pending_base=False):
         for phase in phases:
             test_url = (test_cfg or {}).get(phase)
             if test_url or not pending_base:
-                _validate_https_url(test_url, hosts, f"test.{phase}")
+                transport_url(test_url, hosts, f"test.{phase}", allow_http=spec.get("allow_insecure_http"))
             prod_url = (prod_cfg or {}).get(phase)
             if prod_url:
-                _validate_https_url(prod_url, hosts, f"prod.{phase}")
+                transport_url(prod_url, hosts, f"prod.{phase}", allow_http=spec.get("allow_insecure_http"))
         # Validate optional reconcile URL if provided even when sync_receipt=True.
         for env, cfg in (("test", test_cfg), ("prod", prod_cfg)):
             extra_rec = (cfg or {}).get("reconcile")
             if extra_rec:
-                _validate_https_url(extra_rec, hosts, f"{env}.reconcile")
+                transport_url(extra_rec, hosts, f"{env}.reconcile", allow_http=spec.get("allow_insecure_http"))
     if driver == "mcp_sealed":
         if "mcp_arg_map" in spec and not isinstance(spec["mcp_arg_map"], dict):
             raise ValueError("MCP 原生参数映射应为对象")
@@ -457,16 +450,23 @@ def _redactions(credentials, *parts):
 
 
 def _redact(value, credentials):
-    if isinstance(value, dict):
-        return {_redact(key, credentials): _redact(item, credentials) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_redact(v, credentials) for v in value]
-    if isinstance(value, str):
-        secrets = {str(v) for v in credentials.values() if v}
-        secrets.update(quote(s, safe="") for s in tuple(secrets))
-        for secret in sorted(secrets, key=len, reverse=True):
-            value = value.replace(secret, "[已隐藏]")
-    return value
+    secrets = {str(v) for v in credentials.values() if v}
+    if not secrets:
+        return value
+    for secret in tuple(secrets):
+        secrets.update((quote(secret, safe=""), quote_plus(secret), json.dumps(secret, ensure_ascii=False)[1:-1]))
+    ordered = sorted(secrets, key=len, reverse=True)
+
+    def clean(item):
+        if isinstance(item, dict):
+            return {clean(key): clean(v) for key, v in item.items()}
+        if isinstance(item, list):
+            return [clean(v) for v in item]
+        if isinstance(item, str):
+            for secret in ordered:
+                item = item.replace(secret, "[已隐藏]")
+        return item
+    return clean(value)
 
 
 class SealedHandler:
@@ -479,6 +479,7 @@ class SealedHandler:
         self.service_snapshot = service_snapshot
         self.production_base = None
         self.request_log = None
+        self.diagnostics = None
         self._trial_signatures = []
 
     def _record_request(self, method, url, payload, credentials):
@@ -642,7 +643,15 @@ class SealedHandler:
             raise Conflict("读回与对账只能使用只读工具")
         from pulla.mcp.client import McpError
         connection = self.service_snapshot or service
-        source_ref = connection.get("config", {}).get("source_credential_ref")
+        source_config = connection.get("config", {})
+        if self.spec.get("connector_tool") or "timeout_seconds" in self.spec:
+            connection = {**connection, "config": {**source_config, "timeout": self.spec.get("timeout_seconds", 25)}}
+        source_slug = source_config.get("connector_slug")
+        if source_slug and source_slug != self.spec.get("connector_tool", "").partition(".")[0]:
+            raise Conflict("此专用源已关联其他系统的凭证")
+        if service.get("connector_only") and connection.get("auth_schema") and self.spec.get("connector_tool"):
+            transport_url(source_config.get("url"), self._allowed_hosts(), "专用源", allow_http=self.spec.get("allow_insecure_http"))
+        source_ref = source_config.get("source_credential_ref")
         if source_ref:
             credentials = {**self.secrets.get_json(source_ref), **credentials}
         try:
@@ -659,8 +668,13 @@ class SealedHandler:
                 conn = self.mcp.hub.open(connection, credentials)
             try:
                 credentials = _redactions(credentials, payload)
-                self._record_request("MCP", f"mcp://{service_name}/{tool_name}", payload, credentials)
-                result = conn.call(tool_name, payload)
+                entry = self._record_request("MCP", f"mcp://{service_name}/{tool_name}", payload, credentials)
+                started = time.monotonic()
+                try:
+                    result = conn.call(tool_name, payload)
+                finally:
+                    if entry is not None:
+                        entry["latency_ms"] = round((time.monotonic() - started) * 1000)
                 if isinstance(result, dict) and result.get("isError"):
                     raise Conflict("企业连接器能力返回执行错误")
                 if isinstance(result, dict) and "structuredContent" in result:
@@ -682,7 +696,7 @@ class SealedHandler:
                 conn.close()
         except McpError as exc:
             raise Conflict(_redact(str(exc), credentials)) from None
-        return _redact(result, credentials)
+        return _redact(result, _redactions(credentials, result))
 
     def _host_http(
         self,
@@ -697,6 +711,7 @@ class SealedHandler:
         use_credentials: bool = True,
         request_id: str | None = None,
         cookies: CookieJar | None = None,
+        diagnostic_secrets=None,
     ) -> dict[str, Any]:
         allowed_hosts = self._allowed_hosts()
         if not allowed_hosts:
@@ -707,7 +722,7 @@ class SealedHandler:
         if base:
             url = urljoin(base.rstrip("/") + "/", url.lstrip("/")) if not urlsplit(url).scheme else url
         url = _interpolate_template(url, {}, credentials if use_credentials else {}, request_id, url_encode=True)[0]
-        _validate_https_url(url, allowed_hosts, "ctx.http")
+        transport_url(url, allowed_hosts, "ctx.http", allow_http=self.spec.get("allow_insecure_http"))
         verb = str(method or "GET").upper()
         if verb not in HTTP_METHODS:
             raise ValueError(f"不支持的 HTTP 方法：{verb}")
@@ -755,39 +770,48 @@ class SealedHandler:
                     preview = decoded if isinstance(decoded, (list, dict)) else "[文本请求体已隐藏]"
             entry = self._record_request(verb, target_url, preview,
                                  {**credentials, **{("cookie", c.name, c.path): c.value for c in jar}})
-        opener = build_opener(NoRedirect(), HTTPCookieProcessor(jar))
+        opener = build_opener(*transport_handlers(self.spec.get("skip_tls_verify")), HTTPCookieProcessor(jar))
         started = time.monotonic()
         try:
-            with opener.open(request, timeout=15) as stream:
+            with opener.open(request, timeout=self.spec.get("timeout_seconds", 25)) as stream:
                 status_code = getattr(stream, "status", 200)
                 if entry is not None:
                     entry["status_code"] = status_code
-                raw = stream.read(1024 * 1024 + 1)
+                raw = stream.read(MAX_RESPONSE_BYTES + 1)
         except HTTPError as exc:
             if entry is not None:
                 entry["status_code"] = exc.code
             err_raw = exc.read(65536) if hasattr(exc, "read") else b""
             hidden = {**credentials, **{("cookie", c.name, c.path): c.value for c in jar}}
-            err_text = _redact(err_raw.decode("utf-8", errors="replace"), hidden)
+            err_text = err_raw.decode("utf-8", errors="replace")
+            try:
+                hidden = _redactions(hidden, json.loads(err_text))
+            except ValueError:
+                pass
+            err_text = _redact(err_text, hidden)
             return {"status": exc.code, "ok": False, "text": err_text, "data": None}
         except (URLError, TimeoutError) as exc:
             raise Conflict("系统对接接口未返回有效回执") from exc
         finally:
             if entry is not None:
                 entry["latency_ms"] = round((time.monotonic() - started) * 1000)
-        if len(raw) > 1024 * 1024:
-            raise ValueError("回执超过 1 MiB")
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError(f"回执超过 {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB")
         text = raw.decode("utf-8", errors="replace")
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError:
             parsed = None
+        if diagnostic_secrets is not None:
+            # A login may issue a temporary token used by the next call. Retain it only for
+            # redacting this invocation's outgoing diagnostics and final business receipt.
+            diagnostic_secrets.update(_redactions({}, parsed).values())
         return _redact(
             {"status": status_code, "ok": 200 <= int(status_code) < 300, "data": parsed, "text": text},
             {**credentials, **{("cookie", c.name, c.path): c.value for c in jar}},
         )
 
-    def _dispatch_rpc(self, phase: str, req: dict, doc: dict, credentials: dict, request_id: str | None = None, *, cookies=None):
+    def _dispatch_rpc(self, phase: str, req: dict, doc: dict, credentials: dict, request_id: str | None = None, *, cookies=None, diagnostic_secrets=None):
         op = req.get("__pulla_rpc__")
         if op == "http":
             if phase == "prepare":
@@ -803,6 +827,7 @@ class SealedHandler:
                 use_credentials=req.get("use_credentials", True) is not False,
                 request_id=request_id,
                 cookies=cookies,
+                diagnostic_secrets=diagnostic_secrets,
             )
         if op == "hmac_sha256":
             key = credentials.get(req.get("field"))
@@ -839,8 +864,6 @@ class SealedHandler:
             credentials = {} if phase == "prepare" else self.credentials(actor=(doc or {}).get("owner", ""))
         driver = spec["driver"]
         if driver == "python_isolated":
-            if self.request_log is not None and phase != "prepare":
-                self._record_request("PYTHON", "isolated://local/" + phase, payload, credentials)
             result = self.python(phase, payload, credentials, doc=doc or {"scope": {}, "slots": {}})
             if spec.get("transport") and phase != "prepare":
                 result = self.http(phase, result, credentials, spec["transport"], payload.get("request"))
@@ -898,7 +921,7 @@ class SealedHandler:
         )
         # Re-validate interpolated URL against allowed_hosts to prevent host confusion / traversal.
         allowed_hosts = list(config.get("allowed_hosts") or self._allowed_hosts())
-        _validate_https_url(url, allowed_hosts, f"{self.environment}.{phase}")
+        transport_url(url, allowed_hosts, f"{self.environment}.{phase}", allow_http=self.spec.get("allow_insecure_http"))
 
         headers = {"Content-Type": "application/json"}
         explicit_header_names: set[str] = set()
@@ -942,11 +965,11 @@ class SealedHandler:
         req_tag = f"，request_id={request_id}" if request_id else ""
         started = time.monotonic()
         try:
-            with build_opener(NoRedirect()).open(request, timeout=15) as stream:
+            with build_opener(*transport_handlers(self.spec.get("skip_tls_verify"))).open(request, timeout=self.spec.get("timeout_seconds", 25)) as stream:
                 status_code = getattr(stream, "status", 200)
                 if entry is not None:
                     entry["status_code"] = status_code
-                raw = stream.read(1024 * 1024 + 1)
+                raw = stream.read(MAX_RESPONSE_BYTES + 1)
         except HTTPError as exc:
             if entry is not None:
                 entry["status_code"] = exc.code
@@ -955,7 +978,11 @@ class SealedHandler:
                 err_body = exc.read(4096).decode("utf-8", "replace").strip()
             except Exception:
                 err_body = ""
-            safe_detail = _redact(err_body[:400], credentials) if err_body else (exc.reason or "")
+            try:
+                credentials = _redactions(credentials, json.loads(err_body))
+            except ValueError:
+                pass
+            safe_detail = _redact(err_body, credentials)[:400] if err_body else (exc.reason or "")
             raise Conflict(
                 f"系统对接接口返回错误（HTTP {exc.code}{req_tag}）"
                 + (f"：{safe_detail}" if safe_detail else "")
@@ -965,8 +992,8 @@ class SealedHandler:
         finally:
             if entry is not None:
                 entry["latency_ms"] = round((time.monotonic() - started) * 1000)
-        if len(raw) > 1024 * 1024:
-            raise ValueError("回执超过 1 MiB")
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError(f"回执超过 {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB")
         if phase == "capture" and not raw.strip():
             require_capture_data(None)
         if self.spec.get("connector_tool"):
@@ -976,7 +1003,7 @@ class SealedHandler:
                 if self.spec.get("output_file", "").lower().endswith(".json"):
                     raise ValueError("节点声明输出 JSON，但外部接口未返回有效 JSON") from None
                 result = {"text": raw.decode("utf-8", errors="replace"), "http_status": status_code}
-            result = _redact(result, credentials)
+            result = _redact(result, _redactions(credentials, result))
             if status_code == 202 and phase == "execute":
                 return {"status": "pending", "response": result}
             return result
@@ -985,150 +1012,90 @@ class SealedHandler:
         except (ValueError, UnicodeError):
             raise ValueError("外部接口未返回有效 JSON，请检查接口地址和响应格式") from None
 
-    def python(self, phase, payload, credentials, *, doc: dict | None = None):
+    def python(self, phase, payload, credentials, *, doc=None):
         from pulla.container.docker import runtime_mode
+        from pulla.execution import run_blocking
 
         mode = runtime_mode()
-        use_ctx = _fn_arg_count(self.spec["source"], phase) >= 2
-        with _PythonExecContext(mode=mode) as (base_cmd, popen_kw, kill_fn):
-            prelude = _HOST_RLIMIT_PRELUDE if mode == "local" else ""
-            if not use_ctx:
-                wrapper = (
-                    prelude
-                    + "import json,sys; p=json.load(sys.stdin); "
-                    "ns={}; exec(compile(p['source'],'handler.py','exec'),ns); "
-                    "print(json.dumps(ns[p['phase']](p['payload']),ensure_ascii=False))"
-                )
-                proc = subprocess.Popen(
-                    [*base_cmd, "-c", wrapper],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    **popen_kw,
-                )
-                try:
-                    stdout, _ = proc.communicate(
-                        json.dumps(dict(source=self.spec["source"], phase=phase, payload=payload), ensure_ascii=False),
-                        timeout=25,
-                    )
-                except subprocess.TimeoutExpired:
-                    kill_fn(proc)
-                    try:
-                        proc.wait(timeout=5)
-                    except Exception:
-                        pass
-                    raise Conflict("隔离处理器超时")
-                if proc.returncode or len(stdout) > 1024 * 1024:
-                    raise Conflict("隔离处理器执行失败，请检查代码、依赖和契约")
-                return json.loads(stdout)
-
-            # Host-mediated RPC proxy mode: credentials stay in the host RPC bridge (not injected into payload/env).
-            proxy_wrapper = (
-                prelude
-                + "import json,sys\n"
-                "def _rpc(msg):\n"
-                "    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + '\\n')\n"
-                "    sys.stdout.flush()\n"
-                "    line = sys.stdin.readline()\n"
-                "    if not line:\n"
-                "        raise RuntimeError('host closed rpc pipe')\n"
-                "    resp = json.loads(line)\n"
-                "    if not resp.get('ok'):\n"
-                "        raise RuntimeError(resp.get('error') or 'rpc failed')\n"
-                "    return resp['data']\n"
-                "class Ctx:\n"
-                "    def hmac_sha256(self, field, message):\n"
-                "        return _rpc({'__pulla_rpc__': 'hmac_sha256', 'field': field, 'message': message})\n"
-                "    def http(self, method, url, *, headers=None, params=None, json=None, body=None, use_credentials=True):\n"
-                "        return _rpc({'__pulla_rpc__': 'http', 'method': method, 'url': url, 'headers': headers, 'params': params, 'json': json, 'body': body, 'use_credentials': use_credentials})\n"
-                "    def call_mcp(self, service, tool, arguments=None):\n"
-                "        return _rpc({'__pulla_rpc__': 'call_mcp', 'service': service, 'tool': tool, 'arguments': arguments or {}})\n"
-                "    def slot_data(self, slot):\n"
-                "        return _rpc({'__pulla_rpc__': 'slot_data', 'slot': slot})\n"
-                "    def slot_files(self, slot):\n"
-                "        return _rpc({'__pulla_rpc__': 'slot_files', 'slot': slot}).get('files', [])\n"
-                "    def read_slot_file(self, slot, filename):\n"
-                "        return _rpc({'__pulla_rpc__': 'read_slot_file', 'slot': slot, 'filename': filename})\n"
-                "init = json.loads(sys.stdin.readline())\n"
-                "ns = {}\n"
-                "exec(compile(init['source'], 'handler.py', 'exec'), ns)\n"
-                "res = ns[init['phase']](init['payload'], Ctx())\n"
-                "sys.stdout.write(json.dumps({'__pulla_result__': res}, ensure_ascii=False) + '\\n')\n"
-                "sys.stdout.flush()\n"
-            )
-            proc = subprocess.Popen(
-                [*base_cmd, "-c", proxy_wrapper],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                **popen_kw,
-            )
-            timed_out = [False]
-
-            def _kill_on_timeout():
-                timed_out[0] = True
-                kill_fn(proc)
-
-            from pulla.execution import register_abort, check_active
-            register_abort(_kill_on_timeout)
-            check_active()
-            timer = Timer(25.0, _kill_on_timeout)
-            timer.start()
+        with _PythonExecContext(mode=mode) as (cmd, options, kill):
+            worker = Path(__file__).with_name("connector_worker.py").read_text(encoding="utf-8")
+            program = (_HOST_RLIMIT_PRELUDE if mode == "local" else "") + worker
+            proc = subprocess.Popen([*cmd, "-c", program], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, errors="replace", **options)
             try:
-                assert proc.stdin is not None and proc.stdout is not None
-                proc.stdin.write(
-                    json.dumps({"source": self.spec["source"], "phase": phase, "payload": payload}, ensure_ascii=False)
-                    + "\n"
-                )
-                proc.stdin.flush()
-                rpc_count = 0
-                cookies = CookieJar()
-                final_result = None
-                for raw_line in proc.stdout:
-                    if len(raw_line) > 1024 * 1024:
-                        raise Conflict("隔离处理器输出超过 1 MiB")
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    msg = json.loads(line)
-                    if "__pulla_rpc__" in msg:
-                        rpc_count += 1
-                        if rpc_count > MAX_RPC_CALLS:
-                            proc.stdin.write(json.dumps({"ok": False, "error": "超过单次最大受控外调次数限制"}) + "\n")
-                            proc.stdin.flush()
-                            continue
-                        try:
-                            check_active()
-                            data = self._dispatch_rpc(
-                                phase, msg, doc or {"scope": {}, "slots": {}}, credentials, payload.get("request"), cookies=cookies
-                            )
-                            proc.stdin.write(json.dumps({"ok": True, "data": data}, ensure_ascii=False) + "\n")
-                        except Exception as exc:
-                            proc.stdin.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
-                        proc.stdin.flush()
-                    elif "__pulla_result__" in msg:
-                        final_result = msg["__pulla_result__"]
-                        break
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    kill_fn(proc)
-                    raise Conflict("隔离处理器退出超时") from None
-                if timed_out[0]:
-                    raise Conflict("隔离处理器超时")
-                if proc.returncode or final_result is None:
-                    raise Conflict("隔离处理器执行失败，请检查代码、白名单与契约")
-                return final_result
+                return run_blocking(lambda: self._python_rpc(proc, phase, payload, credentials, doc or {}, kill),
+                                    timeout=self.spec.get("timeout_seconds", 25))
+            except TimeoutError:
+                raise Conflict("隔离处理器超时") from None
             finally:
-                timer.cancel()
-                try:
-                    if proc.poll() is None:
-                        kill_fn(proc)
-                except Exception:
-                    pass
+                if proc.poll() is None:
+                    kill(proc)
+                proc.wait()
 
+    def _python_rpc(self, proc, phase, payload, credentials, doc, kill):
+        from pulla.execution import check_active, register_abort
+        from pulla.work.connector_worker import LogBuffer
+
+        register_abort(lambda: kill(proc) if proc.poll() is None else None)
+        check_active()
+        stderr = LogBuffer(LOG_LIMIT)
+
+        def drain():
+            with proc.stderr as stream:
+                while chunk := stream.read(4096):
+                    stderr.write(chunk)
+
+        reader = Thread(target=drain, daemon=True)
+        reader.start()
+        cookies = CookieJar()
+        hidden = dict(credentials)
+        transient = set()
+        init = {"source": self.spec["source"], "common_source": self.spec.get("common_source", ""),
+                "phase": phase, "payload": payload, "uses_ctx": _fn_arg_count(self.spec["source"], phase) >= 2}
+        # JSON framing can expand control characters sixfold; bound the decoded business receipt separately.
+        wire_limit = 6 * MAX_RESPONSE_BYTES + 2 * LOG_LIMIT + 1024
+        with proc.stdin as stdin, proc.stdout as stdout:
+            stdin.write(json.dumps(init, ensure_ascii=False) + "\n")
+            stdin.flush()
+            calls = 0
+            while line := stdout.readline(wire_limit + 1):
+                if len(line) > wire_limit:
+                    raise Conflict("隔离处理器回执超过 5 MiB")
+                msg = json.loads(line)
+                if "__pulla_rpc__" not in msg:
+                    break
+                calls += 1
+                if calls > MAX_RPC_CALLS:
+                    raise Conflict("超过单次最大受控外调次数限制")
+                try:
+                    check_active()
+                    data = self._dispatch_rpc(phase, msg, doc, credentials, payload.get("request"), cookies=cookies, diagnostic_secrets=transient)
+                    reply = {"ok": True, "data": data}
+                except (Conflict, ValueError, OSError) as exc:
+                    reply = {"ok": False, "error": str(exc)}
+                hidden.update({("cookie", c.name, c.path, c.value): c.value for c in cookies})
+                stdin.write(json.dumps(reply, ensure_ascii=False) + "\n")
+                stdin.flush()
+            else:
+                msg = {}
+        proc.wait()
+        reader.join()
+        hidden.update({("signature", i): v for i, v in enumerate(self._trial_signatures)})
+        hidden.update({("response", v): v for v in transient})
+        if self.request_log is not None:
+            self.request_log[:] = _redact(self.request_log, hidden)
+        def bounded(text):
+            return _redact(text, hidden).encode("utf-8")[:LOG_LIMIT].decode("utf-8", "ignore")
+        logs = bounded(msg.get("debug_logs", "") + stderr.text())
+        trace = bounded(msg.get("traceback", ""))
+        if self.diagnostics is not None:
+            self.diagnostics.update(debug_logs=bounded(self.diagnostics.get("debug_logs", "") + logs), traceback=trace)
+        if proc.returncode or "__pulla_result__" not in msg:
+            raise Conflict(trace if self.diagnostics is not None and trace else "隔离 Python 处理器执行失败")
+        result = msg["__pulla_result__"]
+        if len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) > MAX_RESPONSE_BYTES:
+            raise Conflict("隔离处理器回执超过 5 MiB")
+        return _redact(result, hidden)
 
     def _allowed_proposal_keys(self) -> set[str]:
         keys = set(self.spec.get("parameters", []))

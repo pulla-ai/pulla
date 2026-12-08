@@ -568,3 +568,77 @@ async def test_clear_context_blank_studio_and_template_clone_export_import(tmp_p
         assert imported["title"] == "报销审核"
         assert imported["id"] not in {tid, dup["id"]}
         assert imported["draft"]["body"]["slots"][0]["label"] == "报销凭证"
+
+
+def test_intent_first_opening_merges_actor_fields_and_requires_human_confirmation(tmp_path, backend, monkeypatch):
+    from starlette.testclient import TestClient
+    from pulla.work.declaration import load_pack
+
+    app = create_app(tmp_path, access=Access(admins=frozenset({"admin"})), environ={})
+    client = TestClient(app, headers={"X-Pulla-Actor": "admin"})
+    sessions = app.state.harness.sessions
+    declaration = {
+        "kind": "lab_record", "title": "实验交付", "version": 1, "domain": "general", "trigger_hint": "记录实验成果",
+        "opening_fields": [{"name": "experiment", "label": "实验名称", "type": "text", "required": True},
+                           {"name": "lead", "label": "负责人", "type": "text"}],
+        "slots": [{"id": "report", "kind": "delivery", "label": "实验报告", "description": "留存本次实验的报告", "expected_files": ["report.md"]}],
+        "routes": [{"id": "standard", "label": "实验交付", "steps": ["report"]}],
+    }
+    pack = load_pack(declaration)
+    app.state.work.registry.register(pack)
+    app.state.templates.seed_builtin(declaration)
+    def post(path, **body):
+        response = client.post(path, json=body)
+        assert response.is_success, response.text
+        return response.json()
+
+    initial_count = len(sessions.list("admin"))
+    options = post("/api/work/open/options", kind="lab_record", scope={})
+    assert not options["ready"] and options["expected_files"]["report"] == ["report.md"]
+    assert len(sessions.list("admin")) == initial_count
+    created = post("/api/sessions", intended_template_kind="lab_record")
+    sid = created["id"]
+    assert created["intended_template_kind"] == "lab_record" and created["title"] == "办理：实验交付"
+    assert not created["messages"]
+
+    cards = []
+    class Assistant:
+        name = "local"
+        def run(self, request, controller):
+            assert all(fragment in request.system_prompt for fragment in ("lab_record", "记录实验成果", "experiment", "负责人", "OpenWork"))
+            update = next(tool.handler for tool in request.tools if tool.name == "OpenWork")
+            delta = ({"intent": "归档实验结果", "scope": {"lead": "张三"}} if not cards else
+                     {"scope": {"experiment": "光照试验", "lead": "  "}})
+            cards.append(update(delta))
+            return {"text": "已更新开单草稿", "runtime": self.name, "model_configured": True, "tool_trace": []}
+
+    monkeypatch.setattr(sessions, "_runtime", lambda credential: Assistant())
+    sessions.turn("admin", sid, "我要归档实验结果，负责人张三")
+    assert len(cards) == 1
+    partial = cards[0]
+    assert not partial["ready"] and partial["missing_fields"] == [{"name": "experiment", "label": "实验名称"}]
+    assert sessions.get("admin", sid)["work_card"]["scope"]["lead"] == "张三"
+    turn = sessions.store.latest_turn("admin", sid)
+    events = sessions.turn_events("admin", sid, turn["id"])["events"]
+    assert next(e["data"]["card"]["id"] for e in events if e["type"] == "work_card") == partial["id"]
+    assert client.post("/api/work/open", json={"session_id": sid, "card_id": partial["id"], "ready": True}).status_code == 400
+    sessions.turn("admin", sid, "实验名称是光照试验")
+    ready = cards[1]
+    assert ready["ready"] and not ready["missing_fields"] and ready["intent"] == partial["intent"]
+    assert ready["scope"]["experiment"] == "光照试验" and ready["scope"]["lead"] == "张三"
+    assert not sessions.get("admin", sid)["work_id"]
+    stale = client.post("/api/work/open/preview", json={"session_id": sid, "kind": "lab_record", "intent": "旧草稿",
+                        "expected_card_id": partial["id"], "scope": {"experiment": "旧值"}})
+    assert stale.status_code == 409
+    edited = post("/api/work/open/draft", session_id=sid, kind="lab_record", intent=ready["intent"],
+                  scope={**ready["scope"], "lead": "李四"}, expected_card_id=ready["id"])
+    order = post("/api/work/open", session_id=sid, card_id=edited["card_id"])
+    assert order["scope"]["lead"] == "李四"
+    assert post("/api/work/open", session_id=sid, card_id=edited["card_id"])["order_id"] == order["order_id"]
+    assert sessions.get("admin", sid)["intended_template_kind"] == ""
+    follow = post("/api/sessions", intended_template_kind="lab_record", continues=order["order_id"], continues_kind="lab_record")
+    continued = sessions.workbench.card("admin", follow["id"], "OpenWork", {"intent": "继续实验", "scope": {"experiment": "复测"}})
+    assert continued["continues"]["order_id"] == order["order_id"]
+    post("/api/work/open/cancel", session_id=follow["id"])
+    cancelled = sessions.get("admin", follow["id"])
+    assert not cancelled["work_card"] and not cancelled["intended_template_kind"]

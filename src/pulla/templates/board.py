@@ -199,7 +199,11 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
                     'spec 必须是合法 JSON 对象（不能是普通字符串），例如 {"driver":"http_declarative","kind":"action","allowed_hosts":["api.example.com"],"test":{"execute":"https://api.example.com/..."}}'
                 ) from None
         body.setdefault("forged_handlers", {})[handler_name] = validate(spec_raw)
-    elif name == "AdoptSealedLibraryTool":
+    elif name in {"AdoptSealedLibraryTool", "BindConnectorCapability"}:
+        if name == "BindConnectorCapability":
+            templates.access.require_connector_admin(actor)
+            if not any(s["id"] == args.get("step") for s in body["slots"]):
+                raise ValueError("找不到要绑定的步骤")
         lib_name = str(args.get("library_name") or args.get("name") or "").strip()
         if not templates.access.can_manage_connectors(actor):
             node = next((s for s in body["slots"] if s["id"] == args.get("step")), None)
@@ -219,6 +223,8 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
         if args.get("step"):
             slot = next((s for s in body.get("slots") or [] if s.get("id") == args["step"]), None)
             if slot is not None:
+                if name == "BindConnectorCapability":
+                    slot["kind"] = tool["kind"]
                 slot["handler"] = target_name
                 if tool.get("connector_id"):
                     slot.update(connector_tool=tool["name"], input_bindings=spec["input_bindings"],

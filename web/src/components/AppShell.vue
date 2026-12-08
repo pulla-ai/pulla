@@ -238,7 +238,7 @@ const initial = computed(() => (actor.value || "?").slice(0, 1).toUpperCase());
         <template v-if="Object.values(modules).some(Boolean)">
           <div class="nav-group">{{ t("nav.enterprise") }}</div>
           <RouterLink v-if="modules.templates" class="nav" :class="{ active: route.path.startsWith('/admin/templates') }" to="/admin/templates">{{ t("nav.templates") }}</RouterLink>
-          <RouterLink v-if="modules.connectors" class="nav" active-class="active" to="/admin/connectors">{{ t("nav.connectors") }}</RouterLink>
+          <RouterLink v-if="modules.connectors" class="nav" :class="{ active: route.path.startsWith('/admin/connectors') }" to="/admin/connectors">{{ t("nav.connectors") }}</RouterLink>
           <RouterLink v-if="modules.skills" class="nav notice-nav" active-class="active" to="/admin/skills">
             <span>{{ t("nav.skillsPool") }}</span>
             <span v-if="pendingSkillReviewCount" class="notice-badge">{{ pendingSkillReviewCount > 99 ? "99+" : pendingSkillReviewCount }}</span>

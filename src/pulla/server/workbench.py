@@ -24,62 +24,110 @@ class Workbench:
         self.templates = templates
         self.ledger = Ledger(app.work, app.access)
 
-    def preview(self, actor, sid, kind, intent, scope, *, continues=None, continues_kind=None):
-        self.sessions.store.get(actor, sid)
-        card = self.opening_details(actor, kind, intent, scope, continues=continues, continues_kind=continues_kind)
-        card["session_id"] = sid
-        self.sessions.store.set_work_card(actor, sid, card)
-        return card
+    def preview(self, actor, sid, kind, intent, scope, *, continues=None, continues_kind=None,
+                allow_partial=False, merge_partial=True, turn_id=None, intended_kind=None, expected_card_id=None):
+        store = self.sessions.store
+        store.require_session(actor, sid)
+        requested = self._scope(scope)
+        for _ in range(4):
+            with store.tx(False) as db:
+                row = db.execute("SELECT work_card,intended_template_kind,work_id FROM chat_session WHERE actor=? AND id=?",
+                                 (actor, sid)).fetchone()
+            if not row:
+                raise Missing("没有这个会话")
+            prior = json.loads(row["work_card"] or "{}")
+            if intended_kind and (row["work_id"] or row["intended_template_kind"] != intended_kind):
+                raise Conflict("本次开单已结束或模板已切换")
+            if expected_card_id is not None and (prior.get("id") or "") != expected_card_id:
+                raise Conflict("开单信息已更新，请核对最新内容")
+            chosen = kind or row["intended_template_kind"] or prior.get("kind")
+            if intended_kind and intended_kind != chosen:
+                raise Conflict("请更新用户已选定的模板")
+            values, purpose = requested, intent
+            parent_id, parent_kind = continues, continues_kind
+            if prior.get("type") == "opening" and prior.get("kind") == chosen:
+                parent = prior.get("continues") or {}
+                if not continues:
+                    parent_id, parent_kind = parent.get("order_id"), parent.get("kind")
+                if allow_partial and merge_partial:
+                    purpose = str(intent or "").strip() or prior.get("intent")
+                    previous = dict(prior.get("draft_scope", prior.get("scope") or {}))
+                    if "route" in requested and requested["route"] != previous.get("route"):
+                        previous.pop("goal", None)
+                    values = {**previous, **requested}
+                    if "route" not in requested and previous.get("route") and requested:
+                        applicable = self.work.pack(chosen).routes_for(values)
+                        if previous["route"] not in {route.id for route in applicable}:
+                            values.pop("route", None)
+                            if "goal" not in requested:
+                                values.pop("goal", None)
+            card = self.opening_details(actor, chosen, purpose, values, continues=parent_id, continues_kind=parent_kind,
+                                        allow_partial=allow_partial)
+            card["session_id"] = sid
+            with store.tx() as db:
+                if turn_id and not db.execute("SELECT 1 FROM chat_turn WHERE id=? AND actor=? AND session_id=? AND status='running'",
+                                              (turn_id, actor, sid)).fetchone():
+                    raise Conflict("本轮对话已结束")
+                changed = db.execute("""UPDATE chat_session SET work_card=?, intended_template_kind=? WHERE actor=? AND id=?
+                                        AND COALESCE(work_card,'')=? AND intended_template_kind=? AND COALESCE(work_id,'')=?""",
+                                     (json.dumps(card, ensure_ascii=False), chosen, actor, sid, row["work_card"] or "",
+                                      row["intended_template_kind"], row["work_id"] or "")).rowcount
+                if not changed:
+                    continue
+                if turn_id:
+                    store.record_event(db, turn_id, "work_card", {"card": card})
+            if turn_id:
+                store.notify_events(turn_id)
+            return card
+        raise Conflict("开单草稿正在更新，请稍后重试")
 
-    def opening_details(self, actor, kind, intent, scope, *, continues=None, continues_kind=None):
-        if not str(intent or "").strip():
-            raise ValueError("请填写本单意图")
-        scope = dict(scope or {})
-        if "ticket_id" in scope:
-            scope["ticket_id"] = str(scope["ticket_id"] or "").strip()
+    @staticmethod
+    def _scope(raw):
+        if raw is not None and not isinstance(raw, dict):
+            raise ValueError("开单字段必须是对象")
+        values = {k: v.strip() if isinstance(v, str) else v for k, v in (raw or {}).items()}
+        return {k: v for k, v in values.items() if v is not None and v != ""}
+
+    def opening_details(self, actor, kind, intent, scope, *, continues=None, continues_kind=None, allow_partial=False):
+        if not kind:
+            raise ValueError("请选择工单模板")
         self.app.access.require_template_use(actor, kind)
         pack = self.work.pack(kind)
-        for field in pack.opening_fields:
-            key = field["name"]
-            if key not in scope and "default" in field:
-                scope[key] = field["default"]
-            if field.get("required") and (scope.get(key) is None or scope[key] == ""):
-                raise ValueError("请填写" + field.get("label", field["name"]))
+        intent = str(intent or "").strip()
+        draft_scope = self._scope(scope)
+        scope = {f["name"]: f["default"] for f in pack.opening_fields if "default" in f}
+        scope.update(draft_scope)
+        missing = [] if intent else [{"name": "intent", "label": "本单意图"}]
+        missing.extend({"name": f["name"], "label": f.get("label") or f["name"]} for f in pack.opening_fields
+                       if f.get("required") and scope.get(f["name"]) in (None, ""))
+        if missing and not allow_partial:
+            raise ValueError("请填写" + "、".join(f["label"] for f in missing))
         parent = None
         if continues:
-            parent = self.work._lookup_brief(
-                actor,
-                str(continues).strip(),
-                kind=str(continues_kind).strip() if continues_kind else None,
-                allow_enterprise=True,
-                is_admin=self.app.access.is_admin(actor),
-            )
+            parent = self.work._lookup_brief(actor, str(continues).strip(), kind=continues_kind or None,
+                                             allow_enterprise=True, is_admin=self.app.access.is_admin(actor))
             if not parent:
                 raise Missing("找不到要承接的原工单或无权查看")
         preview = self.work.preview_opening(kind, intent, scope)
         route = preview["route_type"]
-        if route not in preview["routes"]:
-            raise Conflict("当前条件没有适用路线")
         goal = scope.get("goal") or route
-        scope.update(route=route, goal=goal)
-        steps, _, _ = pack.path(scope)
+        steps = []
+        if route in preview["routes"]:
+            scope.update(route=route, goal=goal)
+            steps, _, _ = pack.path(scope)
+        elif allow_partial and not draft_scope.get("route"):
+            missing.append({"name": "route", "label": "适用路线"})
+        else:
+            raise Conflict("当前条件没有适用路线")
         card_id = str(uuid4())
-        card = {
-            **preview,
-            "id": card_id,
-            "card_id": card_id,
-            "type": "opening",
-            "scope": {**scope, "goal": goal},
-            "goal": goal,
-            "steps": steps,
-            "note": "这是待确认开单卡 card_id，并非正式工单号；待本人点击确认开单后才会生成正式 order_id。",
-            **({"continues": parent} if parent else {}),
-        }
-        return card
+        return {**preview, "id": card_id, "card_id": card_id, "type": "opening", "scope": scope,
+                "draft_scope": draft_scope, "ready": not missing, "missing_fields": missing, "goal": goal,
+                "steps": steps, "expected_files": {s.id: list(s.expected_files) for s in pack.slots},
+                "note": "card_id 用于确认开单草稿，并非正式工单号。本人确认后才会生成 order_id。",
+                **({"continues": parent} if parent else {})}
 
     def open(self, actor, sid, card_id):
-        import json
-
+        self.sessions.store.require_session(actor, sid)
         if not card_id:
             raise ValueError("缺少开单卡标识")
         with self.sessions.store.tx() as db:
@@ -96,7 +144,10 @@ class Workbench:
                 if self.work.pack(kind).version != card["version"]:
                     raise Conflict("模板已更新，请重新预览")
                 self.app.access.require_template_use(actor, kind)
-                if list(self.work.pack(kind).path(card["scope"])[0]) != card["steps"]:
+                if card.get("ready") is False:
+                    raise ValueError("开单信息尚未填齐")
+                checked = self.opening_details(actor, kind, card.get("intent"), card.get("scope"))
+                if checked["steps"] != card["steps"]:
                     raise Conflict("路线已更改，请重新预览")
                 origin = {"kind": "session", "session_id": sid}
                 parent = card.get("continues")
@@ -116,7 +167,7 @@ class Workbench:
                 )
                 oid = view["order_id"]
                 db.execute(
-                    "UPDATE chat_session SET work_kind=?,work_id=?,work_card=NULL,last_open_card=?,builder_id=NULL "
+                    "UPDATE chat_session SET work_kind=?,work_id=?,work_card=NULL,last_open_card=?,builder_id=NULL,intended_template_kind='' "
                     "WHERE actor=? AND id=?",
                     (kind, oid, card_id, actor, sid),
                 )
@@ -299,7 +350,7 @@ class Workbench:
             "message": f"已在对话界面弹出安全凭证录入卡（{environment}/{status['slot']}），请等待管理员填写保存后再试跑。",
         }
 
-    def card(self, actor, sid, name, args):
+    def card(self, actor, sid, name, args, *, turn_id=None, intended_kind=None):
         if name == "ProposeTemplateDesign":
             self.templates.require_designer(actor)
             title = str(args.get("title") or "新建工单模板").strip()[:60] or "新建工单模板"
@@ -322,15 +373,14 @@ class Workbench:
                 "message": "已在对话中展示「前往工单模板设计台」直达卡，请提示设计者直接点击卡片进入设计台（当前需求与已上传材料会自动带入）。",
             }
         if name == "OpenWork":
-            return self.preview(
-                actor,
-                sid,
-                args["kind"],
-                args.get("intent"),
-                args.get("scope") or {},
-                continues=args.get("continues"),
-                continues_kind=args.get("continues_kind"),
-            )
+            scope = dict(self._scope(args.get("scope")))
+            scope.update(self._scope({k: args[k] for k in ("route", "goal") if k in args}))
+            card = self.preview(actor, sid, args.get("kind"), args.get("intent"), scope, continues=args.get("continues"),
+                                continues_kind=args.get("continues_kind"), allow_partial=True, turn_id=turn_id,
+                                intended_kind=intended_kind)
+            labels = "、".join(f["label"] for f in card["missing_fields"])
+            return {**card, "hint": f"已回填右侧表单，还缺少{labels}。请用一句话询问后继续更新。" if labels else
+                    "右侧开单信息已填齐，请引导用户核对并点击「确认开单」。"}
         if name == "ListWorkTemplates":
             return {"templates": self.templates.catalogue(actor)}
         if name == "SearchWorkLedger":
@@ -419,17 +469,11 @@ def work_routes(board):
         body = await request.json()
         sid = body.get("session_id")
         if request.url.path.endswith("/options"):
-            board.sessions.store.get(actor, sid)
-            app.access.require_template_use(actor, body.get("kind"))
-            pack = work.pack(body.get("kind"))
-            scope = {f["name"]: f["default"] for f in pack.opening_fields if "default" in f}
-            scope.update(body.get("scope") or {})
-            info = work.preview_opening(pack.kind, "", scope)
-            goal = scope.get("goal") or info["route_type"]
-            steps, _, _ = pack.path(dict(scope, goal=goal))
-            return JSONResponse({**info, "goal": goal, "steps": steps,
-                "expected_files": {slot.id: list(slot.expected_files) for slot in pack.slots}})
-        if request.url.path.endswith("/preview"):
+            if sid:
+                board.sessions.store.require_session(actor, sid)
+            return JSONResponse(board.opening_details(actor, body.get("kind"), body.get("intent"), body.get("scope"),
+                allow_partial=True, continues=body.get("continues"), continues_kind=body.get("continues_kind")))
+        if request.url.path.endswith(("/preview", "/draft")):
             return JSONResponse(
                 board.preview(
                     actor,
@@ -438,7 +482,8 @@ def work_routes(board):
                     body.get("intent"),
                     body.get("scope"),
                     continues=body.get("continues"),
-                    continues_kind=body.get("continues_kind"),
+                    continues_kind=body.get("continues_kind"), expected_card_id=body.get("expected_card_id"),
+                    allow_partial=request.url.path.endswith("/draft"), merge_partial=False,
                 )
             )
         if request.url.path.endswith("/cancel"):
@@ -446,7 +491,7 @@ def work_routes(board):
                 card = app.sessions.store.get(actor, sid).get("work_card") or {}
                 if card.get("type") != "skip" or card.get("revision") != body["revision"]:
                     raise Conflict("跳过提议已过期")
-            app.sessions.store.set_work_card(actor, sid, None)
+            app.sessions.store.set_work_card(actor, sid, None, cancel_opening=True)
             return JSONResponse({"ok": True})
         return JSONResponse(await run_in_threadpool(board.open, actor, sid, body.get("card_id")))
 
@@ -632,7 +677,7 @@ def work_routes(board):
         Route("/api/work/templates", app._catch(catalogue)),
     ]
     routes.append(Route("/api/work/open/continue", app._catch(continuation), methods=["POST"]))
-    for path in ("open/options", "open/preview", "open/cancel", "open"):
+    for path in ("open/options", "open/preview", "open/draft", "open/cancel", "open"):
         routes.append(Route("/api/work/" + path, app._catch(opening), methods=["POST"]))
     routes.append(Route(root, app._catch(order), methods=["GET", "PATCH", "DELETE"]))
     for suffix in ("/history", "/dialogue", "/export", "/artifacts/{sha}/text", "/artifacts/{sha}"):

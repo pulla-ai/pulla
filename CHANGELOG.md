@@ -2,6 +2,15 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.2.2] - 2026-12-08
+
+### Highlights
+
+- **Connector Authoring Studio & Dedicated MCP Sources**: Added the dedicated Connector Studio (`/api/connectors/studio`), agent-assisted connector authoring (`UpsertEnterpriseConnector`, `RegisterConnectorMcpSource`, `CheckCredentialSlot`, `RequestCredentialSlot`, `BindConnectorCapability`), and structured `structure_only` network inspection in the browser worker (`runtime.mjs`) so administrators can inspect request/response schemas and author connectors without exposing plaintext secrets (`connector_policy.py`, `reject_literals`, `redact_material`).
+- **Per-Run Connector Cookie Jar & Common Scripts**: Added `common_source` shared helper modules (`from common import ...`), `session-auth-demo.connector.json` example pack, explicit TLS/HTTP system toggles (`allow_insecure_http`, `skip_tls_verify`), and isolated worker execution via `connector_worker.py`.
+- **Chat Execution Modes & Full-Auto Consent**: Added per-session execution mode selection (`strict`, `default`, `permissive`, `full_auto`), enterprise `allow_full_auto` policy toggle with revision tracking, and explicit 3-step `FullAutoConsentModal` acknowledgment (`src/pulla/settings/execution.py`).
+- **Token/Context Tracking & UI Improvements**: Improved per-request token usage deduplication and remembered model context windows (`sdkhost/runtime.py`), enhanced OpeningCard/Workbench/Ledger/CapabilityEditor/RequestPreview UX, and updated connector & skill documentation (`docs/CONNECTORS.md`, `skills/pulla/SKILL.md`).
+
 ## [0.2.1] - 2026-12-07
 
 ### Fixes & Improvements

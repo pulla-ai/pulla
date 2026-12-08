@@ -62,7 +62,7 @@ def run_blocking(function, *, timeout=None, discard=None):
     if parent is None and timeout is None:
         return function()
     scope = ExecutionScope(lambda: bool(parent and (parent.cancelled.is_set() or parent.stopped())),
-                           timeout=timeout if timeout is not None else 1800)
+                           timeout=timeout if timeout is not None else 3600)
     if parent:
         scope.deadline = min(scope.deadline, parent.deadline)
         parent.register(scope.cancel)

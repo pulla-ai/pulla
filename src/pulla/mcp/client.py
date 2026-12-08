@@ -15,8 +15,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urljoin, urlsplit
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+
+
+MAX_MCP_MESSAGE_BYTES = 5 * 1024 * 1024
 
 
 class McpError(RuntimeError):
@@ -97,6 +101,8 @@ def default_open(service: dict, credentials: dict, *, timeout: float | None = No
         if not service.get("_data_dir") or not service.get("_actor"):
             raise McpError("stdio MCP 缺少账号容器绑定，拒绝在宿主启动")
         return StdioConnection.open(service, credentials, timeout=timeout)
+    if transport == "sse":
+        return SseConnection.open(service, credentials, timeout=timeout)
     if transport == "http":
         return HttpConnection.open(service, credentials, timeout=timeout)
     raise McpError(f"不支持的传输方式：{transport}")
@@ -116,6 +122,7 @@ def _env_from_schema(service: dict, credentials: dict) -> dict[str, str]:
 
 def _headers_from_schema(service: dict, credentials: dict) -> dict[str, str]:
     headers = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
+    headers.update({k.lower(): v for k, v in service.get("config", {}).get("headers", {}).items()})
     for item in service.get("auth_schema") or []:
         key = item.get("key")
         header = item.get("header")
@@ -136,12 +143,12 @@ class StdioConnection:
     instead of hanging the API process.
     """
 
-    def __init__(self, process: subprocess.Popen, *, framing: str = "line", timeout: float = 30, stderr=None, secrets=(), lease=None):
+    def __init__(self, process: subprocess.Popen, *, framing: str = "line", timeout: float = 90, stderr=None, secrets=(), lease=None):
         self.process = process
         self.lease = lease
         self._request_lock = threading.Lock()
         self.framing = framing
-        self.timeout = float(timeout or 30)
+        self.timeout = float(timeout or 90)
         self._stderr = stderr
         self._secrets = [str(v) for v in secrets if v]
         self._id = 0
@@ -187,7 +194,7 @@ class StdioConnection:
         return cls(
             process,
             framing=str(config.get("framing") or "line"),
-            timeout=timeout or float(config.get("timeout") or 30),
+            timeout=timeout or float(config.get("timeout") or 90),
             stderr=err,
             lease=lease,
             secrets=list((credentials or {}).values()),
@@ -259,6 +266,8 @@ class StdioConnection:
             if message is _EOF:
                 self._inbox.put(_EOF)
                 raise McpError(self._exit_reason())
+            if isinstance(message, McpError):
+                raise message
             if isinstance(message, Exception):
                 raise McpError(f"MCP 输出无法解析：{message.__class__.__name__}")
             if "method" in message and "id" in message and message.get("id") != message_id:
@@ -316,16 +325,24 @@ class StdioConnection:
             return
         try:
             while True:
-                line = stream.readline()
+                line = stream.readline(MAX_MCP_MESSAGE_BYTES + 2)
                 if not line:
                     break
+                if len(line.rstrip(b"\r\n")) > MAX_MCP_MESSAGE_BYTES:
+                    raise McpError("MCP 回执超过 5 MiB")
                 text = line.strip()
                 if not text:
                     continue
                 if text.lower().startswith(b"content-length:"):
                     length = int(text.split(b":", 1)[1].strip())
+                    if not 0 <= length <= MAX_MCP_MESSAGE_BYTES:
+                        raise McpError("MCP 回执超过 5 MiB 或长度无效")
+                    header_bytes = len(line)
                     while True:  # skip remaining headers up to the blank line
-                        extra = stream.readline()
+                        extra = stream.readline(65537)
+                        header_bytes += len(extra)
+                        if header_bytes > 65536:
+                            raise McpError("MCP 消息头过长")
                         if not extra or not extra.strip():
                             break
                     body = stream.read(length)
@@ -340,15 +357,18 @@ class StdioConnection:
                     self._inbox.put(json.loads(text.decode("utf-8")))
                 except ValueError as exc:
                     self._inbox.put(exc)
-        except Exception:
-            pass
+        except McpError as exc:
+            self._inbox.put(exc)
+        except (OSError, ValueError) as exc:
+            self._inbox.put(exc)
         self._inbox.put(_EOF)
 
 
 class HttpConnection:
-    def __init__(self, url: str, headers: dict[str, str], timeout: float = 30, secrets=()):
+    def __init__(self, url: str, headers: dict[str, str], timeout: float = 90, secrets=(), *, handlers=None):
         self._request_lock = threading.Lock()
         self.url = url
+        self.handlers = handlers
         self.headers = dict(headers)
         self.timeout = timeout
         self._secrets = [str(v) for v in secrets if v]
@@ -369,10 +389,16 @@ class HttpConnection:
         url = config.get("url")
         if not url:
             raise McpError("企业登记里缺少 HTTP 地址")
+        from pulla.work.connector_policy import transport_handlers, transport_url
+        handlers = None
+        if config.get("connector_transport") or service.get("connector_only"):
+            transport_url(url, [urlsplit(url).hostname], "MCP", allow_http=config.get("allow_insecure_http"))
+            handlers = transport_handlers(config.get("skip_tls_verify"))
         return cls(
             url,
             _headers_from_schema(service, credentials),
-            timeout=timeout or float(config.get("timeout") or 30),
+            handlers=handlers,
+            timeout=timeout or float(config.get("timeout") or 90),
             secrets=list((credentials or {}).values()),
         )
 
@@ -409,18 +435,20 @@ class HttpConnection:
         )
         try:
             from pulla.network import cancellation_handlers
-            opener = urllib.request.build_opener(*cancellation_handlers())
+            opener = urllib.request.build_opener(*(self.handlers or cancellation_handlers()))
             with opener.open(request, timeout=self.timeout) as response:
-                raw_bytes = response.read(4 * 1024 * 1024 + 1)
-                if len(raw_bytes) > 4 * 1024 * 1024:
-                    raise McpError("MCP 响应超过 4 MiB，请缩小查询或分批读取")
-                raw = raw_bytes.decode("utf-8")
                 ctype = response.headers.get("content-type", "")
                 session_id = response.headers.get("mcp-session-id")
                 if session_id:
                     self.headers["mcp-session-id"] = session_id
+                if "text/event-stream" in ctype:
+                    return _sse_result(response, payload.get("id"))
+                raw_bytes = response.read(MAX_MCP_MESSAGE_BYTES + 1)
+                if len(raw_bytes) > MAX_MCP_MESSAGE_BYTES:
+                    raise McpError("MCP 响应超过 5 MiB")
+                raw = raw_bytes.decode("utf-8")
         except urllib.error.HTTPError as exc:
-            exc.read()
+            exc.close()
             hint = {401: "（未授权，检查凭据）", 403: "（无权限）", 404: "（地址不对）"}.get(exc.code, "")
             raise McpError(f"MCP 接口返回 {exc.code}{hint}") from None
         except urllib.error.URLError as exc:
@@ -429,9 +457,70 @@ class HttpConnection:
             raise McpError(f"无法连接 MCP 服务（{_redact(detail, self._secrets)}）") from None
         except (TimeoutError, OSError) as exc:
             raise McpError(f"MCP 服务 {int(self.timeout)} 秒内没有响应（{exc.__class__.__name__}）") from None
-        if "text/event-stream" in ctype:
-            return _from_sse(raw)
         return json.loads(raw) if raw.strip() else {}
+
+
+def _sse_events(stream):
+    data, kind, size = [], "message", 0
+    while line := stream.readline(MAX_MCP_MESSAGE_BYTES + 1):
+        size += len(line)
+        if size > MAX_MCP_MESSAGE_BYTES:
+            raise McpError("MCP SSE 事件超过 5 MiB")
+        line = line.decode("utf-8").rstrip("\r\n")
+        if not line:
+            if data:
+                yield kind, "\n".join(data)
+            kind, data, size = "message", [], 0
+        elif line.startswith("event:"):
+            kind = line[6:].strip()
+        elif line.startswith("data:"):
+            data.append(line[5:].lstrip())
+
+
+def _sse_result(stream, request_id):
+    if request_id is None:
+        return {}
+    for kind, data in _sse_events(stream):
+        if kind == "message":
+            message = json.loads(data)
+            if message.get("id") == request_id and ("result" in message or "error" in message):
+                return message
+    raise McpError("MCP SSE 连接在返回结果前关闭")
+
+
+class SseConnection(HttpConnection):
+    """Legacy MCP SSE uses a persistent GET and a separate same-origin POST endpoint."""
+
+    def __init__(self, url, headers, timeout=90, secrets=(), *, handlers=None):
+        from pulla.execution import register_abort
+        self.opener = urllib.request.build_opener(*(handlers or ()))
+        self.stream = self.opener.open(urllib.request.Request(url, headers={**headers, "accept": "text/event-stream"}), timeout=timeout)
+        register_abort(self.close)
+        try:
+            for kind, path in _sse_events(self.stream):
+                if kind == "endpoint":
+                    target = urlsplit(urljoin(url, path))
+                    origin = urlsplit(url)
+                    if ((target.scheme, target.netloc) != (origin.scheme, origin.netloc) or target.fragment
+                            or target.username is not None):
+                        raise McpError("MCP SSE 返回了不同来源的提交地址")
+                    self.endpoint = target.geturl()
+                    break
+            else:
+                raise McpError("MCP SSE 未返回提交地址")
+            super().__init__(url, headers, timeout, secrets, handlers=handlers)
+        except BaseException:
+            self.close()
+            raise
+
+    def _post(self, payload):
+        req = urllib.request.Request(self.endpoint, data=json.dumps(payload).encode(), headers=self.headers)
+        with self.opener.open(req, timeout=self.timeout):
+            pass
+        return _sse_result(self.stream, payload.get("id"))
+
+    def close(self):
+        self.stream.close()
 
 
 def _from_sse(raw: str) -> dict:

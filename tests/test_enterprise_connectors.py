@@ -165,7 +165,8 @@ def test_bound_inputs_preview_human_dispatch_and_immutable_version(external, tmp
 
 
 @pytest.mark.skipif(os.environ.get("PULLA_RUN_SEALED_TEST") != "1", reason="显式启用本机 Docker 集成")
-def test_python_connector_host_proxy_and_capture_proposal(external, tmp_path):
+def test_python_connector_host_proxy_and_capture_proposal(external, tmp_path, monkeypatch):
+    monkeypatch.setenv("PULLA_RUNTIME", "docker")
     base, calls = external
     client = client_at(tmp_path / "app")
     root = system(client, base)

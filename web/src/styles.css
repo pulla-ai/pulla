@@ -830,8 +830,10 @@ body:has(.login-page) { overflow: auto; height: auto; }
   overflow: auto;
 }
 
-/* Chat occupies the stage; the stage itself must not scroll. */
-.stage:has(.chat-page) {
+/* Chat & Studio pages occupy the stage; the stage itself must not scroll. */
+.stage:has(.chat-page),
+.stage:has(.lamp-studio),
+.stage:has(.connector-studio) {
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -959,7 +961,9 @@ body:has(.login-page) { overflow: auto; height: auto; }
     min-height: 0;
     overflow: auto;
   }
-  .stage:has(.chat-page) {
+  .stage:has(.chat-page),
+  .stage:has(.lamp-studio),
+  .stage:has(.connector-studio) {
     overflow: hidden;
   }
   .shell.chat-shell,
@@ -2068,6 +2072,8 @@ select {
   flex-direction: column;
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
+.execution-banner { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .3rem .8rem; padding: 7px 16px; color: #70420c; background: #fcf1dd; border-bottom: 1px solid #ead6ad; font-size: .8rem; }
+.execution-banner button { font: inherit; font-weight: 650; color: inherit; padding: 2px 0; border: 0; background: none; text-decoration: underline; cursor: pointer; }
 .composer-box:focus-within {
   border-color: #cbbba1;
   box-shadow: 0 4px 18px rgba(28, 25, 20, 0.07), 0 0 0 3px rgba(138, 75, 18, 0.06);
@@ -2210,6 +2216,13 @@ select {
 }
 .composer-tools .model-switcher {
   gap: 6px;
+}
+.composer-tools .model-switcher .ms-select {
+  height: 28px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1;
+  border-radius: 8px;
 }
 .composer-tools .model-switcher .btn.compact {
   height: 28px;

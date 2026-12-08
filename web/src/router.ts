@@ -47,6 +47,7 @@ export const router = createRouter({
         },
         { path: "admin/templates", component: TemplateList, meta: { admin: true, design: true, titleKey: "route.adminTemplates" } },
         { path: "admin/connectors", component: () => import("./components/connectors/EnterpriseConnectors.vue"), meta: { admin: true, titleKey: "route.adminConnectors" } },
+        { path: "admin/connectors/studio/:sessionId?", component: () => import("./components/connectors/ConnectorStudio.vue"), meta: { admin: true, titleKey: "connector.author.studio" } },
         { path: "admin/settings", component: () => import("./components/EnterpriseSettings.vue"), meta: { admin: true, titleKey: "route.adminSettings" } },
         {
           path: "admin/templates/:templateId",

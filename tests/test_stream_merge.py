@@ -105,4 +105,5 @@ def test_narration_detector():
     assert is_process_narration("Let me look at the draft.")
     assert is_process_narration("我先看看已有材料。")
     assert not is_process_narration("草稿已按请假申请写好，要交齐三项。")
+    assert not is_process_narration("The draft is ready with all three required deliverables.")
     assert not is_process_narration("我先按最常见的请假申请来理解，" + "要交齐请假时间、事由和交接说明。" * 10)

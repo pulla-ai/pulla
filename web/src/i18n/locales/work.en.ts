@@ -1,6 +1,9 @@
 import type { workZh } from "./work.zh";
 
 export const workEn = {
+  "ledger.stepBadge.autoBy": "Executed automatically by {by} (Full Auto)",
+  "ledger.stepBadge.autoDispatched": "Sent automatically by {by} (Full Auto)",
+  "ledger.stepBadge.autoSent": "Sent automatically by {by} (Full Auto). Receipt pending.",
   // Common / shared
   "work.listSep": ", ",
   "work.cancel": "Cancel",
@@ -135,6 +138,13 @@ export const workEn = {
 
   // OpeningCard.vue
   "work.opening.title": "Confirm Work Order",
+  "work.opening.greeting": "Let's start “{title}”. What would you like to deliver? You can also drop in supporting files. I’ll fill in the opening details as we talk, ready for your review.",
+  "work.opening.greetingRequired": "Let's start “{title}”. Tell me what you want to deliver and share {fields}. {optional}You can also drop in files. I’ll fill in the opening details as we talk.",
+  "work.opening.greetingOptional": "If you have {fields}, you can include those too. ",
+  "work.opening.required": "Needed",
+  "work.opening.stillMissing": "Still needed: {labels}",
+  "work.opening.select": "Select an option",
+  "work.opening.unavailable": "This template is unavailable for your account.",
   "work.opening.subtitle": "Review steps, required files, and endpoint before starting.",
   "work.opening.continuesFrom": "↖ Follow-up to: {target}",
   "work.opening.templateLabel": "Work Order Template",

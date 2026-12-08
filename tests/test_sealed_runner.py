@@ -108,7 +108,8 @@ def test_https_preview_and_idempotent_receipt_use_environment_slots(tmp_path, mo
 
 
 @pytest.mark.skipif(os.getenv("PULLA_RUN_SEALED_TEST") != "1", reason="显式启用本机 Docker 隔离联调")
-def test_isolated_python_contract_and_credential_environments(tmp_path):
+def test_isolated_python_contract_and_credential_environments(tmp_path, monkeypatch):
+    monkeypatch.setenv("PULLA_RUNTIME", "docker")
     from pulla.server.app import create_app
     from pulla.templates.access import Access
     from starlette.testclient import TestClient

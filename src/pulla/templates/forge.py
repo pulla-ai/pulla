@@ -136,7 +136,7 @@ class Forge:
             )
         return {"name": name, "sha256": digest, "result": result, "request_preview": requests}
 
-    def run_sample(self, spec, sample, snapshots, *, request_log=None, actor=""):
+    def run_sample(self, spec, sample, snapshots, *, request_log=None, diagnostics=None, actor=""):
         handler = self._handler(
             spec,
             environment="test",
@@ -145,6 +145,7 @@ class Forge:
             service_snapshot=snapshots.get("test"),
         )
         handler.request_log = request_log
+        handler.diagnostics = diagnostics
         cases = spec.get("contract_cases", [])
         if spec["driver"] == "python_isolated":
             from pulla.work.sealed_runner import _fn_arg_count

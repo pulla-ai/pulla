@@ -67,6 +67,20 @@ export interface CatalogueItem {
   lamps?: TemplateLampPreview[];
   opening_fields: Field[];
 }
+export interface OpeningInput {
+  kind: string;
+  intent?: string;
+  scope?: Record<string, unknown>;
+  continues?: string;
+  continues_kind?: string;
+}
+export function openingLocation(template: Pick<CatalogueItem, "kind" | "title"> & Partial<CatalogueItem>, parent?: OrderBrief) {
+  return {
+    path: "/chat/new",
+    query: { template: template.kind, ...(parent ? { continues: parent.order_id, continues_kind: parent.kind } : {}) },
+    state: { openingTemplate: JSON.stringify({ kind: template.kind, title: template.title, opening_fields: template.opening_fields || [] }) },
+  };
+}
 export interface Collaborator {
   actor: string;
   is_admin: boolean;
@@ -90,6 +104,10 @@ export interface OrderBrief {
   owner?: string;
 }
 export interface WorkCard {
+  opening_fields?: Field[];
+  ready?: boolean;
+  missing_fields?: { name: string; label: string }[];
+  draft_scope?: Record<string, unknown>;
   brief?: string;
   domain?: string;
   type: string;
@@ -141,6 +159,7 @@ export interface Lamp {
   skip_reason?: string;
   expected_files?: string[];
   confirmed_by?: string;
+  confirmation_mode?: "manual" | "full_auto" | null;
   skill?: string;
   method?: { skill: string; hint: string };
 }
@@ -167,7 +186,7 @@ export interface Order {
   template_version: number;
   goal_met: boolean;
   next: string;
-  frozen?: { step: string; request?: string; sent_at?: string; message: string };
+  frozen?: { step: string; request?: string; sent_at?: string; by?: string; confirmation_mode?: "manual" | "full_auto"; message: string };
   last_cascade?: {
     revision: number;
     prev_revision: number;
@@ -213,6 +232,8 @@ export interface LedgerRow {
   subject?: string;
   result_summary?: string;
   confirmed_by?: string | null;
+  confirmation_mode?: "manual" | "full_auto" | null;
+  confirmation_event?: string | null;
   continues_summary?: string | null;
   continued_count?: number;
   domain: string;

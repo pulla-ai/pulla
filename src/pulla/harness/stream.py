@@ -28,9 +28,6 @@ def is_process_narration(segment: str) -> bool:
         return False
     if _NARRATION.match(text):
         return True
-    # A short line with no CJK at all in a Chinese product is an internal note.
-    if not re.search(r"[\u4e00-\u9fff]", text) and re.search(r"[A-Za-z]{3,}", text):
-        return True
     return False
 
 

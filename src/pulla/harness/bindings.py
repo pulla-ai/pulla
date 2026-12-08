@@ -22,6 +22,16 @@ from pulla.harness.runtime import InProcessTool, ModelCredential, TurnRequest
 from pulla.harness.template_assistant import TEMPLATE_TOOLS, TemplateAssistant, template_profile
 
 
+CONNECTOR_AUTHORING_PROMPT = """
+MCP 地址：登记连接器专用源，核对只读/写入与原生参数，封装所需能力后实跑测试环境。
+旧脚本、cURL、API 文档：提取接口结构，将密钥替换为 ${cred.field}，不得复述密钥、写入代码或传给工具。
+先声明凭证字段，再调 RequestCredentialSlot(connector_slug,environment) 请管理员在加密卡片录入。已在对话中粘贴的测试密钥建议轮换。
+共用的登录和签名函数写入 common_source，由能力 from common import；使用 ctx.http 和 ctx.hmac_sha256。
+凭试跑的请求、脱敏日志与错误行号修正实现。测试写操作先与管理员确认目标和样例，成功后才能报告通过。
+只有系统名时，帮助查找文档、列出所需字段；只有后台账号时，在授权的系统内开启云电脑与内置浏览器，
+让管理员自行登录及处理 2FA，随后阅读业务页面和脱敏的请求结构；不提取登录口令、会话 Cookie 或认证头。
+"""
+
 TEMPLATE_USER_LANGUAGE = """
 
 ## 对管理员说话的用语
@@ -201,12 +211,30 @@ def chat_request(
     board=None,
     builder_id=None,
     builder_sandbox: bool = False,
+    connector_studio: bool = False,
+    connector_id=None,
     permission_level: str = "default",
+    turn_id: str = "",
+    intended_kind: str | None = None,
+    opening_card: dict | None = None,
     sandbox_ok: bool = True,
     tool_policy: dict | None = None,
     command_allows: list | None = None,
     non_interactive: bool = False,
 ) -> TurnRequest:
+    current_permission = None
+    authorize_dispatch = None
+    if session_store is not None:
+        from functools import partial
+        settings = session_store.execution
+        initial = settings.session(actor, session_id)
+        if non_interactive and initial["effective_permission_level"] == "full_auto":
+            initial["effective_permission_level"] = "default"
+        permission_level = initial["effective_permission_level"]
+        current_permission = partial(settings.turn_level, actor, session_id, initial)
+        if work and turn_id and permission_level == "full_auto" and not non_interactive:
+            authorize_dispatch = partial(settings.authorize_dispatch, actor, session_id, turn_id, work["kind"],
+                                         work.get("order_id") or work.get("id"), initial["full_auto_accepted_at"])
     browser = browser or UnavailableBrowser()
     file_grants = None
     file_access = None
@@ -233,12 +261,35 @@ def chat_request(
         mcp_service=mcp_service,
         browser=browser,
         file_grants=file_grants,
+        connector_inspection=bool(connector_studio or (builder_id and board and board.templates.access.can_manage_connectors(actor))),
     )
     use_native_fs = runtime_name in {"sdk", "docker"}
     allow_fs = use_native_fs
     allow_bash = use_native_fs and sandbox_ok
     tools = []
-    if builder_id:
+    if connector_studio:
+        if board is None:
+            raise ValueError("缺少接入工作台")
+        board.templates.access.require_connector_admin(actor)
+        work, frozen_mcp = None, {}
+        allow_fs = use_native_fs and builder_sandbox
+        allow_bash = allow_fs and sandbox_ok
+        prompt = "你是企业连接器接入助手。帮助管理员在测试环境接入并验证获授权的业务系统。"
+        if connector_id:
+            prompt += "\n当前目标系统：" + board.templates.connectors.get(connector_id)["slug"]
+        if not builder_sandbox and session_store is not None:
+            # Include only explicitly uploaded session materials. Binary material can be opened in the sandbox.
+            paths = session_store.uploaded_files(actor, session_id)[:8]
+            for path in paths:
+                try:
+                    with workspace.resolve(path).open("rb") as f:
+                        sample = f.read(8192).decode("utf-8")
+                except (UnicodeError, ValueError, OSError):
+                    prompt += f"\n已上传 {path}，可开启云电脑阅读。"
+                else:
+                    from pulla.work.connector_policy import redact_material
+                    text += f"\n\n用户上传的参考材料 {path}：\n{redact_material(sample)}"
+    elif builder_id:
         # Dedicated Template Builder Agent: strictly isolated from generic CHAT_PROMPT and end-user OpenWork!
         tpl_detail = None
         if board is not None:
@@ -317,19 +368,24 @@ def chat_request(
         prompt = "\n\n".join(part for part in (PULLA_MISSION, RESIDENT, profile.prompt) if part)
         prompt += "\n\n" + (_CURRENT_FILES_NOTICE if use_native_fs else _desktop_files_summary(workspace))
         if use_native_fs:
-            prompt += (
-                "\n\n当前工作目录为 .（本会话独立目录；个人容器文件位于 /pulla，首次访问会话外文件须申请授权），会话内使用相对路径；获批的会话外文件使用容器绝对路径，工单交付仍需本会话内的真实文件，可使用 Read、Write、Edit、Glob、Grep。"
-                "命令执行（Bash）默认只可读写本会话目录，批准目录访问后才可操作对应范围；运行时密钥和浏览器登录状态不属于工作文件。"
-                "技能仍用 ListSkills / ReadSkill 阅读，迭代个人技能用 CheckoutPersonalSkill / SavePersonalSkill；不要使用 SDK 自带的 Skill 工具。"
-                "个人容器目录：/pulla/files 存放长期文件，/pulla/projects 存放项目，/pulla/downloads 存放下载，/pulla/sessions/<id> 是各会话工作目录。查看、搜索或修改本会话目录外文件前，用 RequestFileAccess(source='container', path='具体目录绝对路径', mode='read' 或 'write', reason='用途') 申请授权。授权后可直接用 Read/Write/Edit/Glob/Grep/Bash 操作原目录，无须复制。遇到 Permission denied 不要换工具绕过，申请对应路径权限；不要未经授权宣称看过其他会话文件。浏览器登录态和 SDK 状态在工作文件区之外，由系统管理。"
-                "需要一次向用户收集多个结构化字段或确认参数时，用 RequestUserInteraction 弹出交互表单；简单单选/多选优先用 AskUserQuestion。"
-            )
             if runtime_name == "docker":
                 prompt += (
+                    "\n\n当前工作目录为 .（本会话独立目录；个人容器文件位于 /pulla，首次访问会话外文件须申请授权），会话内使用相对路径；获批的会话外文件使用容器绝对路径，工单交付仍需本会话内的真实文件，可使用 Read、Write、Edit、Glob、Grep。"
+                    "命令执行（Bash）默认只可读写本会话目录，批准目录访问后才可操作对应范围；运行时密钥和浏览器登录状态不属于工作文件。"
+                    "技能仍用 ListSkills / ReadSkill 阅读，迭代个人技能用 CheckoutPersonalSkill / SavePersonalSkill；不要使用 SDK 自带的 Skill 工具。"
+                    "个人容器目录：/pulla/files 存放长期文件，/pulla/projects 存放项目，/pulla/downloads 存放下载，/pulla/sessions/<id> 是各会话工作目录。查看、搜索或修改本会话目录外文件前，用 RequestFileAccess(source='container', path='具体目录绝对路径', mode='read' 或 'write', reason='用途') 申请授权。授权后可直接用 Read/Write/Edit/Glob/Grep/Bash 操作原目录，无须复制。遇到 Permission denied 不要换工具绕过，申请对应路径权限；不要未经授权宣称看过其他会话文件。浏览器登录态和 SDK 状态在工作文件区之外，由系统管理。"
+                    "需要一次向用户收集多个结构化字段或确认参数时，用 RequestUserInteraction 弹出交互表单；简单单选/多选优先用 AskUserQuestion。"
                     "\n当前运行在单账号云电脑容器中：预装了 Python 办公/数据库（pandas/openpyxl/pypdf/python-docx/Pillow/httpx/bs4/lxml）、"
                     "Node/npm、uv、poppler（pdftotext/pdfinfo/pdftoppm）、jq、rg、sqlite3 等工具；"
                     "遇到依赖或网络异常可运行 pulla-doctor / pulla-netcheck 自检（不要打印代理或凭据）。"
                     "网页操作统一走内置 Browser / BrowserExecute，不要另起第二个浏览器。"
+                )
+            else:
+                prompt += (
+                    "\n\n当前运行在本机免 Docker 模式：当前工作目录为 .（本会话独立目录），会话内优先使用相对路径，可使用 Read、Write、Edit、Glob、Grep 与沙箱 Bash。"
+                    "所有新建、修改、删除与临时依赖安装都只能写入当前会话目录 . 内（如需临时安装 Python 包，请使用 `python3 -m pip install --target .pulla/libs ...` 并配合 `PYTHONPATH=.pulla/libs python3 ...`）；全自动执行模式下允许读取会话目录外的本机文件与系统资源（如工具、字体、参考资料），但依然禁止向会话目录外写入。工单交付必须使用本会话内的真实文件。"
+                    "技能仍用 ListSkills / ReadSkill 阅读，迭代个人技能用 CheckoutPersonalSkill / SavePersonalSkill；不要使用 SDK 自带的 Skill 工具。"
+                    "需要一次向用户收集多个结构化字段或确认参数时，用 RequestUserInteraction 弹出交互表单；简单单选/多选优先用 AskUserQuestion。"
                 )
             tools.extend(
                 _as_tools(
@@ -377,9 +433,10 @@ def chat_request(
                 )
             )
 
-    if (not builder_id or allow_fs) and browser.available():
+    exploring = builder_sandbox if connector_studio else not builder_id or allow_fs
+    if exploring and browser.available():
         tools.extend(_as_tools(BROWSER_TOOLS, handler.handle, auto_allow=True))
-    if (not builder_id or allow_fs) and handler.web.available():
+    if exploring and handler.web.available():
         from pulla.browser.net import NET_TOOLS
 
         tools.extend(_as_tools(NET_TOOLS, handler.handle, auto_allow=True))
@@ -401,9 +458,12 @@ def chat_request(
                 )
             )
     if board is not None:
-        from pulla.harness.work_tools import discovery_tools, builder_tools
-
-        if builder_id:
+        from pulla.harness.work_tools import discovery_tools, builder_tools, connector_tools
+        if (connector_studio or builder_id) and board.templates.access.can_manage_connectors(actor):
+            prompt += CONNECTOR_AUTHORING_PROMPT
+        if connector_studio:
+            tools.extend(connector_tools(board, actor, session_id))
+        elif builder_id:
             prompt += "\n模板的适用场景请写明具体业务触发条件和交付物。涉及金额、改价或状态写回，可建议增加读回核验步骤，由设计者决定。"
             tools.extend(builder_tools(board, actor, session_id, builder_id))
             try:
@@ -440,8 +500,14 @@ def chat_request(
                     "直接调用 ProposeTemplateDesign 展示「前往工单模板设计台」直达卡，"
                     "自动带入当前需求与已上传材料进入模板设计台。"
                 )
-            tools.extend(discovery_tools(board, actor, session_id))
-            if not work:
+            draft = opening_card if (opening_card or {}).get("type") == "opening" else {}
+            chosen_kind = intended_kind or draft.get("kind")
+            tools.extend(discovery_tools(board, actor, session_id, turn_id=turn_id, intended_kind=intended_kind))
+            if not work and chosen_kind:
+                from pulla.harness.prompts import opening_context
+                board.app.access.require_template_use(actor, chosen_kind)
+                prompt += "\n\n" + opening_context(work_service.pack(chosen_kind).template(), draft)
+            elif not work:
                 catalogue_text = format_catalogue(work_service.catalogue(actor=actor))
                 if catalogue_text:
                     prompt += "\n\n" + catalogue_text
@@ -466,7 +532,7 @@ def chat_request(
             )
         from pulla.executor.attention import focus
 
-        ctx_text = work_context_block(work_view, recommended, related_cases=related_cases)
+        ctx_text = work_context_block(work_view, recommended, related_cases=related_cases, auto_dispatch=bool(authorize_dispatch))
         if ctx_text:
             prompt += f"\n\n<work_context>\n{ctx_text}\n</work_context>"
         prompt += "\n" + focus(work_view)
@@ -479,12 +545,13 @@ def chat_request(
                 board=board,
                 session_id=session_id,
                 recommended_skills=recommended,
+                authorize_dispatch=authorize_dispatch,
             )
         )
 
     def _refresh_after_compaction():
         pulled = after_compaction(HarnessAdapter(EngineSurface(work_service)), actor, order_id, kind=kind)
-        ctx = work_context_block(pulled["view"], recommended, related_cases=related_cases)
+        ctx = work_context_block(pulled["view"], recommended, related_cases=related_cases, auto_dispatch=bool(authorize_dispatch))
         if ctx:
             pulled["work_context"] = ctx
         return pulled
@@ -496,7 +563,7 @@ def chat_request(
         actor=actor,
         text=text,
         workspace=Path(workspace.root),
-        profile="template" if builder_id else "chat",
+        profile="template" if builder_id or connector_studio else "chat",
         system_prompt=prompt,
         history=list(history or []),
         tools=tools,
@@ -504,6 +571,7 @@ def chat_request(
         allow_fs=allow_fs,
         credential=credential,
         permission_level=permission_level,
+        current_permission=current_permission,
         sdk_session_id=sdk_session_id,
         data_root=data_root,
         secrets_root=secrets_root,
@@ -585,6 +653,7 @@ def _work_tools(
     board=None,
     session_id=None,
     recommended_skills: list[dict] | None = None,
+    authorize_dispatch=None,
 ) -> list[InProcessTool]:
     from pulla.executor.attention import focus
     from pulla.executor.surface import EngineSurface
@@ -697,6 +766,17 @@ def _work_tools(
                     uploads[rel_str] = raw
                 args["uploads"] = uploads
             result = _adapter.handle(actor, _name, args)
+            if _name == "PrepareWorkAction" and authorize_dispatch and result.get("token"):
+                dispatched = work_service.submit_action(actor, kind, order_id, args["step"], token=result["token"],
+                                                        authorize_dispatch=authorize_dispatch)
+                if dispatched is not None:
+                    if board:
+                        dispatched = board.refresh(actor, kind, order_id)
+                    result = agent_work_view(dispatched)
+                    result["attention"] = focus(dispatched)
+                    if dispatched.get("frozen"):
+                        result["notice"] = "外部回执未知，工单已冻结。请核对原请求，禁止重新发送。"
+                    return result
             if board and _name == "SkipWorkStep":
                 board.sessions.store.set_work_card(actor, session_id, result)
             if (

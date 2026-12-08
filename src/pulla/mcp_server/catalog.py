@@ -80,7 +80,7 @@ TOOLS = {
         ),
         Tool(
             "submit_step",
-            "向指定交付步骤提交原件。每项文件择一提供文本或 Base64，单份最多 10 MiB。读取步骤可用 proposal 提供读取参数。",
+            "向指定交付步骤提交原件。每项文件择一提供文本或 Base64，单份最多 64 MiB。读取步骤可用 proposal 提供读取参数。",
             obj(
                 {
                     **STEP,
@@ -150,10 +150,10 @@ TOOLS = {
         ),
         Tool(
             "connector_manage",
-            "建改企业系统、登记专供连接器的 HTTP MCP 源，或按系统 ID / slug 保存能力。connector 填系统配置，credentials 按 test/prod 写入共享凭证。source 填 name、url，可附 headers、auth_schema、credentials 和 tools 读写标记。",
+            "建改企业系统、登记专用 MCP 源，或按 ID / slug 保存能力。source 可指定 connector_slug 和 auth_schema。管理员在系统加密表单填写凭证。",
             obj(
                 {"op": enum("list", "get", "create_connector", "update_connector", "register_mcp_source", "save"),
-                 "connector_id": S, "connector_slug": S, "connector": O, "credentials": O, "source": O, "capability": O}
+                 "connector_id": S, "connector_slug": S, "connector": O, "source": O, "capability": O}
             ),
             AD,
             "connector_admin",

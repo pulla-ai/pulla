@@ -84,6 +84,7 @@ def view(doc, pack: BusinessPack):
             skill=pack.slot(step).skill,
             waiting_confirm=waiting,
             skip_reason=doc.get("skipped", {}).get(step), confirmed_by=doc["confirmed"].get(step),
+            confirmation_mode=value.get("confirmation_mode", "manual") if step in doc["confirmed"] else None,
             needs_confirm=step in needs_confirm,
             is_action=step in actions_on_line,
             missing=missing,
@@ -102,6 +103,7 @@ def view(doc, pack: BusinessPack):
     }
 
     def off_line(step, why):
+        value = doc["slots"].get(step) or {}
         return dict(
             id=step,
             label=labels[step],
@@ -111,8 +113,8 @@ def view(doc, pack: BusinessPack):
             needs_confirm=step in needs_confirm,
             is_action=step in actions_on_line,
             missing=why,
-            files=(doc["slots"].get(step) or {}).get("files", []),
-            evidence=(doc["slots"].get(step) or {}).get("data", {}),
+            files=value.get("files", []), evidence=value.get("data", {}),
+            confirmed_by=value.get("dispatched_by"), confirmation_mode=value.get("confirmation_mode"),
         )
 
     closed = [
@@ -132,6 +134,8 @@ def view(doc, pack: BusinessPack):
         frozen = {
             "step": step,
             "request": req_id,
+            "by": pending.get("by"),
+            "confirmation_mode": pending.get("confirmation_mode", "manual"),
             "sent_at": pending.get("sent_at") or "",
             "message": (
                 f"「{labels[step]}」外部请求（{req_id}）已发出，回执未知。请先只读核对结果；"

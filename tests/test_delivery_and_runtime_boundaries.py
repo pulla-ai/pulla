@@ -270,10 +270,10 @@ def test_virtual_container_paths_capability_envelope_and_desktop_listing(tmp_pat
     assert resolve_in_workspace(f"{CONTAINER_SESSIONS_DIR}/s-100/draft.csv", roots) == (ws / "draft.csv").resolve()
     assert resolve_in_workspace(f"{CONTAINER_SHARED_DIR}/handbook.pdf", roots) == (shared / "handbook.pdf").resolve()
 
-    # Read from virtual shared is allowed; write to virtual shared is denied.
+    # A shared read needs consent when no scoped file grant is present.
     assert (
         decide_tool("Read", {"file_path": f"{CONTAINER_SHARED_DIR}/handbook.pdf"}, roots, allow_bash=True, allow_fs=True).action
-        == "allow"
+        == "confirm"
     )
     assert (
         decide_tool("Write", {"file_path": f"{CONTAINER_SHARED_DIR}/x.txt"}, roots, allow_bash=True, allow_fs=True).action

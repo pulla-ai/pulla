@@ -11,7 +11,35 @@ export interface Capability {
 export interface System {
   id: string; slug: string; name: string; test_system?: boolean; description: string; allowed_hosts: string[]; credential_slot: string;
   credential_fields: string[]; personal_credential_fields: string[]; base_url_test: string; base_url_prod: string; capability_count?: number; verified_count?: number;
+  allow_insecure_http?: boolean; skip_tls_verify?: boolean; common_source?: string;
   credentials: Record<string, { keys: string[]; configured: boolean }>; capabilities: Capability[];
+}
+export interface SourceTool {
+  name: string; description: string; readonly: boolean;
+  input_schema: { properties?: Record<string, {type?: string; description?: string; title?: string}>; required?: string[] };
+}
+export interface ConnectorSource {
+  name: string; title: string; transport: string; config: Record<string, any>;
+  auth_schema: {key: string; header?: string}[]; tools: SourceTool[];
+}
+export function capabilityForTool(source: string, tool: SourceTool): Capability {
+  const required = new Set(tool.input_schema.required || []);
+  const used = new Set<string>();
+  const map: Record<string, string> = {};
+  const param_schema = Object.entries(tool.input_schema.properties || {}).map(([key, field], index) => {
+    let name = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(key) && key !== "request" ? key : "arg_" + (index + 1);
+    let suffix = index + 1;
+    while (used.has(name)) name = "arg_" + (++suffix);
+    used.add(name);
+    map[key] = "${" + name + "}";
+    const simple = ["string", "number", "integer", "boolean"].includes(field.type || "");
+    return {name, label: field.title || key, type: (simple ? field.type : "json") as PhysicalType,
+      description: field.description || "", required: required.has(key)};
+  });
+  const localName = tool.name.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^(?![A-Za-z])/, "tool_").slice(0, 64);
+  return {name: localName, title: tool.name, description: tool.description,
+    kind: tool.readonly ? "capture" : "action", driver: "mcp_sealed", default_output_file: tool.readonly ? "snapshot.json" : "receipt.json",
+    param_schema, spec: {service: source, [tool.readonly ? "capture" : "execute"]: tool.name, mcp_arg_map: map}};
 }
 export interface Directory { personal_credentials?: boolean; more?: boolean; total?: number; connectors: System[]; ungrouped: Capability[] }
 export interface ConnectorBindingChange { name: string; spec: Record<string, any>; output?: string }

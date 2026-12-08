@@ -219,6 +219,7 @@ class ChatHandler:
         web=None,
         file_grants=None,
         interact=None,
+        connector_inspection=False,
     ):
         self.workspace = workspace
         self.skills = skills
@@ -230,6 +231,7 @@ class ChatHandler:
         self.web = web or default_web()
         self.file_grants = file_grants
         self.interact = interact
+        self.connector_inspection = connector_inspection
 
     def handle(self, name: str, arguments: dict | None = None):
         arguments = dict(arguments or {})
@@ -379,6 +381,8 @@ class ChatHandler:
                     raise BrowserNotReady()
                 if self.file_grants is not None and self.file_grants.access is not None:
                     arguments = {**arguments, '_file_policy': self.file_grants.access.shell_policy()}
+                if self.connector_inspection and name == "Browser" and arguments.get("action") in {"network", "response"}:
+                    arguments["params"] = {**(arguments.get("params") or {}), "structure_only": True}
                 return self.browser.call(name, arguments)
             if name in NET_TOOL_NAMES:
                 return self.web.handle(name, arguments)

@@ -24,6 +24,46 @@ def connector_routes(board):
                                            values.get("credentials"), clear=req.method == "DELETE")
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
+    async def sources(req, actor):
+        name = req.path_params.get("name")
+        if req.method == "GET":
+            rows = app.mcp.connector_sources(actor)
+            return JSONResponse({"sources": rows})
+        if req.method == "DELETE":
+            app.mcp.store.delete_connector_source(name)
+            return Response(status_code=204)
+        data = await req.json()
+        if name:
+            app.mcp.connector_source(actor, name)
+            data["name"] = name
+        result = await run_in_threadpool(app.mcp.register_connector_source, actor, data,
+                                         directory=directory, sync=data.get("sync", True) is True)
+        return JSONResponse(result)
+
+    async def studio(req, actor):
+        sessions = board.sessions
+        sid = req.path_params.get("sid")
+        if sid:
+            item = sessions.get(actor, sid)
+            if item.get("source") != "connector_studio":
+                from pulla.work.errors import Missing
+                raise Missing("没有这个接入会话")
+            if req.method == "PATCH":
+                data = await req.json()
+                cid = directory.resolve(cid=data["connector"]) if data.get("connector") else None
+                sessions.store.focus_connector(actor, sid, cid, directory.get(cid)["name"] if cid else None)
+                item = sessions.get(actor, sid)
+            return JSONResponse(item)
+        if req.method == "GET":
+            return JSONResponse({"sessions": sessions.store.connector_sessions(actor)})
+        data = await req.json()
+        system = directory.get(directory.resolve(cid=data["connector"])) if data.get("connector") else {}
+        item = sessions.create(actor, title=system.get("name") or "Connector Studio", source="connector_studio")
+        if system:
+            sessions.store.focus_connector(actor, item["id"], system["id"])
+            item["connector_id"] = system["id"]
+        return JSONResponse(item, status_code=201)
+
     async def systems(req, actor):
         if req.method == "GET":
             params = req.query_params
@@ -51,13 +91,13 @@ def connector_routes(board):
 
     async def trial(req, actor):
         body = await req.json()
-        requests = []
+        requests, diagnostics = [], {}
         try:
-            result = await run_in_threadpool(directory.test, **req.path_params, actor=actor, requests=requests,
+            result = await run_in_threadpool(directory.test, **req.path_params, actor=actor, requests=requests, diagnostics=diagnostics,
                                             values=body.get("parameters", body.get("proposal", {})))
         except ValueError as exc:
             from pulla.work.errors import Conflict
-            return JSONResponse({"error": str(exc), "request_preview": requests},
+            return JSONResponse({"error": str(exc), "request_preview": requests, **diagnostics},
                                 status_code=409 if isinstance(exc, Conflict) else 400)
         return JSONResponse(result)
 
@@ -90,6 +130,8 @@ def connector_routes(board):
     def route(path, handler, methods):
         async def admin(request):
             actor = app._actor(request)
+            if handler in (sources, studio):
+                templates.access.require_connector_admin(actor)
             if not templates.access.can_manage_connectors(actor):
                 templates.require_designer(actor)
                 if request.method == "GET" and handler in (systems, system):
@@ -107,6 +149,8 @@ def connector_routes(board):
         Route("/api/me/connector-credentials", app._catch(personal), methods=["GET"]),
         Route("/api/me/connector-credentials/{cid}", app._catch(personal), methods=["PUT", "DELETE"]),
         route("", systems, ["GET", "POST"]), route("/import", load, ["POST"]),
+        route("/sources", sources, ["GET", "POST"]), route("/sources/{name}", sources, ["PUT", "DELETE"]),
+        route("/studio", studio, ["GET", "POST"]), route("/studio/{sid}", studio, ["GET", "PATCH"]),
         route("/{cid}", system, ["GET", "PUT", "DELETE"]), route("/{cid}/export", export, ["GET"]),
         route("/{cid}/capabilities", save, ["POST"]),
         route("/{cid}/capabilities/{name}", remove, ["DELETE"]),

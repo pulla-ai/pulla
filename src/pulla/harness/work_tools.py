@@ -6,8 +6,8 @@ from pulla.templates.board import operate
 DISCOVERY = {
     "ListWorkTemplates": ("查看已发布模板目录", {}),
     "OpenWork": (
-        "正式办理时展示开单卡。本人确认后会绑定工单；若承接前序工单可传 continues 与 continues_kind",
-        {"kind": "string", "intent": "string", "scope": "object", "continues": "string", "continues_kind": "string"},
+        "将已经明确的开单意图和字段增量填入右侧草稿。信息不全也可随时调用，根据 missing_fields 追问，ready 后请本人确认开单。",
+        {"kind": "string", "intent": "string", "scope": "object", "route": "string", "goal": "string", "continues": "string", "continues_kind": "string"},
     ),
     "SearchWorkLedger": (
         "按关键词和可选域检索当前账号可见的完工交付物，返回命中线索片段",
@@ -59,34 +59,66 @@ BUILDER = {
     ),
 }
 
+CONNECTOR_TOOLS = {
+    "ListEnterpriseConnectors": ("查找正式系统、凭证字段状态、公共模块摘要和已试跑能力", {"query": "string", "slug": "string"}),
+    "UpsertEnterpriseConnector": ("建立或更新正式系统。仅声明凭证字段名，公共登录或签名函数放 common_source", {
+        "slug": "string", "name": "string", "description": "string", "base_url_test": "string", "base_url_prod": "string",
+        "allowed_hosts": "array", "credential_fields": "array", "personal_credential_fields": "array",
+        "allow_insecure_http": "boolean", "skip_tls_verify": "boolean", "common_source": "string"}),
+    "RegisterConnectorMcpSource": ("登记并同步连接器专用 MCP 源。鉴权用 auth_schema 的 key/header 映射和 connector_slug 选择系统", {
+        "name": "string", "title": "string", "transport": "string", "url": "string", "command": "string", "args": "array",
+        "headers": "object", "auth_schema": "array", "allow_insecure_http": "boolean", "skip_tls_verify": "boolean",
+        "connector_slug": "string"}),
+    "SaveConnectorCapability": ("保存正式能力。kind 为 capture/action。HTTP 用 endpoint，MCP 用 service + capture/execute，Python 用 source", {
+        "connector_slug": "string", "name": "string", "title": "string", "description": "string", "kind": "string",
+        "driver": "string", "default_output_file": "string", "param_schema": "array", "spec": "object", "timeout_seconds": "integer"}),
+    "TestConnectorCapability": ("使用测试凭证和样例参数真实运行。查看脱敏请求、回执及脚本日志", {
+        "connector_slug": "string", "name": "string", "parameters": "object"}),
+    "BindConnectorCapability": ("把已试跑能力绑定到当前模板步骤，需提供刚读取的草稿版本", {
+        "connector_slug": "string", "capability_name": "string", "step": "string", "input_bindings": "object", "draft_no": "integer"}),
+}
+
 CREDENTIAL_TOOLS = {
     "CheckCredentialSlot": (
         "只读检查指定环境(test|prod)的命名凭证槽是否已配置及已有字段名（绝不返回明文）",
-        {"slot": "string", "environment": "string"},
+        {"connector_slug": "string", "slot": "string", "environment": "string"},
     ),
     "RequestCredentialSlot": (
         "向管理员弹出安全的加密凭证录入卡（密钥直写加密库，不经过对话与模型）",
-        {"slot": "string", "environment": "string", "keys": "array", "title": "string", "description": "string", "force": "boolean"},
+        {"connector_slug": "string", "slot": "string", "environment": "string", "keys": "array", "title": "string", "description": "string", "force": "boolean"},
     ),
+}
+
+
+REQUIRED_CONNECTOR_ARGS = {
+    "UpsertEnterpriseConnector": ["slug"],
+    "RegisterConnectorMcpSource": ["name", "transport"],
+    "SaveConnectorCapability": ["connector_slug", "name", "kind", "driver", "default_output_file", "spec"],
+    "TestConnectorCapability": ["connector_slug", "name"],
+    "BindConnectorCapability": ["connector_slug", "capability_name", "step", "draft_no"],
 }
 
 
 def _tool(name, title, fields, call):
     properties = {k: {"type": v} for k, v in fields.items()}
-    for arr_field in ("steps", "keys"):
-        if arr_field in properties:
-            properties[arr_field]["items"] = {"type": "string"}
-    return InProcessTool(name, title, {"type": "object", "properties": properties}, call, auto_allow=True)
+    for key, prop in properties.items():
+        if prop["type"] == "array":
+            prop["items"] = {"type": "object" if key in {"auth_schema", "param_schema"} else "string"}
+    schema = {"type": "object", "properties": properties}
+    if name in REQUIRED_CONNECTOR_ARGS:
+        schema["required"] = REQUIRED_CONNECTOR_ARGS[name]
+    return InProcessTool(name, title, schema, call, auto_allow=True)
 
 
-def discovery_tools(board, actor, sid):
+def discovery_tools(board, actor, sid, *, turn_id=None, intended_kind=None):
     specs = dict(DISCOVERY)
     if getattr(board, "app", None) is not None and board.app.access.can_design_templates(actor):
         specs.update(ADMIN_DISCOVERY)
-    return [
-        _tool(name, title, fields, lambda args, n=name: board.card(actor, sid, n, args))
-        for name, (title, fields) in specs.items()
-    ]
+    def invoke(name, args):
+        if name == "OpenWork" and turn_id:
+            return board.card(actor, sid, name, args, turn_id=turn_id, intended_kind=intended_kind)
+        return board.card(actor, sid, name, args)
+    return [_tool(name, title, fields, lambda args, n=name: invoke(n, args)) for name, (title, fields) in specs.items()]
 
 
 def builder_tools(board, actor, sid, tid):
@@ -104,31 +136,97 @@ def builder_tools(board, actor, sid, tid):
     ]
     if not admin:
         return tools
-    tools.append(
-        _tool(
-            "CheckCredentialSlot",
-            CREDENTIAL_TOOLS["CheckCredentialSlot"][0],
-            CREDENTIAL_TOOLS["CheckCredentialSlot"][1],
-            lambda args: board.check_credential_slot(
-                actor, args.get("slot", ""), args.get("environment") or "test"
-            ),
-        )
-    )
-    tools.append(
-        _tool(
-            "RequestCredentialSlot",
-            CREDENTIAL_TOOLS["RequestCredentialSlot"][0],
-            CREDENTIAL_TOOLS["RequestCredentialSlot"][1],
-            lambda args: board.request_credential_card(
-                actor,
-                sid,
-                slot=args.get("slot", ""),
-                environment=args.get("environment") or "test",
-                keys=args.get("keys"),
-                title=args.get("title") or "",
-                description=args.get("description") or "",
-                force=bool(args.get("force")),
-            ),
-        )
-    )
+    tools.extend(connector_tools(board, actor, sid, tid))
     return tools
+
+
+def connector_tools(board, actor, sid, tid=None):
+    from pulla.work.errors import Missing
+
+    templates = board.templates
+    if not templates.access.can_manage_connectors(actor):
+        return []
+    directory = templates.connectors
+
+    def describe(system):
+        return {k: system[k] for k in ("id", "slug", "name", "description", "allowed_hosts", "base_url_test", "base_url_prod",
+                                        "allow_insecure_http", "skip_tls_verify", "credential_fields", "personal_credential_fields",
+                                        "credentials")} | {
+            "personal_credentials": directory._status(system, actor=actor),
+            "common_source": {"lines": len(system["common_source"].splitlines())},
+            "capabilities": [directory.public_tool(c) for c in system["capabilities"]]}
+
+    def call(name, args):
+        templates.access.require_connector_admin(actor)
+        if tid:
+            templates.require_designer(actor)
+        session = board.sessions.store.get(actor, sid)
+        if (session.get("builder_id") != tid if tid else session.get("source") != "connector_studio"):
+            raise ValueError("工具仅适用于当前接入或模板设计会话")
+        fields = (CONNECTOR_TOOLS | CREDENTIAL_TOOLS)[name][1]
+        if set(args) - fields.keys():
+            raise ValueError("参数包含未声明字段，请通过安全表单录入凭证")
+        missing = set(REQUIRED_CONNECTOR_ARGS.get(name, [])) - args.keys()
+        if missing:
+            raise ValueError("缺少参数：" + ", ".join(sorted(missing)))
+        slug = args.get("connector_slug") or args.get("slug")
+        cid = None
+        if slug:
+            try:
+                cid = directory.resolve(slug=slug)
+            except Missing:
+                if name != "UpsertEnterpriseConnector":
+                    raise
+        if name == "ListEnterpriseConnectors":
+            if cid:
+                return describe(directory.get(cid))
+            rows = directory.design_catalogue()["connectors"]
+            query = str(args.get("query", "")).casefold()
+            return {"connectors": [describe(directory.get(s["id"])) for s in rows if query in (s["name"] + s["slug"]).casefold()]}
+        if name == "RegisterConnectorMcpSource":
+            return board.app.mcp.register_connector_source(actor, args, directory=directory)
+        if name in CREDENTIAL_TOOLS:
+            system = directory.get(cid) if cid else {}
+            slot = system.get("credential_slot") or args.get("slot", "")
+            env = args.get("environment") or "test"
+            if name == "CheckCredentialSlot":
+                result = board.check_credential_slot(actor, slot, env)
+                if system:
+                    result["configured"] = system["credentials"][env]["configured"]
+                return result
+            keys = system.get("credential_fields") if system else args.get("keys")
+            if system and not keys:
+                raise ValueError("请先在系统中声明共享凭证字段；个人凭证由本人在我的设置中填写")
+            return board.request_credential_card(actor, sid, slot=slot, environment=env, keys=keys, title=args.get("title", ""),
+                                                 description=args.get("description", ""), force=args.get("force") is True)
+        if name == "UpsertEnterpriseConnector":
+            system = directory.save_system(actor, args, cid)
+            cid = system["id"]
+            result = describe(system)
+        elif not cid:
+            raise ValueError("请指定 connector_slug")
+        elif name == "SaveConnectorCapability":
+            body = dict(args)
+            if "timeout_seconds" in args:
+                body["spec"] = {**args.get("spec", {}), "timeout_seconds": args["timeout_seconds"]}
+            result = directory.public_tool(directory.save_cap(actor, cid, body))
+        elif name == "TestConnectorCapability":
+            requests, diagnostics = [], {}
+            try:
+                result = directory.test(cid, args["name"], args.get("parameters", {}), actor=actor,
+                                        requests=requests, diagnostics=diagnostics)
+            except ValueError as exc:
+                result = {"ok": False, "error": str(exc), "request_preview": requests, **diagnostics}
+        else:
+            system = directory.get(cid)
+            tool = next((t for t in system["capabilities"] if t["name"] == slug + "." + args["capability_name"].removeprefix(slug + ".")), None)
+            if not tool or not tool["verified_at"]:
+                raise ValueError("请先成功试跑目标能力")
+            return operate(templates, actor, tid, "BindConnectorCapability", {**args, "library_name": tool["name"]}, editor="assistant")
+        if not tid:
+            board.sessions.store.focus_connector(actor, sid, cid, result.get("name") if name == "UpsertEnterpriseConnector" else None)
+        return result
+
+    return [_tool(name, title, fields, lambda args, n=name: call(n, args))
+            for name, (title, fields) in (CONNECTOR_TOOLS | CREDENTIAL_TOOLS).items()
+            if tid or name != "BindConnectorCapability"]

@@ -42,6 +42,10 @@ class InProcessTool:
     auto_allow: bool = False
 
 
+class TurnInputClosed(RuntimeError):
+    """The turn definitively rejected a follow-up before queuing or sending it."""
+
+
 @dataclass
 class TurnRequest:
     """One user turn, regardless of which runtime executes it."""
@@ -57,7 +61,8 @@ class TurnRequest:
     allow_bash: bool = False
     allow_fs: bool = False
     credential: ModelCredential | None = None
-    permission_level: str = "default"  # strict | default | permissive
+    permission_level: str = "default"
+    current_permission: Callable[[], str] | None = field(default=None, repr=False)
     sdk_session_id: str | None = None
     data_root: Path | None = None
     secrets_root: Path | None = None
@@ -75,8 +80,8 @@ class TurnRequest:
     file_context: Callable[[], str] | None = field(default=None, repr=False)
     turn_id: str = ""
     compact_before: bool = False
-    max_seconds: float = 1800
-    max_budget_usd: float = 5.0
+    max_seconds: float = 3600
+    max_budget_usd: float | None = None
 
 
 @dataclass

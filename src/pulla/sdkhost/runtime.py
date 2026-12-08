@@ -24,6 +24,7 @@ from pulla.harness.runtime import (
     ModelCredential,
     PermissionDecision,
     TurnController,
+    TurnInputClosed,
     TurnRequest,
     history_prelude,
 )
@@ -40,7 +41,7 @@ from pulla.harness.failures import classify as classify_failure, message_for as 
 
 LOGGER = logging.getLogger("pulla.sdkhost")
 
-FIRST_RESPONSE_SECONDS = int(os.environ.get("PULLA_FIRST_RESPONSE_SECONDS") or 120)
+FIRST_RESPONSE_SECONDS = int(os.environ.get("PULLA_FIRST_RESPONSE_SECONDS") or 300)
 STREAM_IDLE_SECONDS = int(os.environ.get("PULLA_STREAM_IDLE_SECONDS") or 300)
 _READONLY_TOOLS = frozenset({
     "Read",
@@ -60,6 +61,7 @@ _READONLY_TOOLS = frozenset({
     "ReadLampBoard",
     "ReadBoardMaterial",
     "ListSealedLibrary",
+    "ListEnterpriseConnectors",
 })
 USER_ERROR = "这一轮没能完成，模型没有给出回复。可以点「重试」。"
 _LOOP_JOBS_LOCK = threading.Lock()
@@ -134,7 +136,7 @@ class SdkRuntime:
             if not entry:
                 phase = self._session_phase.get(session_id)
                 if phase == "closing":
-                    raise RuntimeError("本轮正在收尾，补充未发送；请作为下一条消息发送")
+                    raise TurnInputClosed("本轮正在收尾，补充未发送；请作为下一条消息发送")
                 # Container boot or SDK connect is still in progress: buffer cleanly
                 # so the turn merges or flushes it once the CLI is ready.
                 queue = self._early_supplements.setdefault(session_id, [])
@@ -312,7 +314,7 @@ class SdkRuntime:
                 if getattr(request, "non_interactive", False):
                     msg = "当前为无人值守定时任务，不支持人工提问；请基于现有信息继续或记录待确认事项。"
                     if emit_denial:
-                        emit_safe("tool", name=name, arguments=_public_args(args_dict), ok=False, error=msg)
+                        emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error=msg)
                     return "deny", msg, None
                 try:
                     questions = ask_questions(args_dict)
@@ -325,7 +327,7 @@ class SdkRuntime:
                     request_id=request_id,
                     tool=name,
                     questions=questions,
-                    arguments=_public_args(args_dict),
+                    arguments=_public_args(args_dict, name),
                     reason=ask_title(questions),
                 )
                 waiting_for_user += 1
@@ -336,7 +338,7 @@ class SdkRuntime:
                     last_activity = time.monotonic()
                 if not answers:
                     if emit_denial:
-                        emit_safe("tool", name=name, arguments=_public_args(args_dict), ok=False, error="已跳过")
+                        emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error="已跳过")
                     return "deny", "本次尚未收到回答", None
                 return "allow", "用户已回答", ask_updated_input(args_dict, answers)
 
@@ -349,7 +351,7 @@ class SdkRuntime:
                 if getattr(request, "non_interactive", False):
                     msg = "当前为无人值守定时任务，不支持弹出人工交互表单；请基于现有信息继续或记录待确认事项。"
                     if emit_denial:
-                        emit_safe("tool", name=name, arguments=_public_args(args_dict), ok=False, error=msg)
+                        emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error=msg)
                     return "deny", msg, None
                 try:
                     form = parse_interaction_form(args_dict)
@@ -366,7 +368,7 @@ class SdkRuntime:
                     fields=form["fields"],
                     confirm_label=form["confirm_label"],
                     cancel_label=form["cancel_label"],
-                    arguments=_public_args(args_dict),
+                    arguments=_public_args(args_dict, name),
                     reason=form["title"],
                 )
                 waiting_for_user += 1
@@ -377,7 +379,7 @@ class SdkRuntime:
                     last_activity = time.monotonic()
                 if values is None:
                     if emit_denial:
-                        emit_safe("tool", name=name, arguments=_public_args(args_dict), ok=False, error="已取消")
+                        emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error="已取消")
                     return "deny", "本次尚未收到表单", None
                 return "allow", "用户已提交表单", interaction_updated_input(args_dict, form, values)
 
@@ -391,7 +393,7 @@ class SdkRuntime:
                 roots,
                 allow_bash=request.allow_bash,
                 allow_fs=request.allow_fs,
-                permission_level=request.permission_level,
+                permission_level=await asyncio.to_thread(request.current_permission) if request.current_permission else request.permission_level,
                 session_allows=session_allows,
                 enterprise_readonly=_auto_allow(name, request),
                 tool_policy=getattr(request, "tool_policy", None),
@@ -401,7 +403,7 @@ class SdkRuntime:
             )
             if decision.action == "deny":
                 if emit_denial:
-                    emit_safe("tool", name=name, arguments=_public_args(args_dict), ok=False, error=decision.reason)
+                    emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error=decision.reason)
                 return "deny", decision.reason, None
             if decision.action == "confirm":
                 if getattr(request, "non_interactive", False):
@@ -410,14 +412,14 @@ class SdkRuntime:
                         "请改用容器内工作区命令或已授权只读工具（SearchWeb / FetchWeb / Browser）。"
                     )
                     if emit_denial:
-                        emit_safe("tool", name=name, arguments=_public_args(args_dict), ok=False, error=msg)
+                        emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error=msg)
                     return "deny", msg, None
                 request_id = str(uuid.uuid4())
                 emit_safe(
                     "permission",
                     request_id=request_id,
                     tool=name,
-                    arguments=_public_args(args_dict),
+                    arguments=_public_args(args_dict, name),
                     reason=decision.reason,
                     explicit_confirm=bool(getattr(decision, "explicit_confirm", False)),
                 )
@@ -430,6 +432,8 @@ class SdkRuntime:
                 if choice in {PermissionDecision.ALLOW_ALWAYS, PermissionDecision.ALLOW_SESSION}:
                     from pulla.sdkhost.sandbox import session_allow_key
 
+                    if decision.explicit_confirm:
+                        return "allow", decision.reason, updated_file_input
                     scoped_key = session_allow_key(name, args_dict)
                     session_allows.add(scoped_key)
                     if request.remember_allow:
@@ -441,7 +445,7 @@ class SdkRuntime:
                     choice = PermissionDecision.ALLOW
                 if choice != PermissionDecision.ALLOW:
                     if emit_denial:
-                        emit_safe("tool", name=name, arguments=_public_args(args_dict), ok=False, error="已拒绝")
+                        emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error="已拒绝")
                     return "deny", "该操作尚未获准", None
             return "allow", decision.reason, updated_file_input
 
@@ -528,6 +532,9 @@ class SdkRuntime:
         failed = False
         failure_code = "internal"
         stream_state = {"saw_delta": False}
+        known_window = _known_context_window(self.credential)
+        if known_window:
+            stream_state["context_limit"] = known_window
 
         def stop_requested() -> bool:
             return request.session_id in self._stop or controller.stopped()
@@ -741,9 +748,9 @@ def _account_env(request: TurnRequest) -> dict:
 
 
 def _auto_allow(name: str, request: TurnRequest) -> bool:
-    short = name.split("__")[-1]
+    registered = name.removeprefix("mcp__pulla__")
     for spec in request.tools:
-        if spec.name in {name, short} and spec.auto_allow:
+        if spec.name == registered and spec.auto_allow:
             return True
     return False
 
@@ -875,6 +882,27 @@ def _summarize_tool_output(name: str, value, *, ok: bool = True) -> str:
         if short == "ListWorkTemplates":
             tpls = parsed.get("templates") or []
             return f"共 {len(tpls)} 类已发布工单模板"
+        if short == "ListEnterpriseConnectors":
+            if "connectors" in parsed:
+                items = parsed.get("connectors") or []
+                return f"共 {len(items)} 个企业连接器系统"
+            name_label = parsed.get("name") or parsed.get("slug") or "企业连接器"
+            caps = parsed.get("capabilities") or []
+            return f"已读取「{name_label}」（{len(caps)} 项能力）"
+        if short == "UpsertEnterpriseConnector":
+            name_label = parsed.get("name") or parsed.get("slug") or "企业连接器"
+            return f"已保存企业连接器「{name_label}」"
+        if short == "RegisterConnectorMcpSource":
+            src_name = parsed.get("title") or parsed.get("name") or "MCP 源"
+            tools = parsed.get("tools") or []
+            return f"已登记专用 MCP 源「{src_name}」（同步 {len(tools)} 个工具）"
+        if short == "SaveConnectorCapability":
+            cap_label = parsed.get("title") or parsed.get("name") or "连接器能力"
+            return f"已保存连接器能力「{cap_label}」"
+        if short == "TestConnectorCapability":
+            return "连接器能力试跑通过" if parsed.get("ok") else _strip_host_paths(str(parsed.get("error") or "试跑未通过"))[:240]
+        if short == "BindConnectorCapability":
+            return "已将企业连接器能力绑定到模板步骤"
         if parsed.get("message"):
             return _strip_host_paths(str(parsed["message"]))[:240]
         if parsed.get("path"):
@@ -883,9 +911,17 @@ def _summarize_tool_output(name: str, value, *, ok: bool = True) -> str:
     return cleaned if len(cleaned) <= 280 else cleaned[:280] + "…"
 
 
-def _public_args(arguments):
+_AUTHORING_TOOLS = {"UpsertEnterpriseConnector", "RegisterConnectorMcpSource", "SaveConnectorCapability",
+                    "TestConnectorCapability", "RequestCredentialSlot", "CheckCredentialSlot", "BindConnectorCapability"}
+
+
+def _public_args(arguments, name=""):
     if not isinstance(arguments, dict):
         return {}
+    if name.split("__")[-1] in _AUTHORING_TOOLS:
+        # Preserve only routing identifiers in persisted traces, including refused and failed calls.
+        identifiers = {"name", "slug", "connector_slug", "capability_name", "step", "draft_no", "environment"}
+        arguments = {k: v for k, v in arguments.items() if k in identifiers}
     cleaned = {}
     for key, value in arguments.items():
         if str(key).lower() in {"api_key", "auth_token", "password", "secret", "token"}:
@@ -969,11 +1005,37 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
         # the sum of all requests/tools/subagents in a turn, not window usage.
         message_usage = getattr(message, "usage", None) or (message.get("usage") if isinstance(message, dict) else None)
         parent = getattr(message, "parent_tool_use_id", None) or (message.get("parent_tool_use_id") if isinstance(message, dict) else None)
-        if isinstance(message_usage, dict) and "input_tokens" in message_usage and not parent:
-            state["context_tokens"] = sum(int(message_usage.get(k) or 0) for k in (
-                "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
-            emit("context", context_tokens=state["context_tokens"], context_source="model_request",
-                 **({"context_limit": state["context_limit"]} if state.get("context_limit") else {}))
+        if isinstance(message_usage, dict) and "input_tokens" in message_usage:
+            in_tok = int(message_usage.get("input_tokens") or 0)
+            cr_tok = int(message_usage.get("cache_read_input_tokens") or 0)
+            cc_tok = int(message_usage.get("cache_creation_input_tokens") or 0)
+            out_tok = int(message_usage.get("output_tokens") or 0)
+            req_usage = state.setdefault("_req_usage", {})
+            msg_id = getattr(message, "id", None) or (message.get("id") if isinstance(message, dict) else None)
+            if msg_id:
+                req_key = str(msg_id)
+            else:
+                prev_key = state.get("_last_req_key")
+                prev_sig = state.get("_last_req_in_sig")
+                in_sig = (parent or "", in_tok, cr_tok, cc_tok)
+                if prev_key and prev_sig == in_sig and out_tok >= req_usage.get(prev_key, (0, 0, 0))[1]:
+                    req_key = prev_key
+                else:
+                    req_key = f"req-{len(req_usage) + 1}"
+                    state["_last_req_key"] = req_key
+                    state["_last_req_in_sig"] = in_sig
+            req_usage[req_key] = (in_tok, out_tok, cr_tok + cc_tok)
+            if not parent:
+                state["context_tokens"] = in_tok + cr_tok + cc_tok + out_tok
+                emit(
+                    "context",
+                    context_tokens=state["context_tokens"],
+                    context_source="model_request",
+                    turn_input_tokens=sum(v[0] for v in req_usage.values()),
+                    turn_output_tokens=sum(v[1] for v in req_usage.values()),
+                    turn_cache_tokens=sum(v[2] for v in req_usage.values()),
+                    **({"context_limit": state["context_limit"]} if state.get("context_limit") else {}),
+                )
         for block in _blocks(content):
             btype = getattr(block, "type", None) or (block.get("type") if isinstance(block, dict) else None)
             if btype in {"thinking", "ThinkingBlock"}:
@@ -998,7 +1060,7 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
                 block_id = getattr(block, "id", None) or (block.get("id") if isinstance(block, dict) else None)
                 item = {
                     "name": name,
-                    "arguments": arguments or {},
+                    "arguments": _public_args(arguments, name) if name.split("__")[-1] in _AUTHORING_TOOLS else arguments or {},
                     "ok": True,
                     "output": None,
                     "error": None,
@@ -1006,7 +1068,7 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
                     "_started": time.monotonic(),
                 }
                 tool_trace.append(item)
-                emit("tool", name=name, arguments=_public_args(arguments or {}), ok=True, phase="start", index=len(tool_trace) - 1)
+                emit("tool", name=name, arguments=_public_args(arguments or {}, name), ok=True, phase="start", index=len(tool_trace) - 1)
         # A later assistant message should start on a new paragraph.
         # Keep visible/partial so a trailing snapshot cannot rewind the prefix.
         state["_break"] = True
@@ -1084,6 +1146,7 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
             if context_window:
                 picked["context_limit"] = int(context_window)
                 state["context_limit"] = int(context_window)
+                _remember_context_window(credential, int(context_window))
             if "context_tokens" in state:
                 picked["context_tokens"] = state["context_tokens"]
                 picked["context_source"] = "model_request"
@@ -1117,6 +1180,7 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
             cw = data.get("contextWindow") or data.get("context_window")
             if isinstance(cw, (int, float)) and cw > 0:
                 state["context_limit"] = int(cw)
+                _remember_context_window(credential, int(cw))
             return
         if subtype in {"compact", "compact_boundary", "session_compacted"}:
             meta = data.get("compact_metadata") or data.get("compactMetadata") or data
@@ -1149,6 +1213,29 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
                 )
             return
         return
+
+
+_MODEL_CONTEXT_WINDOWS: dict[str, int] = {}
+
+
+def _remember_context_window(credential: ModelCredential | None, window: int) -> None:
+    if not credential or not window or window <= 0:
+        return
+    model = (credential.model or "").strip()
+    base = (credential.base_url or "").strip().rstrip("/")
+    if model:
+        _MODEL_CONTEXT_WINDOWS[f"{base}|{model}"] = int(window)
+        _MODEL_CONTEXT_WINDOWS[model] = int(window)
+
+
+def _known_context_window(credential: ModelCredential | None) -> int | None:
+    if not credential:
+        return None
+    model = (credential.model or "").strip()
+    base = (credential.base_url or "").strip().rstrip("/")
+    if not model:
+        return None
+    return _MODEL_CONTEXT_WINDOWS.get(f"{base}|{model}") or _MODEL_CONTEXT_WINDOWS.get(model)
 
 
 def _context_window_from(model_usage) -> int | None:

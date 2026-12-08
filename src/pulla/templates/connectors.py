@@ -11,6 +11,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from pulla.templates.store import now
 from pulla.work import parameters
+from pulla.work.connector_policy import reject_literals, transport_url
 from pulla.work.connector_slots import checked_values, slot_key, update_values
 from pulla.work.errors import Conflict, Missing
 from pulla.work.file_contract import require_files
@@ -18,12 +19,21 @@ from pulla.work.hashing import fingerprint, pack
 from pulla.work.sealed_runner import SLOT_NAME, validate
 
 FORMAT = "pulla-connector/v1"
-META = ("slug", "name", "description", "base_url_test", "base_url_prod", "allowed_hosts", "credential_slot", "credential_fields", "personal_credential_fields")
+META = ("slug", "name", "description", "base_url_test", "base_url_prod", "allowed_hosts", "credential_slot", "credential_fields", "personal_credential_fields",
+        "allow_insecure_http", "skip_tls_verify", "common_source")
 CAP = ("name", "title", "description", "kind", "driver", "default_output_file", "param_schema", "spec")
 IMPLEMENTATION = {"endpoint", "test", "prod", "method", "methods", "headers", "body_template", "credential_headers",
                   "source", "service", "test_service", "capture", "execute", "reconcile", "mcp_arg_map",
-                  "sync_receipt", "preview_template", "contract_cases", "transport", "allowed_mcp_tools"}
+                  "sync_receipt", "preview_template", "contract_cases", "transport", "allowed_mcp_tools", "timeout_seconds"}
 PACK_LIMIT = 8 * 1024 * 1024
+
+
+def _db_meta(item):
+    def encode(v):
+        if isinstance(v, list):
+            return pack(v)
+        return int(v) if isinstance(v, bool) else v
+    return [encode(item[k]) for k in META]
 
 
 def _names(values, label, *, identifiers=False):
@@ -44,6 +54,16 @@ def metadata(data):
         raise ValueError("请填写系统名称、有效的英文标识和凭证槽")
     slot_key("test", item["credential_slot"])
     hosts = [h.lower() for h in _names(data.get("allowed_hosts", []), "白名单")]
+    for flag in ("allow_insecure_http", "skip_tls_verify"):
+        item[flag] = data.get(flag, False)
+        if not isinstance(item[flag], bool):
+            raise ValueError(flag + " 应为布尔值")
+    item["common_source"] = data.get("common_source") or ""
+    if not isinstance(item["common_source"], str):
+        raise ValueError("common_source 应为 Python 文本")
+    if not hosts:
+        hosts = list(dict.fromkeys(p.hostname for env in ("test", "prod")
+                                   if (p := urlsplit(item["base_url_" + env])).hostname))
     for host in hosts:
         if urlsplit("https://" + host).hostname != host.strip("[]") or any(c in host for c in "/?#@"):
             raise ValueError("白名单请仅填写主机名")
@@ -55,9 +75,16 @@ def metadata(data):
     for env in ("test", "prod"):
         base = item["base_url_" + env]
         if base:
-            parsed = urlsplit(base)
-            if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-                raise ValueError("环境基础地址应为 HTTPS 地址")
+            parsed = transport_url(base, hosts, "环境基础地址", allow_http=item["allow_insecure_http"])
+            if parsed.query:
+                raise ValueError("环境基础地址不能包含查询参数")
+    reject_literals({key: item[key] for key in ("common_source", "base_url_test", "base_url_prod", "description")}, fields=item["credential_fields"] + item["personal_credential_fields"])
+    if item["common_source"]:
+        try:
+            import ast
+            ast.parse(item["common_source"], "common_source")
+        except SyntaxError as exc:
+            raise ValueError(f"common_source:{exc.lineno} SyntaxError: {exc.msg}") from None
     return item
 
 
@@ -67,6 +94,9 @@ def compile_spec(system, cap, bindings=None, *, allow_unconfigured=False):
                 param_schema=cap["param_schema"], allowed_hosts=list(system["allowed_hosts"]),
                 credential_slot=system["credential_slot"], credential_fields=system["credential_fields"],
                 personal_credential_fields=system.get("personal_credential_fields", []), input_bindings=bindings or {})
+    for key in ("allow_insecure_http", "skip_tls_verify", "common_source"):
+        if system.get(key):
+            spec[key] = system[key]
     bases = {env: system["base_url_" + env] for env in ("test", "prod")}
     spec["base_urls"] = bases
     if "transport" in spec:
@@ -102,6 +132,13 @@ def capability(system, body):
     if not isinstance(raw, dict):
         raise ValueError("请填写能力实现")
     spec = {key: deepcopy(v) for key, v in raw.items() if key in IMPLEMENTATION}
+    fields = set(system["credential_fields"] + system.get("personal_credential_fields", []))
+    for config in (spec, spec.get("transport") or {}):
+        mappings = config.get("credential_headers", {}) if isinstance(config, dict) else {}
+        if not isinstance(mappings, dict) or any(not isinstance(v, str) or v not in fields for v in mappings.values()):
+            raise ValueError("credential_headers 应映射至系统已声明的凭证字段")
+    reject_literals(spec,
+                    fields=system["credential_fields"] + system.get("personal_credential_fields", []))
     item = dict(name=system["slug"] + "." + local, title=str(body.get("title") or local).strip(),
                 description=str(body.get("description") or ""), kind=body.get("kind") or raw.get("kind"),
                 driver=body.get("driver") or raw.get("driver"), param_schema=parameters.schema(body.get("param_schema", [])),
@@ -133,7 +170,17 @@ class Connectors:
         item = dict(row)
         for key in ("allowed_hosts", "credential_fields", "personal_credential_fields"):
             item[key] = json.loads(item[key])
+        for key in ("allow_insecure_http", "skip_tls_verify"):
+            item[key] = bool(item[key])
         return item
+
+    def _guard_definition(self, system, definition, actor=""):
+        known = []
+        for env in ("test", "prod"):
+            for owner in ([None, actor] if actor else [None]):
+                values = self.forge.secrets.get_json(slot_key(env, system["credential_slot"], actor=owner))
+                known.extend(str(v) for v in values.values() if v)
+        reject_literals(definition, known=known)
 
     def _status(self, system, *, actor=None):
         fields = system["credential_fields" if actor is None else "personal_credential_fields"]
@@ -225,7 +272,7 @@ class Connectors:
 
     def _insert(self, db, actor, item):
         cid, stamp = str(uuid4()), now()
-        values = [pack(item[k]) if isinstance(item[k], list) else item[k] for k in META]
+        values = _db_meta(item)
         placeholders = ",".join("?" for _ in range(len(META) + 4))
         try:
             db.execute(f"INSERT INTO enterprise_connector(id,{','.join(META)},created_at,updated_at,created_by) VALUES({placeholders})",
@@ -242,12 +289,15 @@ class Connectors:
             credentials = body.get("credentials", {})
             if not isinstance(credentials, dict) or set(credentials) - {"test", "prod"}:
                 raise ValueError("共享凭证请按 test 或 prod 环境填写")
+            self._guard_definition(item, {k: item[k] for k in ("common_source", "description", "base_url_test", "base_url_prod")}, actor)
             for fields in credentials.values():
                 checked_values(fields, item["credential_fields"])
+                reject_literals({k: item[k] for k in ("common_source", "description", "base_url_test", "base_url_prod")},
+                                known=fields.values())
             if cid:
                 if old["slug"] != item["slug"]:
                     raise ValueError("系统标识已用于能力引用，请保留原标识")
-                values = [pack(item[k]) if isinstance(item[k], list) else item[k] for k in META]
+                values = _db_meta(item)
                 db.execute(f"UPDATE enterprise_connector SET {','.join(k+'=?' for k in META)}, updated_at=? WHERE id=?",
                            (*values, now(), cid))
                 self.forge.secrets.seal_existing_work_slot(item["credential_slot"])
@@ -305,6 +355,7 @@ class Connectors:
     def save_cap(self, actor, cid, body):
         with self.store.tx() as db:
             system = self._system(db, cid)
+            self._guard_definition(system, {k: body.get(k) for k in CAP if k != "spec"} | {k: v for k, v in (body.get("spec") or {}).items() if k != "credential_headers"}, actor)
             cap = capability(system, body)
             return self._save(db, actor, system, cap, body.get("move_from"), create_only=body.get("create_only") is True)
 
@@ -318,7 +369,7 @@ class Connectors:
             spec, tool = self._compiled(db, cid, name, bindings)
             return {"spec": spec, "default_output_file": tool["default_output_file"]}
 
-    def test(self, cid, name, values, *, actor="", requests=None, expected_digest=None):
+    def test(self, cid, name, values, *, actor="", requests=None, diagnostics=None, expected_digest=None):
         with self.store.tx(False) as db:
             spec, tool = self._compiled(db, cid, name)
             if expected_digest is not None and expected_digest != fingerprint([cid, name, tool["updated_at"], self._system(db, cid)["updated_at"]]):
@@ -327,7 +378,16 @@ class Connectors:
             credentials = handler.credentials(actor=actor)
         snapshots = self.forge.snapshots(spec)
         requests = [] if requests is None else requests
-        result = self.forge.run_sample(spec, {"proposal": values}, snapshots, request_log=requests, actor=actor)
+        diagnostics = {} if diagnostics is None else diagnostics
+        try:
+            result = self.forge.run_sample(spec, {"proposal": values}, snapshots, request_log=requests, diagnostics=diagnostics, actor=actor)
+        except ValueError:
+            # A slow failing trial must not clear a newer successful verification.
+            if tool["verified_at"]:
+                with self.store.tx() as db:
+                    db.execute("""UPDATE sealed_library SET verified_at='', verified_snapshot='' WHERE connector_id=? AND name=?
+                                  AND updated_at=? AND verified_at=?""", (cid, tool["name"], tool["updated_at"], tool["verified_at"]))
+            raise
         with self.store.tx() as db:
             current, row = self._compiled(db, cid, name)
             if (current != spec or row["updated_at"] != tool["updated_at"] or self.forge.snapshots(spec) != snapshots
@@ -335,7 +395,7 @@ class Connectors:
                 raise Conflict("能力已更新，请重新试跑")
             stamp = now()
             db.execute("UPDATE sealed_library SET verified_at=?, verified_snapshot=? WHERE name=?", (stamp, fingerprint(snapshots), row["name"]))
-        return {"verified_at": stamp, "result": result, "request_preview": requests}
+        return {"ok": True, "verified_at": stamp, "request_preview": requests, **diagnostics, "result": result}
 
     def export(self, cid):
         data = self.get(cid)
@@ -345,6 +405,7 @@ class Connectors:
             item.update(name=item["name"].removeprefix(data["slug"] + "."), spec={k: v for k, v in item["spec"].items() if k in IMPLEMENTATION})
             caps.append(item)
         bundle = {"format": FORMAT, "connector": {k: data[k] for k in META}, "capabilities": caps}
+        self._guard_definition(data, bundle)
         return bundle
 
     def import_pack(self, actor, bundle, confirm):
@@ -356,6 +417,7 @@ class Connectors:
         caps = [capability(system, entry) for entry in bundle["capabilities"] if isinstance(entry, dict)]
         if len(caps) != len(bundle["capabilities"]) or len({c["name"] for c in caps}) != len(caps):
             raise ValueError("能力清单无效或标识重复")
+        self._guard_definition(system, bundle, actor)
         if not confirm:
             return {"connector": system, "capabilities": [{k: c[k] for k in CAP if k != "spec"} for c in caps]}
         with self.store.tx() as db:

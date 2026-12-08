@@ -162,8 +162,10 @@ def manage(ctx, name, a):
                 "web_url": ctx.base + "/admin/connectors",
             }
         directory = templates.connectors
+        if "credentials" in a or "credentials" in (a.get("connector") or {}):
+            raise ValueError("请由管理员在系统的加密凭证表单录入凭据")
         if op == "register_mcp_source":
-            return ctx.board.app.mcp.register_connector_source(actor, a["source"])
+            return ctx.board.app.mcp.register_connector_source(actor, a["source"], directory=directory)
         if op == "create_connector":
             system = directory.save_system(actor, {**a["connector"], **select(a, "credentials")})
             return connector(ctx, system["id"])

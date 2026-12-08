@@ -434,9 +434,9 @@ class WorkService:
     def prepare_action(self, actor, kind, order_id, step, proposal, *, editing_token=None):
         return self.writable(actor, kind, order_id).prepare_action(actor, order_id, step, proposal, editing_token=editing_token)
 
-    def submit_action(self, actor, kind, order_id, step, *, token=None, user_confirmed=False):
+    def submit_action(self, actor, kind, order_id, step, *, token=None, user_confirmed=False, authorize_dispatch=None):
         return self.writable(actor, kind, order_id).submit_action(
-            actor, order_id, step, token=token, user_confirmed=user_confirmed
+            actor, order_id, step, token=token, user_confirmed=user_confirmed, authorize_dispatch=authorize_dispatch
         )
 
     def reconcile(self, actor, kind, order_id, step, *, request_id: str | None = None):

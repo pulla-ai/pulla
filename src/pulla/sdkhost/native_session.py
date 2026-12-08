@@ -22,6 +22,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from uuid import uuid4
 
+from pulla.harness.runtime import TurnInputClosed
+
 TERMINAL_TASK_STATES = frozenset({"completed", "failed", "stopped", "killed"})
 TASK_SUBTYPES = frozenset({"task_started", "task_progress", "task_notification", "task_updated"})
 
@@ -136,7 +138,7 @@ class NativeSession:
         input_id = input_id or uuid4().hex
         async with self._input_lock:
             if not self.accepting_input or not self.connected:
-                raise RuntimeError("本轮已结束，补充未发送；请作为下一条消息发送")
+                raise TurnInputClosed("本轮已结束，补充未发送；请作为下一条消息发送")
             self._supplements.append((input_id, text))
             if not self._waiting_result and not self._pending_inputs:
                 await self._flush_supplement()

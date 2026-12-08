@@ -238,9 +238,9 @@ def builder_routes(board):
                     "seal_for_work": bool(t.get("seal_for_work")),
                     "input_schema": t.get("input_schema") or {"type": "object"},
                 }
-                for s in app.mcp.store.list_enterprise()
+                for s in app.mcp.store.list_enterprise(include_connector_sources=sealed)
                 for t in s["tools"]
-                if (t.get("seal_for_work") if sealed else t.get("readonly") and not t.get("seal_for_work"))
+                if ((s.get("connector_only") or t.get("seal_for_work")) if sealed else t.get("readonly") and not t.get("seal_for_work"))
             ]
         )
 

@@ -85,7 +85,7 @@ def test_sandbox_allows_reading_shared_but_not_writing(tmp_path):
     ws = Workspace(account_session_dir(tmp_path, "admin", "s1"))
     roots = SandboxRoots(workspace=ws.root, data_root=tmp_path, readonly=(shared,))
     read = decide_tool("Read", {"file_path": "shared/a.txt"}, roots, allow_bash=False, allow_fs=True)
-    assert read.action == "allow"
+    assert read.action == "confirm" and read.explicit_confirm
     write = decide_tool("Write", {"file_path": "shared/b.txt"}, roots, allow_bash=False, allow_fs=True)
     assert write.action == "deny"
     other = decide_tool("Read", {"file_path": str(tmp_path / "accounts" / "admin" / "browser" / "x")}, roots, allow_bash=False, allow_fs=True)

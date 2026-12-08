@@ -149,7 +149,7 @@ export async function request<T>(path: string, init: RequestInit = {}, attempt =
         ? msg("服务正在启动或重连中，请稍候片刻再试", "Service is starting or reconnecting; please try again shortly")
         : msg(`请求失败（${response.status}）`, `Request failed (${response.status})`);
       const error = new Error((data as { error?: string }).error || fallback);
-      Object.assign(error, { status: response.status, request_preview: data.request_preview });
+      Object.assign(error, { status: response.status, code: data.code, request_preview: data.request_preview, debug_logs: data.debug_logs, traceback: data.traceback });
       if (response.status >= 500) {
         const reqId = response.headers.get("X-Request-ID") || msg("未知", "unknown");
         error.message += msg(`（请求编号：${reqId}）`, ` (Request ID: ${reqId})`);
@@ -322,8 +322,8 @@ export const api = {
     request<ChatSessionDetail>(`/api/sessions/${id}`, { method: "PATCH", body: JSON.stringify(flags) }),
   rewindSession: (id: string, seq: number) =>
     request<ChatSessionDetail>(`/api/sessions/${id}/rewind`, { method: "POST", body: JSON.stringify({ seq }) }),
-  createSession: (title = "", workOpening = false) =>
-    request<ChatSessionDetail>("/api/sessions", { method: "POST", body: JSON.stringify({ title, work_opening: workOpening }) }),
+  createSession: (title = "", workOpening = false, opening?: import("./workApi").OpeningInput) =>
+    request<ChatSessionDetail>("/api/sessions", { method: "POST", body: JSON.stringify({ title, work_opening: workOpening, ...(opening && { intended_template_kind: opening.kind, intent: opening.intent, scope: opening.scope, continues: opening.continues, continues_kind: opening.continues_kind }) }) }),
   getSession: (id: string, signal?: AbortSignal) => request<ChatSessionDetail>(`/api/sessions/${id}`, { signal }),
   renameSession: (id: string, title: string) =>
     request<ChatSessionDetail>(`/api/sessions/${id}`, { method: "PATCH", body: JSON.stringify({ title }) }),
@@ -671,6 +671,7 @@ export type ChatSessionSummary = {
   updated_at: string;
   work_id?: string | null;
   work_kind?: string | null;
+  connector_id?: string | null;
   pinned?: boolean;
   archived?: boolean;
   match?: string;
@@ -728,7 +729,30 @@ export type WorkSummary = {
   frozen?: { message?: string };
 };
 
-export type ChatSessionDetail = ChatSessionSummary & {
+export type PersonalExecutionMode = "strict" | "default" | "permissive";
+export type ExecutionMode = PersonalExecutionMode | "full_auto";
+export type ExecutionPreferences = { default_permission_level: PersonalExecutionMode; allow_full_auto: boolean; policy_revision: number };
+export type SessionPermission = ExecutionPreferences & {
+  permission_level: ExecutionMode | "";
+  effective_permission_level: ExecutionMode;
+  full_auto_accepted_at: string;
+};
+export type FullAutoConsent = { terms_accepted: true; confirm_steps: 3; ack_phrase: string; policy_revision?: number };
+
+export const executionApi = {
+  defaultMode: (mode: PersonalExecutionMode) => request<ExecutionPreferences>("/api/settings/execution", { method: "PUT", body: JSON.stringify({ permission_level: mode }) }),
+  validate: (consent: FullAutoConsent) => request<ExecutionPreferences>("/api/settings/execution/consent", { method: "POST", body: JSON.stringify({full_auto_consent: consent}) }),
+  preferences: () => request<ExecutionPreferences>("/api/settings/execution"),
+  session: (id: string) => request<SessionPermission>(`/api/sessions/${id}/permission`),
+  change: (id: string, mode: ExecutionMode | "", makeDefault: boolean, consent?: FullAutoConsent) =>
+    request<SessionPermission>(`/api/sessions/${id}/permission`, { method: "PATCH",
+      body: JSON.stringify({ permission_level: mode, make_default: makeDefault, full_auto_consent: consent }) }),
+  enterprise: (enabled: boolean) => request<{ allow_full_auto: boolean }>("/api/settings/enterprise/execution", {
+    method: "PUT", body: JSON.stringify({ allow_full_auto: enabled }),
+  }),
+};
+
+export type ChatSessionDetail = ChatSessionSummary & Partial<SessionPermission> & {
   messages: ChatTurn[];
   files: WorkspaceFile[];
   skills: SkillOrigin[];
@@ -738,6 +762,7 @@ export type ChatSessionDetail = ChatSessionSummary & {
   work?: WorkSummary | null;
   builder_id?: string;
   builder_sandbox?: boolean;
+  intended_template_kind?: string;
   work_card?: import("./workApi").WorkCard;
   browser_used?: number | boolean;
   runtime?: string;
@@ -1430,6 +1455,9 @@ export type SessionUsage = {
   input_tokens?: number;
   output_tokens?: number;
   cache_tokens?: number;
+  turn_input_tokens?: number;
+  turn_output_tokens?: number;
+  turn_cache_tokens?: number;
   context_tokens?: number | null;
   context_source?: string;
   context_limit?: number;

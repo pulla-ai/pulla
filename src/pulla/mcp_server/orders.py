@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 
 from pulla.work.errors import Conflict, Missing
 
-FILE_LIMIT = 10 * 1024 * 1024
+FILE_LIMIT = 64 * 1024 * 1024
 
 
 def select(data, keys):
@@ -140,7 +140,7 @@ def uploads(files):
             except (ValueError, binascii.Error):
                 raise ValueError("文件的 Base64 内容无效") from None
         if len(raw) > FILE_LIMIT:
-            raise ValueError("单份文件最多 10 MiB")
+            raise ValueError(f"单份文件最多 {FILE_LIMIT // (1024 * 1024)} MiB")
         result[name] = raw
     return result
 
@@ -191,7 +191,7 @@ def with_file(ctx, result, args, *, archived=False):
     read = ctx.ledger.artifact if archived else ctx.work.get_artifact
     body = read(ctx.actor, result["kind"], result["order_id"], hashes.pop())
     if len(body) > FILE_LIMIT:
-        raise ValueError("原件超过 10 MiB，请从工单网页下载")
+        raise ValueError(f"原件超过 {FILE_LIMIT // (1024 * 1024)} MiB，请从工单网页下载")
     try:
         content = {"content_text": body.decode("utf-8")}
     except UnicodeDecodeError:

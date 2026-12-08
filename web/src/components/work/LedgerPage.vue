@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { domainText } from "../../workApi";
+import { domainText, openingLocation } from "../../workApi";
 import { downloadFile } from "../../api";
 import { t } from "../../i18n";
 import ActionComparison from "./ActionComparison.vue";
@@ -159,7 +159,8 @@ function cardBadge(row: LedgerRow): { cls: string; text: string } {
 }
 
 function stepStateBadge(s: Lamp, d: Order): { cls: string; text: string } {
-  if (d.frozen?.step === s.id) return { cls: "pending", text: t("ledger.stepBadge.pending") };
+  if (d.frozen?.step === s.id) return { cls: "pending", text: d.frozen.confirmation_mode === "full_auto" && d.frozen.by
+    ? t("ledger.stepBadge.autoSent", { by: d.frozen.by }) : t("ledger.stepBadge.pending") };
   if (s.state === "skipped") {
     return {
       cls: "skipped",
@@ -169,7 +170,7 @@ function stepStateBadge(s: Lamp, d: Order): { cls: string; text: string } {
   if (s.state === "done") {
     return {
       cls: "done",
-      text: s.confirmed_by ? t("ledger.stepBadge.confirmedBy", { by: s.confirmed_by }) : t("ledger.stepBadge.done"),
+      text: s.confirmed_by ? t(s.confirmation_mode === "full_auto" ? "ledger.stepBadge.autoBy" : "ledger.stepBadge.confirmedBy", { by: s.confirmed_by }) : t("ledger.stepBadge.done"),
     };
   }
   if (s.waiting_confirm || d.preview?.step === s.id) return { cls: "waiting", text: t("ledger.stepBadge.waiting") };
@@ -300,12 +301,7 @@ async function startFromTemplate(tpl: CatalogueItem) {
   launchingKind.value = tpl.kind;
   error.value = "";
   try {
-    const s = await api.createSession(t("ledger.sessionHandleTitle", { title: tpl.title }), true);
-    try {
-      sessionStorage.setItem("pulla.open_template." + s.id, tpl.kind);
-      sessionStorage.setItem("pulla.ephemeral_open." + s.id, "1");
-    } catch {}
-    await router.push("/chat/" + s.id);
+    await router.push(openingLocation(tpl));
   } catch (e) {
     error.value = e instanceof Error ? e.message : t("work.operationFailed");
   } finally {
@@ -421,12 +417,8 @@ async function continueAsNewOrder() {
   shareError.value = "";
   try {
     const d = detail.value;
-    const s = await api.createSession(t("ledger.sessionContinueTitle", { title: d.intent.slice(0, 28) }));
-    try {
-      sessionStorage.setItem("pulla.ephemeral_open." + s.id, "1");
-    } catch {}
-    await post("/api/work/open/continue", { session_id: s.id, kind: d.kind, order_id: d.order_id });
-    await router.push("/chat/" + s.id);
+    const template = catalog.value.find(item => item.kind === d.kind) || { kind: d.kind, title: d.title || d.kind };
+    await router.push(openingLocation(template, d));
   } catch (e) {
     shareError.value = e instanceof Error ? e.message : t("work.operationFailed");
   } finally {
@@ -760,7 +752,7 @@ function closeDetail() {
                 <span class="dot-sep">·</span>
                 <span>{{ domainText(r.domain) }}</span>
                 <span class="dot-sep">·</span>
-                <span>{{ r.confirmed_by ? t("ledger.confirmedByMeta", { name: r.confirmed_by }) : t("ledger.ownerMeta", { name: r.owner }) }}</span>
+                <span>{{ r.confirmed_by ? t(r.confirmation_mode === "full_auto" ? (r.confirmation_event === "sent" ? "ledger.stepBadge.autoDispatched" : "ledger.stepBadge.autoBy") : "ledger.stepBadge.confirmedBy", { by: r.confirmed_by }) : t("ledger.ownerMeta", { name: r.owner }) }}</span>
               </div>
             </div>
             <span class="status-chip" :class="'st-' + cardBadge(r).cls">

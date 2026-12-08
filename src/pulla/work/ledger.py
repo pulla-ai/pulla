@@ -407,13 +407,15 @@ class Ledger:
                         f"SELECT i.*,w.body FROM {filtered} JOIN work w ON w.id=i.id "
                         f"WHERE i.id IN ({marks}) AND {predicate}", [*ids, *params],
                     ).fetchall()
-                    confirmations = dict((r[0], r[1]) for r in db.execute(
-                        "SELECT work_id,actor FROM (SELECT work_id,json_extract(body,'$.by') AS actor, "
+                    confirmations = {r[0]: (r[1], r[2] or "manual", r[3]) for r in db.execute(
+                        "SELECT work_id,actor,mode,event_action FROM (SELECT work_id, "
+                        "COALESCE(json_extract(body,'$.dispatched_by'),json_extract(body,'$.by')) AS actor, "
+                        "json_extract(body,'$.confirmation_mode') AS mode, json_extract(body,'$.action') AS event_action, "
                         "row_number() OVER (PARTITION BY work_id ORDER BY revision DESC) AS n FROM event "
                         f"WHERE work_id IN ({marks}) AND (json_extract(body,'$.action') IN ('user_confirmed','sent') OR "
-                        "(json_extract(body,'$.action')='executed' AND json_extract(body,'$.status')='done') OR "
+                        "(json_extract(body,'$.action') IN ('executed','reconciled_unresolved') AND json_extract(body,'$.status')='done') OR "
                         "(json_extract(body,'$.action')='pending_resolved' AND json_extract(body,'$.outcome')='confirmed_done'))) e "
-                        "WHERE n=1", ids))
+                        "WHERE n=1", ids)}
                     reviews = {tuple(r) for r in db.execute(
                         f"SELECT work_id,step,revision FROM line_review WHERE work_id IN ({marks})", ids)}
                     for row in rows:
@@ -464,7 +466,7 @@ class Ledger:
         return "(i.owner=? OR (i.status='goal_met' AND i.visibility='enterprise_archive'))", [actor]
 
     @staticmethod
-    def _page_item(db, store, row, actor, permitted, tags, query, confirmed_by, reviews):
+    def _page_item(db, store, row, actor, permitted, tags, query, confirmation, reviews):
         oid, owner = row["id"], row["owner"]
         doc = archive.read_document(db, row["body"])
         view = store.render(doc)
@@ -483,7 +485,9 @@ class Ledger:
             "domain": row["domain"], "status": row["status"], "version": row["version"], "intent": row["intent"],
             "updated": row["updated"], "revision": row["revision"], "subject": view["subject"], "title": view["title"],
             "opening_values": {k: v for k, v in doc.get("scope", {}).items() if k not in {"route", "goal"}},
-            "result_summary": result_summary(view["steps"]), "confirmed_by": confirmed_by, "continues": None,
+            "result_summary": result_summary(view["steps"]), "confirmed_by": confirmation[0] if confirmation else None,
+            "confirmation_mode": confirmation[1] if confirmation else None,
+            "confirmation_event": confirmation[2] if confirmation else None, "continues": None,
             "lamps": lamps, "lit_count": done, "done_count": done, "total_count": len(lamps),
             "skipped_count": sum(lamp["state"] == "skipped" for lamp in lamps),
             "can_write": owner == actor and permitted, "can_approve": owner == actor and permitted and row["status"] != "goal_met",

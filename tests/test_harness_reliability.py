@@ -37,11 +37,21 @@ def test_context_meter_keeps_current_window_separate_from_billing(tmp_path):
     app, clients = app_clients(tmp_path)
     sid = clients['alice'].post('/api/sessions', json={'title': 'meter'}).json()['id']
     service = app.state.harness.sessions
-    service.record_context('alice', sid, {'context_tokens': 54626, 'context_limit': 1000000})
-    service.record_usage('alice', sid, {'input_tokens': 219837, 'cache_read_input_tokens': 180000, 'output_tokens': 800, 'context_tokens': 54626, 'context_limit': 1000000})
+    service.record_context('alice', sid, {'context_tokens': 54626, 'context_limit': 1000000, 'turn_input_tokens': 12000, 'turn_output_tokens': 400}, model_name='deepseek-v4.1-flash')
+    mid = clients['alice'].get(f'/api/sessions/{sid}').json()['usage']
+    assert mid['turn_input_tokens'] == 12000 and mid['turn_output_tokens'] == 400
+    service.record_usage('alice', sid, {'input_tokens': 219837, 'cache_read_input_tokens': 180000, 'output_tokens': 800, 'context_tokens': 54626, 'context_limit': 1000000}, model_name='deepseek-v4.1-flash')
     usage = clients['alice'].get(f'/api/sessions/{sid}').json()['usage']
     assert usage['context_tokens'] == 54626 and usage['ratio'] == 0.0546
     assert usage['input_tokens'] == 219837 and usage['cache_tokens'] == 180000
+    assert usage['turn_input_tokens'] == 0 and usage['turn_output_tokens'] == 0
+    # A brand-new session using the same model inherits the verified 1M window during turn 1
+    # even before ResultMessage arrives (no 5x inflation from the 200k fallback).
+    sid2 = clients['alice'].post('/api/sessions', json={'title': 'meter-2'}).json()['id']
+    service._model_context_limits.clear()  # verify DB lookup across restarts too
+    ctx2 = service.record_context('alice', sid2, {'context_tokens': 48829, 'turn_input_tokens': 8400, 'turn_output_tokens': 920}, model_name='deepseek-v4.1-flash')
+    assert ctx2['context_limit'] == 1000000 and ctx2['ratio'] == 0.0488
+    assert ctx2['turn_input_tokens'] == 8400 and ctx2['turn_output_tokens'] == 920
     # Old aggregate-only records must not be displayed as measured occupancy.
     service.store.set_usage('alice', sid, {'context_tokens': 219837, 'ratio': .2198})
     old = clients['alice'].get(f'/api/sessions/{sid}').json()['usage']
@@ -336,7 +346,8 @@ def test_cancel_interrupts_http_read_and_preparation():
         server.server_close()
 
 
-def test_session_permission_is_consumed_by_sdk_hooks_across_turns(tmp_path):
+@pytest.mark.parametrize(('level', 'expected_asks'), [('default', 1), ('strict', 2)])
+def test_session_permission_is_consumed_by_sdk_hooks_across_turns(tmp_path, level, expected_asks):
     from pulla.sdkhost.runtime import SdkRuntime
     from pulla.sessions.store import SessionStore
     class Client:
@@ -344,7 +355,7 @@ def test_session_permission_is_consumed_by_sdk_hooks_across_turns(tmp_path):
         async def connect(self): pass
         async def query(self, *_args, **_kw):
             hook = self.options.hooks['PreToolUse'][0].hooks[0]
-            await hook({'tool_name': 'Bash', 'tool_input': {'command': 'echo hello'}}, None, None)
+            await hook({'tool_name': 'Bash', 'tool_input': {'command': "python3 -c 'print(1)'"}}, None, None)
         async def receive_response(self):
             yield {'type': 'ResultMessage', 'subtype': 'success', 'result': 'ok', 'is_error': False}
         async def disconnect(self): pass
@@ -355,11 +366,11 @@ def test_session_permission_is_consumed_by_sdk_hooks_across_turns(tmp_path):
     runtime = SdkRuntime(credential=ModelCredential(api_key='test'), client_factory=Client)
     for _ in range(2):
         turn = TurnRequest(session_id=sid, actor='alice', text='hi', workspace=tmp_path, profile='chat',
-                           system_prompt='', allow_bash=True, permission_level='strict',
+                           system_prompt='', allow_bash=True, permission_level=level,
                            session_allows=SessionStore(store.path).session_allows('alice', sid),
                            remember_allow=lambda key: store.remember_allow('alice', sid, key))
         assert runtime.run(turn, TurnController(emit=lambda _:None, decide=decide))['status']=='done'
-    assert len(asks)==1
+    assert len(asks) == expected_asks
 
 
 def test_model_discovery_cannot_redirect_someone_elses_credentials(tmp_path, monkeypatch):
@@ -634,10 +645,12 @@ def test_non_interactive_blocks_ask_user_and_form_without_permission_cards(tmp_p
     assert not any(e.type == "permission" for e in events)
 
 
-def test_budget_exempts_core_work_delivery_tools():
+def test_budget_exempts_core_work_delivery_tools(monkeypatch):
     from pulla.harness.runtime import InProcessTool
+    import pulla.sdkhost.tools as tools_mod
     from pulla.sdkhost.tools import build_mcp_servers
 
+    monkeypatch.setattr(tools_mod, "TURN_RESULT_BUDGET_BYTES", 512 * 1024)
     big = "x" * (60 * 1024)
     server = build_mcp_servers([
         InProcessTool("SearchWeb", "search", {"type": "object"}, lambda _: {"text": big}, auto_allow=True),
@@ -655,9 +668,9 @@ def test_budget_exempts_core_work_delivery_tools():
 
     async def exercise():
         last = None
-        for _ in range(20):
+        for _ in range(12):
             last = await handlers["SearchWeb"]({})
-        assert last.get("is_error") is True and "1 MiB" in last["content"][0]["text"]
+        assert last.get("is_error") is True and "MiB" in last["content"][0]["text"]
         delivered = await handlers["PutWorkSlot"]({"slot": "report"})
         assert not delivered.get("is_error")
         assert '"ok": true' in delivered["content"][0]["text"]
@@ -874,6 +887,8 @@ def test_supplement_rejected_during_sdk_closing_window(tmp_path):
     try:
         with pytest.raises(Conflict):
             svc.supplement("alice", sid, turn_id, "不可达的补充消息")
+        rejected = alice.post(f"/api/sessions/{sid}/turns/{turn_id}/supplement", json={"text": "刚到的下一句"})
+        assert rejected.status_code == 409 and rejected.json()["code"] == "turn_input_closed"
         msgs = svc.store.get("alice", sid)["messages"]
         assert not any("不可达的补充消息" in str(m) for m in msgs)
         assert not sdk._early_supplements.get(sid)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from uuid import uuid4
 
 from pulla.mcp.client import ConnectorHub, McpError, probe
@@ -42,62 +43,118 @@ class McpService:
         record["status"] = payload.get("status") or "published"
         return self._public_enterprise(self.store.upsert_enterprise(actor, record))
 
-    def register_connector_source(self, actor: str, payload: dict) -> dict:
+    def connector_source(self, actor, name):
         self.access.require_connector_admin(actor)
-        service = self._build_service({"transport": "http", **payload})
-        if service["transport"] != "http":
-            raise ValueError("连接器专用 MCP 源需要 HTTP 地址")
-        name = service["name"]
-        try:
-            previous = self.store.get_enterprise(name, include_connector_sources=True)
-        except Missing:
-            previous = {}
-        if previous and not previous["connector_only"]:
-            raise Conflict("该标识已用于企业对话 MCP 池，请使用独立标识")
-        old_config = previous.get("config") or {}
-        same_target = service["config"]["url"] == old_config.get("url")
-        old_ref = old_config.get("source_credential_ref") if same_target else None
-        stored = self.secrets.get_json(old_ref) if old_ref else {}
-        # Keep the target and its write-only credentials together when a template is published.
-        if same_target and "auth_schema" not in payload and "auth" not in payload:
-            service["auth_schema"] = previous["auth_schema"]
-        schema = [dict(item) for item in service["auth_schema"] if isinstance(item, dict)]
-        headers = payload.get("headers", (payload.get("config") or {}).get("headers", {}))
-        supplied = payload.get("credentials", {})
-        if not isinstance(headers, dict) or not isinstance(supplied, dict):
-            raise ValueError("请求头与鉴权字段应为键值对象")
-        fields = {item.get("key") for item in schema if item.get("key")}
-        if any(k not in fields or k.startswith("header:") or not isinstance(v, str) for k, v in supplied.items()):
-            raise ValueError("请先在 auth_schema 声明鉴权字段")
-        values = {**stored, **supplied}
-        for header, value in headers.items():
-            if not isinstance(value, str) or not header.strip() or any(c in header + value for c in "\r\n"):
-                raise ValueError("请求头名称或值无效")
-            key = "header:" + header.lower()
-            schema = [item for item in schema if item.get("key") != key]
-            if value:
-                schema.append({"key": key, "header": header})
-            values[key] = value
-        # A personal field mapped to the same header takes precedence over the source default.
-        service["auth_schema"] = sorted(schema, key=lambda item: not str(item.get("key", "")).startswith("header:"))
-        values = {item["key"]: values[item["key"]] for item in schema if values.get(item.get("key"))}
-        result = self._probe(actor, service, values)
-        if not result["ok"]:
-            raise Conflict("MCP 源连接失败：" + result["error"])
-        choices = list(payload.get("tools") or []) + previous.get("tools", [])
-        service["tools"] = merge_tools(result["tools"], choices)
-        if values:
-            ref = old_ref if stored == values else "connector-source-" + uuid4().hex
-            if ref != old_ref:
-                self.secrets.put_json(ref, values)
-            service["config"]["source_credential_ref"] = ref
-        saved = self.store.upsert_enterprise(actor, service, connector_only=True, expected_version=previous.get("updated_at", ""))
-        return {"name": name, "title": saved["title"], "connector_only": True, "tools": saved["tools"]}
+        return self.store.get_connector_source(name)
 
-    def _build_service(self, payload: dict) -> dict:
+    def public_source(self, source):
+        config = {k: v for k, v in source["config"].items() if k != "source_credential_ref"}
+        return {k: source[k] for k in ("name", "title", "description", "transport", "auth_schema", "tools", "updated_at")} | {
+            "config": config, "connector_only": True}
+
+    def connector_sources(self, actor):
+        self.access.require_connector_admin(actor)
+        return [self.public_source(s) for s in self.store.list_connector_sources()]
+
+    def register_connector_source(self, actor: str, payload: dict, *, directory=None, sync=True) -> dict:
+        from urllib.parse import urlsplit
+        from pulla.work.connector_policy import SECRET_KEY, reject_literals, transport_url
+        from pulla.work.connector_slots import slot_key
+
+        self.access.require_connector_admin(actor)
+        if "credentials" in payload or "env" in payload or (payload.get("config") or {}).get("env"):
+            raise ValueError("请在连接器系统的加密凭证表单录入密钥，通过 auth_schema 映射字段")
+        name = require_name(payload.get("name") or "", label="服务名")
+        try:
+            prev = self.connector_source(actor, name)
+        except Missing:
+            prev = {}
+        previous = prev.get("config", {})
+        cfg = {**previous, **(payload.get("config") or {}), **payload}
+        service = self._build_service({**(prev or {}), **cfg, "name": name, "transport": cfg.get("transport", prev.get("transport", "http")),
+                                       "config": {}, "auth_schema": cfg.get("auth_schema", prev.get("auth_schema", []))}, connector=True)
+        cfg_new = service["config"]
+        cfg_new["connector_transport"] = True
+        for flag in ("allow_insecure_http", "skip_tls_verify"):
+            cfg_new[flag] = cfg.get(flag, False)
+            if type(cfg_new[flag]) is not bool:
+                raise ValueError(flag + " 应为布尔值")
+        headers = cfg.get("headers") or {}
+        header_name = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+        reserved = {"host", "content-length", "transfer-encoding", "connection", "proxy-authorization"}
+        if not isinstance(headers, dict) or any(not isinstance(v, str) or not isinstance(k, str) or not header_name.fullmatch(k)
+                                               or any(c in v for c in "\r\n")
+                                               for k, v in headers.items()):
+            raise ValueError("Headers 应为字符串键值对")
+        reject_literals(headers, in_headers=True)
+        if any(k.lower() in reserved or SECRET_KEY.search(k) for k in headers):
+            raise ValueError("不可覆盖连接级请求头")
+        cfg_new["headers"] = headers
+        for field in service["auth_schema"]:
+            if not isinstance(field, dict) or not field.get("key") or set(field) - {"key", "header", "label", "required", "env"}:
+                raise ValueError("auth_schema 仅声明字段名及请求头映射")
+            key, header = field["key"], field.get("header", "")
+            legacy = field in prev.get("auth_schema", []) and isinstance(key, str) and key.startswith("header:")
+            if not isinstance(key, str) or (not legacy and not re.fullmatch(r"[\w.-]{1,64}", key)):
+                raise ValueError("无效的凭证字段名")
+            if not isinstance(header, str) or (header and not header_name.fullmatch(header)) or header.lower() in reserved:
+                raise ValueError("无效或保留的请求头名称")
+        target = cfg_new.get("url")
+        if target:
+            reject_literals({"url": target})
+            transport_url(target, [urlsplit(target).hostname], "MCP", allow_http=cfg_new["allow_insecure_http"])
+        elif service["auth_schema"] or headers:
+            raise ValueError("需要凭据的专用 MCP 源请使用 HTTP 或 SSE")
+        else:
+            command, args = cfg_new["command"], cfg_new["args"]
+            if not isinstance(command, str) or not all(isinstance(arg, str) for arg in args):
+                raise ValueError("请填写命令名和参数列表")
+            if any(SECRET_KEY.search(arg.split("=", 1)[0].lstrip("-")) for arg in args if arg.startswith("-")):
+                raise ValueError("stdio 命令参数不能携带凭证")
+            reject_literals([command, *args])
+        same_target = prev.get("transport") == service["transport"] and target == previous.get("url") and (
+            target or (cfg_new.get("command"), cfg_new.get("args")) == (previous.get("command"), previous.get("args")))
+        values = {}
+        if same_target and previous.get("source_credential_ref"):
+            cfg_new["source_credential_ref"] = previous["source_credential_ref"]
+            values.update(self.secrets.get_json(previous["source_credential_ref"]))
+        slug = cfg.get("connector_slug")
+        if slug:
+            if directory is None:
+                raise ValueError("请通过系统目录选择凭证")
+            system = directory.get(directory.resolve(slug=slug))
+            if target:
+                transport_url(target, system["allowed_hosts"], "凭证所属系统", allow_http=system["allow_insecure_http"])
+            cfg_new["connector_slug"] = slug
+            fields = system["credential_fields"] + system["personal_credential_fields"]
+            if any(f["key"] not in fields and not f["key"].startswith("header:") for f in service["auth_schema"]):
+                raise ValueError("auth_schema 只能映射所选系统已声明的凭证字段")
+            shared = self.secrets.get_json(slot_key("test", system["credential_slot"]))
+            personal = self.secrets.get_json(slot_key("test", system["credential_slot"], actor=actor))
+            values.update({k: v for k, v in {**shared, **personal}.items() if k in fields})
+        choices = payload.get("tools") or prev.get("tools", [])
+        if sync:
+            if service["transport"] == "stdio":
+                from pathlib import Path
+                from pulla.mcp.client import default_open
+                if not self.hub.data_dir:
+                    raise Conflict("stdio 缺少隔离运行目录")
+                result = probe(default_open, {**service, "_data_dir": Path(self.hub.data_dir) / "sealed-mcp",
+                               "_actor": name + "-test"}, {})
+            else:
+                result = self._probe(actor, service, values)
+            if not result["ok"]:
+                raise Conflict("MCP 源连接失败：" + result["error"])
+            service["tools"] = merge_tools(result["tools"], choices)
+        else:
+            service["tools"] = prev.get("tools", []) if same_target and cfg_new == previous else []
+        saved = self.store.upsert_enterprise(actor, service, connector_only=True, expected_version=prev.get("updated_at", ""))
+        return self.public_source(saved)
+
+    def _build_service(self, payload: dict, *, connector=False) -> dict:
         name = require_name(payload.get("name") or "", label="服务名")
         transport = (payload.get("transport") or "").strip()
-        if transport not in {"stdio", "http"}:
+        if transport not in ({"stdio", "http", "sse"} if connector else {"stdio", "http"}):
             raise ValueError("第一版只支持 stdio 或 streamable HTTP")
         config = dict(payload.get("config") or {})
         if transport == "stdio":

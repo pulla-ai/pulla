@@ -1,4 +1,7 @@
 export const workZh = {
+  "ledger.stepBadge.autoBy": "已由 {by}（全自动模式）自动执行",
+  "ledger.stepBadge.autoDispatched": "已由 {by}（全自动模式）发出",
+  "ledger.stepBadge.autoSent": "已由 {by}（全自动模式）发出，回执待核对",
   // Common / shared
   "work.listSep": "、",
   "work.cancel": "取消",
@@ -133,6 +136,13 @@ export const workZh = {
 
   // OpeningCard.vue
   "work.opening.title": "开单确认",
+  "work.opening.greeting": "我们来办理「{title}」。说说这次想交付什么，也可以拖入相关材料。我会边聊边填写右侧的开单信息，等你确认。",
+  "work.opening.greetingRequired": "我们来办理「{title}」。这次想交付什么？请告诉我{fields}。{optional}相关材料可以直接拖进来，我会边聊边填写右侧的开单信息。",
+  "work.opening.greetingOptional": "方便的话，也请说明{fields}。",
+  "work.opening.required": "待填写",
+  "work.opening.stillMissing": "还需填写{labels}",
+  "work.opening.select": "请选择",
+  "work.opening.unavailable": "当前账号无法使用这个模板。",
   "work.opening.subtitle": "核对办理步骤、必交文件与终点，确认后即可开始办理。",
   "work.opening.continuesFrom": "↖ 承接自工单：{target}",
   "work.opening.templateLabel": "工单模板",

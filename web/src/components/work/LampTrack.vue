@@ -701,6 +701,12 @@ function proposal() {
 
                 <p class="pod-desc">{{ s.skip_reason || s.missing || s.description }}</p>
 
+                <p v-if="s.confirmed_by" class="pod-provenance" :class="{ auto: s.confirmation_mode === 'full_auto' }">
+                  <span v-if="s.confirmation_mode === 'full_auto'" aria-hidden="true">⚡ </span>{{ t(s.confirmation_mode === "full_auto" ? "ledger.stepBadge.autoBy" : "ledger.stepBadge.confirmedBy", { by: s.confirmed_by }) }}
+                </p>
+                <p v-else-if="displayOrder.frozen?.step === s.id && displayOrder.frozen.confirmation_mode === 'full_auto' && displayOrder.frozen.by" class="pod-provenance auto">
+                  <span aria-hidden="true">⚡ </span>{{ t("ledger.stepBadge.autoSent", { by: displayOrder.frozen.by }) }}
+                </p>
                 <div class="pod-badges">
                   <span v-if="s.kind !== 'delivery'" class="badge seal">{{ kindLabels[s.kind] }}</span>
                   <span v-if="s.needs_confirm && s.kind !== 'action'" class="badge confirm">{{ t("work.track.badgeConfirm") }}</span>
@@ -1088,6 +1094,9 @@ function proposal() {
         </div>
         <p class="muted" style="margin: 4px 0 12px; font-size: 13px">
           {{ selectedLamp.skip_reason || selectedLamp.description }}
+        </p>
+        <p v-if="selectedLamp.confirmed_by" class="pod-provenance" :class="{ auto: selectedLamp.confirmation_mode === 'full_auto' }">
+          <span v-if="selectedLamp.confirmation_mode === 'full_auto'" aria-hidden="true">⚡ </span>{{ t(selectedLamp.confirmation_mode === "full_auto" ? "ledger.stepBadge.autoBy" : "ledger.stepBadge.confirmedBy", { by: selectedLamp.confirmed_by }) }}
         </p>
         <div v-if="selectedLamp.receipt_summary || selectedLamp.evidence?.summary" class="fact-md">
           <MarkdownText :source="String(selectedLamp.receipt_summary || selectedLamp.evidence.summary)" />
@@ -1507,5 +1516,19 @@ function proposal() {
   color: #7c4410;
   font-size: 12.5px;
   line-height: 1.5;
+}
+.pod-provenance {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.pod-provenance.auto {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #fbf1df;
+  color: #8a4b12;
+  font-weight: 500;
 }
 </style>

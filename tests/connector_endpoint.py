@@ -36,10 +36,16 @@ def external(tmp_path, monkeypatch):
                 else:
                     reply = {}
                 result = {"jsonrpc": "2.0", "id": data.get("id"), "result": reply}
+            elif self.path.endswith("/exchange"):
+                result = {"access_token": "short-lived-fixture-credential"}
+            elif self.path.endswith("/account"):
+                result = {"authenticated": self.headers.get("Authorization") == "Bearer short-lived-fixture-credential"}
             elif self.path == "/mcp":
                 result = {"jsonrpc": "2.0", "id": data.get("id"), "result": {"structuredContent": {"echo": data["params"], "auth": token}}}
             else:
                 result = {"echo": data, "auth": token, "endpoint": self.path}
+            if "?" in self.path and self.path.split("?", 1)[0].endswith(("/lookup", "/summary")):
+                result["has_session"] = self.headers.get("Cookie") == "session=transient-session"
             if self.path.endswith("/lookup"):
                 result["signed"] = self.headers.get("X-Signature") == hmac.digest(token.encode(), b"lookup", "sha256").hex()
                 result["session"] = self.headers.get("Cookie", "")

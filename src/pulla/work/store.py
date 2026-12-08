@@ -7,6 +7,7 @@ Core advancement actions are executed through the pack's handlers.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import PurePosixPath
@@ -21,7 +22,7 @@ from pulla.work.file_contract import require_files, missing_files as _missing_ex
 from pulla.work.pack import ActionResult, BusinessPack, content
 from pulla.work.records import RecordStore, deletion_receipt, now
 
-MAX_ARTIFACT = 16 * 1024**2
+MAX_ARTIFACT = 64 * 1024**2
 
 
 def _ledger_indexes(db):
@@ -140,7 +141,7 @@ class Store(RecordStore):
         row = db.execute("SELECT body FROM action_dispatch WHERE work_id=? AND request=?",
                          (doc["order_id"], request)).fetchone()
         dispatch = json.loads(row[0]) if row else {}
-        details = {k: dispatch[k] for k in ("action_fingerprint", "summary") if k in dispatch}
+        details = {k: dispatch[k] for k in ("action_fingerprint", "summary", "confirmation_mode", "by") if k in dispatch}
         doc["history"].append({"step": step, "completed": request, "at": now(), **details, **extra})
 
     def record_reference(self, order_id: str, ref_type: str, ref_id: str, label: str = "") -> None:
@@ -303,7 +304,7 @@ class Store(RecordStore):
             if reviewed["slots"].get(stage) != doc["slots"].get(stage):
                 raise Conflict("卡上展示的内容已改变，请重新核对")
             line.confirm(doc, self.labels_for(doc), stage, actor)
-            self.save(db, doc, "user_confirmed", {"stage": stage, "by": actor})
+            self.save(db, doc, "user_confirmed", {"stage": stage, "by": actor, "confirmation_mode": "manual"})
             return self.render(doc)
 
     def skip(self, actor, order_id, step, reason=None, *, revision=None):
@@ -575,11 +576,16 @@ class Store(RecordStore):
             self.remember_review(db, doc, step, prepared)
             return {"order_id": doc["order_id"], "revision": doc["revision"], **self.action_preview(doc, step, prepared)}
 
-    def submit_action(self, actor, order_id, step, *, token=None, user_confirmed=False):
-        """The work order executes the core action. The Agent cannot do this itself."""
-        if not user_confirmed:
+    def submit_action(self, actor, order_id, step, *, token=None, user_confirmed=False, authorize_dispatch=None):
+        """Claim the preview exactly once, under manual or current session authorization."""
+        if authorize_dispatch is None and not user_confirmed:
             raise Conflict("需要本人在确认卡上提交")
-        with self.tx() as db:
+        mode = "full_auto" if authorize_dispatch else "manual"
+        confirmation = {"confirmation_mode": mode, "by": actor}
+        grant = authorize_dispatch() if authorize_dispatch else nullcontext(True)
+        with grant as authorized, self.tx() as db:
+            if not authorized:
+                return None  # The preview is still available for manual submission.
             doc = self.load(db, actor, order_id)
             pack_obj = self.pack_for(doc)
             handler = pack_obj.actions.get(step)
@@ -599,11 +605,12 @@ class Store(RecordStore):
             self.check_repeated_action(doc, step, details)
             request = str(uuid4())
             line.begin(doc, pack_obj.labels(), step, request, sent_at=now())
+            doc["pending"].update(confirmation)
             db.execute(
                 "INSERT INTO action_dispatch VALUES(?,?,?)",
-                (doc["order_id"], request, pack({"prepared": prepared, **details})),
+                (doc["order_id"], request, pack({"prepared": prepared, **details, **confirmation})),
             )
-            self.save(db, doc, "sent", {"stage": step, "request": request, "by": actor})
+            self.save(db, doc, "sent", {"stage": step, "request": request, **confirmation})
             # Pre-load prior-slot files needed by the handler before releasing the write tx.
             inline_files: dict[str, dict[str, bytes]] = {}
             if hasattr(handler, "_allowed_slot_set"):
@@ -616,8 +623,6 @@ class Store(RecordStore):
                                 inline_files.setdefault(sid, {})[fn] = self.blob(db, doc, sha)
         # Persist the dispatch before making the external call. A timeout or process
         # failure leaves the original request available for read-only reconciliation.
-        from contextlib import nullcontext
-
         ctx = handler.blob_context(None, inline_files) if hasattr(handler, "blob_context") else nullcontext()
         try:
             with ctx:
@@ -668,9 +673,11 @@ class Store(RecordStore):
             if result.status == "done":
                 files = self._receipt_files(db, doc, step, receipt)
                 entry["files"] = files
-                self.remember_success(db, doc, step, target_req, value={"data": receipt, "files": files})
+                value = {"data": receipt, "files": files, "confirmation_mode": entry.get("confirmation_mode", "manual"),
+                         "dispatched_by": entry.get("by")}
+                self.remember_success(db, doc, step, target_req, value=value)
                 if step not in doc["line"]:
-                    doc["slots"][step] = {"data": receipt, "files": files}
+                    doc["slots"][step] = value
             self.save(
                 db,
                 doc,
@@ -678,6 +685,7 @@ class Store(RecordStore):
                 {
                     "stage": step,
                     "request": target_req,
+                    "confirmation_mode": entry.get("confirmation_mode", "manual"), "dispatched_by": entry.get("by"),
                     "status": result.status,
                     "result": receipt,
                     "by": actor,
@@ -713,9 +721,10 @@ class Store(RecordStore):
                 }
                 record["receipt_document"] = self.store_bytes(db, doc, pack(record).encode())
                 if clean_outcome == "confirmed_done":
-                    value = {"data": record, "files": self._receipt_files(db, doc, step, record)}
+                    value = {"data": record, "files": self._receipt_files(db, doc, step, record),
+                             "confirmation_mode": pending.get("confirmation_mode", "manual")}
                     cleared = line.finish(doc, labels, step, value)
-                    doc["confirmed"][step] = actor
+                    doc["confirmed"][step] = pending.get("by") or actor
                     self.remember_success(db, doc, step, req_id, manual_resolution=clean_outcome, value=value)
                 else:
                     doc["pending"] = None
@@ -729,6 +738,7 @@ class Store(RecordStore):
                     {
                         "stage": step,
                         "request": req_id,
+                        "confirmation_mode": pending.get("confirmation_mode", "manual"), "dispatched_by": pending.get("by"),
                         "outcome": clean_outcome,
                         "note": clean_note,
                         "result": record,
@@ -762,6 +772,7 @@ class Store(RecordStore):
                 {
                     "stage": step,
                     "request": req_id,
+                    "confirmation_mode": entry.get("confirmation_mode", "manual"), "dispatched_by": entry.get("by"),
                     "outcome": clean_outcome,
                     "note": clean_note,
                     "by": actor,
@@ -770,12 +781,14 @@ class Store(RecordStore):
             return self.render(doc)
 
     def _apply_action(self, db, doc, step, request, result: ActionResult, *, by: str | None = None):
+        cur_pending = doc.get("pending") or {}
+        mode = cur_pending.get("confirmation_mode", "manual")
+        by = cur_pending.get("by") or by
         if result.status == "pending":
             if doc.get("wait_recorded") != request:
                 doc["wait_recorded"] = request
-                self.save(db, doc, "pending", {"stage": step, "request": request, **({"by": by} if by else {})})
+                self.save(db, doc, "pending", {"stage": step, "request": request, "confirmation_mode": mode, **({"by": by} if by else {})})
             return self.render(doc)
-        cur_pending = doc.get("pending") or {}
         if cur_pending.get("step") != step or cur_pending.get("request") != request:
             raise Conflict("该请求已关闭或已核对")
         receipt = dict(result.data or {})
@@ -792,13 +805,14 @@ class Store(RecordStore):
                     "stage": step,
                     "request": request,
                     "status": "absent",
+                    "confirmation_mode": mode,
                     "result": receipt,
                     "cleared": [],
                     **({"by": by} if by else {}),
                 },
             )
             return self.render(doc)
-        value = {"data": receipt, "files": self._receipt_files(db, doc, step, receipt)}
+        value = {"data": receipt, "files": self._receipt_files(db, doc, step, receipt), "confirmation_mode": mode}
         cleared = line.finish(doc, self.labels_for(doc), step, value)
         approver = by
         if result.status == "done":
@@ -818,6 +832,7 @@ class Store(RecordStore):
                 "stage": step,
                 "request": request,
                 "status": result.status,
+                "confirmation_mode": mode,
                 "result": receipt,
                 "cleared": cleared,
                 **({"by": approver} if approver else {}),

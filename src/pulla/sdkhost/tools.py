@@ -10,6 +10,7 @@ import asyncio
 import base64
 import inspect
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,7 @@ BUDGET_EXEMPT_TOOLS = frozenset({
     "RedoWorkStep",
 })
 IMAGE_MAX_BYTES = 5_000_000
+TURN_RESULT_BUDGET_BYTES = int(os.environ.get("PULLA_TURN_RESULT_BUDGET_BYTES") or 16 * 1024 * 1024)
 
 
 def _image_block(value: Any) -> dict | None:
@@ -108,8 +110,9 @@ def build_mcp_servers(
                     )
                     if spec.name not in BUDGET_EXEMPT_TOOLS:
                         result_bytes += size
-                        if result_bytes > 1024 * 1024:
-                            return {"content": [{"type": "text", "text": "本轮工具输出达到 1 MiB 预算。请整理当前成果（若在办理工单仍可直接提交交付文件）后结束本轮，在下一轮继续读取。"}], "is_error": True}
+                        if result_bytes > TURN_RESULT_BUDGET_BYTES:
+                            mb = max(1, round(TURN_RESULT_BUDGET_BYTES / (1024 * 1024)))
+                            return {"content": [{"type": "text", "text": f"本轮工具输出达到 {mb} MiB 预算。请整理当前成果（若在办理工单仍可直接提交交付文件）后结束本轮，在下一轮继续读取。"}], "is_error": True}
                     return formatted
                 except (TimeoutError, InterruptedError) as exc:
                     return {**_as_result({"error": str(exc), "code": "tool_timeout" if isinstance(exc, TimeoutError) else "stopped"}, credential), "is_error": True}

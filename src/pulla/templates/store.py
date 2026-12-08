@@ -44,8 +44,17 @@ def add_personal_credential_fields(db):
         db.execute("ALTER TABLE enterprise_connector ADD COLUMN personal_credential_fields TEXT NOT NULL DEFAULT '[]'")
 
 
+def add_connector_runtime_options(db):
+    columns = table_columns(db, "enterprise_connector")
+    for name, field in (("allow_insecure_http", "INTEGER NOT NULL DEFAULT 0"),
+                        ("skip_tls_verify", "INTEGER NOT NULL DEFAULT 0"),
+                        ("common_source", "TEXT NOT NULL DEFAULT ''")):
+        if name not in columns:
+            db.execute(f"ALTER TABLE enterprise_connector ADD COLUMN {name} {field}")
+
+
 class TemplateStore(DatabaseStore):
-    schema_upgrades = (add_personal_credential_fields,)
+    schema_upgrades = (add_personal_credential_fields, add_connector_runtime_options)
 
     def initialize(self, db):
         if self._ready:

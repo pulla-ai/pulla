@@ -13,7 +13,7 @@ from pulla.mcp.service import McpService
 from pulla.mcp.store import McpStore
 from pulla.schedule.service import JobService
 from pulla.schedule.store import JobStore
-from pulla.sessions.service import SessionService
+from pulla.sessions.service import SessionInputClosed, SessionService
 from pulla.sessions.store import SessionStore
 from pulla.settings.service import SettingsService
 from pulla.skills.service import SkillService
@@ -55,7 +55,7 @@ class HarnessApp:
         self.mcp = McpService(McpStore(db), access, self.secrets, hub=ConnectorHub(connectors or {}, data_dir=self.data_dir))
         self.browser = browser or UnavailableBrowser()
         self.sessions = SessionService(
-            SessionStore(db),
+            SessionStore(db, connector_guard=access.require_connector_admin),
             data_dir / "sessions",
             skills=self.skills,
             mcp=self.mcp,
@@ -227,6 +227,10 @@ class HarnessApp:
             Route("/api/settings/models/{scope}/presets", self.create_model_preset, methods=["POST"]),
             Route("/api/settings/models/{scope}/presets/{preset_id}", self.update_model_preset, methods=["PUT"]),
             Route("/api/settings/models/{scope}/presets/{preset_id}", self.delete_model_preset, methods=["DELETE"]),
+            Route("/api/sessions/{session_id}/permission", self.session_permission, methods=["GET", "PATCH"]),
+            Route("/api/settings/execution/consent", self.draft_consent, methods=["POST"]),
+            Route("/api/settings/execution", self.execution_preferences, methods=["GET", "PUT"]),
+            Route("/api/settings/enterprise/execution", self.enterprise_execution, methods=["PUT"]),
             Route("/api/sessions/{session_id}/model", self.set_session_model, methods=["PUT"]),
             Route("/api/browser/status", self.browser_status),
             *_browser_routes(self),
@@ -238,6 +242,8 @@ class HarnessApp:
         actor = request_actor(request, self.accounts)
         if not actor:
             raise Unauthorized("请先登录")
+        if sid := request.path_params.get("session_id"):
+            self.sessions.store.require_session(actor, sid)
         return actor
 
     async def auth_setup_status(self, request):
@@ -353,11 +359,41 @@ class HarnessApp:
 
     async def create_session(self, request):
         payload = await _json(request)
-        created = self.sessions.create(self._actor(request), title=payload.get("title") or "", source="work_opening" if payload.get("work_opening") is True else "chat")
+        actor = self._actor(request)
+        template = payload.get("intended_template_kind")
+        card = None
+        if template:
+            card = self.sessions.workbench.opening_details(actor, template, payload.get("intent"), payload.get("scope"),
+                continues=payload.get("continues"), continues_kind=payload.get("continues_kind"), allow_partial=True)
+        title = payload.get("title") or (f"办理：{card['title']}" if card else "")
+        created = self.sessions.create(actor, title=title, source="work_opening" if card or payload.get("work_opening") is True else "chat", opening_card=card)
         return _ok(created, 201)
 
     async def get_session(self, request):
         return _ok(await run_in_threadpool(self.sessions.get, self._actor(request), request.path_params["session_id"]))
+
+    async def session_permission(self, request):
+        actor, sid = self._actor(request), request.path_params["session_id"]
+        store = self.sessions.store.execution
+        if request.method == "GET":
+            return _ok(store.session(actor, sid))
+        body = await _json(request)
+        return _ok(store.switch(actor, sid, body.get("permission_level"), body.get("full_auto_consent"),
+                                make_default=body.get("make_default", False)))
+
+    async def execution_preferences(self, request):
+        actor = self._actor(request)
+        store = self.sessions.store.execution
+        if request.method == "GET":
+            return _ok(store.preferences(actor))
+        return _ok(store.set_default(actor, (await _json(request)).get("permission_level")))
+
+    async def draft_consent(self, request):
+        return _ok(self.sessions.store.execution.validate_draft(self._actor(request), (await _json(request)).get("full_auto_consent")))
+
+    async def enterprise_execution(self, request):
+        self.access.require_super_admin(self._actor(request))
+        return _ok(self.sessions.store.execution.set_enterprise((await _json(request)).get("allow_full_auto")))
 
     async def patch_session(self, request):
         payload = await _json(request)
@@ -460,15 +496,12 @@ class HarnessApp:
     async def supplement_turn(self, request):
         payload = await _json(request)
         text = payload.get("text") or payload.get("message") or ""
-        return _ok(
-            await run_in_threadpool(
-                self.sessions.supplement,
-                self._actor(request),
-                request.path_params["session_id"],
-                request.path_params["turn_id"],
-                text,
-            )
-        )
+        try:
+            result = await run_in_threadpool(self.sessions.supplement, self._actor(request),
+                                             request.path_params["session_id"], request.path_params["turn_id"], text)
+        except SessionInputClosed as exc:
+            return _ok({"error": str(exc), "code": "turn_input_closed"}, exc.status)
+        return _ok(result)
 
     async def stop_task(self, request):
         return _ok(

@@ -3,150 +3,154 @@ import { domainText } from "../../workApi";
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { request } from "../../api";
 import { t } from "../../i18n";
-import { post, routeLabel, type CatalogueItem, type WorkCard } from "../../workApi";
+import { post, routeLabel, type CatalogueItem, type WorkCard, type OpeningInput } from "../../workApi";
 
-const props = defineProps<{ sid: string; card?: WorkCard | null; initialKind?: string }>();
-const emit = defineEmits<{ changed: [relay?: string]; cancel: [relay?: string] }>();
-
+const props = defineProps<{
+  sid: string; card?: WorkCard | null; initialKind?: string; launch?: boolean; parentId?: string;
+  parentKind?: string; ensureSession?: () => Promise<string>;
+}>();
+const emit = defineEmits<{
+  changed: [relay?: string, sid?: string]; cancel: [relay?: string]; draft: [value: OpeningInput]; metadata: [value: CatalogueItem];
+}>();
 const items = ref<CatalogueItem[]>([]);
 const kind = ref(props.initialKind || "");
 const intent = ref("");
-const scope = ref<Record<string, any>>({});
+const scope = ref<Record<string, unknown>>({});
 const preview = ref<WorkCard | null>(null);
 const error = ref("");
 const optionsLoading = ref(false);
-let optionRequest = 0;
-let optionTimer: ReturnType<typeof setTimeout> | undefined;
 const busy = ref(false);
-
-
-const isEphemeralLaunch = computed(() => {
-  if (!props.sid) return false;
-  try {
-    return sessionStorage.getItem("pulla.ephemeral_open." + props.sid) === "1";
-  } catch {
-    return false;
-  }
-});
-
-const domains = computed(() => [...new Set(items.value.map((item) => item.domain))]);
-const chosen = computed(() => items.value.find((x) => x.kind === kind.value));
-watch(chosen, (item) => {
-  for (const field of item?.opening_fields || []) {
+const highlights = ref<string[]>([]);
+const edited = new Set<string>();
+let optionRequest = 0;
+let timer: ReturnType<typeof setTimeout>;
+let glowTimer: ReturnType<typeof setTimeout>;
+let lastCard = "";
+const domains = computed(() => [...new Set(items.value.map(item => item.domain))]);
+const chosen = computed(() => items.value.find(item => item.kind === kind.value));
+const filled = (value: unknown) => value != null && String(value).trim() !== "";
+const missing = computed(() => [
+  ...(!intent.value.trim() ? [{ name: "intent", label: t("work.opening.intentLabel") }] : []),
+  ...(chosen.value?.opening_fields || []).filter(f => f.required && !filled(scope.value[f.name])),
+  ...(preview.value?.missing_fields?.filter(f => f.name === "route") || []),
+]);
+const ready = computed(() => Boolean(chosen.value && preview.value && !missing.value.length && !optionsLoading.value));
+const parent = computed(() => props.card?.continues);
+function input(): OpeningInput {
+  return {kind: kind.value, intent: intent.value, scope: { ...scope.value },
+    continues: parent.value?.order_id || props.parentId, continues_kind: parent.value?.kind || props.parentKind};
+}
+watch(chosen, item => {
+  if (!item) return;
+  for (const field of item.opening_fields) {
     if (!(field.name in scope.value) && field.default !== undefined) scope.value[field.name] = field.default;
   }
+  emit("metadata", item);
+  emit("draft", input());
 });
 
-
 function restore(card?: WorkCard | null) {
-  if (!card || card.type !== "opening") return;
+  if (!card || card.type !== "opening" || (card.id && card.id === lastCard)) return;
+  const changed: string[] = [];
+  const incoming: Record<string, unknown> = {};
+  for (const field of card.opening_fields || []) {
+    if (field.default !== undefined) incoming[field.name] = field.default;
+  }
+  Object.assign(incoming, card.draft_scope ?? card.scope ?? {});
+  if (kind.value !== card.kind) edited.clear();
   kind.value = card.kind || "";
-  intent.value = card.intent || "";
-  scope.value = { ...card.scope };
-  preview.value = card.id ? card : null;
+  if (!edited.has("intent") && intent.value !== (card.intent || "")) {
+    intent.value = card.intent || "";
+    changed.push("intent");
+  }
+  for (const key of new Set([...Object.keys(scope.value), ...Object.keys(incoming)])) {
+    if (edited.has(key)) continue;
+    if (scope.value[key] !== incoming[key]) changed.push(key);
+    if (key in incoming) scope.value[key] = incoming[key];
+    else delete scope.value[key];
+  }
+  if (card.route_type && preview.value?.route_type !== card.route_type) changed.push("route");
+  if (card.goal && preview.value?.goal !== card.goal) changed.push("goal");
+  lastCard = card.id || "";
+  if (card.steps) preview.value = card;
+  highlights.value = changed;
+  clearTimeout(glowTimer);
+  glowTimer = setTimeout(() => { highlights.value = []; }, 1600);
 }
 watch(() => props.card, restore, { immediate: true });
-watch(
-  () => props.initialKind,
-  (val) => {
-    if (val && !preview.value) {
-      kind.value = val;
-      scope.value = {};
-    }
-  },
-);
-
 onMounted(async () => {
   try {
     items.value = (await request<{ templates: CatalogueItem[] }>("/api/work/templates")).templates;
-    if (props.initialKind && items.value.some((tpl) => tpl.kind === props.initialKind)) {
-      kind.value = props.initialKind;
-    } else {
-      kind.value ||= items.value[0]?.kind || "";
-    }
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : t("work.operationFailed");
-  }
+    kind.value ||= props.initialKind || items.value[0]?.kind || "";
+    if (kind.value && !chosen.value) error.value = t("work.opening.unavailable");
+  } catch (e) { error.value = e instanceof Error ? e.message : t("work.operationFailed"); }
 });
-
-function invalidate() {
-  delete scope.value.goal;
-  delete scope.value.route;
-}
-
-async function refreshOptions() {
-  const requestId = ++optionRequest;
-  if (!kind.value || !props.sid) return;
-  optionsLoading.value = true;
-  error.value = "";
-  try {
-    const info = await post<WorkCard>("/api/work/open/options", {
-      session_id: props.sid, kind: kind.value, scope: scope.value,
-    });
-    if (requestId === optionRequest) preview.value = info;
-  } catch (e) {
-    if (requestId === optionRequest) {
-      preview.value = null;
-      error.value = e instanceof Error ? e.message : t("work.operationFailed");
-    }
-  } finally {
-    if (requestId === optionRequest) optionsLoading.value = false;
+function edit(name: string) {
+  edited.add(name);
+  if (name !== "intent" && name !== "goal") {
+    delete scope.value.goal;
+    if (name !== "route") delete scope.value.route;
   }
+  emit("draft", input());
+}
+function changeTemplate() {
+  edited.clear(); lastCard = ""; scope.value = {}; preview.value = null;
+  emit("draft", input());
 }
 watch([kind, scope], () => {
-  ++optionRequest;
+  const generation = ++optionRequest;
+  clearTimeout(timer);
   optionsLoading.value = true;
-  clearTimeout(optionTimer);
-  optionTimer = setTimeout(refreshOptions, 150);
+  timer = setTimeout(async () => {
+    if (!kind.value) { optionsLoading.value = false; return; }
+    try {
+      const info = await post<WorkCard>("/api/work/open/options", { ...input(), session_id: props.sid || undefined });
+      if (generation === optionRequest) { preview.value = info; error.value = ""; }
+    } catch (e) {
+      if (generation === optionRequest) { preview.value = null; error.value = e instanceof Error ? e.message : t("work.operationFailed"); }
+    } finally { if (generation === optionRequest) optionsLoading.value = false; }
+  }, 120);
 }, { deep: true, immediate: true });
-onBeforeUnmount(() => { ++optionRequest; clearTimeout(optionTimer); });
+onBeforeUnmount(() => { optionRequest++; clearTimeout(timer); clearTimeout(glowTimer); });
 
-function selectRoute(e: Event) {
-  scope.value.route = (e.target as HTMLSelectElement).value;
-  delete scope.value.goal;
+async function saveEdits() {
+  if (!props.sid || !edited.size) return;
+  const card = await post<WorkCard>("/api/work/open/draft", { ...input(), session_id: props.sid, expected_card_id: lastCard });
+  lastCard = card.id; edited.clear();
 }
+defineExpose({saveEdits});
 
-function endpoint(e: Event) {
-  scope.value.goal = (e.target as HTMLSelectElement).value;
-}
-
-async function act(action: string) {
-  if (busy.value || (action === "open" && (optionsLoading.value || !preview.value))) return;
+async function act(action: "open" | "cancel") {
+  if (busy.value || (action === "open" && !ready.value)) return;
   busy.value = true;
   error.value = "";
   try {
     if (action === "cancel") {
-      await post("/api/work/open/cancel", { session_id: props.sid });
-      emit("cancel");
-      return;
+      if (props.sid) await post("/api/work/open/cancel", { session_id: props.sid });
+      emit("cancel"); return;
     }
-    const card = await post<WorkCard>("/api/work/open/preview", {
-        session_id: props.sid,
-        kind: kind.value,
-        intent: intent.value,
-        scope: { ...scope.value, route: preview.value?.route_type, goal: scope.value.goal || preview.value?.goal || preview.value?.route_type },
-        ...(props.card?.continues
-          ? { continues: props.card.continues.order_id, continues_kind: props.card.continues.kind }
-          : {}),
-      });
-    await post("/api/work/open", { session_id: props.sid, card_id: card.id });
-    emit("changed", t("work.opening.relayOpened"));
+    const sid = props.sid || await props.ensureSession?.();
+    if (!sid) throw new Error(t("chat.createSessionFailed"));
+    const card = await post<WorkCard>("/api/work/open/preview", { ...input(), session_id: sid,
+      ...(props.sid && lastCard ? {expected_card_id: lastCard} : {}) });
+    lastCard = card.id;
+    await post("/api/work/open", { session_id: sid, card_id: card.id });
+    emit("changed", t("work.opening.relayOpened"), sid);
   } catch (e) {
     error.value = e instanceof Error ? e.message : t("work.operationFailed");
-  } finally {
-    busy.value = false;
-  }
+  } finally { busy.value = false; }
 }
 </script>
 
 <template>
   <form class="opening-panel" @submit.prevent="act('open')">
+    <div class="opening-scroll">
     <header class="opening-head">
       <div>
         <h3>{{ t("work.opening.title") }}</h3>
         <p class="muted">{{ t("work.opening.subtitle") }}</p>
-        <p v-if="preview?.continues || card?.continues" class="continues-pill">
-          {{ t("work.opening.continuesFrom", { target: (preview?.continues || card?.continues)?.intent || (preview?.continues || card?.continues)?.order_id?.slice(0, 8) || "" }) }}
+        <p v-if="parent || parentId" class="continues-pill">
+          {{ t("work.opening.continuesFrom", { target: parent?.intent || (parent?.order_id || parentId)?.slice(0, 8) || "" }) }}
         </p>
       </div>
     </header>
@@ -156,10 +160,7 @@ async function act(action: string) {
         {{ t("work.opening.templateLabel") }}
         <select
           v-model="kind"
-          @change="
-            scope = {};
-            invalidate();
-          "
+          :disabled="launch" @change="changeTemplate"
         >
           <optgroup v-for="domain in domains" :key="domain" :label="domainText(domain)">
             <option v-for="tpl in items.filter((item) => item.domain === domain)" :key="tpl.kind" :value="tpl.kind">
@@ -169,22 +170,23 @@ async function act(action: string) {
         </select>
       </label>
 
-      <label class="field">
-        {{ t("work.opening.intentLabel") }}
-        <input v-model="intent" required :placeholder="t('work.opening.intentPlaceholder')" />
+      <label class="field" :class="{ 'opening-filled': highlights.includes('intent') }">
+        <span>{{ t("work.opening.intentLabel") }} <small v-if="!intent.trim()" class="opening-needed">{{ t("work.opening.required") }}</small></span>
+        <input v-model="intent" required @input="edit('intent')" :placeholder="t('work.opening.intentPlaceholder')" />
       </label>
 
       <div v-if="chosen?.opening_fields?.length" class="opening-fields-grid"><template v-for="f in chosen.opening_fields" :key="f.name">
-        <label v-if="['boolean', 'switch', 'bool'].includes(f.type)" class="check-row">
-          <input v-model="scope[f.name]" type="checkbox" @change="invalidate" />
-          <span>{{ f.label }}<em v-if="f.required" class="required-mark"> *</em></span>
+        <label v-if="['boolean', 'switch', 'bool'].includes(f.type)" class="check-row" :class="{ 'opening-filled': highlights.includes(f.name) }">
+          <input v-model="scope[f.name]" type="checkbox" @change="edit(f.name)" />
+          <span>{{ f.label }} <small v-if="f.required && !filled(scope[f.name])" class="opening-needed">{{ t("work.opening.required") }}</small></span>
         </label>
-        <label v-else class="field">
-          <span>{{ f.label }}<em v-if="f.required" class="required-mark"> *</em></span>
-          <select v-if="f.options?.length" v-model="scope[f.name]" @change="invalidate">
+        <label v-else class="field" :class="{ 'opening-filled': highlights.includes(f.name) }">
+          <span>{{ f.label }} <small v-if="f.required && !filled(scope[f.name])" class="opening-needed">{{ t("work.opening.required") }}</small></span>
+          <select v-if="f.options?.length" v-model="scope[f.name]" @change="edit(f.name)">
+            <option disabled value="">{{ t("work.opening.select") }}</option>
             <option v-for="o in f.options" :key="o" :value="o">{{ o }}</option>
           </select>
-          <input v-else v-model="scope[f.name]" :required="f.required" @input="invalidate" />
+          <input v-else v-model="scope[f.name]" :required="f.required" @input="edit(f.name)" />
         </label>
       </template></div>
     </div>
@@ -194,13 +196,13 @@ async function act(action: string) {
       <div class="form-grid-2">
         <label class="field">
           {{ t("work.opening.routeLabel") }}
-          <select :value="preview.route_type" @change="selectRoute">
+          <select :value="preview.route_type" :class="{ 'opening-filled': highlights.includes('route') }" @change="scope.route = ($event.target as HTMLSelectElement).value; edit('route')">
             <option v-for="(label, id) in preview.route_labels" :key="id" :value="id">{{ routeLabel(String(label), preview.routes?.[id]?.length) }}</option>
           </select>
         </label>
         <label class="field">
           {{ t("work.opening.goalLabel") }}
-          <select :value="preview.goal" @change="endpoint">
+          <select :value="preview.goal" :class="{ 'opening-filled': highlights.includes('goal') }" @change="scope.goal = ($event.target as HTMLSelectElement).value; edit('goal')">
             <option :value="preview.route_type">{{ t("work.opening.fullRoute") }}</option>
             <option
               v-for="o in (preview.choices || []).filter((x) => preview?.routes?.[preview.route_type || '']?.includes(x.value))"
@@ -234,11 +236,13 @@ async function act(action: string) {
 
     <p v-if="error" class="error" role="alert">{{ error }}</p>
 
+    </div>
     <div class="opening-foot">
+      <small v-if="missing.length" class="opening-missing">{{ t("work.opening.stillMissing", { labels: missing.map(f => f.label).join(t("work.listSep")) }) }}</small>
       <button class="btn ghost" type="button" @click="act('cancel')">
-        {{ isEphemeralLaunch ? t("work.opening.cancelEphemeral") : card?.type === "opening" ? t("work.opening.cancelInChat") : t("work.cancel") }}
+        {{ launch ? t("work.opening.cancelEphemeral") : card?.type === "opening" ? t("work.opening.cancelInChat") : t("work.cancel") }}
       </button>
-      <button class="btn primary" type="submit" :disabled="busy || optionsLoading || !kind || !preview">
+      <button class="btn primary" type="submit" :disabled="busy || !ready">
         {{ busy ? t("work.opening.opening") : t("work.opening.confirmOpen") }}
       </button>
     </div>
@@ -253,12 +257,29 @@ async function act(action: string) {
   background: #fff;
   border: 1px solid var(--line);
   border-radius: 16px;
-  padding: 18px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; box-sizing: border-box;
   min-width: 0;
-  gap: 14px;
 }
+.opening-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 14px; padding: 18px; }
+.opening-needed {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #fbf1df;
+  color: #8a4b12;
+  font-size: 11px;
+  font-weight: 500;
+}
+.opening-missing { color: var(--muted); font-weight: normal; font-size: 12px; }
+.opening-filled { border-radius: 8px; }
+.opening-filled input,
+.opening-filled select { animation: opening-field-glow 1.6s ease-out; }
+@keyframes opening-field-glow {
+  0% { background: #e6f4ea; border-color: #4f9a69; box-shadow: 0 0 0 3px rgba(38, 114, 71, 0.14); }
+  100% { background: #fff; border-color: var(--line); box-shadow: none; }
+}
+@media (prefers-reduced-motion: reduce) { .opening-filled input, .opening-filled select { animation: none; } }
 .opening-panel > *, .opening-fields, .opening-panel .field { min-width: 0; }
 .opening-panel input, .opening-panel select { width: 100%; min-width: 0; box-sizing: border-box; }
 .opening-panel input[type="checkbox"] { width: auto; }
@@ -291,12 +312,8 @@ async function act(action: string) {
   background: var(--surface-soft, #faf7f2);
   border: 1px solid var(--line);
 }
-.opening-foot {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  padding-top: 10px;
-  border-top: 1px solid #f0ebe2;
-}
-.opening-foot { position: sticky; bottom: 0; background: var(--card); padding: 12px 10px max(12px,env(safe-area-inset-bottom)); border-top: 1px solid var(--line); }
+.opening-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 10px;
+  flex: 0 0 auto; position: relative; z-index: 1; background: var(--card, white);
+  padding: 12px 16px max(12px, env(safe-area-inset-bottom)); border-top: 1px solid var(--line); }
+.opening-missing { flex: 1 0 100%; overflow-wrap: anywhere; }
 </style>

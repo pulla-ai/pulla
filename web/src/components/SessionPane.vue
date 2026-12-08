@@ -8,6 +8,8 @@ import OpeningCard from "./work/OpeningCard.vue";
 import CredentialSlotCard from "./work/CredentialSlotCard.vue";
 import MarkdownText from "./MarkdownText.vue";
 import ModelSwitcher from "./ModelSwitcher.vue";
+import ExecutionModePicker from "./ExecutionModePicker.vue";
+import { executionApi, type ExecutionMode, type SessionPermission, type FullAutoConsent } from "../api";
 const FileManager = defineAsyncComponent(() => import("./files/FileManager.vue"));
 import MakeSkillButton from "./skills/MakeSkillButton.vue";
 import ConfirmButton from "./ConfirmButton.vue";
@@ -19,22 +21,130 @@ import { t } from "../i18n";
 const router = useRouter();
 const enteringStudio = ref(false);
 
-const props = defineProps<{ sessionId: string; studio?: boolean; openingInPanel?: boolean }>();
+const props = defineProps<{ sessionId: string; studio?: boolean; connectorStudio?: boolean; openingInPanel?: boolean;
+  openingLaunchKey?: string; openingKind?: string; openingTemplate?: Pick<CatalogueItem, "kind" | "title" | "opening_fields">;
+  createOpeningSession?: () => Promise<string>; saveOpeningEdits?: () => Promise<void> }>();
 const emit = defineEmits<{
   deleted: [];
   created: [id: string];
   updated: [detail: ChatSessionDetail];
+  connectorChanged: [name: string, args: Record<string, unknown>];
   handoff: [];
   browser: [];
   workbench: [];
   filesOpen: [];
-  launchTemplate: [kind: string, title: string];
+  launchTemplate: [template: CatalogueItem];
 }>();
 const detail = ref<ChatSessionDetail | null>(null);
 const pendingWorkStep = computed(() => (detail.value?.work as import("../workApi").Order | undefined)?.steps?.find(s => s.waiting_confirm) ||
   ((detail.value?.work as import("../workApi").Order | undefined)?.preview ? { label: t("chat.externalAction") } : undefined));
 const text = ref("");
 const pendingModel = ref("");
+const executionMode = ref<SessionPermission | null>(null);
+const modeSaving = ref(false);
+const modeError = ref("");
+let modeGeneration = 0;
+let draftModeSession = "";
+let materializing: Promise<string> | undefined;
+let draftPermission: {mode: ExecutionMode | ""; consent?: FullAutoConsent} | undefined;
+async function ensureDraftSession(): Promise<string> {
+  if (props.sessionId) return props.sessionId;
+  if (materializing) return materializing;
+  const launch = props.openingLaunchKey;
+  const obtain = async () => {
+    const sid = draftModeSession || (props.createOpeningSession ? await props.createOpeningSession() : (await api.createSession("")).id);
+    if (launch !== props.openingLaunchKey) throw new Error(t("work.opening.cancelEphemeral"));
+    draftModeSession = sid;
+    if (draftPermission) {
+      const choice = draftPermission;
+      try {
+        await executionApi.change(sid, choice.mode, false, choice.consent);
+        draftPermission = undefined;
+      } catch (err) {
+        if (choice.mode === "full_auto" && (err as {status?: number}).status === 403) {
+          draftPermission = {mode: "default"};
+          await refreshMode();
+        }
+        throw err;
+      }
+    }
+    if (pendingModel.value) await modelApi.setSessionModel(sid, pendingModel.value);
+    return sid;
+  };
+  const operation = materializing = obtain();
+  try { return await operation; } finally { if (materializing === operation) materializing = undefined; }
+}
+async function cancelDraftOpening() {
+  if (materializing) await materializing.catch(() => {});
+  if (draftModeSession && !props.sessionId) {
+    await post("/api/work/open/cancel", {session_id: draftModeSession});
+  }
+}
+let modeRefreshTimer: ReturnType<typeof setInterval>;
+
+async function refreshMode() {
+  if (modeSaving.value) return;
+  const generation = ++modeGeneration;
+  try {
+    const sid = props.sessionId;
+    const prefs = sid ? await executionApi.session(sid) : await executionApi.preferences();
+    if (generation !== modeGeneration) return;
+    modeError.value = "";
+    if (!sid && draftPermission?.mode === "full_auto" &&
+        (!prefs.allow_full_auto || draftPermission.consent?.policy_revision !== prefs.policy_revision)) draftPermission = {mode: "default"};
+    executionMode.value = "effective_permission_level" in prefs ? prefs as SessionPermission : {
+      ...prefs, permission_level: draftPermission?.mode || "", effective_permission_level: draftPermission?.mode || prefs.default_permission_level, full_auto_accepted_at: "",
+    };
+  } catch (err) {
+    if (generation === modeGeneration) modeError.value = err instanceof Error ? err.message : String(err);
+  }
+}
+function executionStorage(event: StorageEvent) {
+  if (event.key === "pulla.execution.updated") void refreshMode();
+}
+async function changeMode(mode: ExecutionMode | "", makeDefault = false, consent?: FullAutoConsent) {
+  if (modeSaving.value || (!props.sessionId && busy.value)) return false;
+  const generation = ++modeGeneration;
+  const original = props.sessionId;
+  modeSaving.value = true;
+  modeError.value = "";
+  try {
+    if (!original && props.createOpeningSession && !draftModeSession) {
+      const prefs = mode === "full_auto" && consent ? await executionApi.validate(consent)
+        : makeDefault && mode && mode !== "full_auto" ? await executionApi.defaultMode(mode) : await executionApi.preferences();
+      if (generation !== modeGeneration) return false;
+      draftPermission = { mode, consent: consent ? { ...consent, policy_revision: prefs.policy_revision } : undefined };
+      executionMode.value = { ...prefs, permission_level: mode, effective_permission_level: mode || prefs.default_permission_level, full_auto_accepted_at: "" };
+      if (makeDefault) localStorage.setItem("pulla.execution.updated", String(Date.now()));
+      return true;
+    }
+    let sid = original || draftModeSession;
+    if (!sid) {
+      const created = await api.createSession("");
+      if (generation !== modeGeneration) return false;
+      draftModeSession = sid = created.id;
+    }
+    if (!original && pendingModel.value) await modelApi.setSessionModel(sid, pendingModel.value);
+    if (generation !== modeGeneration) return false;
+    const updated = await executionApi.change(sid, mode, makeDefault, consent);
+    if (generation !== modeGeneration) return false;
+    executionMode.value = updated;
+    localStorage.setItem("pulla.execution.updated", String(Date.now()));
+    if (!original) emit("created", sid);
+    return true;
+  } catch (err) {
+    if (generation === modeGeneration) {
+      modeError.value = err instanceof Error ? err.message : String(err);
+      // Refresh the enterprise switch if an administrator revoked consent while the dialog was open.
+      if ((err as { status?: number }).status === 403) {
+        if (executionMode.value) executionMode.value.allow_full_auto = false;
+      }
+    }
+    return false;
+  } finally {
+    if (generation === modeGeneration) modeSaving.value = false;
+  }
+}
 const confirmDeleteSession = ref(false);
 const contextOpen = ref(false);
 const moreAlignLeft = ref(false);
@@ -119,7 +229,7 @@ function toggleFiles() {
     void refreshFiles();
   }
 }
-defineExpose({syncWork,mention,uploadPending,importedMaterials,relayWork,closeFiles});
+defineExpose({syncWork,mention,uploadPending,importedMaterials,relayWork,closeFiles,ensureDraftSession,cancelDraftOpening});
 const error = ref("");
 const busy = ref(false);
 const status = ref("");
@@ -269,6 +379,10 @@ async function load() {
   try {
     const snapshot = await api.getSession(sid);
     if (generation !== pumpGen.value || sid !== props.sessionId) return;
+    if (snapshot.source === "connector_studio" && !props.connectorStudio) {
+      await router.replace("/admin/connectors/studio/" + encodeURIComponent(sid));
+      return;
+    }
     detail.value = snapshot;
     titleDraft.value = detail.value.title;
     emit("updated", detail.value);
@@ -398,6 +512,12 @@ function toolLabel(name: string) {
     AdoptSealedLibraryTool: t("chat.toolAdoptSealedLibraryTool"),
     CheckCredentialSlot: t("chat.toolCheckCredentialSlot"),
     RequestCredentialSlot: t("chat.toolRequestCredentialSlot"),
+    ListEnterpriseConnectors: t("chat.toolListEnterpriseConnectors"),
+    UpsertEnterpriseConnector: t("chat.toolUpsertEnterpriseConnector"),
+    RegisterConnectorMcpSource: t("chat.toolRegisterConnectorMcpSource"),
+    SaveConnectorCapability: t("chat.toolSaveConnectorCapability"),
+    TestConnectorCapability: t("chat.toolTestConnectorCapability"),
+    BindConnectorCapability: t("chat.toolBindConnectorCapability"),
   };
   return labels[short] || t("chat.toolDefault");
 }
@@ -424,7 +544,7 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
   status.value = t("chat.statusReplying");
   const mine = () => pumpGen.value === gen;
   try {
-    const deadline = Date.now() + 30 * 60 * 1000;
+    const deadline = Date.now() + 65 * 60 * 1000;
     for await (const page of streamTurn(sessionId, id, streamAbort.signal)) {
       if (Date.now() >= deadline) break;
       if (!mine()) return;
@@ -438,9 +558,38 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
         if (event.type === "text" && typeof data.text === "string") {
           streamText.value = data.text;
         }
+        if (event.type === "work_card" && data.card && detail.value && detail.value.id === sessionId) {
+          detail.value = { ...detail.value, work_card: data.card as import("../workApi").WorkCard };
+          emit("updated", detail.value);
+        }
         if (event.type === "context" && detail.value && typeof data.context_tokens === "number") {
           const limit = Number(data.context_limit || detail.value.usage?.context_limit || 200000);
-          detail.value.usage = { ...detail.value.usage, context_tokens: data.context_tokens, context_source: "model_request", context_limit: limit, ratio: data.context_tokens / limit };
+          detail.value.usage = {
+            ...detail.value.usage,
+            context_tokens: data.context_tokens,
+            context_source: "model_request",
+            context_limit: limit,
+            ratio: typeof data.ratio === "number" ? data.ratio : data.context_tokens / limit,
+            ...(typeof data.turn_input_tokens === "number" ? { turn_input_tokens: data.turn_input_tokens } : {}),
+            ...(typeof data.turn_output_tokens === "number" ? { turn_output_tokens: data.turn_output_tokens } : {}),
+            ...(typeof data.turn_cache_tokens === "number" ? { turn_cache_tokens: data.turn_cache_tokens } : {}),
+          };
+        }
+        if (event.type === "usage" && detail.value) {
+          const prev = detail.value.usage || {};
+          const limit = Number(data.context_limit || prev.context_limit || 200000);
+          const ctxTokens = typeof data.context_tokens === "number" ? data.context_tokens : prev.context_tokens ?? null;
+          detail.value.usage = {
+            ...prev,
+            input_tokens: Number(prev.input_tokens || 0) + Number(data.input_tokens || 0),
+            output_tokens: Number(prev.output_tokens || 0) + Number(data.output_tokens || 0),
+            turn_input_tokens: 0,
+            turn_output_tokens: 0,
+            turn_cache_tokens: 0,
+            context_tokens: ctxTokens,
+            context_limit: limit,
+            ratio: ctxTokens != null && limit ? Math.min(1, ctxTokens / limit) : prev.ratio ?? null,
+          };
         }
         if (event.type === "compact") status.value = t("chat.phaseCompacting");
         if (event.type === "status") status.value = phaseLabel(String(data.phase || ""));
@@ -479,8 +628,14 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
           // A tool that ran or was refused closes its card.
           permissions.value = permissions.value.filter((card) => card.tool !== data.name);
           const shortName = String(data.name || "").split("__").pop() || "";
+          if (props.connectorStudio && data.ok !== false && ["UpsertEnterpriseConnector","RegisterConnectorMcpSource","SaveConnectorCapability","TestConnectorCapability"].includes(shortName)) {
+            const step = liveTools.value[typeof data.index === "number" ? data.index : liveTools.value.length - 1];
+            emit("connectorChanged", shortName, step?.arguments || {});
+          }
           if (
             [
+              "BindConnectorCapability",
+              "AdoptSealedLibraryTool",
               "OpenWork",
               "PutWorkSlot",
               "PrepareWorkAction",
@@ -621,45 +776,75 @@ function showLocalUser(message: string) {
   emit("updated", detail.value);
 }
 
+async function finishPreviousTurn(sid: string, id: string, generation: number) {
+  const current = () => props.sessionId === sid && pumpGen.value === generation && !stopping.value;
+  for (const delay of [0, 150, 350, 700, 1000]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (!current()) return false;
+    const latest = await api.getSession(sid).catch(() => null);
+    if (!latest || !current()) return false;
+    if (latest.active_turn_id === id) continue;
+    if (latest.active_turn_id) return false;
+    leaveTurn();
+    detail.value = latest;
+    emit("updated", latest);
+    return true;
+  }
+  return false;
+}
+
 async function send() {
+  if (modeSaving.value || supplementing.value) return;
   await readingDrop;
   let message = text.value.trim();
+  let nextTurn = false;
   if (busy.value) {
     if ((!message && !pendingFiles.value.length) || !props.sessionId || !turnId.value || stopping.value || supplementing.value) return;
     if (!message) message = t("chat.defaultAttachmentMsg");
+    const sid = props.sessionId, id = turnId.value, generation = pumpGen.value;
+    let supplement = message;
     text.value = "";
     error.value = "";
     supplementing.value = true;
     try {
+      await props.saveOpeningEdits?.();
       if (pendingFiles.value.length || uploadedDraftPaths.value.length) {
-        message = withAttachments(message, await uploadPending(props.sessionId));
+        supplement = withAttachments(message, await uploadPending(sid));
         await refreshFiles();
       }
-      const res = await api.supplementTurn(props.sessionId, turnId.value, message);
+      if (props.sessionId !== sid) return;
+      const res = await api.supplementTurn(sid, id, supplement);
+      if (props.sessionId !== sid) return;
       uploadedDraftPaths.value = [];
-      if (!queuedSupplements.value.some(q => q.input_id === res.input_id)) queuedSupplements.value.push({ input_id: res.input_id, text: message, state: res.state || "queued" });
-      showLocalUser(message);
+      if (!queuedSupplements.value.some(q => q.input_id === res.input_id)) queuedSupplements.value.push({ input_id: res.input_id, text: supplement, state: res.state || "queued" });
+      showLocalUser(supplement);
     } catch (item) {
-      error.value = item instanceof Error ? item.message : t("chat.supplementFailed");
-      if (!text.value) text.value = message;
+      // Replay only a definitive pre-delivery rejection. A lost response may already have reached the model.
+      if ((item as {code?: string}).code === "turn_input_closed") nextTurn = await finishPreviousTurn(sid, id, generation);
+      if (props.sessionId !== sid) return;
+      if (!nextTurn) {
+        error.value = item instanceof Error ? item.message : t("chat.supplementFailed");
+        text.value = [message, text.value].filter(Boolean).join("\n");
+      }
     } finally {
       supplementing.value = false;
     }
-    return;
+    if (!nextTurn) return;
   }
   if (!message && !pendingFiles.value.length) return;
   if (!message) message = t("chat.defaultAttachmentMsg");
   const previousSeq = detail.value?.messages.at(-1)?.seq || 0;
+  const launch = props.openingLaunchKey;
   const attempt = { session: props.sessionId, cancelled: false };
   sending = attempt;
   pumpGen.value++;
-  const current = () => sending === attempt && !attempt.cancelled && props.sessionId === attempt.session;
+  const current = () => sending === attempt && !attempt.cancelled && props.sessionId === attempt.session && launch === props.openingLaunchKey;
   const acknowledge = async (sid: string, id?: string) => {
     if (current()) return true;
     if (attempt.cancelled && sid && id) await api.stopTurn(sid, id, AbortSignal.timeout(2800)).catch(() => {});
     return false;
   };
-  text.value = "";
+  if (!nextTurn) text.value = "";
   error.value = "";
   failed.value = null;
   busy.value = true;
@@ -680,11 +865,11 @@ async function send() {
   showLocalUser(message);
   follow.value = true;
   try {
-    if (!props.sessionId && (pendingFiles.value.length || uploadedDraftPaths.value.length || pendingModel.value)) {
-      // Apply the chosen model before any first-turn model request.
-      const created = await api.createSession("");
+    await props.saveOpeningEdits?.();
+    if (!props.sessionId && (props.createOpeningSession || draftModeSession || pendingFiles.value.length || uploadedDraftPaths.value.length || pendingModel.value)) {
+      // Apply draft settings before any first-turn model request.
+      const created = { id: await ensureDraftSession() };
       if (!current()) return;
-      if (pendingModel.value) await modelApi.setSessionModel(created.id, pendingModel.value);
       const paths = await uploadPending(created.id);
       if (!current()) return;
       message = withAttachments(message, paths);
@@ -1077,6 +1262,16 @@ const EXAMPLES = computed(() => [
   t("chat.example2"),
 ]);
 const enterpriseTemplates = ref<CatalogueItem[]>([]);
+const openingGreeting = computed(() => {
+  const card = detail.value?.work_card?.type === "opening" ? detail.value.work_card : undefined;
+  if (!props.openingKind && !card) return "";
+  const title = props.openingTemplate?.title || card?.title || props.openingKind || card?.kind || "";
+  const fields = props.openingTemplate?.opening_fields || card?.opening_fields || [];
+  const required = fields.filter(f => f.required).map(f => f.label || f.name).join(t("work.listSep"));
+  const optional = fields.filter(f => !f.required).map(f => f.label || f.name).join(t("work.listSep"));
+  return required ? t("work.opening.greetingRequired", { title, fields: required,
+    optional: optional ? t("work.opening.greetingOptional", {fields: optional}) : "" }) : t("work.opening.greeting", {title});
+});
 let landingLoaded = false;
 async function loadLandingContext() {
   if (props.sessionId || props.studio || landingLoaded) return;
@@ -1581,18 +1776,33 @@ function applyHandoff() {
   } catch {}
 }
 
+watch(() => props.openingLaunchKey, (key, previous) => {
+  if (key === previous || props.sessionId) return;
+  draftPermission = undefined; draftModeSession = ""; materializing = undefined;
+  modeGeneration++; modeSaving.value = false; modeError.value = ""; void refreshMode();
+});
 watch(
   () => props.sessionId,
-  () => {
+  (sid) => {
     leaveTurn();
+    draftPermission = undefined; materializing = undefined;
+    const promoted = Boolean(sid && sid === draftModeSession);
+    draftModeSession = "";
+    modeGeneration++;
+    modeSaving.value = false;
+    modeError.value = "";
+    if (!promoted) executionMode.value = null;
+    void refreshMode();
     detail.value = null;
     showFiles.value = false;
     showBind.value = false;
     streamText.value = "";
     permissions.value = [];
     liveTools.value = [];
-    pendingFiles.value = [];
-    uploadedDraftPaths.value = [];
+    if (!promoted) {
+      pendingFiles.value = [];
+      uploadedDraftPaths.value = [];
+    }
     editingSeq.value = null;
     moreOpen.value = false;
     skillsOpen.value = false;
@@ -1604,12 +1814,22 @@ watch(
   },
 );
 onMounted(() => {
+  void refreshMode();
+  window.addEventListener("focus", refreshMode);
+  window.addEventListener("storage", executionStorage);
+  modeRefreshTimer = setInterval(() => {
+    if (!document.hidden && executionMode.value?.effective_permission_level === "full_auto") void refreshMode();
+  }, 10000);
   load();
   loadWorks();
   applyHandoff();
   document.addEventListener("mousedown", onDocMouseDown);
 });
 onUnmounted(() => {
+  modeGeneration++;
+  clearInterval(modeRefreshTimer);
+  window.removeEventListener("focus", refreshMode);
+  window.removeEventListener("storage", executionStorage);
   leaveTurn();
   document.removeEventListener("mousedown", onDocMouseDown);
   renameLock?.release("header");
@@ -1622,7 +1842,8 @@ onUnmounted(() => {
       <h2>{{ t("chat.missingTitle") }}</h2>
       <p class="muted">{{ t("chat.missingDesc") }}</p>
       <div class="toolbar">
-        <RouterLink v-if="studio" class="btn" to="/admin/templates">{{ t("chat.backToTemplates") }}</RouterLink>
+        <RouterLink v-if="connectorStudio" class="btn" to="/admin/connectors">{{ t("connector.author.back") }}</RouterLink>
+        <RouterLink v-else-if="studio" class="btn" to="/admin/templates">{{ t("chat.backToTemplates") }}</RouterLink>
         <RouterLink v-else class="btn" to="/chat">{{ t("chat.backToList") }}</RouterLink>
         <RouterLink v-if="!studio" class="btn primary" to="/chat/new">{{ t("chat.createNewChat") }}</RouterLink>
       </div>
@@ -1661,8 +1882,8 @@ onUnmounted(() => {
             <div v-if="moreOpen" class="chat-more-menu" :class="{ 'align-left': moreAlignLeft }" role="menu">
               <button v-if="!studio && !detail?.work" type="button" role="menuitem" @click="fromMore(() => { showBind = true; showFiles = false; })">{{ t("chat.linkWork") }}</button>
               <button v-else-if="!studio" type="button" role="menuitem" disabled>{{ t("chat.workLinked") }}</button>
-              <MakeSkillButton :session-id="sessionId" />
-              <button type="button" role="menuitem" @click="fromMore(() => emit('workbench'))">{{ t("chat.workbench") }}</button>
+              <MakeSkillButton v-if="!connectorStudio" :session-id="sessionId" />
+              <button v-if="!connectorStudio" type="button" role="menuitem" @click="fromMore(() => emit('workbench'))">{{ t("chat.workbench") }}</button>
               <button type="button" role="menuitem" :disabled="!detail?.browser?.available" :title="detail?.browser?.available ? t('chat.browserOpenTitle') : t('chat.browserUnavailableTitle')" @click="fromMore(() => emit('browser'))">{{ t("chat.viewBrowser") }}</button>
               <button type="button" role="menuitem" :disabled="busy || clearing" @click="fromMore(clearContextNow)">{{ t("chat.clearContext") }}</button>
               <button type="button" role="menuitem" :disabled="!turns.length" @click="fromMore(exportMarkdown)">{{ t("chat.exportMarkdown") }}</button>
@@ -1682,6 +1903,11 @@ onUnmounted(() => {
       </div>
       <p v-if="detail && !detail.model_configured" class="hint">{{ t("chat.noModelHint") }}</p>
     </header>
+    <div v-if="executionMode?.effective_permission_level === 'full_auto'" class="execution-banner" role="status">
+      <span>{{ t("chat.mode.banner") }}</span>
+      <button type="button" :disabled="modeSaving" @click="changeMode('default')">{{ t("chat.mode.standardNow") }}</button>
+      <span v-if="modeError" role="alert">{{ modeError }}</span>
+    </div>
     <section v-if="sessionId && showBind && !detail?.work" class="workspace">
       <div class="workspace-head">
         <strong>{{ t("chat.linkWorkTitle") }}</strong>
@@ -1700,8 +1926,15 @@ onUnmounted(() => {
     </section>
     <div class="chat-body">
     <div ref="scroller" class="scroll" @scroll="onScroll">
-      <div v-if="!turns.length && !streamText" class="empty">
-        <template v-if="studio"><strong>{{ t("chat.studioEmptyTitle") }}</strong><p>{{ t("chat.studioEmptyDesc") }}</p></template>
+      <div v-if="openingGreeting" class="message assistant opening-greeting">
+        <MarkdownText :source="openingGreeting" />
+      </div>
+      <div v-else-if="!turns.length && !streamText" class="empty">
+        <template v-if="connectorStudio">
+          <strong>{{ t("connector.author.empty") }}</strong>
+          <p class="muted">{{ t("connector.author.emptyDesc") }}</p>
+        </template>
+        <template v-else-if="studio"><strong>{{ t("chat.studioEmptyTitle") }}</strong><p>{{ t("chat.studioEmptyDesc") }}</p></template>
         <template v-else-if="sessionId">{{ t("chat.continuePrompt") }}</template>
         <template v-else>
           <p class="empty-lead">{{ t("chat.landingLead") }}</p>
@@ -1712,7 +1945,7 @@ onUnmounted(() => {
               :key="tpl.kind"
               class="example-chip tpl-chip"
               type="button"
-              @click="emit('launchTemplate', tpl.kind, tpl.title)"
+              @click="emit('launchTemplate', tpl)"
             >
 
               <span>{{ tpl.title }}</span>
@@ -2038,7 +2271,7 @@ onUnmounted(() => {
                   <i :style="{ width: `${Math.min(usagePercent, 100)}%` }"></i>
                 </div>
                 <p class="muted context-popover-meta">{{ t("chat.contextPopoverDesc") }}</p>
-                <p class="muted context-popover-meta">{{ t("chat.cumulativeTokens", { input: usage.input_tokens || 0, output: usage.output_tokens || 0 }) }}</p>
+                <p class="muted context-popover-meta">{{ t("chat.cumulativeTokens", { input: (usage.input_tokens || 0) + (usage.turn_input_tokens || 0), output: (usage.output_tokens || 0) + (usage.turn_output_tokens || 0) }) }}</p>
                 <div class="context-popover-actions">
                   <button
                     class="btn compact"
@@ -2086,6 +2319,8 @@ onUnmounted(() => {
                 </ul>
               </div>
             </span>
+            <ExecutionModePicker :key="sessionId" :state="executionMode" :error="modeError" :saving="modeSaving"
+              :save="changeMode" @refresh="refreshMode" />
             <ModelSwitcher
               v-if="!sessionId || detail"
               :session-id="sessionId"
@@ -2112,7 +2347,7 @@ onUnmounted(() => {
               class="btn primary composer-send-btn"
               type="button"
               :title="busy ? t('chat.queueFollowUpTitle') : t('chat.send')"
-              :disabled="busy ? (!sessionId || !turnId || stopping || supplementing || (!text.trim() && !pendingFiles.length)) : false"
+              :disabled="modeSaving || (busy && (!sessionId || !turnId || stopping || supplementing || (!text.trim() && !pendingFiles.length)))"
               @click="send"
             >
               {{ busy ? t("chat.queueFollowUp") : t("chat.send") }}

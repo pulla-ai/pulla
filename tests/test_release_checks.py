@@ -86,7 +86,8 @@ def test_public_connector_examples_and_encryption(tmp_path, backend):
         bundle = json.loads(path.read_text())
         assert service.import_pack("admin", bundle, False)["capabilities"]
         item = service.import_pack("admin", bundle, True)
-        assert service.export(item["id"])["connector"] == {"personal_credential_fields": [], **bundle["connector"]}
+        assert service.export(item["id"])["connector"] == {"personal_credential_fields": [], "allow_insecure_http":False, "skip_tls_verify":False,
+                                                          "common_source":"", **bundle["connector"]}
     box = app.state.harness.secrets
     for put, get in (
         (lambda: box.put_model(api_key="local-test-credential"), box.get_model),

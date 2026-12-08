@@ -1,19 +1,22 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { RouterLink, useRouter } from "vue-router";
+import { RouterLink, useRoute, useRouter } from "vue-router";
 import { api, type ChatSessionDetail, type WorkSummary } from "../api";
 import { t } from "../i18n";
-import { designSession, type Order } from "../workApi";
+import { designSession, openingLocation, type CatalogueItem, type OpeningInput, type Order } from "../workApi";
 import BrowserPane from "./BrowserPane.vue";
 import SessionPane from "./SessionPane.vue";
 import LampTrack from "./work/LampTrack.vue";
 import OpeningCard from "./work/OpeningCard.vue";
 
 const router = useRouter();
+const route = useRoute();
 const props = defineProps<{ sessionId: string }>();
 const emit = defineEmits<{ deleted: []; created: [id: string]; changed: []; panelOpen: [open: boolean] }>();
 
 const pane = ref<InstanceType<typeof SessionPane>>();
+const form = ref<InstanceType<typeof OpeningCard>>();
+async function saveOpeningEdits() { await form.value?.saveEdits(); }
 const session = ref<ChatSessionDetail | null>(null);
 const active = ref("");
 const wide = ref(false);
@@ -23,6 +26,27 @@ const workSeen = ref(false);
 const admin = ref(false);
 const opening = ref(false);
 const preselectedTemplate = ref("");
+const launchKind = computed(() => !props.sessionId && typeof route.query.template === "string" ? route.query.template : "");
+const launchKey = computed(() => launchKind.value ? JSON.stringify([launchKind.value, route.query.continues, route.query.continues_kind]) : "");
+const draft = ref<OpeningInput>();
+const launchMeta = ref<Pick<CatalogueItem, "kind" | "title" | "opening_fields">>();
+
+function setDraft(input: OpeningInput) {
+  draft.value = input;
+}
+async function createOpeningSession() {
+  const input = draft.value;
+  if (!input || !launchKind.value) throw new Error(t("work.opening.templateLabel"));
+  const title = launchMeta.value?.kind === input.kind ? launchMeta.value.title : input.kind;
+  return (await api.createSession(t("work.workbench.sessionHandleTitle", { title }), true, input)).id;
+}
+async function ensureFormSession() {
+  if (props.sessionId) return props.sessionId;
+  if (!pane.value) throw new Error(t("chat.createSessionFailed"));
+  const sid = await pane.value.ensureDraftSession();
+  await pane.value.uploadPending(sid);
+  return sid;
+}
 const error = ref("");
 const works = ref<WorkSummary[]>([]);
 const drafts = ref<{ id: string; title: string }[]>([]);
@@ -96,7 +120,8 @@ function startPanelResize(event: MouseEvent) {
 function onFilesOpen() {
   if (window.innerWidth < 1440 && active.value) show("");
 }
-function onOpeningChanged(message?: string) {
+function onOpeningChanged(message?: string, sid?: string) {
+  if (!props.sessionId && sid) { emit("created", sid); return; }
   opening.value = false;
   preselectedTemplate.value = "";
   try { if (props.sessionId) sessionStorage.removeItem("pulla.ephemeral_open." + props.sessionId); } catch {}
@@ -110,8 +135,10 @@ function resetPanelWidth() {
 }
 
 watch(
-  () => props.sessionId,
-  (sid) => {
+  () => [props.sessionId, launchKey.value] as const,
+  ([sid]) => {
+    launchMeta.value = undefined;
+    draft.value = undefined;
     session.value = null;
     opening.value = false;
     preselectedTemplate.value = "";
@@ -122,6 +149,19 @@ watch(
     workSeen.value = !!s.workSeen;
     browserSeen.value = !!s.browserSeen;
     wide.value = !!s.wide;
+    if (launchKind.value) {
+      const kind = launchKind.value;
+      const parent = typeof route.query.continues === "string" ? route.query.continues : undefined;
+      draft.value = { kind, continues: parent, continues_kind: typeof route.query.continues_kind === "string" ? route.query.continues_kind : undefined };
+      preselectedTemplate.value = kind;
+      try {
+        const cached = JSON.parse(history.state?.openingTemplate || "null");
+        if (cached?.kind === kind) launchMeta.value = cached;
+      } catch {}
+      opening.value = true;
+      show("work");
+      return;
+    }
     if (sid) {
       try {
         const queuedKind = sessionStorage.getItem("pulla.open_template." + sid);
@@ -171,6 +211,13 @@ async function onWorkChanged(relay?: string) {
 }
 
 async function onOpeningCancel(msg?: string) {
+  if (launchKind.value) {
+    try {
+      await pane.value?.cancelDraftOpening();
+      await router.push("/ledger");
+    } catch (e) { error.value = e instanceof Error ? e.message : t("work.operationFailed"); }
+    return;
+  }
   opening.value = false;
   preselectedTemplate.value = "";
   const sid = props.sessionId;
@@ -214,18 +261,8 @@ async function openWorkbench() {
   }
 }
 
-async function launchTemplate(kind: string, title: string) {
-  error.value = "";
-  try {
-    const created = await api.createSession(t("work.workbench.sessionHandleTitle", { title }));
-    await pane.value?.uploadPending(created.id);
-    try {
-      sessionStorage.setItem("pulla.open_template." + created.id, kind);
-    } catch {}
-    emit("created", created.id);
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : t("work.operationFailed");
-  }
+function launchTemplate(template: CatalogueItem) {
+  return router.push(openingLocation(template));
 }
 
 async function design() {
@@ -281,6 +318,8 @@ onUnmounted(() => {
   <main class="shell chat-shell">
     <SessionPane
       :opening-in-panel="active === 'work'"
+      :opening-launch-key="launchKey" :opening-template="launchMeta" :opening-kind="launchKind"
+      :create-opening-session="launchKind ? createOpeningSession : undefined" :save-opening-edits="saveOpeningEdits"
       ref="pane"
       :session-id="sessionId"
       @updated="updated"
@@ -372,7 +411,7 @@ onUnmounted(() => {
 
       <BrowserPane embedded v-if="active === 'browser'" :status="session?.browser" @close="show('')" />
 
-      <div v-else class="wb-body" :class="{ 'wb-run-body': Boolean(work?.steps) }">
+      <div v-else class="wb-body" :class="{ 'wb-run-body': Boolean(work?.steps), 'wb-opening-body': !work?.steps && (opening || session?.work_card?.type === 'opening') }">
         <LampTrack
           v-if="work?.steps"
           :order="work"
@@ -386,7 +425,9 @@ onUnmounted(() => {
           v-else-if="opening || session?.work_card?.type === 'opening'"
           :sid="sessionId"
           :card="session?.work_card"
-          :initial-kind="preselectedTemplate"
+          :initial-kind="preselectedTemplate" :key="launchKey || sessionId"
+          :launch="Boolean(launchKind)" :parent-id="draft?.continues" :parent-kind="draft?.continues_kind"
+          ref="form" :ensure-session="ensureFormSession" @draft="setDraft" @metadata="launchMeta = $event"
           @changed="onOpeningChanged"
           @cancel="onOpeningCancel"
         />
@@ -556,6 +597,7 @@ onUnmounted(() => {
   padding: 16px;
   background: var(--paper, #f6f3ed);
 }
+.wb-body.wb-opening-body { display: flex; flex-direction: column; overflow: hidden; }
 .wb-body.wb-run-body {
   padding: 0;
   display: flex;

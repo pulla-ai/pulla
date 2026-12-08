@@ -16,7 +16,8 @@ from pathlib import Path
 from pulla.accounts.paths import SHARED_DIR, session_account_root
 
 RESERVED = {".pulla"}
-MAX_FILE = 8 * 1024 * 1024
+MAX_TEXT_READ = 8 * 1024 * 1024
+MAX_FILE = 64 * 1024 * 1024
 MAX_UPLOAD = 256 * 1024 * 1024
 SHARED_MOUNT = SHARED_DIR
 SHARED_READONLY = "shared/ 是账号共享资料库，会话里只读；请到「我的文件」里管理"
@@ -145,8 +146,8 @@ class Workspace:
         path = self.resolve(rel)
         if not path.exists() or not path.is_file():
             raise WorkspaceError(f"没有这个文件：{rel}")
-        if path.stat().st_size > MAX_FILE:
-            raise WorkspaceError("文件太大，读不了")
+        if path.stat().st_size > MAX_TEXT_READ:
+            raise WorkspaceError("文件太大，无法直接预览，请下载查看")
         data = path.read_bytes()
         try:
             text = data.decode("utf-8")
@@ -158,7 +159,7 @@ class Workspace:
         path = self.resolve(rel)
         if not path.exists() or not path.is_file():
             raise WorkspaceError(f"没有这个文件：{rel}")
-        if path.stat().st_size > MAX_FILE:
+        if path.stat().st_size > MAX_UPLOAD:
             raise WorkspaceError("文件太大，读不了")
         return path.read_bytes(), path.name
 

@@ -2,6 +2,7 @@
 
 import json
 import logging
+from importlib import metadata
 from urllib.parse import urlsplit
 
 from starlette.concurrency import run_in_threadpool
@@ -13,8 +14,12 @@ from pulla.templates.access import Forbidden
 from pulla.work.errors import Missing, MissingPersonalCredentials
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
-MAX_BODY = 48 * 1024 * 1024
+MAX_BODY = 96 * 1024 * 1024
 NO_STORE = {"Cache-Control": "no-store"}
+try:
+    SERVER_VERSION = metadata.version("pulla")
+except metadata.PackageNotFoundError:
+    SERVER_VERSION = "0.2.1"
 
 
 def fail(code, message, rid=None, status=200, headers=None):
@@ -53,7 +58,7 @@ def dispatch(ctx, method, p):
         return {
             "protocolVersion": version if version in VERSIONS else VERSIONS[0],
             "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-            "serverInfo": {"name": "pulla", "version": "0.1.0"},
+            "serverInfo": {"name": "pulla", "version": SERVER_VERSION},
             "instructions": (
                 "工单只约定客观事实坍缩点：必交的真实文件和本人确认的外部写入。调研、清洗、思考由人与 Agent 自由完成，避免拆成 Workflow。"
                 "建模板前若交付物或写入边界不清，每次先用业务语言问 1～2 个问题再起草。正式留档、同事交接、周期核对或外部写入时，"
@@ -164,7 +169,7 @@ def routes(board, config):
         async for chunk in req.stream():
             if len(raw) + len(chunk) > MAX_BODY:
                 return fail(
-                    -32600, "请求过大。单份文件最多 10 MiB，请分次提交", status=413
+                    -32600, "请求过大。单份文件最多 64 MiB，请分次提交", status=413
                 )
             raw.extend(chunk)
         try:

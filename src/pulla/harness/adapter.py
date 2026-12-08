@@ -19,7 +19,7 @@ TOOL_SPECS = {
     "ReadWork": "读这张工单现在办到哪一步、还缺什么、下一步可以做什么。可传 revision 读取只读历史快照。上下文压缩后应先读它。",
     "PutWorkSlot": "把文件交到当前待办节点，满足其必交文件声明。data 仅可选填一句 summary，正文与明细必须写在文件里。外部接口不可用或需自行解决/替代时也可直接提交文件推进。",
     "SkipWorkStep": "提议跳过当前可选步骤，填写 step 和 reason，由本人确认。",
-    "PrepareWorkAction": "按当前节点的 proposal_schema 提供参数，生成预览供本人核对。",
+    "PrepareWorkAction": "按当前节点的 proposal_schema 提供参数，生成变更预览。按当前会话授权返回待确认预览或外部执行回执，回执未知时只读对账。",
     "CaptureWorkSlot": "调用当前节点绑定的外部接口读取数据并归档；如外部接口不可用或超时，可将其作为提示由你自行解决或改用 PutWorkSlot 提交文件。",
     "ConfirmWorkEvidence": "请本人在确认卡上认可当前待确认的内容。",
     "RedoWorkStep": "要求某一步重新办理。任何时候都能用，包括整张单冻结的时候。",
