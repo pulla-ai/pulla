@@ -689,7 +689,12 @@ function credentialText(s: System, env: string) {
           :class="{ relaxed: preview.connector.allow_insecure_http || preview.connector.skip_tls_verify }"
         >
           <strong>{{ t("connector.author.network") }}</strong>
-          <div class="review-hosts">{{ preview.connector.allowed_hosts.join(", ") || t("connector.notConfigured") }}</div>
+          <dl class="import-review">
+            <dt>{{ t("connector.envTest") }}</dt><dd>{{ preview.connector.base_url_test || t("connector.notConfigured") }}</dd>
+            <dt>{{ t("connector.envProd") }}</dt><dd>{{ preview.connector.base_url_prod || t("connector.notConfigured") }}</dd>
+            <dt>{{ t("connector.allowedHosts") }}</dt><dd>{{ preview.connector.allowed_hosts.join(", ") || t("connector.notConfigured") }}</dd>
+            <dt>{{ t("connector.author.common") }}</dt><dd>{{ preview.connector.common_source ? t("connector.author.commonLines", { count: preview.connector.common_source.split("\n").length }) : t("admin.none") }}</dd>
+          </dl>
           <div class="policy-pills">
             <span class="policy-pill" :class="{ warn: preview.connector.allow_insecure_http }">
               {{ preview.connector.allow_insecure_http ? t("connector.author.http") : t("connector.author.httpsStrict") }}
@@ -712,6 +717,13 @@ function credentialText(s: System, env: string) {
             {{ drivers[cap.driver] || cap.driver }} ·
             {{ cap.kind === "capture" ? t("connector.kindCapture") : t("connector.kindAction") }}
           </small>
+          <dl v-if="cap.targets?.length" class="import-review">
+            <template v-for="target in cap.targets" :key="target.environment + target.phase">
+              <dt>{{ target.environment === "test" ? t("connector.envTest") : t("connector.envProd") }} · {{ target.phase === "reconcile" ? t("connector.reconcileLabel") : cap.kind === "capture" ? t("connector.kindCapture") : t("connector.kindAction") }}</dt>
+              <dd><code>{{ target.target }}</code></dd>
+            </template>
+          </dl>
+          <small v-else-if="cap.driver === 'python_isolated'">{{ t("connector.scriptTarget") }}</small>
         </article>
       </template>
       <template #footer>
@@ -944,6 +956,9 @@ function credentialText(s: System, env: string) {
   font-size: 12px;
   font-weight: 400;
 }
+.import-review { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .4rem 1rem; margin: .6rem 0; font-size: .88rem; }
+.import-review dt { color: var(--muted); }
+.import-review dd { margin: 0; overflow-wrap: anywhere; }
 .network-review {
   margin: 12px 0;
   padding: 12px 14px;

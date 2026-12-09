@@ -15,10 +15,10 @@ from uuid import uuid4
 
 from pulla import blobs
 from pulla.persist import table_columns
-from pulla.work import archive, line, preview, view as policy
+from pulla.work import archive, connector_files, line, preview, view as policy
 from pulla.work.errors import Conflict, OpeningConfirmationRequired
 from pulla.work.hashing import fingerprint, pack
-from pulla.work.file_contract import require_files, missing_files as _missing_expected_files, output_filename
+from pulla.work.file_contract import require_files, missing_files as _missing_expected_files
 from pulla.work.pack import ActionResult, BusinessPack, content
 from pulla.work.records import RecordStore, deletion_receipt, now
 
@@ -208,20 +208,26 @@ class Store(RecordStore):
 
     def store_bytes(self, db, doc, body: bytes):
         if not 0 < len(body) <= MAX_ARTIFACT:
-            raise ValueError("单份留档材料必须在 1 字节至 16 MiB 之间")
+            raise ValueError("单份留档材料必须在 1 字节至 64 MiB 之间")
         sha = hashlib.sha256(body).hexdigest()
         db.execute(
             "INSERT INTO artifact VALUES(?,?,?) ON CONFLICT DO NOTHING", (doc["order_id"], sha, blobs.store(db, sha, body) if hasattr(db, "raw") else body)
         )
         return sha
 
-    def _receipt_files(self, db, doc, step, data):
-        spec = self.pack_for(doc).slot(step)
-        declarations = require_files(spec.expected_files, spec.label)
-        body = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode()
-        sha = self.store_bytes(db, doc, body)
-        return [{"filename": name, "sha256": sha, "type": "application/json"}
-                for name in dict.fromkeys(output_filename(p, step) for p in declarations)]
+    def _receipt_files(self, db, doc, step, data, *, receipt_document=False, complete=True):
+        files = connector_files.collect_files(data, lambda body: self.store_bytes(db, doc, body))
+        data = connector_files.slim_receipt(data, files)
+        if receipt_document:
+            data["receipt_document"] = self.store_bytes(db, doc, pack(data).encode())
+        if complete:
+            spec = self.pack_for(doc).slot(step)
+            names = connector_files.json_names(require_files(spec.expected_files, spec.label), files, step)
+            if names:
+                body = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode()
+                sha = self.store_bytes(db, doc, body)
+                files.extend({"filename": name, "sha256": sha, "type": "application/json"} for name in names)
+        return data, files
 
     def put(self, actor, order_id, slot, data=None, files=None, uploads=None):
         files = list(files or [])
@@ -528,13 +534,14 @@ class Store(RecordStore):
         line.require(doc, pack_obj.labels(), step)
         from contextlib import nullcontext
 
-        ctx = handler.blob_context(lambda sha: self.blob(db, doc, sha)) if hasattr(handler, "blob_context") else nullcontext()
+        ctx = handler.blob_context(lambda sha: self.blob(db, doc, sha), output=(step, pack_obj.slot(step).expected_files)) if hasattr(handler, "blob_context") else nullcontext()
         with ctx:
             data = handler.capture(doc, proposal) if proposal and hasattr(handler, "resolve_inputs") else handler.capture(doc)
         from pulla.work.file_contract import require_capture_data
         require_capture_data(data)
         before = content(doc, step)
-        cleared = line.put(doc, pack_obj.labels(), step, {"data": data, "files": self._receipt_files(db, doc, step, data)})
+        data, files = self._receipt_files(db, doc, step, data)
+        cleared = line.put(doc, pack_obj.labels(), step, {"data": data, "files": files})
         if before != data:
             self.save(db, doc, "slot_changed", {"stage": step, "result": data, "cleared": cleared})
         return self.render(doc)
@@ -568,7 +575,7 @@ class Store(RecordStore):
                     raise Conflict("确认卡与当前预览不同，请重新核对后修改")
             from contextlib import nullcontext
 
-            ctx = handler.blob_context(lambda sha: self.blob(db, doc, sha)) if hasattr(handler, "blob_context") else nullcontext()
+            ctx = handler.blob_context(lambda sha: self.blob(db, doc, sha), output=(step, pack_obj.slot(step).expected_files)) if hasattr(handler, "blob_context") else nullcontext()
             with ctx:
                 prepared = handler.prepare(doc, dict(proposal or {}))
             self.check_repeated_action(doc, step, self.action_details(handler, doc, step, prepared))
@@ -623,7 +630,7 @@ class Store(RecordStore):
                                 inline_files.setdefault(sid, {})[fn] = self.blob(db, doc, sha)
         # Persist the dispatch before making the external call. A timeout or process
         # failure leaves the original request available for read-only reconciliation.
-        ctx = handler.blob_context(None, inline_files) if hasattr(handler, "blob_context") else nullcontext()
+        ctx = handler.blob_context(None, inline_files, output=(step, pack_obj.slot(step).expected_files)) if hasattr(handler, "blob_context") else nullcontext()
         try:
             with ctx:
                 result = execute(doc, prepared, request)
@@ -636,6 +643,11 @@ class Store(RecordStore):
                 return self.render(doc)
             return self._apply_action(db, doc, step, request, result, by=actor)
 
+    def _reconcile_context(self, handler, db, doc, step):
+        if not hasattr(handler, "blob_context"):
+            return nullcontext()
+        return handler.blob_context(lambda sha: self.blob(db, doc, sha), output=(step, self.pack_for(doc).slot(step).expected_files))
+
     def reconcile(self, actor, order_id, step, *, request_id: str | None = None):
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
@@ -645,7 +657,8 @@ class Store(RecordStore):
                 raise Conflict("此步骤不是由工单执行的对外动作")
             pending = doc.get("pending")
             if pending and pending.get("step") == step and (not request_id or pending.get("request") == request_id):
-                result = handler.reconcile(doc, pending["request"])
+                with self._reconcile_context(handler, db, doc, step):
+                    result = handler.reconcile(doc, pending["request"])
                 return self._apply_action(db, doc, step, pending["request"], result, by=actor)
             # Read-only reconciliation for previously closed unresolved_receipts entries.
             unresolved = doc.setdefault("unresolved_receipts", [])
@@ -662,16 +675,15 @@ class Store(RecordStore):
             if entry.get("status") == "done":
                 return self.render(doc)
             target_req = str(entry["request"])
-            result = handler.reconcile(doc, target_req)
+            with self._reconcile_context(handler, db, doc, step):
+                result = handler.reconcile(doc, target_req)
             receipt = dict(result.data or {})
-            if result.status in {"done", "failed", "absent"}:
-                receipt["receipt_document"] = self.store_bytes(db, doc, pack(receipt).encode())
+            receipt, files = self._receipt_files(db, doc, step, receipt, receipt_document=result.status != "pending", complete=result.status == "done")
             entry["status"] = "unresolved" if result.status == "pending" else result.status
             entry["checked_at"] = now()
             if receipt:
                 entry["receipt"] = receipt
             if result.status == "done":
-                files = self._receipt_files(db, doc, step, receipt)
                 entry["files"] = files
                 value = {"data": receipt, "files": files, "confirmation_mode": entry.get("confirmation_mode", "manual"),
                          "dispatched_by": entry.get("by")}
@@ -721,7 +733,8 @@ class Store(RecordStore):
                 }
                 record["receipt_document"] = self.store_bytes(db, doc, pack(record).encode())
                 if clean_outcome == "confirmed_done":
-                    value = {"data": record, "files": self._receipt_files(db, doc, step, record),
+                    record, files = self._receipt_files(db, doc, step, record)
+                    value = {"data": record, "files": files,
                              "confirmation_mode": pending.get("confirmation_mode", "manual")}
                     cleared = line.finish(doc, labels, step, value)
                     doc["confirmed"][step] = pending.get("by") or actor
@@ -792,7 +805,7 @@ class Store(RecordStore):
         if cur_pending.get("step") != step or cur_pending.get("request") != request:
             raise Conflict("该请求已关闭或已核对")
         receipt = dict(result.data or {})
-        receipt["receipt_document"] = self.store_bytes(db, doc, pack(receipt).encode())
+        receipt, files = self._receipt_files(db, doc, step, receipt, receipt_document=True, complete=result.status == "done")
         if result.status == "absent":
             doc["pending"] = None
             doc.pop("wait_recorded", None)
@@ -812,7 +825,7 @@ class Store(RecordStore):
                 },
             )
             return self.render(doc)
-        value = {"data": receipt, "files": self._receipt_files(db, doc, step, receipt), "confirmation_mode": mode}
+        value = {"data": receipt, "files": files, "confirmation_mode": mode}
         cleared = line.finish(doc, self.labels_for(doc), step, value)
         approver = by
         if result.status == "done":

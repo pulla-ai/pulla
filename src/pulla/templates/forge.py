@@ -69,11 +69,14 @@ class Forge:
                  for f in (slot.get("expected_files") or []) if isinstance(f, str)]
         if not files:
             return spec
-        return {**spec, "output_file": next((f for f in files if f.lower().endswith(".json")), files[0])}
+        spec = {**spec, "output_file": next((f for f in files if f.lower().endswith(".json")), files[0])}
+        if len(set(files)) > 1:
+            spec["output_files"] = list(dict.fromkeys(files))
+        return spec
 
     @staticmethod
     def test_definition(spec):
-        definition = {k: v for k, v in spec.items() if k not in {"prod", "base_urls", "relative_endpoint"}}
+        definition = {k: v for k, v in spec.items() if k not in {"prod", "base_urls", "relative_endpoint", "relative_reconcile_endpoint"}}
         # Previously tested handlers implicitly have no personal fields.
         if not definition.get("personal_credential_fields"):
             definition.pop("personal_credential_fields", None)
@@ -156,7 +159,7 @@ class Forge:
                 raise Conflict("请先为隔离 Python 包补充至少一条契约样例")
             for case in cases:
                 actual = handler.python(
-                    case["phase"], case["input"], handler.credentials(actor=actor) if case["phase"] != "prepare" else {}
+                    case["phase"], case["input"], handler.credentials(actor=actor) if case["phase"] != "prepare" else {}, doc={"owner": actor}
                 )
                 if not isinstance(actual, dict) or not all(
                     actual.get(k) == v for k, v in case["expect"].items()
@@ -184,11 +187,22 @@ class Forge:
         doc = {"owner": actor, "scope": sample.get("scope", {}), "slots": slots_doc, "revision": 1}
         if spec["driver"] == "demo_finance":
             doc["order_id"] = "sample-" + uuid4().hex
+        def summary(receipt, *, complete=True):
+            from pulla.work import connector_files
+            if "_files" not in receipt:
+                return receipt
+            files = connector_files.collect_files(receipt)
+            if files and complete:
+                step, expected = handler._output()
+                connector_files.json_names(expected, files, step)
+            return connector_files.slim_receipt(receipt, files)
+
         with handler.blob_context(None, inline_files):
             if spec["kind"] == "capture":
                 result = handler.capture(doc, sample.get("proposal"))
                 if not result:
                     raise Conflict("读回结果为空")
+                result = summary(result)
             else:
                 preview = handler.prepare(doc, sample.get("proposal", {}))
                 request = str(uuid4())
@@ -204,12 +218,12 @@ class Forge:
                         msg = f"{msg}（request_id={request}，可凭此单号做只读核对）"
                     raise type(exc)(msg) from exc
                 if dispatch.status == "failed" or receipt.status != "done":
-                    snippet = json.dumps(receipt.data or dispatch.data or {}, ensure_ascii=False)[:320]
+                    snippet = json.dumps(summary(receipt.data or dispatch.data or {}, complete=False), ensure_ascii=False)[:320]
                     raise Conflict(
                         f"测试动作未获得成功回执（request_id={request}，"
                         f"execute={dispatch.status}，reconcile={receipt.status}）：{snippet}"
                     )
-                result = {"request_id": request, "preview": preview, "receipt": receipt.data}
+                result = {"request_id": request, "preview": preview, "receipt": summary(receipt.data)}
         return result
 
     def audit(self, db, tid, body, *, seal=False):

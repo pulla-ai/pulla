@@ -28,7 +28,8 @@ def connector_routes(board):
         name = req.path_params.get("name")
         if req.method == "GET":
             rows = app.mcp.connector_sources(actor)
-            return JSONResponse({"sources": rows})
+            from pulla.container.docker import runtime_mode
+            return JSONResponse({"sources": rows, "local_stdio": runtime_mode(app.mcp.hub.environ) == "local"})
         if req.method == "DELETE":
             app.mcp.store.delete_connector_source(name)
             return Response(status_code=204)

@@ -159,6 +159,20 @@ class SecretBox:
 
     def put_json(self, name: str, payload: dict) -> None:
         self._write(self.root / f"{_clean(name, '凭证槽')}.json", payload)
+        if name.startswith(("work-test-", "work-prod-")):
+            from pulla.work.connector_cache import invalidate
+            slot = name.split("-", 2)[2].partition("--actor--")[0]
+            invalidate(self.root, slot)
+
+    def delete_work_slot(self, slot: str):
+        from pulla.work.connector_cache import invalidate
+        from pulla.work.connector_slots import slot_key
+        for env in ("test", "prod"):
+            stem = slot_key(env, slot)
+            (self.root / (stem + ".json")).unlink(missing_ok=True)
+            for path in self.root.glob(stem + "--actor--*.json"):
+                path.unlink(missing_ok=True)
+        invalidate(self.root, slot)
 
     def seal_existing_work_slot(self, slot: str):
         for env in ("test", "prod"):

@@ -16,7 +16,7 @@ from pulla.work.connector_slots import checked_values, slot_key, update_values
 from pulla.work.errors import Conflict, Missing
 from pulla.work.file_contract import require_files
 from pulla.work.hashing import fingerprint, pack
-from pulla.work.sealed_runner import SLOT_NAME, validate
+from pulla.work.sealed_runner import SLOT_NAME, SealedHandler, validate
 
 FORMAT = "pulla-connector/v1"
 META = ("slug", "name", "description", "base_url_test", "base_url_prod", "allowed_hosts", "credential_slot", "credential_fields", "personal_credential_fields",
@@ -120,6 +120,21 @@ def compile_spec(system, cap, bindings=None, *, allow_unconfigured=False):
         pending_base = allow_unconfigured and not absolute and not bases["test"]
         if not spec["test"][phase] and not pending_base:
             raise ValueError("请先在连接器配置测试环境地址")
+    if spec["driver"] == "http_declarative" and spec["kind"] == "action":
+        for env, base in bases.items():
+            block = spec.get(env) or {}
+            if not isinstance(block, dict):
+                raise ValueError(f"{env} 应为阶段 URL 映射对象")
+            path = block.get("reconcile")
+            if env == "test" and spec.get("sync_receipt") is False and not path:
+                raise ValueError("异步执行需要测试环境的只读对账地址")
+            if path is not None and not isinstance(path, str):
+                raise ValueError("只读对账地址应为字符串")
+            if path and not urlsplit(path).scheme:
+                if env == "prod":
+                    spec["relative_reconcile_endpoint"] = path
+                spec[env] = {**block, "reconcile": urljoin(base.rstrip("/") + "/", path.lstrip("/")) if base else ""}
+                pending_base |= allow_unconfigured and env == "test" and not base
     return validate(spec, pending_base=pending_base)
 
 
@@ -322,6 +337,9 @@ class Connectors:
             else:
                 db.execute("DELETE FROM sealed_library WHERE connector_id=?", (cid,))
                 db.execute("DELETE FROM enterprise_connector WHERE id=?", (cid,))
+                slot = system["credential_slot"]
+                if not db.execute("SELECT 1 FROM enterprise_connector WHERE credential_slot=?", (slot,)).fetchone():
+                    self.forge.secrets.delete_work_slot(slot)
 
     def _tool(self, db, system, name):
         local = name.removeprefix(system["slug"] + ".")
@@ -419,7 +437,27 @@ class Connectors:
             raise ValueError("能力清单无效或标识重复")
         self._guard_definition(system, bundle, actor)
         if not confirm:
-            return {"connector": system, "capabilities": [{k: c[k] for k in CAP if k != "spec"} for c in caps]}
+            preview = []
+            for cap in caps:
+                spec = compile_spec(system, cap, allow_unconfigured=True)
+                targets = []
+                phases = ("capture",) if cap["kind"] == "capture" else ("execute", "reconcile")
+                for env in ("test", "prod"):
+                    for phase in phases:
+                        if cap["driver"] == "mcp_sealed" and spec.get(phase):
+                            service = (spec.get("test_service") or spec["service"]) if env == "test" else spec["service"]
+                            target = service + "." + spec[phase]
+                        else:
+                            config = spec.get("transport") or spec
+                            raw = cap["spec"]
+                            pending = raw.get(env, {}).get("reconcile") if phase == "reconcile" else raw.get("endpoint")
+                            endpoint = (config.get(env) or {}).get(phase) or pending
+                            if not endpoint:
+                                continue
+                            target = f"{SealedHandler.http_method(config, phase)} {endpoint}"
+                        targets.append({"environment": env, "phase": phase, "target": target})
+                preview.append({**{k: cap[k] for k in CAP if k != "spec"}, "targets": targets})
+            return {"connector": system, "capabilities": preview}
         with self.store.tx() as db:
             cid = self._insert(db, actor, system)
             for cap in caps:

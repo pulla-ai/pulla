@@ -10,6 +10,7 @@ const props = defineProps<{ system?: System; revision?: number }>();
 const emit = defineEmits<{ close: []; wrap: [capability: Capability] }>();
 
 const sources = ref<ConnectorSource[]>([]);
+const localStdio = ref(false);
 const editing = ref(false);
 const saved = ref("");
 const busy = ref(false);
@@ -35,7 +36,9 @@ function formatErr(e: unknown): string {
 }
 
 async function load() {
-  sources.value = (await request<{ sources: ConnectorSource[] }>(base)).sources;
+  const directory = await request<{ sources: ConnectorSource[]; local_stdio: boolean }>(base);
+  sources.value = directory.sources;
+  localStdio.value = directory.local_stdio;
 }
 
 watch(
@@ -59,7 +62,7 @@ function edit(source?: ConnectorSource) {
     headers: Object.entries(config?.headers || {}).map(([key, value]) => ({ key, value: String(value) })),
     auth: (source?.auth_schema || [])
       .filter((f) => !f.key.startsWith("header:"))
-      .map((f) => ({ key: f.key, header: f.header || "" })),
+      .map((f) => ({ key: f.key, header: source?.transport === "stdio" ? f.env || f.key : f.header || "" })),
   };
   editing.value = true;
 }
@@ -89,13 +92,13 @@ function save(sync: boolean) {
             .filter(([k]) => Boolean(k)),
         )
       : {};
-    const nonEmptyAuth = network
+    const nonEmptyAuth = network || localStdio.value
       ? f.auth
           .map((item) => ({ key: item.key.trim(), header: item.header.trim() }))
           .filter((item) => item.key || item.header)
       : [];
     if (nonEmptyAuth.some((item) => !item.key || !item.header)) {
-      throw new Error(t("connector.author.incompleteAuthRow"));
+      throw new Error(t(network ? "connector.author.incompleteAuthRow" : "connector.envRequired"));
     }
     const posted = await request<ConnectorSource>(
       saved.value ? base + "/" + encodeURIComponent(saved.value) : base,
@@ -113,8 +116,8 @@ function save(sync: boolean) {
           allow_insecure_http: network && f.http,
           skip_tls_verify: network && f.tls,
           headers: cleanHeaders,
-          auth_schema: nonEmptyAuth,
-          connector_slug: network && nonEmptyAuth.length ? f.slug || props.system?.slug || "" : "",
+          auth_schema: network ? nonEmptyAuth : nonEmptyAuth.map(f => ({ key: f.key, env: f.header })),
+          connector_slug: nonEmptyAuth.length ? f.slug || props.system?.slug || "" : "",
           sync,
         }),
       },
@@ -197,9 +200,10 @@ onMounted(() => load().catch((e) => (error.value = formatErr(e))));
           </div>
         </div>
 
-        <div class="src-section">
+      </template>
+        <div v-if="draft.transport !== 'stdio' || localStdio" class="src-section">
           <div class="src-section-head">
-            <h3>{{ t("connector.author.mapping") }}</h3>
+            <h3>{{ t(draft.transport === "stdio" ? "connector.envMapping" : "connector.author.mapping") }}</h3>
             <button class="btn ghost compact" type="button" @click="draft.auth.push({ key: '', header: '' })">
               + {{ t("connector.author.add") }}
             </button>
@@ -217,8 +221,8 @@ onMounted(() => load().catch((e) => (error.value = formatErr(e))));
             />
             <input
               v-model.trim="f.header"
-              :placeholder="t('connector.author.header')"
-              :aria-label="t('connector.author.header')"
+              :placeholder="t(draft.transport === 'stdio' ? 'connector.envName' : 'connector.author.header')"
+              :aria-label="t(draft.transport === 'stdio' ? 'connector.envName' : 'connector.author.header')"
             />
             <button class="btn ghost compact" type="button" @click="draft.auth.splice(i, 1)">{{ t("admin.remove") }}</button>
           </div>
@@ -228,7 +232,6 @@ onMounted(() => load().catch((e) => (error.value = formatErr(e))));
             </option>
           </datalist>
         </div>
-      </template>
     </template>
 
     <template v-else>

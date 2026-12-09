@@ -92,13 +92,8 @@ def _save_user_pkgs(data_dir: Path, names: set[str]) -> None:
 def status(data_dir: Path | str, actor: str, *, sessions=None) -> dict:
     """Return local host runtime metadata and per-account disk usage."""
     root = Path(data_dir).resolve()
-    disk = None
-    try:
-        from pulla.accounts.usage import account_usage
-
-        disk = account_usage(root, actor, sessions=sessions)
-    except Exception:
-        disk = None
+    from pulla.accounts.usage import disk_breakdown
+    disk = disk_breakdown(root, actor, sessions=sessions)
     return {
         "mode": "local",
         "state": "running",

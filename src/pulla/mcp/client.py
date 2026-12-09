@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import queue
 import subprocess
 import tempfile
@@ -20,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 
-MAX_MCP_MESSAGE_BYTES = 5 * 1024 * 1024
+MAX_MCP_MESSAGE_BYTES = 16 * 1024 * 1024
 
 
 class McpError(RuntimeError):
@@ -81,10 +82,27 @@ class ConnectorHub:
     Injected connectors (by service name) win, which is how tests stay offline.
     """
 
-    def __init__(self, injected: dict[str, McpConnector] | None = None, *, factory=None, data_dir=None):
+    def __init__(self, injected: dict[str, McpConnector] | None = None, *, factory=None, data_dir=None, environ=None):
         self.injected = dict(injected or {})
         self.factory = factory or default_open
         self.data_dir = data_dir
+        self.environ = environ
+
+    def open_sealed_stdio(self, service: dict, credentials: dict, environment="test") -> McpConnection:
+        from pulla.container.docker import runtime_mode
+        from pulla.persist import require_name
+        name = require_name(service["name"], label="服务名")
+        if service["transport"] != "stdio" or not self.data_dir:
+            raise McpError("stdio 缺少连接器运行目录")
+        local = runtime_mode(self.environ) == "local"
+        if not local and service.get("auth_schema"):
+            raise McpError("Docker stdio 专用源不支持凭证映射")
+        root = Path(self.data_dir) / "sealed-mcp"
+        service = {**service, "_data_dir": root, "_actor": name + "-" + environment,
+                   "_local_sealed_dir": root / name if local else None}
+        if name in self.injected:
+            return self.injected[name].open(service, credentials)
+        return self.factory(service, credentials)
 
     def open(self, service: dict, credentials: dict) -> McpConnection:
         name = service["name"]
@@ -143,9 +161,11 @@ class StdioConnection:
     instead of hanging the API process.
     """
 
-    def __init__(self, process: subprocess.Popen, *, framing: str = "line", timeout: float = 90, stderr=None, secrets=(), lease=None):
+    def __init__(self, process: subprocess.Popen, *, framing: str = "line", timeout: float = 90, stderr=None, secrets=(), lease=None, local_group=False):
         self.process = process
         self.lease = lease
+        self._local_group = local_group
+        self._close_lock = threading.Lock()
         self._request_lock = threading.Lock()
         self.framing = framing
         self.timeout = float(timeout or 90)
@@ -171,9 +191,25 @@ class StdioConnection:
             argv = [command, *list(config.get("args") or [])]
         else:
             argv = list(command) + list(config.get("args") or [])
-        env = _env_from_schema(service, credentials)
         lease = None
-        if service.get("_data_dir"):
+        local_dir = service.get("_local_sealed_dir")
+        options = {}
+        limit = min(120, max(1, float(timeout or config.get("timeout") or 90)))
+        if local_dir:
+            local_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            env = {"PATH": os.environ.get("PATH", os.defpath)}
+            for field in service.get("auth_schema") or []:
+                key = field["key"]
+                if key in credentials:
+                    env[field.get("env") or key] = str(credentials[key])
+            options["cwd"] = local_dir
+            if os.name == "nt":
+                options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                options["start_new_session"] = True
+        else:
+            env = _env_from_schema(service, credentials)
+        if not local_dir and service.get("_data_dir"):
             from pulla.container.docker import manager_for
             # Host PATH/temp directories are not meaningful inside Linux.
             forwarded = {k: v for k, v in env.items() if k not in {"PATH", "TMPDIR", "SYSTEMROOT"}}
@@ -185,7 +221,7 @@ class StdioConnection:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=err,
-                env=env,
+                env=env, **options,
             )
         except OSError as exc:
             if lease: lease.close()
@@ -194,7 +230,7 @@ class StdioConnection:
         return cls(
             process,
             framing=str(config.get("framing") or "line"),
-            timeout=timeout or float(config.get("timeout") or 90),
+            timeout=limit, local_group=bool(local_dir),
             stderr=err,
             lease=lease,
             secrets=list((credentials or {}).values()),
@@ -218,6 +254,17 @@ class StdioConnection:
         return self.request("tools/call", {"name": name, "arguments": dict(arguments or {})})
 
     def close(self) -> None:
+        with self._close_lock:
+            self._shutdown()
+
+    def _shutdown(self):
+        if self._local_group:
+            from pulla.work.sealed_runner import _kill_process_tree
+            _kill_process_tree(self.process)
+            self._local_group = False
+            self.process.wait(timeout=5)
+            if self.process.stdin:
+                self.process.stdin.close()
         if self.lease:
             self.lease.close()
             self.lease = None
@@ -248,7 +295,16 @@ class StdioConnection:
         register_abort(self.close)
         with self._request_lock:
             check_active()
-            return self._request(method, params)
+            if not self._local_group:
+                return self._request(method, params)
+            # Bound writes too when a child stops consuming stdin.
+            timer = threading.Timer(self.timeout, self.close)
+            timer.daemon = True
+            timer.start()
+            try:
+                return self._request(method, params)
+            finally:
+                timer.cancel()
 
     def _request(self, method: str, params: dict | None = None) -> dict:
         self._id += 1
@@ -293,8 +349,9 @@ class StdioConnection:
         if self._stderr is not None:
             try:
                 self._stderr.flush()
-                self._stderr.seek(0)
-                raw = self._stderr.read()[-2000:].decode("utf-8", errors="replace").strip()
+                length = self._stderr.seek(0, os.SEEK_END)
+                self._stderr.seek(max(0, length - 2000))
+                raw = self._stderr.read(2000).decode("utf-8", errors="replace").strip()
                 lines = [line for line in raw.splitlines() if line.strip()]
                 tail = lines[-1][:300] if lines else ""
             except Exception:
@@ -329,14 +386,14 @@ class StdioConnection:
                 if not line:
                     break
                 if len(line.rstrip(b"\r\n")) > MAX_MCP_MESSAGE_BYTES:
-                    raise McpError("MCP 回执超过 5 MiB")
+                    raise McpError("MCP 回执超过 16 MiB")
                 text = line.strip()
                 if not text:
                     continue
                 if text.lower().startswith(b"content-length:"):
                     length = int(text.split(b":", 1)[1].strip())
                     if not 0 <= length <= MAX_MCP_MESSAGE_BYTES:
-                        raise McpError("MCP 回执超过 5 MiB 或长度无效")
+                        raise McpError("MCP 回执超过 16 MiB 或长度无效")
                     header_bytes = len(line)
                     while True:  # skip remaining headers up to the blank line
                         extra = stream.readline(65537)
@@ -445,7 +502,7 @@ class HttpConnection:
                     return _sse_result(response, payload.get("id"))
                 raw_bytes = response.read(MAX_MCP_MESSAGE_BYTES + 1)
                 if len(raw_bytes) > MAX_MCP_MESSAGE_BYTES:
-                    raise McpError("MCP 响应超过 5 MiB")
+                    raise McpError("MCP 响应超过 16 MiB")
                 raw = raw_bytes.decode("utf-8")
         except urllib.error.HTTPError as exc:
             exc.close()
@@ -465,7 +522,7 @@ def _sse_events(stream):
     while line := stream.readline(MAX_MCP_MESSAGE_BYTES + 1):
         size += len(line)
         if size > MAX_MCP_MESSAGE_BYTES:
-            raise McpError("MCP SSE 事件超过 5 MiB")
+            raise McpError("MCP SSE 事件超过 16 MiB")
         line = line.decode("utf-8").rstrip("\r\n")
         if not line:
             if data:

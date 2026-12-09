@@ -43,12 +43,24 @@ def run():
         return resp["data"]
 
     class Ctx:
-        def http(self, method, url, *, headers=None, params=None, json=None, body=None, use_credentials=True):
+        def http(self, method, url, *, headers=None, params=None, json=None, body=None, files=None, data=None, raw=False, use_credentials=True):
             return rpc("http", method=method, url=url, headers=headers, params=params, json=json,
-                       body=body, use_credentials=use_credentials)
+                       body=body, files=files, data=data, raw=raw, use_credentials=use_credentials)
 
         def hmac_sha256(self, field, message):
             return rpc("hmac_sha256", field=field, message=message)
+
+        def sign(self, field, message, *, algo="hmac-sha256", encoding="hex"):
+            return rpc("sign", field=field, message=message, algo=algo, encoding=encoding)
+
+        def cache_get(self, key):
+            return rpc("cache_get", key=key)
+
+        def cache_set(self, key, value, ttl=600):
+            return rpc("cache_set", key=key, value=value, ttl=ttl)
+
+        def cache_delete(self, key):
+            return rpc("cache_delete", key=key)
 
         def call_mcp(self, service, tool, arguments=None):
             return rpc("call_mcp", service=service, tool=tool, arguments=arguments or {})

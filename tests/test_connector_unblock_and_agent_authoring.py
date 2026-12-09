@@ -375,6 +375,7 @@ for line in sys.stdin:
     workspace.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="stdio-qa-", dir=workspace) as folder:
         h.mcp.hub.data_dir = folder
+        h.mcp.hub.environ = {"PULLA_RUNTIME": "docker"}
         manager = manager_for(Path(folder) / "sealed-mcp")
         try:
             saved = good(c.post(ROOT + "/sources", json={"name": source, "transport": "stdio",
@@ -408,7 +409,7 @@ def test_stdio_receipt_budget_supports_line_and_content_length():
     assert receive(b"Content-Length: %d\r\n\r\n" % len(message) + message) == {"result": "receipt"}
     for wire in (b"Content-Length: %d\r\n\r\n" % (MAX_MCP_MESSAGE_BYTES + 1), b" " * (MAX_MCP_MESSAGE_BYTES + 1) + b"\n"):
         error = receive(wire)
-        assert isinstance(error, McpError) and "5 MiB" in str(error)
+        assert isinstance(error, McpError) and "16 MiB" in str(error)
 
 
 def test_authoring_browser_reads_contract_and_builds_receipt(tmp_path):

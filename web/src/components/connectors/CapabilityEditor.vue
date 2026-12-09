@@ -110,7 +110,12 @@ async function chooseTool(cap: Capability) {
 
 const phase = computed(() => (draft.value.kind === "capture" ? "capture" : "execute"));
 const endpoint = ref(spec.endpoint || spec.test?.[phase.value] || "");
-const method = ref(spec.method || (draft.value.kind === "capture" ? "GET" : "POST"));
+const syncReceipt = ref(spec.sync_receipt !== false);
+const reconcileTest = ref<string>(spec.test?.reconcile || "");
+const reconcileProd = ref<string>(spec.prod?.reconcile || "");
+const reconcileMethod = ref<string>(spec.methods?.reconcile || "GET");
+const reconcileTool = ref<string>(spec.reconcile || "");
+const method = ref(spec.methods?.[phase.value] || spec.method || (draft.value.kind === "capture" ? "GET" : "POST"));
 const headers = ref(JSON.stringify(spec.headers || {}, null, 2));
 const body = ref(spec.body_template === undefined ? "" : JSON.stringify(spec.body_template, null, 2));
 const source = ref(spec.source || "");
@@ -204,7 +209,27 @@ async function save(trial: boolean) {
   try {
     const cap = draft.value;
     const implementation: Record<string, any> = original?.driver === cap.driver ? { ...spec } : {};
+    if (cap.kind === "action") implementation.sync_receipt = syncReceipt.value;
+    else delete implementation.sync_receipt;
+    if (cap.kind !== "action" || (syncReceipt.value && (spec.sync_receipt === false || (cap.driver === "mcp_sealed" && spec.service !== service.value)))) {
+      delete implementation.reconcile;
+      for (const key of ["test", "prod", "methods"]) {
+        if (implementation[key]?.reconcile) {
+          implementation[key] = { ...implementation[key] };
+          delete implementation[key].reconcile;
+        }
+      }
+    }
     if (cap.driver === "http_declarative") {
+      if (implementation.methods?.[phase.value]) implementation.methods = { ...implementation.methods, [phase.value]: method.value };
+      if (cap.kind === "action" && !syncReceipt.value) {
+        if (!reconcileTest.value.trim()) throw new Error(t("connector.reconcileRequired"));
+        const testPath = reconcileTest.value.trim();
+        const prodPath = reconcileProd.value.trim() || (/^https?:/i.test(testPath) ? "" : testPath);
+        implementation.test = { ...implementation.test, reconcile: testPath };
+        implementation.prod = { ...implementation.prod, reconcile: prodPath };
+        implementation.methods = { ...implementation.methods, reconcile: reconcileMethod.value };
+      }
       Object.assign(implementation, { method: method.value, headers: JSON.parse(headers.value || "{}") });
       if (spec.endpoint || !original || endpoint.value !== spec.test?.[phase.value]) implementation.endpoint = endpoint.value;
       if (body.value.trim()) implementation.body_template = JSON.parse(body.value);
@@ -213,6 +238,10 @@ async function save(trial: boolean) {
       implementation.source = source.value;
     } else {
       if (!tool.value || !service.value) throw new Error(t("connector.errSelectMcpTool"));
+      if (cap.kind === "action" && !syncReceipt.value) {
+        if (!reconcileTool.value) throw new Error(t("connector.reconcileRequired"));
+        implementation.reconcile = reconcileTool.value;
+      }
       Object.assign(implementation, { service: service.value, [phase.value]: tool.value, mcp_arg_map: argMap.value });
       if (testService.value) implementation.test_service = testService.value;
       else delete implementation.test_service;
@@ -276,7 +305,7 @@ async function save(trial: boolean) {
     <section class="editor-section">
       <div class="section-head">
         <h3>{{ t("connector.businessParams") }}</h3>
-        <button class="btn ghost compact" type="button" @click="addParam">+ {{ t("connector.addParam") }}</button>
+        <button class="btn ghost compact" type="button" @click="addParam">{{ t("connector.addParam") }}</button>
       </div>
       <div v-for="(f, i) in draft.param_schema" :key="i" class="parameter">
         <div class="pair">
@@ -329,6 +358,13 @@ async function save(trial: boolean) {
         </div>
       </div>
 
+      <label v-if="draft.kind === 'action'" class="field">
+        {{ t("connector.receiptMode") }}
+        <select v-model="syncReceipt">
+          <option :value="true">{{ t("connector.receiptSync") }}</option>
+          <option :value="false">{{ t("connector.receiptAsync") }}</option>
+        </select>
+      </label>
       <div v-if="draft.driver !== 'mcp_sealed' && chips.length" class="chips-bar">
         <span class="chips-label">{{ t("connector.author.inputs") }}</span>
         <button
@@ -373,6 +409,19 @@ async function save(trial: boolean) {
             <input v-model="endpoint" placeholder="/v1/payables" />
           </label>
         </div>
+        <div v-if="draft.kind === 'action' && !syncReceipt" class="ref-card ref-stack">
+          <label class="field">{{ t("connector.reconcileMethod") }}
+            <select v-model="reconcileMethod"><option>GET</option><option>POST</option></select>
+          </label>
+          <div class="pair">
+            <label class="field">{{ t("connector.reconcileTest") }}
+              <input v-model.trim="reconcileTest" placeholder="/receipts/${request}" />
+            </label>
+            <label class="field">{{ t("connector.reconcileProd") }}
+              <input v-model.trim="reconcileProd" :placeholder="t('connector.reconcileProdHint')" />
+            </label>
+          </div>
+        </div>
         <label class="field">
           {{ t("connector.headersLabel") }}
           <textarea
@@ -401,9 +450,11 @@ async function save(trial: boolean) {
           <div class="ref-body">
             <div class="ctx-sigs">
               <code>def {{ phase }}(payload, ctx):</code>
-              <code>ctx.http(method, url, *, headers, params, json, body, use_credentials=True)</code>
+              <code>ctx.http(method, url, *, headers, params, json, body, files, data, raw=False, use_credentials=True)</code>
               <span class="muted ctx-note">{{ t("connector.author.ctxHttp") }}</span>
+              <code>ctx.sign(field, message, *, algo="hmac-sha256", encoding="hex")</code>
               <code>ctx.hmac_sha256(field, message)</code>
+              <code>ctx.cache_get(key) · ctx.cache_set(key, value, ttl=600) · ctx.cache_delete(key)</code>
               <code>ctx.call_mcp(service, tool, arguments)</code>
               <code>ctx.slot_data(slot) · ctx.slot_files(slot) · ctx.read_slot_file(slot, filename)</code>
             </div>
@@ -439,6 +490,7 @@ async function save(trial: boolean) {
             @focus="input = $event.target as HTMLTextAreaElement"
           />
           <small class="muted">{{ t("connector.pythonScriptHint") }}</small>
+          <small v-if="draft.kind === 'action' && !syncReceipt" class="muted">{{ t("connector.reconcileScript") }}</small>
         </label>
       </template>
 
@@ -459,6 +511,7 @@ async function save(trial: boolean) {
               @change="
                 tool = '';
                 testService = '';
+                reconcileTool = '';
                 argMap = {};
                 mapModes = {};
               "
@@ -484,6 +537,13 @@ async function save(trial: boolean) {
           </label>
         </div>
 
+        <label v-if="draft.kind === 'action' && !syncReceipt" class="field">
+          {{ t("connector.reconcileTool") }}
+          <select v-model="reconcileTool">
+            <option value="">{{ t("connector.selectTool") }}</option>
+            <option v-for="item in catalog.filter(i => i.service === service && i.readonly)" :key="item.name">{{ item.name }}</option>
+          </select>
+        </label>
         <label v-if="tool" class="field">
           {{ t("connector.testMcpService") }}
           <select v-model="testService">
@@ -626,6 +686,10 @@ async function save(trial: boolean) {
   border-radius: 10px;
   border: 1px solid var(--line);
   background: var(--paper, #faf7f2);
+}
+.ref-stack {
+  display: grid;
+  gap: 8px;
 }
 .ref-card summary {
   cursor: pointer;

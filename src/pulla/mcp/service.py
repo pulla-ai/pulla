@@ -103,9 +103,14 @@ class McpService:
         if target:
             reject_literals({"url": target})
             transport_url(target, [urlsplit(target).hostname], "MCP", allow_http=cfg_new["allow_insecure_http"])
-        elif service["auth_schema"] or headers:
-            raise ValueError("需要凭据的专用 MCP 源请使用 HTTP 或 SSE")
         else:
+            from pulla.container.docker import runtime_mode
+            if headers or (service["auth_schema"] and runtime_mode(self.hub.environ) != "local"):
+                raise ValueError("需要请求头或 Docker stdio 凭据时，请使用 HTTP 或 SSE")
+            for field in service["auth_schema"]:
+                env_name = field.get("env", field["key"])
+                if field.get("header") or not isinstance(env_name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env_name) or env_name.upper() == "PATH":
+                    raise ValueError("本地 stdio 凭据需要有效的环境变量名")
             command, args = cfg_new["command"], cfg_new["args"]
             if not isinstance(command, str) or not all(isinstance(arg, str) for arg in args):
                 raise ValueError("请填写命令名和参数列表")
@@ -135,12 +140,7 @@ class McpService:
         choices = payload.get("tools") or prev.get("tools", [])
         if sync:
             if service["transport"] == "stdio":
-                from pathlib import Path
-                from pulla.mcp.client import default_open
-                if not self.hub.data_dir:
-                    raise Conflict("stdio 缺少隔离运行目录")
-                result = probe(default_open, {**service, "_data_dir": Path(self.hub.data_dir) / "sealed-mcp",
-                               "_actor": name + "-test"}, {})
+                result = probe(self.hub.open_sealed_stdio, service, values)
             else:
                 result = self._probe(actor, service, values)
             if not result["ok"]:

@@ -52,7 +52,7 @@ class HarnessApp:
         self.secrets = self.accounts.secrets
         self.settings = SettingsService(self.secrets, environ=environ)
         self.skills = SkillService(SkillStore(db), access, files_root=data_dir / "skills")
-        self.mcp = McpService(McpStore(db), access, self.secrets, hub=ConnectorHub(connectors or {}, data_dir=self.data_dir))
+        self.mcp = McpService(McpStore(db), access, self.secrets, hub=ConnectorHub(connectors or {}, data_dir=self.data_dir, environ=environ))
         self.browser = browser or UnavailableBrowser()
         self.sessions = SessionService(
             SessionStore(db, connector_guard=access.require_connector_admin),

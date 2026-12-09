@@ -485,6 +485,8 @@ export async function startDesktopChromeProcess({
   })
   await clearLocks(profile)
   if (seedPreferences) await seedPreferences(profile)
+  // A network-backed new-tab page can block CDP attachment before tabs can be restored.
+  args.push('about:blank')
   const child = spawn(executable, args, {
     env: env || chromeProcessEnv(process.env, environment),
     stdio: ['ignore', 'pipe', 'pipe'],

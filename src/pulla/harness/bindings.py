@@ -26,7 +26,8 @@ CONNECTOR_AUTHORING_PROMPT = """
 MCP 地址：登记连接器专用源，核对只读/写入与原生参数，封装所需能力后实跑测试环境。
 旧脚本、cURL、API 文档：提取接口结构，将密钥替换为 ${cred.field}，不得复述密钥、写入代码或传给工具。
 先声明凭证字段，再调 RequestCredentialSlot(connector_slug,environment) 请管理员在加密卡片录入。已在对话中粘贴的测试密钥建议轮换。
-共用的登录和签名函数写入 common_source，由能力 from common import；使用 ctx.http 和 ctx.hmac_sha256。
+共用的登录和签名函数写入 common_source。脚本用 ctx.sign 在宿主签名，用 ctx.cache_get / cache_set 短期复用登录态。
+下载原件用 ctx.http(..., raw=True)，以 _files 返回 filename、content_base64 和 content_type。上传可用 ctx.http(..., files={"file":{"slot":前序步骤,"filename":文件名}})。
 凭试跑的请求、脱敏日志与错误行号修正实现。测试写操作先与管理员确认目标和样例，成功后才能报告通过。
 只有系统名时，帮助查找文档、列出所需字段；只有后台账号时，在授权的系统内开启云电脑与内置浏览器，
 让管理员自行登录及处理 2FA，随后阅读业务页面和脱敏的请求结构；不提取登录口令、会话 Cookie 或认证头。

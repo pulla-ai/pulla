@@ -7,7 +7,6 @@ import base64
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial
-import hmac
 from http.cookiejar import CookieJar
 import json
 import time
@@ -28,15 +27,16 @@ from pulla.work.connector_slots import slot_key
 from pulla.work.errors import Conflict, MissingPersonalCredentials
 from pulla.work.file_contract import require_capture_data
 from pulla.work.pack import ActionResult
-from pulla.work import parameters
+from pulla.work import connector_cache, connector_files, connector_requests, parameters
+from pulla.work.hashing import fingerprint
 
 SLOT_NAME = parameters.NAME
 DRIVERS = {"demo_finance", "http_declarative", "mcp_sealed", "python_isolated"}
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 BINDING_SOURCES = {"scope", "proposal", "slot_data", "slot_files", "const"}
 MAX_RPC_CALLS = 100
-MAX_RESPONSE_BYTES = 16 * 1024 * 1024
-MAX_SLOT_FILE_BYTES = 16 * 1024 * 1024
+MAX_RESPONSE_BYTES = MAX_SLOT_FILE_BYTES = connector_files.MAX_FILE_BYTES
+_OUTPUT = ContextVar("pulla_connector_output", default=None)
 
 _BLOB_READER: ContextVar[Callable[[str], bytes] | None] = ContextVar("pulla_sealed_blob_reader", default=None)
 _INLINE_SLOT_FILES: ContextVar[dict[str, dict[str, bytes]] | None] = ContextVar(
@@ -173,7 +173,7 @@ class _PythonExecContext:
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--pids-limit=48",
-            "--memory=128m",
+            "--memory=384m",
             "--cpus=1",
             "--user=65534:65534",
             "--ulimit",
@@ -340,6 +340,8 @@ def validate(spec, *, pending_base=False):
             str(v).upper() in HTTP_METHODS for v in spec["methods"].values()
         ):
             raise ValueError("methods 应指定合法的 HTTP 方法")
+        if str(spec["methods"].get("reconcile", "GET")).upper() not in {"GET", "POST"}:
+            raise ValueError("只读对账应使用 GET 或查询用 POST")
     allowed_mcp = spec.get("allowed_mcp_tools")
     if allowed_mcp is not None:
         if not isinstance(allowed_mcp, list) or not all(
@@ -417,7 +419,7 @@ def validate(spec, *, pending_base=False):
     if driver == "mcp_sealed":
         if "mcp_arg_map" in spec and not isinstance(spec["mcp_arg_map"], dict):
             raise ValueError("MCP 原生参数映射应为对象")
-        required = ["capture"] if spec["kind"] == "capture" else ["execute"]
+        required = phases if spec.get("connector_tool") or "sync_receipt" in spec else (["capture"] if spec["kind"] == "capture" else ["execute"])
         if not isinstance(spec.get("service"), str) or not spec.get("service") or not all(
             isinstance(spec.get(phase), str) and spec.get(phase) for phase in required
         ):
@@ -469,6 +471,31 @@ def _redact(value, credentials):
     return clean(value)
 
 
+_MIN_BINARY_SECRET_LEN = 8
+
+
+def _contains_secret_bytes(body: bytes, values) -> bool:
+    for v in values:
+        if not v:
+            continue
+        raw = str(v).encode("utf-8", errors="ignore")
+        if len(raw) >= _MIN_BINARY_SECRET_LEN and raw in body:
+            return True
+    return False
+
+
+def _redact_result(value, credentials):
+    if not isinstance(value, dict) or not isinstance(value.get("_files"), list):
+        return _redact(value, credentials)
+    safe = _redact({k: v for k, v in value.items() if k != "_files"}, credentials)
+    safe["_files"] = [
+        {**_redact({k: v for k, v in f.items() if k != "content_base64"}, credentials),
+         "content_base64": f.get("content_base64")} if isinstance(f, dict) else f
+        for f in value["_files"]
+    ]
+    return safe
+
+
 class SealedHandler:
     def __init__(self, spec, *, environment, secrets, mcp, service_snapshot=None, local_call=None):
         self.local_call = local_call
@@ -509,15 +536,21 @@ class SealedHandler:
     @contextmanager
     def blob_context(
         blob_reader: Callable[[str], bytes] | None = None,
-        inline_slot_files: dict[str, dict[str, bytes]] | None = None,
+        inline_slot_files: dict[str, dict[str, bytes]] | None = None, *, output=None,
     ):
         t1 = _BLOB_READER.set(blob_reader)
         t2 = _INLINE_SLOT_FILES.set(inline_slot_files)
+        t3 = _OUTPUT.set(output)
         try:
             yield
         finally:
             _BLOB_READER.reset(t1)
             _INLINE_SLOT_FILES.reset(t2)
+            _OUTPUT.reset(t3)
+
+    def _output(self):
+        expected = self.spec.get("output_files") or ([self.spec["output_file"]] if self.spec.get("output_file") else [])
+        return _OUTPUT.get() or ("output", expected)
 
     def check_environment(self, *, actor=None):
         values = self.shared_credentials() if actor is None else self.credentials(actor=actor)
@@ -604,7 +637,7 @@ class SealedHandler:
         if filename in inline:
             raw = inline[filename]
             if len(raw) > MAX_SLOT_FILE_BYTES:
-                raise ValueError("前序步骤文件超过 2 MiB 读取限制")
+                raise ValueError("前序步骤文件超过 16 MiB 读取限制")
             return raw
         slot = (doc.get("slots") or {}).get(slot_id)
         if not isinstance(slot, dict):
@@ -617,7 +650,7 @@ class SealedHandler:
             raise Conflict("当前运行上下文未挂载留档文件读取器")
         raw = reader(entry["sha256"])
         if len(raw) > MAX_SLOT_FILE_BYTES:
-            raise ValueError("前序步骤文件超过 2 MiB 读取限制")
+            raise ValueError("前序步骤文件超过 16 MiB 读取限制")
         return raw
 
     def _read_slot_file_text(self, doc: dict, slot_id: str, filename: str) -> dict[str, Any]:
@@ -631,7 +664,7 @@ class SealedHandler:
                 "content": base64.b64encode(raw).decode("ascii"),
             }
 
-    def _call_mcp_tool(self, service_name: str, tool_name: str, payload: dict, *, phase: str, credentials: dict):
+    def _call_mcp_tool(self, service_name: str, tool_name: str, payload: dict, *, phase: str, credentials: dict, for_script=False):
         if self.mcp is None:
             raise Conflict("当前环境未挂载企业 MCP 服务")
         service = self.mcp.store.get_enterprise(service_name, include_connector_sources=True)
@@ -649,21 +682,16 @@ class SealedHandler:
         source_slug = source_config.get("connector_slug")
         if source_slug and source_slug != self.spec.get("connector_tool", "").partition(".")[0]:
             raise Conflict("此专用源已关联其他系统的凭证")
-        if service.get("connector_only") and connection.get("auth_schema") and self.spec.get("connector_tool"):
+        if connection.get("transport") != "stdio" and service.get("connector_only") and connection.get("auth_schema") and self.spec.get("connector_tool"):
             transport_url(source_config.get("url"), self._allowed_hosts(), "专用源", allow_http=self.spec.get("allow_insecure_http"))
         source_ref = source_config.get("source_credential_ref")
         if source_ref:
             credentials = {**self.secrets.get_json(source_ref), **credentials}
         try:
             if connection.get("transport") == "stdio" and self.spec.get("connector_tool"):
-                if connection.get("auth_schema") or any("${cred." in str(v) for v in (self.spec.get("mcp_arg_map") or {}).values()):
-                    raise Conflict("该 stdio 工具需要在进程中读取凭证。请登记支持宿主机鉴权的 HTTP MCP 服务")
-                # Give sealed stdio its own filesystem, separate from employee account containers.
-                from pulla.mcp.client import default_open
-                from pathlib import Path
-                connection = {**connection, "_data_dir": Path(self.mcp.hub.data_dir) / "sealed-mcp",
-                              "_actor": service_name + "-" + self.environment}
-                conn = default_open(connection, {})
+                if "${cred." in str(self.spec.get("mcp_arg_map") or {}):
+                    raise Conflict("stdio 凭证仅可通过专用源声明的环境变量传入")
+                conn = self.mcp.hub.open_sealed_stdio(connection, credentials, self.environment)
             else:
                 conn = self.mcp.hub.open(connection, credentials)
             try:
@@ -677,26 +705,19 @@ class SealedHandler:
                         entry["latency_ms"] = round((time.monotonic() - started) * 1000)
                 if isinstance(result, dict) and result.get("isError"):
                     raise Conflict("企业连接器能力返回执行错误")
-                if isinstance(result, dict) and "structuredContent" in result:
-                    result = result["structuredContent"]
-                elif isinstance(result, dict) and "content" in result:
-                    parts = result["content"]
-                    if phase == "capture" and not parts:
-                        require_capture_data(None)
-                    if isinstance(parts, list) and len(parts) == 1 and parts[0].get("type") == "text":
-                        try:
-                            result = json.loads(parts[0]["text"])
-                        except ValueError:
-                            if not self.spec.get("connector_tool"):
-                                raise
-                            result = {"text": parts[0]["text"]}
-                    elif not self.spec.get("connector_tool"):
-                        raise Conflict("企业连接器能力应返回结构化 JSON 回执")
+                step, expected = self._output()
+                result = connector_files.mcp_result(result, expected, step, allow_text=bool(self.spec.get("connector_tool")))
             finally:
                 conn.close()
         except McpError as exc:
             raise Conflict(_redact(str(exc), credentials)) from None
-        return _redact(result, _redactions(credentials, result))
+        if for_script and credentials and isinstance(result, dict):
+            for item in result.get("_files") or []:
+                if isinstance(item, dict):
+                    raw = connector_files.decode(item.get("content_base64"))
+                    if _contains_secret_bytes(raw, credentials.values()):
+                        raise Conflict("MCP 原件含宿主凭证，无法传给隔离脚本")
+        return _redact_result(result, _redactions(credentials, result))
 
     def _host_http(
         self,
@@ -707,12 +728,15 @@ class SealedHandler:
         params: dict[str, Any] | None = None,
         json_body: Any = None,
         body: str | None = None,
+        files=None, data=None, raw=False, doc=None,
         credentials: dict[str, Any],
         use_credentials: bool = True,
         request_id: str | None = None,
         cookies: CookieJar | None = None,
         diagnostic_secrets=None,
     ) -> dict[str, Any]:
+        if (files is not None or data is not None) and (files is None or json_body is not None or body is not None):
+            raise ValueError("files 可配合 data，不能与 json 或 body 同用")
         allowed_hosts = self._allowed_hosts()
         if not allowed_hosts:
             raise Conflict("未声明 allowed_hosts 白名单，禁止发起外部 HTTP 请求")
@@ -736,6 +760,7 @@ class SealedHandler:
             params = _render_json(params, {}, credentials, request_id)
             json_body = _render_json(json_body, {}, credentials, request_id)
             body = _render_json(body, {}, credentials, request_id)
+            data = _render_json(data, {}, credentials, request_id)
             cred_headers = (self.spec.get("transport") or self.spec).get("credential_headers") or {}
             for header, key in cred_headers.items():
                 if key not in credentials:
@@ -747,7 +772,16 @@ class SealedHandler:
         if params:
             target_url += ("&" if "?" in target_url else "?") + urlencode(params)
         raw_body: bytes | None = None
-        if json_body is not None:
+        multipart_preview = None
+        if files is not None:
+            def read(slot, name):
+                if not isinstance(slot, str) or slot not in self._allowed_slot_set():
+                    raise Conflict("上传文件需要声明可读取的前序步骤")
+                return self._read_slot_file_bytes(doc or {}, slot, name)
+            raw_body, mime, multipart_preview = connector_requests.multipart(files, {} if data is None else data, read)
+            req_headers = {k: v for k, v in req_headers.items() if k.lower() not in {"content-type", "content-length"}}
+            req_headers["Content-Type"] = mime
+        elif json_body is not None:
             req_headers.setdefault("Content-Type", "application/json")
             raw_body = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
         elif body is not None:
@@ -757,7 +791,7 @@ class SealedHandler:
         jar = cookies if use_credentials and cookies is not None else CookieJar()
         entry = None
         if self.request_log is not None:
-            preview = json_body
+            preview = multipart_preview if files is not None else json_body
             if json_body is None and body is not None:
                 content_type = request.get_header("Content-type", "").lower()
                 if "application/x-www-form-urlencoded" in content_type:
@@ -769,7 +803,8 @@ class SealedHandler:
                         decoded = None
                     preview = decoded if isinstance(decoded, (list, dict)) else "[文本请求体已隐藏]"
             entry = self._record_request(verb, target_url, preview,
-                                 {**credentials, **{("cookie", c.name, c.path): c.value for c in jar}})
+                                 {**credentials, **{("cached", s): s for s in diagnostic_secrets or ()},
+                                  **{("cookie", c.name, c.path): c.value for c in jar}})
         opener = build_opener(*transport_handlers(self.spec.get("skip_tls_verify")), HTTPCookieProcessor(jar))
         started = time.monotonic()
         try:
@@ -777,7 +812,9 @@ class SealedHandler:
                 status_code = getattr(stream, "status", 200)
                 if entry is not None:
                     entry["status_code"] = status_code
-                raw = stream.read(MAX_RESPONSE_BYTES + 1)
+                response_headers = {k.lower(): v for k, v in getattr(stream, "headers", {}).items()
+                                    if k.lower() in {"content-type", "content-disposition"}}
+                response_body = stream.read(MAX_RESPONSE_BYTES + 1)
         except HTTPError as exc:
             if entry is not None:
                 entry["status_code"] = exc.code
@@ -789,15 +826,23 @@ class SealedHandler:
             except ValueError:
                 pass
             err_text = _redact(err_text, hidden)
-            return {"status": exc.code, "ok": False, "text": err_text, "data": None}
+            return {"status": exc.code, "ok": False, "text": err_text, "data": None, "headers": {}}
         except (URLError, TimeoutError) as exc:
             raise Conflict("系统对接接口未返回有效回执") from exc
         finally:
             if entry is not None:
                 entry["latency_ms"] = round((time.monotonic() - started) * 1000)
-        if len(raw) > MAX_RESPONSE_BYTES:
+        if len(response_body) > MAX_RESPONSE_BYTES:
             raise ValueError(f"回执超过 {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB")
-        text = raw.decode("utf-8", errors="replace")
+        mime = response_headers.get("content-type", "").partition(";")[0].strip().lower()
+        hidden = {**credentials, **{("cookie", c.name, c.path): c.value for c in jar}}
+        headers = _redact(response_headers, hidden)
+        if raw or (mime and not mime.startswith("text/") and not mime.endswith(("json", "xml", "javascript"))):
+            if _contains_secret_bytes(response_body, hidden.values()):
+                raise Conflict("响应中含凭据，无法提供原始字节")
+            return {"ok": True, "status": status_code, "headers": headers, "data": None, "text": "",
+                    "content_base64": base64.b64encode(response_body).decode("ascii")}
+        text = response_body.decode("utf-8", errors="replace")
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError:
@@ -807,11 +852,16 @@ class SealedHandler:
             # redacting this invocation's outgoing diagnostics and final business receipt.
             diagnostic_secrets.update(_redactions({}, parsed).values())
         return _redact(
-            {"status": status_code, "ok": 200 <= int(status_code) < 300, "data": parsed, "text": text},
-            {**credentials, **{("cookie", c.name, c.path): c.value for c in jar}},
+            {"status": status_code, "ok": 200 <= int(status_code) < 300, "data": parsed, "text": text, "headers": headers},
+            hidden,
         )
 
-    def _dispatch_rpc(self, phase: str, req: dict, doc: dict, credentials: dict, request_id: str | None = None, *, cookies=None, diagnostic_secrets=None):
+    def _cache_scope(self, doc, credentials):
+        slot = self.spec.get("credential_slot") or self.spec.get("connector_tool", "").partition(".")[0] or fingerprint(self.spec)
+        actor = doc.get("owner") if self.spec.get("personal_credential_fields") else None
+        return connector_cache.namespace(getattr(self.secrets, "root", None), slot, self.environment, actor, fingerprint(credentials))
+
+    def _dispatch_rpc(self, phase: str, req: dict, doc: dict, credentials: dict, request_id: str | None = None, *, cookies=None, diagnostic_secrets=None, cache_scope=None):
         op = req.get("__pulla_rpc__")
         if op == "http":
             if phase == "prepare":
@@ -822,18 +872,28 @@ class SealedHandler:
                 headers=req.get("headers"),
                 params=req.get("params"),
                 json_body=req.get("json"),
-                body=req.get("body"),
+                body=req.get("body"), files=req.get("files"), data=req.get("data"), raw=req.get("raw", False), doc=doc,
                 credentials=credentials,
                 use_credentials=req.get("use_credentials", True) is not False,
                 request_id=request_id,
                 cookies=cookies,
                 diagnostic_secrets=diagnostic_secrets,
             )
-        if op == "hmac_sha256":
-            key = credentials.get(req.get("field"))
-            if not key:
-                raise ValueError("凭证槽缺少签名字段")
-            signature = hmac.digest(str(key).encode(), str(req.get("message", "")).encode(), "sha256").hex()
+        if op in {"cache_get", "cache_set", "cache_delete"}:
+            if phase == "prepare":
+                raise Conflict("预览阶段禁止访问连接器会话缓存")
+            scope = cache_scope or self._cache_scope(doc, credentials)
+            value = connector_cache.access(scope, op, req.get("key"), req.get("value"), req.get("ttl", 600))
+            if diagnostic_secrets is not None:
+                cached = req.get("value") if op == "cache_set" else value
+                if isinstance(cached, str) and cached:
+                    diagnostic_secrets.add(cached)
+                else:
+                    diagnostic_secrets.update(_redactions({}, cached).values())
+            return value
+        if op in {"sign", "hmac_sha256"}:
+            signature = connector_requests.sign(credentials.get(req.get("field")), req.get("message", ""),
+                                                req.get("algo", "hmac-sha256"), req.get("encoding", "hex"))
             if self.request_log is not None:
                 self._trial_signatures.append(signature)
             return signature
@@ -845,7 +905,7 @@ class SealedHandler:
             allowed_mcp = set(self.spec.get("allowed_mcp_tools") or [])
             if f"{svc}.{tool}" not in allowed_mcp:
                 raise Conflict(f"未在白名单 allowed_mcp_tools 中声明 {svc}.{tool}")
-            return self._call_mcp_tool(svc, tool, req.get("arguments") or {}, phase=phase, credentials=credentials)
+            return self._call_mcp_tool(svc, tool, req.get("arguments") or {}, phase=phase, credentials=credentials, for_script=True)
         if op == "slot_data":
             return self._read_slot_data(doc, str(req.get("slot") or ""))
         if op == "slot_files":
@@ -890,24 +950,28 @@ class SealedHandler:
                 result = {"result": result}
             else:
                 raise ValueError("封印回执必须是 JSON 对象")
-        return _redact(result, credentials)
+        return _redact_result(result, credentials)
 
     def _http_url(self, config: dict, phase: str) -> str:
         env_block = config.get(self.environment) or {}
         url = env_block.get(phase)
         main = "capture" if self.spec["kind"] == "capture" else "execute"
-        if self.production_base and self.spec.get("relative_endpoint") and phase == main:
+        relative = self.spec.get("relative_reconcile_endpoint") if phase == "reconcile" else self.spec.get("relative_endpoint") if phase == main else None
+        if self.production_base and relative:
             base = self.production_base(self.spec["connector_tool"])
             if base:
-                url = urljoin(base.rstrip("/") + "/", self.spec["relative_endpoint"].lstrip("/"))
+                url = urljoin(base.rstrip("/") + "/", relative.lstrip("/"))
         if not url:
             raise Conflict(f"缺少 {self.environment}.{phase} 接口地址")
         return url
 
-    def _http_method(self, config: dict, phase: str) -> str:
+    @staticmethod
+    def http_method(config: dict, phase: str) -> str:
         methods = config.get("methods") or {}
         if isinstance(methods, dict) and methods.get(phase):
             return str(methods[phase]).upper()
+        if phase == "reconcile":
+            return "GET"
         if config.get("method"):
             return str(config["method"]).upper()
         return "POST" if phase == "execute" else "GET"
@@ -941,7 +1005,7 @@ class SealedHandler:
             headers[header] = str(credentials[key])
         if request_id:
             headers["Idempotency-Key"] = str(request_id)
-        method = self._http_method(config, phase)
+        method = self.http_method(config, phase)
         if "body_template" in config and phase != "reconcile":
             body = _render_json(config["body_template"], payload_data, credentials, request_id, optional)
         elif self.spec.get("connector_tool") and phase != "reconcile":
@@ -969,7 +1033,9 @@ class SealedHandler:
                 status_code = getattr(stream, "status", 200)
                 if entry is not None:
                     entry["status_code"] = status_code
-                raw = stream.read(MAX_RESPONSE_BYTES + 1)
+                response_headers = {k.lower(): v for k, v in getattr(stream, "headers", {}).items()
+                                    if k.lower() in {"content-type", "content-disposition"}}
+                response_body = stream.read(MAX_RESPONSE_BYTES + 1)
         except HTTPError as exc:
             if entry is not None:
                 entry["status_code"] = exc.code
@@ -992,8 +1058,22 @@ class SealedHandler:
         finally:
             if entry is not None:
                 entry["latency_ms"] = round((time.monotonic() - started) * 1000)
-        if len(raw) > MAX_RESPONSE_BYTES:
+        if len(response_body) > MAX_RESPONSE_BYTES:
             raise ValueError(f"回执超过 {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB")
+        step, expected = self._output()
+        mime = response_headers.get("content-type", "").partition(";")[0].lower().strip()
+        raw = response_body
+        if status_code == 202 and phase in {"execute", "reconcile"} and not mime.endswith("json"):
+            return {"status": "pending", "http_status": status_code}
+        if mime and not mime.endswith("json") and any(not p.lower().endswith(".json") for p in expected):
+            from email.message import Message
+            disposition = Message()
+            disposition["Content-Disposition"] = response_headers.get("content-disposition", "")
+            name = connector_files.resolve_download_name(disposition.get_filename(), expected, step, mime)
+            result = {"http_status": status_code, "_files": [connector_files.encoded_file(name, raw, mime)]}
+            if phase == "reconcile" and status_code == 200:
+                result["status"] = "done"
+            return result
         if phase == "capture" and not raw.strip():
             require_capture_data(None)
         if self.spec.get("connector_tool"):
@@ -1003,7 +1083,7 @@ class SealedHandler:
                 if self.spec.get("output_file", "").lower().endswith(".json"):
                     raise ValueError("节点声明输出 JSON，但外部接口未返回有效 JSON") from None
                 result = {"text": raw.decode("utf-8", errors="replace"), "http_status": status_code}
-            result = _redact(result, _redactions(credentials, result))
+            result = _redact_result(result, _redactions(credentials, result))
             if status_code == 202 and phase == "execute":
                 return {"status": "pending", "response": result}
             return result
@@ -1050,17 +1130,18 @@ class SealedHandler:
         cookies = CookieJar()
         hidden = dict(credentials)
         transient = set()
+        cache_scope = self._cache_scope(doc, credentials)
         init = {"source": self.spec["source"], "common_source": self.spec.get("common_source", ""),
                 "phase": phase, "payload": payload, "uses_ctx": _fn_arg_count(self.spec["source"], phase) >= 2}
         # JSON framing can expand control characters sixfold; bound the decoded business receipt separately.
-        wire_limit = 6 * MAX_RESPONSE_BYTES + 2 * LOG_LIMIT + 1024
+        wire_limit = 4 * ((connector_files.MAX_TOTAL_BYTES + 2) // 3) + 6 * MAX_RESPONSE_BYTES + 2 * LOG_LIMIT + 1024
         with proc.stdin as stdin, proc.stdout as stdout:
             stdin.write(json.dumps(init, ensure_ascii=False) + "\n")
             stdin.flush()
             calls = 0
             while line := stdout.readline(wire_limit + 1):
                 if len(line) > wire_limit:
-                    raise Conflict("隔离处理器回执超过 5 MiB")
+                    raise Conflict("隔离处理器回执过大（结构化数据上限 16 MiB）")
                 msg = json.loads(line)
                 if "__pulla_rpc__" not in msg:
                     break
@@ -1069,7 +1150,8 @@ class SealedHandler:
                     raise Conflict("超过单次最大受控外调次数限制")
                 try:
                     check_active()
-                    data = self._dispatch_rpc(phase, msg, doc, credentials, payload.get("request"), cookies=cookies, diagnostic_secrets=transient)
+                    data = self._dispatch_rpc(phase, msg, doc, credentials, payload.get("request"), cookies=cookies,
+                                              diagnostic_secrets=transient, cache_scope=cache_scope)
                     reply = {"ok": True, "data": data}
                 except (Conflict, ValueError, OSError) as exc:
                     reply = {"ok": False, "error": str(exc)}
@@ -1093,9 +1175,12 @@ class SealedHandler:
         if proc.returncode or "__pulla_result__" not in msg:
             raise Conflict(trace if self.diagnostics is not None and trace else "隔离 Python 处理器执行失败")
         result = msg["__pulla_result__"]
-        if len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) > MAX_RESPONSE_BYTES:
-            raise Conflict("隔离处理器回执超过 5 MiB")
-        return _redact(result, hidden)
+        metadata = result
+        if isinstance(result, dict) and "_files" in result:
+            metadata = connector_files.slim_receipt(result, connector_files.collect_files(result))
+        if len(json.dumps(metadata, ensure_ascii=False, separators=(",", ":")).encode()) > MAX_RESPONSE_BYTES:
+            raise Conflict("隔离处理器回执过大（结构化数据上限 16 MiB）")
+        return _redact_result(result, hidden)
 
     def _allowed_proposal_keys(self) -> set[str]:
         keys = set(self.spec.get("parameters", []))
@@ -1213,7 +1298,8 @@ class SealedHandler:
         base_payload = dict(after) if isinstance(after, dict) else self.resolve_inputs(doc, prepared)
         result = self.invoke("execute", {**base_payload, "request": request}, doc=doc, credentials=credentials)
         if self.spec.get("connector_tool") and self.spec.get("sync_receipt") and "status" in result and result["status"] not in ("done", "pending", "absent", "failed"):
-            result = {"response": result}
+            files = result.pop("_files", None)
+            result = {"response": result, **({"_files": files} if files is not None else {})}
         if self.spec.get("sync_receipt") and "status" not in result:
             result = {**result, "status": "done", "request": request}
         return self.outcome(result, request)

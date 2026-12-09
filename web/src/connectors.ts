@@ -20,7 +20,7 @@ export interface SourceTool {
 }
 export interface ConnectorSource {
   name: string; title: string; transport: string; config: Record<string, any>;
-  auth_schema: {key: string; header?: string}[]; tools: SourceTool[];
+  auth_schema: {key: string; header?: string; env?: string}[]; tools: SourceTool[];
 }
 export function capabilityForTool(source: string, tool: SourceTool): Capability {
   const required = new Set(tool.input_schema.required || []);

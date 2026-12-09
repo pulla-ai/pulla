@@ -2,6 +2,14 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.2.3] - 2026-12-09
+
+### Highlights
+
+- **Connector Binary Originals & Multipart Uploads**: Added `connector_files.py` and `connector_requests.py` so `http_declarative`, `python_isolated` (`ctx.http(..., raw=True, files=..., data=...)`), and MCP embedded resources/images can deliver and archive up to 20 binary/text originals (`_files`, 1 Byte–16 MiB per file, 64 MiB total, up to 16 MiB structured/MCP payloads) with SHA-256 digests and response-header filename resolution, plus multipart uploads referencing prior slot originals.
+- **Host-Side Signing & Process-Local Connector Cache**: Added `ctx.sign(field, message, algo=..., encoding=...)` (`hmac-sha1/256/512`, `rsa-sha256` PEM PKCS#1 v1.5, `md5/sha256-prefix/suffix`; `hex`, `HEX`, `base64`, `base64url`) and bounded process-local session caching (`ctx.cache_get` / `ctx.cache_set` / `ctx.cache_delete` via `connector_cache.py`, 10–3600s TTL, isolated by slot/environment/actor).
+- **Local Managed Stdio Connector MCP & Reconciliation Polish**: Added host-managed stdio execution under `<data>/sealed-mcp/<service>` for local-mode connector MCP sources with `PATH` and mapped `env` credentials, async reconciliation returning `_files` and HTTP 202 pending status, plus updated Connector Editor, Connector Sources, File Manager, and documentation (`docs/CONNECTORS.md`).
+
 ## [0.2.2] - 2026-12-08
 
 ### Highlights

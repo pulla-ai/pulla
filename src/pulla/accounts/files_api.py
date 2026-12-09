@@ -12,6 +12,7 @@ from starlette.routing import Route
 from pulla.accounts.file_access import FileAccess
 from pulla.container.files import ContainerFiles, ContainerFileError
 from pulla.container.files_worker import UPLOAD_LIMIT
+from pulla.container.docker import runtime_mode
 from pulla.container.layout import ROOT, workspace_path, container_path
 
 
@@ -35,7 +36,7 @@ def filesystem_routes(app):
         for s in sessions:
             s['path'] = container_path(app.data_dir, actor, s.pop('workspace')) or workspace_path(s['id'])
         session_path = (container_path(app.data_dir, actor, current['workspace']) or workspace_path(sid)) if current else None
-        return JSONResponse({'root': ROOT, 'home': '/pulla/home', 'session_path': session_path,
+        return JSONResponse({'mode': runtime_mode(getattr(app, '_environ', None)), 'root': ROOT, 'home': '/pulla/home', 'session_path': session_path,
                              'session_title': current.get('title') if current else None,
                              'sessions': sessions, 'max_upload': UPLOAD_LIMIT,
                              'shortcuts': [{'name': '全部文件', 'path': ROOT}, {'name': '个人文件', 'path': '/pulla/files'},

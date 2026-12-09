@@ -6,7 +6,7 @@ export type FileEntry = {
   etag: string; mime: string; readonly: boolean; managed?: boolean; symlink?: boolean; target?: string;
 };
 export type FileContext = {
-  root: string; home: string; session_path: string | null; session_title: string | null; max_upload: number;
+  mode: 'local' | 'docker'; root: string; home: string; session_path: string | null; session_title: string | null; max_upload: number;
   shortcuts: { name: string; path: string }[];
   sessions: { id: string; title: string; path: string; updated_at: string; builder_id?: string }[];
 };
