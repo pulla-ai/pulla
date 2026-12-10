@@ -172,7 +172,7 @@ function downstreamExecutedActions(stepId: string): string[] {
   if (idx < 0) return [];
   return displayOrder.value.steps
     .slice(idx + 1)
-    .filter((s) => s.kind === "action" && (s.state === "done" || s.state === "pending" || displayOrder.value.frozen?.step === s.id))
+    .filter((s) => s.kind === "action" && ((s.state === "done" && s.provenance !== "self_reported") || s.state === "pending" || displayOrder.value.frozen?.step === s.id))
     .map((s) => s.label);
 }
 
@@ -701,7 +701,13 @@ function proposal() {
 
                 <p class="pod-desc">{{ s.skip_reason || s.missing || s.description }}</p>
 
-                <p v-if="s.confirmed_by" class="pod-provenance" :class="{ auto: s.confirmation_mode === 'full_auto' }">
+                <p v-if="s.kind !== 'delivery' && s.is_fallback" class="pod-provenance source-tag fallback">
+                  {{ t("work.track.provenanceFallback") }}
+                </p>
+                <p v-else-if="s.kind !== 'delivery' && s.provenance === 'manual_verified'" class="pod-provenance source-tag">
+                  {{ t("work.track.provenanceManual") }}
+                </p>
+                <p v-if="s.confirmed_by && !s.is_fallback" class="pod-provenance" :class="{ auto: s.confirmation_mode === 'full_auto' }">
                   <span v-if="s.confirmation_mode === 'full_auto'" aria-hidden="true">⚡ </span>{{ t(s.confirmation_mode === "full_auto" ? "ledger.stepBadge.autoBy" : "ledger.stepBadge.confirmedBy", { by: s.confirmed_by }) }}
                 </p>
                 <p v-else-if="displayOrder.frozen?.step === s.id && displayOrder.frozen.confirmation_mode === 'full_auto' && displayOrder.frozen.by" class="pod-provenance auto">
@@ -1095,7 +1101,13 @@ function proposal() {
         <p class="muted" style="margin: 4px 0 12px; font-size: 13px">
           {{ selectedLamp.skip_reason || selectedLamp.description }}
         </p>
-        <p v-if="selectedLamp.confirmed_by" class="pod-provenance" :class="{ auto: selectedLamp.confirmation_mode === 'full_auto' }">
+        <p v-if="selectedLamp.kind !== 'delivery' && selectedLamp.is_fallback" class="pod-provenance source-tag fallback">
+          {{ t("work.track.provenanceFallback") }}
+        </p>
+        <p v-else-if="selectedLamp.kind !== 'delivery' && selectedLamp.provenance === 'manual_verified'" class="pod-provenance source-tag">
+          {{ t("work.track.provenanceManual") }}
+        </p>
+        <p v-if="selectedLamp.confirmed_by && !selectedLamp.is_fallback" class="pod-provenance" :class="{ auto: selectedLamp.confirmation_mode === 'full_auto' }">
           <span v-if="selectedLamp.confirmation_mode === 'full_auto'" aria-hidden="true">⚡ </span>{{ t(selectedLamp.confirmation_mode === "full_auto" ? "ledger.stepBadge.autoBy" : "ledger.stepBadge.confirmedBy", { by: selectedLamp.confirmed_by }) }}
         </p>
         <div v-if="selectedLamp.receipt_summary || selectedLamp.evidence?.summary" class="fact-md">
@@ -1530,5 +1542,22 @@ function proposal() {
   background: #fbf1df;
   color: #8a4b12;
   font-weight: 500;
+}
+.pod-provenance.source-tag {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin: 6px 0 8px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.pod-provenance.fallback {
+  background: #fbf1df;
+  border-color: #efd6aa;
+  color: #8a4b12;
 }
 </style>

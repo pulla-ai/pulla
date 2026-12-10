@@ -2,6 +2,14 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.2.4] - 2026-12-10
+
+### Highlights
+
+- **Evidence Provenance & Safe Substitute Files**: Distinguished engine-issued external receipts (`system_issued`), human-verified resolutions (`manual_verified`), and agent/self-reported substitute submissions (`self_reported`, flagged via `is_fallback`) across `view.py`, `store.py`, `line.py`, `ledger.py`, `LampTrack.vue`, and `LedgerPage.vue`; prevents self-reported files from overwriting executed external receipts while allowing fallback files to be revised without falsely locking upstream redo.
+- **Streamlined Full-Auto Consent & Model Switcher UI**: Simplified `FullAutoConsentModal` and `ExecutionSettings._valid_consent` to a two-step checkbox + terms acceptance flow without requiring a typed confirmation phrase, and polished `ModelSwitcher.vue`.
+- **Work-Order Philosophy & Studio Refinements**: Clarified artifact existence vs. human trust boundaries in `README.md`, `README_CN.md`, and `docs/PHILOSOPHY.md`, alongside `TemplateStudio.vue` and `DesignBoard.vue` polish.
+
 ## [0.2.3] - 2026-12-09
 
 ### Highlights

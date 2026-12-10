@@ -1244,7 +1244,6 @@ const composerBox = ref<HTMLTextAreaElement | null>(null);
 const follow = ref(true);
 const showJump = ref(false);
 const moreOpen = ref(false);
-const skillsOpen = ref(false);
 const toolsOpen = toolsOpenDefault();
 const liveTools = ref<ToolStep[]>([]);
 const editingSeq = ref<number | null>(null);
@@ -1731,7 +1730,6 @@ function onDocMouseDown(event: MouseEvent) {
     moreOpen.value = false;
     confirmDeleteSession.value = false;
   }
-  if (skillsOpen.value && !target?.closest(".skills-trigger-wrap")) skillsOpen.value = false;
   if (contextOpen.value && !target?.closest(".context-trigger-wrap")) contextOpen.value = false;
   if (!editingTitle.value) return;
   if (target?.closest(".header-rename")) return;
@@ -1805,7 +1803,6 @@ watch(
     }
     editingSeq.value = null;
     moreOpen.value = false;
-    skillsOpen.value = false;
     contextOpen.value = false;
     sawBrowser.value = false;
     load();
@@ -2257,7 +2254,7 @@ onUnmounted(() => {
                 :class="{ on: contextOpen }"
                 :aria-expanded="contextOpen"
                 :title="usageKnown ? t('chat.contextTitleKnown', { percent: usagePercent, tokens: usage.context_tokens ?? 0, limit: usage.context_limit || 200000 }) : t('chat.contextTitlePending')"
-                @click="contextOpen = !contextOpen; skillsOpen = false"
+                @click="contextOpen = !contextOpen"
               >
                 <span class="usage-dot" :class="{ warn: usagePercent >= 70, full: usagePercent >= 90 }"></span>
                 <span class="meta-val">{{ usageKnown ? `${usagePercent}%` : t("chat.pendingMeasure") }}</span>
@@ -2292,31 +2289,6 @@ onUnmounted(() => {
                     {{ clearing ? t("chat.clearingShort") : t("chat.clearContext") }}
                   </button>
                 </div>
-              </div>
-            </span>
-            <span v-if="sessionId && detail && !studio && sessionSkills.length" class="skills-trigger-wrap">
-              <button
-                type="button"
-                class="meta-chip meta-chip-btn"
-                :class="{ on: skillsOpen }"
-                :aria-expanded="skillsOpen"
-                @click="skillsOpen = !skillsOpen; contextOpen = false"
-              >
-                <span class="meta-label">{{ t("chat.skillsBtn") }}</span>
-                <span class="meta-val">{{ sessionSkills.length }}</span>
-                <span class="meta-caret">{{ skillsOpen ? "▾" : "▴" }}</span>
-              </button>
-              <div v-if="skillsOpen" class="skills-popover skills-popover-up" role="region" :aria-label="t('chat.enabledSkillsAria')">
-                <div class="skills-popover-head">
-                  <strong>{{ t("chat.sessionSkillsHeading", { count: sessionSkills.length }) }}</strong>
-                  <RouterLink class="link-btn" to="/me/capabilities" @click="skillsOpen = false">{{ t("chat.manage") }}</RouterLink>
-                </div>
-                <ul class="skills-popover-list">
-                  <li v-for="sk in sessionSkills" :key="sk.name">
-                    <span class="skills-popover-name">{{ sk.title || sk.name }}</span>
-                    <span class="tag">{{ sourceLabel(sk) || sk.source }}</span>
-                  </li>
-                </ul>
               </div>
             </span>
             <ExecutionModePicker :key="sessionId" :state="executionMode" :error="modeError" :saving="modeSaving"

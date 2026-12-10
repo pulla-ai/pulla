@@ -11,7 +11,7 @@ from pulla.server.app import create_app
 from pulla.templates.access import Access
 
 
-CONSENT = {"terms_accepted": True, "confirm_steps": 3, "ack_phrase": "  Full Auto  "}
+CONSENT = {"terms_accepted": True, "confirm_steps": 2}
 POLICY = "/api/settings/enterprise/execution"
 PREFS = "/api/settings/execution"
 
@@ -51,8 +51,7 @@ def test_api_consent_defaults_ownership_and_revocation(app):
     assert switch(alice, sid, "typo").status_code == 400
     assert alice.put(PREFS, json={"permission_level": "full_auto"}).status_code == 400
     for consent in (None, {}, {**CONSENT, "terms_accepted": False}, {**CONSENT, "terms_accepted": 1},
-                    {**CONSENT, "confirm_steps": 2}, {**CONSENT, "confirm_steps": 3.0},
-                    {**CONSENT, "ack_phrase": "AUTO"}):
+                    {**CONSENT, "confirm_steps": 1}, {**CONSENT, "confirm_steps": 2.0}):
         assert switch(alice, sid, "full_auto", full_auto_consent=consent).status_code == 400
         assert state(alice, sid) == original
     assert switch(bob, sid, "strict").status_code == 404
@@ -78,7 +77,7 @@ def test_api_consent_defaults_ownership_and_revocation(app):
     ok(admin.put(POLICY, json={"allow_full_auto": True}))
     assert state(alice, sid)["effective_permission_level"] == "default"
     assert switch(alice, second, "full_auto", full_auto_consent=draft_consent).status_code == 403
-    again = ok(switch(alice, sid, "full_auto", full_auto_consent={**CONSENT, "ack_phrase": " 全自动执行 "}))
+    again = ok(switch(alice, sid, "full_auto", full_auto_consent=CONSENT))
     settings = app.state.harness.sessions.store.execution
     assert again["full_auto_accepted_at"] != active["full_auto_accepted_at"]
     assert settings.turn_level("alice", sid, active) == "default"

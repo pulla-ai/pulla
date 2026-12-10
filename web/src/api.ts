@@ -737,7 +737,7 @@ export type SessionPermission = ExecutionPreferences & {
   effective_permission_level: ExecutionMode;
   full_auto_accepted_at: string;
 };
-export type FullAutoConsent = { terms_accepted: true; confirm_steps: 3; ack_phrase: string; policy_revision?: number };
+export type FullAutoConsent = { terms_accepted: true; confirm_steps: number; ack_phrase?: string; policy_revision?: number };
 
 export const executionApi = {
   defaultMode: (mode: PersonalExecutionMode) => request<ExecutionPreferences>("/api/settings/execution", { method: "PUT", body: JSON.stringify({ permission_level: mode }) }),

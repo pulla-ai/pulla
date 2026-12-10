@@ -271,7 +271,7 @@ class Store(RecordStore):
                 )
             if pack_obj.normalize:
                 data = pack_obj.normalize(doc, slot, data, stored, read, lambda value: save(pack(value).encode()))
-            value = dict(data=data, files=stored)
+            value = dict(data=data, files=stored, provenance="self_reported")
             old = doc["slots"].get(slot)
             prev_rev = doc["revision"]
             cleared = line.put(doc, labels, slot, value)
@@ -296,6 +296,9 @@ class Store(RecordStore):
                         "cleared": cleared,
                         "by": actor,
                         "source": data.get("source") if isinstance(data, dict) else None,
+                        "provenance": "self_reported",
+                        "slot_kind": spec.kind,
+                        "fallback": spec.kind in {"capture", "action"},
                     },
                 )
             return self.change_result(doc, cleared)
@@ -539,11 +542,15 @@ class Store(RecordStore):
             data = handler.capture(doc, proposal) if proposal and hasattr(handler, "resolve_inputs") else handler.capture(doc)
         from pulla.work.file_contract import require_capture_data
         require_capture_data(data)
-        before = content(doc, step)
+        before = doc["slots"].get(step)
         data, files = self._receipt_files(db, doc, step, data)
-        cleared = line.put(doc, pack_obj.labels(), step, {"data": data, "files": files})
-        if before != data:
-            self.save(db, doc, "slot_changed", {"stage": step, "result": data, "cleared": cleared})
+        value = {"data": data, "files": files, "provenance": "system_issued"}
+        cleared = line.put(doc, pack_obj.labels(), step, value)
+        if before != value:
+            self.save(db, doc, "slot_changed", {
+                "stage": step, "result": data, "cleared": cleared,
+                "provenance": "system_issued", "slot_kind": "capture", "fallback": False,
+            })
         return self.render(doc)
 
     def current_snapshot(self, doc, step):
@@ -685,8 +692,9 @@ class Store(RecordStore):
                 entry["receipt"] = receipt
             if result.status == "done":
                 entry["files"] = files
+                entry["provenance"] = "system_issued"
                 value = {"data": receipt, "files": files, "confirmation_mode": entry.get("confirmation_mode", "manual"),
-                         "dispatched_by": entry.get("by")}
+                         "dispatched_by": entry.get("by"), "provenance": "system_issued"}
                 self.remember_success(db, doc, step, target_req, value=value)
                 if step not in doc["line"]:
                     doc["slots"][step] = value
@@ -735,7 +743,8 @@ class Store(RecordStore):
                 if clean_outcome == "confirmed_done":
                     record, files = self._receipt_files(db, doc, step, record)
                     value = {"data": record, "files": files,
-                             "confirmation_mode": pending.get("confirmation_mode", "manual")}
+                             "confirmation_mode": pending.get("confirmation_mode", "manual"),
+                             "provenance": "manual_verified"}
                     cleared = line.finish(doc, labels, step, value)
                     doc["confirmed"][step] = pending.get("by") or actor
                     self.remember_success(db, doc, step, req_id, manual_resolution=clean_outcome, value=value)
@@ -777,7 +786,20 @@ class Store(RecordStore):
             entry["verified_at"] = ts
             entry["note"] = clean_note
             if clean_outcome == "confirmed_done":
-                self.remember_success(db, doc, step, req_id, manual_resolution=clean_outcome)
+                record = {
+                    "manual_resolution": clean_outcome, "request": req_id,
+                    "verified_by": actor, "verified_at": ts, "note": clean_note,
+                }
+                record, files = self._receipt_files(db, doc, step, record)
+                value = {
+                    "data": record, "files": files, "provenance": "manual_verified",
+                    "confirmation_mode": entry.get("confirmation_mode", "manual"),
+                    "dispatched_by": entry.get("by"),
+                }
+                entry.update(receipt=record, files=files, provenance="manual_verified")
+                self.remember_success(db, doc, step, req_id, manual_resolution=clean_outcome, value=value)
+                if step not in doc["line"]:
+                    doc["slots"][step] = value
             self.save(
                 db,
                 doc,
@@ -826,6 +848,8 @@ class Store(RecordStore):
             )
             return self.render(doc)
         value = {"data": receipt, "files": files, "confirmation_mode": mode}
+        if result.status == "done":
+            value["provenance"] = "system_issued"
         cleared = line.finish(doc, self.labels_for(doc), step, value)
         approver = by
         if result.status == "done":

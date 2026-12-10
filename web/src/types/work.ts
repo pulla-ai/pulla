@@ -14,6 +14,8 @@ export interface WorkStep {
   label: string;
   description: string;
   kind: SlotKind;
+  provenance?: "system_issued" | "manual_verified" | "self_reported" | null;
+  is_fallback?: boolean;
   state: StepState;
   needs_confirm: boolean;
   is_action: boolean;

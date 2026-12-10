@@ -24,9 +24,7 @@ def add_execution_settings(db):
 def _valid_consent(consent):
     return (
         isinstance(consent, dict) and consent.get("terms_accepted") is True
-        and type(consent.get("confirm_steps")) is int and consent["confirm_steps"] == 3
-        and isinstance(consent.get("ack_phrase"), str)
-        and consent["ack_phrase"].strip().casefold() in ("full auto", "全自动执行")
+        and type(consent.get("confirm_steps")) is int and consent["confirm_steps"] >= 2
     )
 
 
@@ -93,7 +91,7 @@ class ExecutionSettings:
         if not policy["allow_full_auto"]:
             raise Forbidden("企业管理员已关闭全自动执行")
         if not _valid_consent(consent):
-            raise ValueError("开启全自动执行需要完成三步确认并输入确认词")
+            raise ValueError("开启全自动执行需要完成确认步骤并同意条款")
         if consent.get("policy_revision", policy["policy_revision"]) != policy["policy_revision"]:
             raise Forbidden("企业执行策略已更新，请重新确认全自动执行")
 

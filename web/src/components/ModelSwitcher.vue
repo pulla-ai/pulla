@@ -1,14 +1,12 @@
 <script setup lang="ts">
 // 会话内一键切换模型（强推理 / 快速 / 具体预设）。独立组件，页头只需挂一个标签。
-import { computed, onMounted, ref, useId, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { modelApi, type ChatSessionDetail, type ModelChoice, type ResolvedModel } from "../api";
 import { t } from "../i18n";
 
 const props = defineProps<{ sessionId: string; pendingChoice?: string; running?: boolean; detail?: (ChatSessionDetail & { model_preset?: string | null; model?: ResolvedModel }) | null }>();
 const emit = defineEmits<{ changed: [detail: ChatSessionDetail]; selected: [id: string] }>();
 
-const hintId = useId();
-const runningHint = computed(() => t("chat.modelRunningHint"));
 const choices = ref<ModelChoice[]>([]);
 const busy = ref(false);
 const defaultModel = ref<ResolvedModel | null>(null);
@@ -59,11 +57,10 @@ watch(() => props.sessionId, loadChoices);
 </script>
 
 <template>
-  <div v-if="choices.length || defaultModel?.configured" class="model-switcher" :title="running ? runningHint : resolved ? t('chat.modelCurrentTitle', { model: resolved.model }) + (resolved.fallback ? t('chat.modelFallbackSuffix', { fallback: resolved.fallback }) : '') : ''">
+  <div v-if="choices.length || defaultModel?.configured" class="model-switcher" :title="resolved ? t('chat.modelCurrentTitle', { model: resolved.model }) + (resolved.fallback ? t('chat.modelFallbackSuffix', { fallback: resolved.fallback }) : '') : ''">
     <select
       class="ms-select"
       :aria-label="t('chat.modelSwitchAria')"
-      :aria-describedby="running ? hintId : undefined"
       @focus="loadChoices"
       :value="current"
       :disabled="busy || running"
@@ -77,7 +74,6 @@ watch(() => props.sessionId, loadChoices);
         <option v-for="item in group.models" :key="item.id" :value="item.id">{{ group.label }} / {{ item.label }}{{ item.label !== item.model ? ' · ' + item.model : '' }}</option>
       </optgroup>
     </select>
-    <small v-if="running" :id="hintId" class="running-hint">{{ runningHint }}</small>
     <span v-if="error" class="error">{{ error }}</span>
   </div>
 </template>
@@ -92,7 +88,6 @@ watch(() => props.sessionId, loadChoices);
   max-width: 240px;
   flex: 0 1 240px;
 }
-.running-hint { font-size: 11px; line-height: 1.4; color: var(--muted); }
 .ms-select {
   height: 32px;
   font-size: 12px;

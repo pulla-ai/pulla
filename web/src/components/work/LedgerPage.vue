@@ -168,6 +168,10 @@ function stepStateBadge(s: Lamp, d: Order): { cls: string; text: string } {
     };
   }
   if (s.state === "done") {
+    if (s.is_fallback) return { cls: "fallback", text: t("ledger.stepBadge.fallback") };
+    if (s.kind !== "delivery" && s.provenance === "manual_verified") {
+      return { cls: "done", text: t("work.track.provenanceManual") };
+    }
     return {
       cls: "done",
       text: s.confirmed_by ? t(s.confirmation_mode === "full_auto" ? "ledger.stepBadge.autoBy" : "ledger.stepBadge.confirmedBy", { by: s.confirmed_by }) : t("ledger.stepBadge.done"),
@@ -1063,7 +1067,8 @@ function closeDetail() {
                 </span>
                 <strong>{{ idx + 1 }}. {{ s.label }}</strong>
                 <span v-if="s.kind !== 'delivery'" class="tag">🔒 {{ s.kind === "action" ? t("ledger.tagAction") : t("ledger.tagCapture") }}</span>
-                <span class="muted" style="margin-left: auto; font-size: 12px">
+                <span v-if="s.is_fallback && s.state !== 'done'" class="tag fallback-tag">{{ t("ledger.stepBadge.fallback") }}</span>
+                <span class="muted archive-step-status" :class="{ fallback: s.state === 'done' && s.is_fallback }">
                   {{ stepStateBadge(s, detail).text }}
                 </span>
               </div>
@@ -1525,6 +1530,26 @@ function closeDetail() {
 .auth-status-pill.done {
   background: #e6f2e8;
   color: #1f5c31;
+}
+.archive-step-status {
+  margin-left: auto;
+  font-size: 12px;
+}
+.archive-step-status.fallback {
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid #efd6aa;
+  font-weight: 500;
+}
+.archive-step-status.fallback,
+.archive-bead.fallback,
+.tag.fallback-tag {
+  background: #fbf1df;
+  color: #8a4b12;
+}
+.tag.fallback-tag {
+  border-color: #efd6aa;
+  font-weight: 500;
 }
 .auth-status-pill.pending {
   background: #fdebd3;

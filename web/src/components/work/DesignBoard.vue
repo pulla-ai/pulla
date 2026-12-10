@@ -859,13 +859,20 @@ const switchOptions = computed<Record<string, string>>(() => ({
                 type="button"
                 class="switch-row"
                 role="switch"
+                :aria-label="label"
+                :aria-describedby="k === 'confirm' && lamp.kind === 'delivery' ? 'delivery-confirm-hint' : undefined"
                 :aria-checked="
                   k === 'confirm' ? lamp.kind === 'action' || route?.confirm?.includes(lamp.id) : !!lamp[k]
                 "
                 :disabled="k === 'confirm' && lamp.kind === 'action'"
                 @click="toggle(k)"
               >
-                <strong>{{ label }}</strong>
+                <span class="switch-copy">
+                  <strong>{{ label }}</strong>
+                  <small v-if="k === 'confirm' && lamp.kind === 'delivery'" id="delivery-confirm-hint">
+                    {{ t("studio.board.deliveryConfirmHint") }}
+                  </small>
+                </span>
                 <i
                   class="switch"
                   :class="{

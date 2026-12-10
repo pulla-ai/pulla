@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, useId } from "vue";
+import { nextTick, onMounted, ref, useId } from "vue";
 import { t } from "../i18n";
 import type { FullAutoConsent } from "../api";
 
@@ -8,26 +8,23 @@ const emit = defineEmits<{ cancel: []; accept: [consent: FullAutoConsent] }>();
 const id = useId();
 const dialog = ref<HTMLDialogElement>();
 const heading = ref<HTMLElement>();
-const input = ref<HTMLInputElement>();
 const step = ref(1);
 const checked = ref<number[]>([]);
-const phrase = ref("");
-const valid = computed(() => ["full auto", "全自动执行"].includes(phrase.value.trim().toLowerCase()));
 const terms = ["chat.mode.termScope", "chat.mode.termResponsibility", "chat.mode.termLimits"] as const;
-const titles = ["chat.mode.consentTitle", "chat.mode.scopeTitle", "chat.mode.activateTitle"] as const;
+const titles = ["chat.mode.consentTitle", "chat.mode.scopeTitle"] as const;
 
 async function advance() {
   if (props.saving) return;
-  if (step.value === 3) {
-    if (checked.value.length === 3 && valid.value) {
-      emit("accept", { terms_accepted: true, confirm_steps: 3, ack_phrase: phrase.value.trim() });
+  if (step.value === 2) {
+    if (checked.value.length === 3) {
+      emit("accept", { terms_accepted: true, confirm_steps: 2 });
     }
     return;
   }
   if (checked.value.length !== 3) return;
-  step.value++;
+  step.value = 2;
   await nextTick();
-  (step.value === 3 ? input.value : heading.value)?.focus();
+  heading.value?.focus();
 }
 
 onMounted(() => dialog.value?.showModal());
@@ -39,9 +36,9 @@ onMounted(() => dialog.value?.showModal());
       <form @submit.prevent="advance">
         <header class="consent-head">
           <div class="consent-top">
-            <span class="mode-stage">⚡ {{ t("chat.mode.full_auto") }} · {{ step }} / 3</span>
+            <span class="mode-stage">⚡ {{ t("chat.mode.full_auto") }} · {{ step }} / 2</span>
             <div class="step-bars" aria-hidden="true">
-              <span v-for="n in 3" :key="n" class="step-bar" :class="{ done: n <= step }" />
+              <span v-for="n in 2" :key="n" class="step-bar" :class="{ done: n <= step }" />
             </div>
           </div>
           <h2 :id="id" ref="heading" tabindex="-1">{{ t(titles[step - 1]) }}</h2>
@@ -55,7 +52,7 @@ onMounted(() => dialog.value?.showModal());
             </label>
           </div>
 
-          <div v-else-if="step === 2" class="scope-step">
+          <div v-else class="scope-step">
             <p class="mode-warning">{{ t("chat.mode.irreversible") }}</p>
             <div class="mode-scope">
               <section class="scope-card auto-card">
@@ -69,19 +66,6 @@ onMounted(() => dialog.value?.showModal());
             </div>
           </div>
 
-          <label v-else class="mode-phrase">
-            <span>{{ t("chat.mode.phraseHint") }}</span>
-            <input
-              ref="input"
-              v-model="phrase"
-              type="text"
-              placeholder="全自动执行 / FULL AUTO"
-              autocomplete="off"
-              spellcheck="false"
-              :disabled="saving"
-            />
-          </label>
-
           <p v-if="error" class="error" role="alert">{{ error }}</p>
         </div>
 
@@ -89,11 +73,11 @@ onMounted(() => dialog.value?.showModal());
           <button class="btn ghost" type="button" :disabled="saving" @click="emit('cancel')">{{ t("chat.cancel") }}</button>
           <button
             class="btn"
-            :class="step === 3 ? 'activate' : 'primary'"
+            :class="step === 2 ? 'activate' : 'primary'"
             type="submit"
-            :disabled="saving || (step === 1 && checked.length !== 3) || (step === 3 && !valid)"
+            :disabled="saving || (step === 1 && checked.length !== 3)"
           >
-            {{ t(step === 1 ? "chat.mode.nextTerms" : step === 2 ? "chat.mode.nextScope" : "chat.mode.activate") }}
+            {{ t(step === 1 ? "chat.mode.nextTerms" : "chat.mode.activate") }}
           </button>
         </footer>
       </form>

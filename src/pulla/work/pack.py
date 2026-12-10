@@ -176,15 +176,17 @@ class BusinessPack:
         or the route id itself (the whole line is used).
         """
         goal = scope.get("goal")
-        if not goal:
-            raise Conflict("所选终点或类型不适用于本次委托")
         chosen = self._chosen(scope)
+        stoppable = [s.id for s in self.slots if s.stoppable]
+        valid_goals = list(dict.fromkeys([chosen.id, *[sid for sid in chosen.steps if not stoppable or sid in stoppable]]))
+        if not goal:
+            raise Conflict(f"缺少终点 goal（请填路线或步骤 ID，留空默认完整路线；可选值：{', '.join(valid_goals)}）")
         if goal == chosen.id:
             steps = list(chosen.steps)
-        elif goal in chosen.steps and (not any(s.stoppable for s in self.slots) or self.slot(goal).stoppable):
+        elif goal in chosen.steps and (not stoppable or self.slot(goal).stoppable):
             steps = list(chosen.steps[: chosen.steps.index(goal) + 1])
         else:
-            raise Conflict("所选终点或类型不适用于本次委托")
+            raise Conflict(f"所选终点 goal=「{goal}」无效（请填路线或步骤 ID，留空默认完整路线；可选值：{', '.join(valid_goals)}）")
         confirm = set(chosen.confirm).intersection(steps)
         actions = self.action_ids().intersection(steps)
         return steps, confirm, set(actions)

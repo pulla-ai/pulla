@@ -148,6 +148,8 @@ export interface Lamp {
   description: string;
   state: string;
   kind: string;
+  provenance?: "system_issued" | "manual_verified" | "self_reported" | null;
+  is_fallback?: boolean;
   optional: boolean;
   stoppable: boolean;
   waiting_confirm: boolean;

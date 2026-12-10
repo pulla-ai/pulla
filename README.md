@@ -105,15 +105,15 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for upgrades, backups, hardening, a
 
 ## Why Pulla?
 
-Real company work is messy. When teams try to tame messy operations by wiring fragile flowcharts and 100 edge-case rules, the rules themselves amplify the chaos — and drain the AI's intelligence into obeying brittle SOPs.
+**Workflows constrain how you act; Pulla constrains only the objective existence of results.** The model solves the problem autonomously; the system makes sure what the company actually needs lands on disk.
 
-**Pulla flips enterprise AI from Push to Pull.** Instead of hard-coding every branch and retry path, a Pulla work order declares only three objective boundaries:
+In messy real-world operations, hard-coding fragile flowcharts and 100 edge-case rules turns the rules themselves into more chaos — draining the AI's intelligence into obeying brittle SOPs. **Pulla flips enterprise AI from Push to Pull** with just three objective boundaries:
 
-1. **The business intent** — what outcome this order exists to achieve.
-2. **Real file deliverables** — which openable original files each step must leave behind.
-3. **Human confirmation boundaries** — which external system writes require a real person to inspect and approve.
+1. **The business intent** — what outcome and stopping goal this order exists to achieve.
+2. **Real file deliverables** — which openable original files each milestone must leave behind (distinguishing agent deliverables from engine-issued external system receipts).
+3. **Human confirmation boundaries** — which irreversible external writes must be previewed and confirmed before dispatch (already-executed external writes are protected against silent upstream rollback).
 
-Everything in between stays open for the person and the agent to explore freely.
+Everything in between stays open for the person and the agent to explore freely. Pulla does not pretend to replace human judgment — **the system guarantees the required artifacts are present; humans guarantee they are trustworthy** (see [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md) for the full philosophy and scope).
 
 | | Conventional Workflow DAG | Pulla Work Order |
 | :--- | :--- | :--- |

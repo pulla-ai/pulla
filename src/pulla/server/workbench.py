@@ -374,7 +374,7 @@ class Workbench:
             }
         if name == "OpenWork":
             scope = dict(self._scope(args.get("scope")))
-            scope.update(self._scope({k: args[k] for k in ("route", "goal") if k in args}))
+            scope.update(self._scope({k: args[k] for k in ("route", "goal") if args.get(k)}))
             card = self.preview(actor, sid, args.get("kind"), args.get("intent"), scope, continues=args.get("continues"),
                                 continues_kind=args.get("continues_kind"), allow_partial=True, turn_id=turn_id,
                                 intended_kind=intended_kind)

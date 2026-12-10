@@ -5,6 +5,24 @@ from pulla.work.pack import BusinessPack
 from pulla.work.parameters import proposal_fields
 
 
+def _slot_provenance(doc, step, kind, value):
+    if not value:
+        return None
+    if value.get("provenance"):
+        return value["provenance"]
+    if kind == "delivery":
+        return "self_reported"
+    if kind == "action":
+        if (value.get("data") or {}).get("manual_resolution") == "confirmed_done":
+            return "manual_verified"
+        if value.get("confirmation_mode") or any(
+            h.get("step") == step and h.get("completed") for h in doc.get("history") or ()
+        ):
+            return "system_issued"
+    # Old captures and ambiguous file submissions have no authoritative source.
+    return None
+
+
 def view(doc, pack: BusinessPack):
     labels, descriptions, tools = pack.labels(), pack.descriptions(), pack.tools()
     needs_confirm, actions_on_line = doc["needs_confirm"], doc["actions"]
@@ -16,6 +34,8 @@ def view(doc, pack: BusinessPack):
     pending = doc["pending"]
     for step, state in states.items():
         value = doc["slots"].get(step) or {}
+        slot_kind = pack.slot(step).kind
+        provenance = _slot_provenance(doc, step, slot_kind, value)
         waiting = step in needs_confirm and bool(value) and step not in doc["confirmed"]
         missing = None
         if state == line.GREY:
@@ -77,7 +97,9 @@ def view(doc, pack: BusinessPack):
             id=step,
             label=labels[step],
             description=descriptions[step],
-            kind=pack.slot(step).kind,
+            kind=slot_kind,
+            provenance=provenance,
+            is_fallback=slot_kind in {"capture", "action"} and provenance == "self_reported",
             state=state,
             optional=pack.slot(step).optional, stoppable=pack.slot(step).stoppable,
             expected_files=list(pack.slot(step).expected_files),
@@ -104,11 +126,15 @@ def view(doc, pack: BusinessPack):
 
     def off_line(step, why):
         value = doc["slots"].get(step) or {}
+        slot_kind = pack.slot(step).kind
+        provenance = _slot_provenance(doc, step, slot_kind, value)
         return dict(
             id=step,
             label=labels[step],
             description=descriptions[step],
-            kind=pack.slot(step).kind,
+            kind=slot_kind,
+            provenance=provenance,
+            is_fallback=slot_kind in {"capture", "action"} and provenance == "self_reported",
             state="closed",
             needs_confirm=step in needs_confirm,
             is_action=step in actions_on_line,

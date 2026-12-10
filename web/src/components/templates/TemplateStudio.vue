@@ -17,7 +17,7 @@ const friction = ref<{
   orders: number;
   steps: Record<
     string,
-    { redo_rate: number; skip_rate: number; step_closed: number; failed_rate: number; pending_rate: number }
+    { redo_rate: number; skip_rate: number; step_closed: number; failed_rate: number; pending_rate: number; fallback_rate?: number }
   >;
   redo_reasons?: { step: string; reason: string }[];
 }>();
@@ -133,6 +133,11 @@ async function nextVersion() {
                   <span class="metric-bar soft"><i :style="{ width: Math.min(100, row.skip_rate * 100) + '%' }" /></span>
                   <strong>{{ percent(row.skip_rate) }}</strong>
                 </div>
+                <div v-if="row.fallback_rate && row.fallback_rate > 0" class="metric-row">
+                  <span class="muted">{{ t("studio.versions.fallbackRate") }}</span>
+                  <span class="metric-bar fallback"><i :style="{ width: Math.min(100, row.fallback_rate * 100) + '%' }" /></span>
+                  <strong>{{ percent(row.fallback_rate) }}</strong>
+                </div>
                 <div v-if="row.failed_rate || row.pending_rate" class="metric-meta muted">
                   {{ t("studio.versions.actionMeta", { failed: percent(row.failed_rate), pending: percent(row.pending_rate) }) }}
                 </div>
@@ -209,7 +214,7 @@ async function nextVersion() {
 }
 .metric-row {
   display: grid;
-  grid-template-columns: minmax(68px, auto) minmax(0, 1fr) 48px;
+  grid-template-columns: minmax(84px, auto) minmax(0, 1fr) 48px;
   gap: 8px;
   align-items: center;
   font-size: 12.5px;
@@ -232,6 +237,9 @@ async function nextVersion() {
 }
 .metric-bar.soft i {
   background: var(--pending, #2d5f7c);
+}
+.metric-bar.fallback i {
+  background: #b96b14;
 }
 .metric-meta {
   font-size: 12px;

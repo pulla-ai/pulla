@@ -204,6 +204,16 @@
   font-size: 13px;
   font-weight: 500;
 }
+.switch-copy {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.switch-copy small {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
 .switch {
   position: relative;
   width: 36px;

@@ -6,8 +6,16 @@ from pulla.templates.board import operate
 DISCOVERY = {
     "ListWorkTemplates": ("查看已发布模板目录", {}),
     "OpenWork": (
-        "将已经明确的开单意图和字段增量填入右侧草稿。信息不全也可随时调用，根据 missing_fields 追问，ready 后请本人确认开单。",
-        {"kind": "string", "intent": "string", "scope": "object", "route": "string", "goal": "string", "continues": "string", "continues_kind": "string"},
+        "将已经明确的开单意图和字段增量填入右侧草稿。kind 必须填 ListWorkTemplates 返回的 kind 标识（不是中文标题）；route 与 goal 均为可选标识 ID，留空即默认完整路线，切勿填自然语言。信息不全也可随时调用，根据 missing_fields 追问，ready 后请本人确认开单。",
+        {
+            "kind": {"type": "string", "description": "模板标识 kind（来自 ListWorkTemplates 的 kind 字段，如 general，不是中文标题）"},
+            "intent": {"type": "string", "description": "本次办理的中文业务意图描述"},
+            "scope": {"type": "object", "description": "开单表单字段对象（按模板 opening_fields 的 name 填写）"},
+            "route": {"type": "string", "description": "可选，路线 ID（留空默认第一条路线）"},
+            "goal": {"type": "string", "description": "可选，终点路线 ID 或可停靠步骤 ID（留空默认走完整路线；切勿填自然语言）"},
+            "continues": "string",
+            "continues_kind": "string",
+        },
     ),
     "SearchWorkLedger": (
         "按关键词和可选域检索当前账号可见的完工交付物，返回命中线索片段",
@@ -100,7 +108,10 @@ REQUIRED_CONNECTOR_ARGS = {
 
 
 def _tool(name, title, fields, call):
-    properties = {k: {"type": v} for k, v in fields.items()}
+    properties = {
+        k: (dict(v) if isinstance(v, dict) else {"type": v})
+        for k, v in fields.items()
+    }
     for key, prop in properties.items():
         if prop["type"] == "array":
             prop["items"] = {"type": "object" if key in {"auth_schema", "param_schema"} else "string"}

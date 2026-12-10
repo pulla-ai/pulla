@@ -42,6 +42,8 @@ def _format_friction_brief(detail: dict, version: int, record: dict) -> str:
                 parts.append(f"动作失败率 {round(stat['failed_rate'] * 100, 1)}%")
             if stat.get("pending_rate"):
                 parts.append(f"等待回执率 {round(stat['pending_rate'] * 100, 1)}%")
+            if stat.get("fallback_rate"):
+                parts.append(f"自述替代率 {round(stat['fallback_rate'] * 100, 1)}%")
             if parts:
                 lines.append(f"- 「{label}」：{'，'.join(parts)}")
     else:

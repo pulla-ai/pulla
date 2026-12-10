@@ -61,6 +61,11 @@ def result_summary(steps):
         if step["kind"] != "action":
             continue
         receipt = step.get("evidence") or {}
+        if step.get("is_fallback"):
+            summary = f"「{step['label']}」已提交自述替代说明（非外部系统签发）"
+            if note := receipt.get("summary"):
+                summary += "：" + _mask_secrets(" ".join(str(note).split()))[:150]
+            return summary
         fields = []
 
         def collect(data, *, root=False):
@@ -76,11 +81,17 @@ def result_summary(steps):
                 elif isinstance(value, (str, int, float)) and str(value).strip():
                     fields.append(str(value) if key in {"summary", "message", "note"} else f"{key} {value}")
 
-        collect(receipt, root=True)
-        summary = f"已执行「{step['label']}」"
+        if step.get("provenance") == "manual_verified":
+            summary = f"人工核实「{step['label']}」已落地"
+            if note := receipt.get("note") or receipt.get("summary"):
+                fields.append(str(note))
+        else:
+            collect(receipt, root=True)
+            summary = f"已执行「{step['label']}」"
         if fields:
             summary += "：" + _mask_secrets(" · ".join(" ".join(f.split()) for f in fields))[:150]
-        if any(s["kind"] == "capture" and s.get("evidence", {}).get("verified") is True for s in done[index + 1:]):
+        if any(s["kind"] == "capture" and s.get("provenance") != "self_reported"
+               and s.get("evidence", {}).get("verified") is True for s in done[index + 1:]):
             summary += "（已读回核验）"
         return summary
     return next((" ".join(str(s["evidence"].get("summary") or "").split())[:200]
@@ -648,22 +659,28 @@ class Ledger:
                 "SELECT count(*) FROM work_ledger_index WHERE version = ?", (version,)
             ).fetchone()
             rows = db.execute(
-                "SELECT e.body FROM event e JOIN work_ledger_index i ON i.id=e.work_id "
+                "SELECT e.work_id,e.body FROM event e JOIN work_ledger_index i ON i.id=e.work_id "
                 "WHERE i.version = ? ORDER BY e.revision",
                 (version,),
             )
             steps = {}
             reason_counts: dict[tuple[str, str], int] = {}
             reason_order: list[tuple[str, str]] = []
-            for (raw,) in rows:
+            fallback_orders: set[tuple[str, str]] = set()
+            for order_id, raw in rows:
                 event = json.loads(raw)
                 stage = event.get("stage")
                 if not stage:
                     continue
                 counts = steps.setdefault(
-                    stage, dict(redo=0, skipped=0, step_closed=0, sent=0, failed=0, pending=0)
+                    stage, dict(redo=0, skipped=0, step_closed=0, sent=0, failed=0, pending=0, fallback=0)
                 )
                 action = event["action"]
+                if action == "slot_changed" and event.get("fallback") is True:
+                    key = (order_id, stage)
+                    if key not in fallback_orders:
+                        fallback_orders.add(key)
+                        counts["fallback"] += 1
                 if action == "redo" and event.get("reason"):
                     cleaned = " ".join(_mask_secrets(str(event["reason"])).split())[:160]
                     if cleaned:
@@ -681,6 +698,7 @@ class Ledger:
                     skip_rate=counts["skipped"] / total if total else 0,
                     failed_rate=counts["failed"] / counts["sent"] if counts["sent"] else 0,
                     pending_rate=counts["pending"] / counts["sent"] if counts["sent"] else 0,
+                    fallback_rate=counts["fallback"] / total if total else 0,
                 )
         ranked = sorted(
             reason_order,
@@ -714,6 +732,8 @@ def markdown(share, *, events=None):
         lines.extend([f"历史修订 r{share.get('revision')}", ""])
     for step in share.get("steps") or []:
         lines.extend([f"## {step.get('label') or step.get('id')}", ""])
+        if step.get("is_fallback"):
+            lines.extend(["> 来源：自述替代提交（非外部系统签发）", ""])
         summary = (step.get("evidence") or {}).get("summary")
         if summary:
             lines.extend([str(summary), ""])
