@@ -56,7 +56,11 @@ def view(doc, pack: BusinessPack):
                     tool = tools.get(step, "PutWorkSlot")
                     if tool and tool != "PutWorkSlot":
                         actions[tool] = {"order_id": oid, "revision": doc["revision"]}
-                    actions["PutWorkSlot"] = {"order_id": oid, "slot": step}
+                    if slot_kind != "sub_order":
+                        actions["PutWorkSlot"] = {"order_id": oid, "slot": step}
+                    else:
+                        actions["OpenSubOrder"] = {"order_id": oid, "step": step}
+                        actions["AttachSubOrder"] = {"order_id": oid, "step": step}
         if state == line.TODO and not pending and pack.slot(step).optional:
             actions["SkipWorkStep"] = {"step": step, "revision": doc["revision"]}
         action_params = None
@@ -113,6 +117,12 @@ def view(doc, pack: BusinessPack):
             files=value.get("files", []),
             evidence=value.get("data", {}),
         )
+        if slot_kind == "sub_order":
+            spec_slot = pack.slot(step)
+            link = doc.get("sub_orders", {}).get(step) or {}
+            snapshot = value.get("data", {}).get("sub_order") or {}
+            row_data["sub_order"] = {"sub_kind": spec_slot.sub_kind, "sub_title": spec_slot.sub_kind,
+                                     "missing_opening_fields": [], **link, **snapshot}
         if row_data["kind"] == "action" and state == line.DONE:
             from pulla.work.ledger import result_summary
             row_data["receipt_summary"] = result_summary([row_data])

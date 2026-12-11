@@ -11,7 +11,7 @@ from pulla.work.declaration import load_pack
 from pulla.work.errors import Conflict, Missing
 from pulla.work.hashing import fingerprint, pack
 from pulla.work.sealed_runner import SealedHandler
-from pulla.templates.schema import draft_issues
+from pulla.templates.schema import draft_issues, sub_order_audit
 
 
 class Forge:
@@ -226,9 +226,11 @@ class Forge:
                 result = {"request_id": request, "preview": preview, "receipt": summary(receipt.data)}
         return result
 
-    def audit(self, db, tid, body, *, seal=False):
+    def audit(self, db, tid, body, *, seal=False, published=None):
         registry = self.registry(body, "test")
         issues = draft_issues(body, registry)
+        nested_issues, warnings = sub_order_audit(body, published)
+        issues.extend(nested_issues)
         from pulla.templates.connectors import Connectors, compile_spec
         verified = set()
         prod_issues = []
@@ -362,6 +364,7 @@ class Forge:
             "test_ready": not issues and test_ready,
             "prod_ready": not issues and prod_ready,
             "issues": issues,
+            "warnings": warnings,
             "prod_issues": prod_issues,
             "handlers": manifest,
             "credential_slots": credential_slots,

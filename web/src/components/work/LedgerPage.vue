@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SubOrderTree from "./SubOrderTree.vue";
 import { domainText, openingLocation } from "../../workApi";
 import { downloadFile } from "../../api";
 import { t } from "../../i18n";
@@ -1066,7 +1067,8 @@ function closeDetail() {
                   <template v-else>{{ idx + 1 }}</template>
                 </span>
                 <strong>{{ idx + 1 }}. {{ s.label }}</strong>
-                <span v-if="s.kind !== 'delivery'" class="tag">🔒 {{ s.kind === "action" ? t("ledger.tagAction") : t("ledger.tagCapture") }}</span>
+                <span v-if="s.kind === 'sub_order'" class="tag">▧ {{ t("work.sub.kind") }}</span>
+                <span v-else-if="s.kind !== 'delivery'" class="tag">🔒 {{ s.kind === "action" ? t("ledger.tagAction") : t("ledger.tagCapture") }}</span>
                 <span v-if="s.is_fallback && s.state !== 'done'" class="tag fallback-tag">{{ t("ledger.stepBadge.fallback") }}</span>
                 <span class="muted archive-step-status" :class="{ fallback: s.state === 'done' && s.is_fallback }">
                   {{ stepStateBadge(s, detail).text }}
@@ -1085,6 +1087,7 @@ function closeDetail() {
                 {{ s.missing || s.description || t("ledger.stepNotSubmitted") }}
               </p>
 
+              <SubOrderTree v-if="s.sub_order" :child="s.sub_order" />
               <div v-if="s.files?.length" class="archive-files">
                 <ArtifactPreview
                   v-for="f in s.files"

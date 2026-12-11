@@ -79,7 +79,11 @@ TEMPLATE_TOOL_SCHEMAS = {
                     "properties": {
                         "id": {"type": "string"},
                         "label": {"type": "string"},
-                        "kind": {"type": "string", "enum": ["delivery", "capture", "action"]},
+                        "kind": {"type": "string", "enum": ["delivery", "capture", "action", "sub_order"]},
+                        "sub_kind": {"type": "string", "description": "子工单的已发布模板标识"},
+                        "sub_route": {"type": "string"},
+                        "sub_scope_map": {"type": "object", "additionalProperties": {"type": "string"}},
+                        "expected_files": {"type": "array", "items": {"type": "string"}},
                         "handler": {"type": "string", "description": "capture/action 绑定的已注册处理器名；delivery 留空"},
                         "description": {"type": "string", "description": "怎样算交齐"},
                     },
@@ -223,6 +227,7 @@ def chat_request(
     command_allows: list | None = None,
     non_interactive: bool = False,
 ) -> TurnRequest:
+    active_work = dict(work or {})
     current_permission = None
     authorize_dispatch = None
     if session_store is not None:
@@ -234,8 +239,9 @@ def chat_request(
         permission_level = initial["effective_permission_level"]
         current_permission = partial(settings.turn_level, actor, session_id, initial)
         if work and turn_id and permission_level == "full_auto" and not non_interactive:
-            authorize_dispatch = partial(settings.authorize_dispatch, actor, session_id, turn_id, work["kind"],
-                                         work.get("order_id") or work.get("id"), initial["full_auto_accepted_at"])
+            def authorize_dispatch():
+                return settings.authorize_dispatch(actor, session_id, turn_id, active_work["kind"],
+                    active_work.get("order_id") or active_work.get("id"), initial["full_auto_accepted_at"])
     browser = browser or UnavailableBrowser()
     file_grants = None
     file_access = None
@@ -515,6 +521,13 @@ def chat_request(
     work_view = None
     recommended = []
     related_cases: list[dict] = []
+    def update_focus(view):
+        handler.work_binding = view
+        if board:
+            current = skills.work_skills(actor, view, workspace=workspace)
+            recommended[:] = current
+            handler.work_recommended = {s["name"]: s for s in current}
+
     if work and work_service is not None:
         kind = work.get("kind")
         order_id = work.get("order_id") or work.get("id")
@@ -546,13 +559,23 @@ def chat_request(
                 board=board,
                 session_id=session_id,
                 recommended_skills=recommended,
+                active=active_work,
+                on_focus=update_focus,
                 authorize_dispatch=authorize_dispatch,
             )
         )
 
     def _refresh_after_compaction():
-        pulled = after_compaction(HarnessAdapter(EngineSurface(work_service)), actor, order_id, kind=kind)
-        ctx = work_context_block(pulled["view"], recommended, related_cases=related_cases, auto_dispatch=bool(authorize_dispatch))
+        if board and session_id:
+            current = board.sessions.store.get(actor, session_id)
+            if current.get("work_id") and current.get("work_kind"):
+                active_work.update(kind=current["work_kind"], order_id=current["work_id"])
+        pulled = after_compaction(HarnessAdapter(EngineSurface(work_service)), actor, active_work["order_id"], kind=active_work["kind"])
+        handler.work_binding = pulled["view"]
+        current_skills = skills.work_skills(actor, pulled["view"], workspace=workspace) if board else recommended
+        recommended[:] = current_skills
+        handler.work_recommended = {s["name"]: s for s in current_skills}
+        ctx = work_context_block(pulled["view"], current_skills, auto_dispatch=bool(authorize_dispatch))
         if ctx:
             pulled["work_context"] = ctx
         return pulled
@@ -654,13 +677,19 @@ def _work_tools(
     board=None,
     session_id=None,
     recommended_skills: list[dict] | None = None,
+    active=None,
+    on_focus=None,
     authorize_dispatch=None,
 ) -> list[InProcessTool]:
     from pulla.executor.attention import focus
     from pulla.executor.surface import EngineSurface
 
+    active = active if active is not None else {}
+    active.update(kind=kind, order_id=order_id)
     adapter = HarnessAdapter(EngineSurface(work_service), default_kind=kind)
     fields = {
+        "OpenSubOrder": {"step": {"type": "string"}, "intent": {"type": "string"}, "scope": {"type": "object"}},
+        "SwitchWorkOrder": {"kind": {"type": "string"}, "order_id": {"type": "string"}},
         "ReadWork": {
             "revision": {"type": "integer", "description": "可选：指定修订号读取只读历史快照；不传则读取最新状态"},
         },
@@ -704,7 +733,28 @@ def _work_tools(
         "ReconcileWorkEffect": {"stage": {"type": "string"}},
         "ReadWorkHistory": {"before": {"type": "integer"}},
     }
-    rec_names = [s["name"] for s in (recommended_skills or []) if s.get("name")]
+    for properties in fields.values():
+        properties.setdefault("order_id", {"type": "string", "description": "目标工单 ID；必须与 active_order_id 一致，跨单先用 SwitchWorkOrder"})
+
+    def focus_result(view):
+        active.update(kind=view["kind"], order_id=view["order_id"])
+        if on_focus:
+            on_focus(view)
+        return {"active_order_id": view["order_id"], "active_subject": view.get("subject"),
+                "active_step_ids": [s["id"] for s in view.get("steps", []) if s["state"] == "todo"],
+                **agent_work_view(view), "attention": focus(view),
+                "recommended_skills": [s["name"] for s in (recommended_skills or []) if s.get("name")]}
+
+    def refresh_active(kind, oid):
+        if board:
+            return board.refresh(actor, kind, oid, session_id=session_id)
+        view = work_service.read(actor, kind, oid)
+        if view.get("goal_met") and (parent := work_service._sync_ancestors(kind, oid)):
+            parent_view = work_service.read(actor, parent["kind"], parent["order_id"])
+            parent_view["popped_from_sub_order"] = {"subject": view["subject"], "parent_subject": parent_view["subject"], "step_label": parent["step_label"]}
+            return parent_view
+        return view
+
     tools = []
 
     def _annotate_lamp_methods(payload: dict) -> dict:
@@ -724,7 +774,32 @@ def _work_tools(
 
         def handler(arguments, _name=name, _adapter=adapter):
             args = dict(arguments or {})
+            if board and session_id:
+                session = board.sessions.store.get(actor, session_id)
+                if session.get("work_id") and session.get("work_kind"):
+                    active.update(kind=session["work_kind"], order_id=session["work_id"])
+            kind, order_id = active["kind"], active["order_id"]
+            if _name == "SwitchWorkOrder":
+                target_kind, target_id = args.get("kind"), args.get("order_id")
+                if not target_kind or not target_id:
+                    raise ValueError("切换工单需要 kind 和 order_id")
+                if board:
+                    view = board.focus_session_order(actor, session_id, target_kind, target_id)
+                else:
+                    work_service.require_same_work_tree(actor, kind, order_id, target_kind, target_id)
+                    view = work_service.read(actor, target_kind, target_id)
+                return focus_result(view)
+            if args.get("order_id") and args["order_id"] != order_id:
+                raise ValueError(f"当前焦点在工单 {order_id}，而你要写入工单 {args['order_id']}；请先调用 SwitchWorkOrder 切换焦点或确认目标工单")
             args.update(order_id=order_id, kind=kind)
+            if _name == "OpenSubOrder":
+                result = work_service.spawn_sub_order(actor, kind, order_id, args["step"],
+                    intent=args.get("intent"), scope=args.get("scope"), session_id=session_id)
+                child = result["child"]
+                active.update(kind=child["kind"], order_id=child["order_id"])
+                if board:
+                    board.focus_session_order(actor, session_id, child["kind"], child["order_id"])
+                return focus_result(refresh_active(child["kind"], child["order_id"]))
             if _name == "RestoreWorkFile":
                 if not board or not session_id:
                     raise ValueError("当前环境不支持还原文件到工作区")
@@ -771,25 +846,24 @@ def _work_tools(
                 dispatched = work_service.submit_action(actor, kind, order_id, args["step"], token=result["token"],
                                                         authorize_dispatch=authorize_dispatch)
                 if dispatched is not None:
-                    if board:
-                        dispatched = board.refresh(actor, kind, order_id)
-                    result = agent_work_view(dispatched)
-                    result["attention"] = focus(dispatched)
+                    dispatched = refresh_active(kind, order_id)
+                    result = focus_result(dispatched)
                     if dispatched.get("frozen"):
                         result["notice"] = "外部回执未知，工单已冻结。请核对原请求，禁止重新发送。"
                     return result
             if board and _name == "SkipWorkStep":
                 board.sessions.store.set_work_card(actor, session_id, result)
             if (
-                board
-                and _name in {"PutWorkSlot", "CaptureWorkSlot", "RedoWorkStep", "RestoreWorkStep", "CloseWorkStep", "ReconcileWorkEffect"}
+                _name in {"PutWorkSlot", "CaptureWorkSlot", "RedoWorkStep", "RestoreWorkStep", "CloseWorkStep", "ReconcileWorkEffect"}
                 and not result.get("rejected")
             ):
-                refreshed = board.refresh(actor, kind, order_id)
-                result.update(agent_work_view(refreshed))
-                result["attention"] = focus(refreshed)
+                refreshed = refresh_active(kind, order_id)
+                result = {**focus_result(refreshed), **{k: result[k] for k in ("cleared", "rejected") if k in result}}
             if _name in {"ReadWork", "PutWorkSlot"}:
+                if _name == "ReadWork" and not result.get("historical") and on_focus:
+                    on_focus(result)
                 _annotate_lamp_methods(result)
+                rec_names = [s["name"] for s in (recommended_skills or []) if s.get("name")]
                 if rec_names and not result.get("goal_met") and not result.get("historical"):
                     result.setdefault("recommended_skills", rec_names)
             return result

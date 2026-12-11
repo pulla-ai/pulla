@@ -70,12 +70,15 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None) -> 
         if not (slot.get("description") or "").strip():
             issues.append({"code": f"slot:{slot_id}", "message": f"「{slot_id}」还没写怎样算完成"})
         kind_name = slot.get("kind") or "delivery"
-        if kind_name not in {"delivery", "capture", "action"}:
+        if kind_name == "sub_order" and slot.get("confirm"):
+            issues.append({"code": f"slot:{slot_id}:confirm", "message": f"子工单节点「{slot_id}」不支持额外人工确认，请在子模板内部设置确认边界"})
+        if kind_name not in {"delivery", "capture", "action", "sub_order"}:
             issues.append({"code": f"slot:{slot_id}", "message": f"「{slot_id}」的类型只能是由人提交、自动读取或自动执行"})
-        if kind_name == "delivery" and slot.get("handler"):
+        if kind_name in {"delivery", "sub_order"} and slot.get("handler"):
             issues.append({"code": f"slot:{slot_id}", "message": f"「{slot_id}」由人提交，不需要对接系统"})
         try:
-            require_files(slot.get("expected_files"), slot.get("label") or slot_id)
+            if kind_name != "sub_order":
+                require_files(slot.get("expected_files"), slot.get("label") or slot_id)
         except ValueError as exc:
             issues.append({"code": f"slot:{slot_id}:files", "message": str(exc)})
 
@@ -91,6 +94,7 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None) -> 
     if not routes:
         issues.append({"code": "routes", "message": "还没有写明有几种结局、各要完成哪些项"})
     known = set(ids)
+    sub_orders = {s.get("id") for s in slots if isinstance(s, dict) and s.get("kind") == "sub_order"}
     route_ids = []
     for index, route in enumerate(routes):
         if not isinstance(route, dict):
@@ -114,6 +118,8 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None) -> 
         if len(steps) != len(set(steps)):
             issues.append({"code": f"route:{route_id}", "message": f"结局「{route_id}」里有重复的项"})
         confirm = list(route.get("confirm") or [])
+        if extra_confirm := sub_orders.intersection(confirm):
+            issues.append({"code": f"route:{route_id}:confirm", "message": "子工单节点不支持额外人工确认，请在子模板内部设置确认边界：" + "、".join(sorted(extra_confirm))})
         extra = [item for item in confirm if item not in steps]
         if extra:
             issues.append(
@@ -166,8 +172,60 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None) -> 
     return issues
 
 
-def publish_blockers(data: dict | None, handlers: HandlerRegistry | None) -> list[dict[str, str]]:
-    return draft_issues(data, handlers)
+def sub_order_audit(data, published):
+    """Check the declaration graph without changing the one-dimensional line engine."""
+    issues, warnings = [], []
+    root = (data or {}).get("kind", "")
+    graph = {**(published or {}), root: data or {}}
+    for slot in (data or {}).get("slots", []):
+        if slot.get("kind") != "sub_order":
+            continue
+        target = slot.get("sub_kind")
+        label = slot.get("label") or slot.get("id")
+        code = "sub_order:" + str(slot.get("id"))
+        if not isinstance(target, str) or not KIND_RE.fullmatch(target):
+            issues.append({"code": code, "message": f"「{label}」请选择子工单模板"})
+            continue
+        if target != root and target not in (published or {}):
+            issues.append({"code": code, "message": f"「{label}」引用的子模板「{target}」尚未发布或已停用"})
+            continue
+        child = graph[target]
+        mapping = slot.get("sub_scope_map") or {}
+        if not isinstance(mapping, dict) or any(not isinstance(k, str) or not k.strip()
+                or not isinstance(v, str) or not v.strip() for k, v in mapping.items()):
+            issues.append({"code": code, "message": f"「{label}」的开单字段映射必须是字符串映射"})
+            continue
+        fields = {f["name"]: f for f in child.get("opening_fields", [])}
+        missing = [f.get("label") or k for k, f in fields.items() if f.get("required") and k not in mapping]
+        unknown = set(mapping) - set(fields) - {"route", "goal"}
+        sources = {"intent", "route", "goal"} | {f["name"] for f in data.get("opening_fields", [])}
+        if missing:
+            warnings.append({"code": code, "message": f"「{label}」派生时需补填：{'、'.join(missing)}"})
+        if unknown or set(mapping.values()) - sources:
+            warnings.append({"code": code, "message": f"「{label}」映射了不存在的子单或父单字段，请核对"})
+        if slot.get("sub_route") and slot["sub_route"] not in {r["id"] for r in child.get("routes", [])}:
+            issues.append({"code": code, "message": f"「{label}」的子模板路线不存在"})
+    depths = {}
+    def walk(kind, trail):
+        if kind in trail:
+            raise ValueError("发现循环嵌套：" + " → ".join([*trail, kind]))
+        if kind in depths:
+            return depths[kind]
+        depth = 1 + max((walk(s.get("sub_kind"), [*trail, kind]) for s in graph.get(kind, {}).get("slots", [])
+                         if s.get("kind") == "sub_order" and s.get("sub_kind") in graph), default=0)
+        depths[kind] = depth
+        return depth
+    try:
+        depth = walk(root, [])
+        if depth > 3:
+            warnings.append({"code": "sub_order:depth", "message": f"当前嵌套共 {depth} 层，超过 3 层，请留意办理层级"})
+    except ValueError as exc:
+        issues.append({"code": "sub_order:cycle", "message": str(exc)})
+    return issues, warnings
+
+
+def publish_blockers(data: dict | None, handlers: HandlerRegistry | None, published=None) -> list[dict[str, str]]:
+    return draft_issues(data, handlers) + sub_order_audit(data, published)[0]
 
 
 def can_publish(data: dict | None, handlers: HandlerRegistry | None) -> bool:

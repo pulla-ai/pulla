@@ -2,6 +2,13 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.2.5] - 2026-12-11
+
+### Highlights
+
+- **Nested Sub-Orders & Attached Order Snapshots**: Added `sub_order` nodes (`src/pulla/work/sub_orders.py`), cycle detection and graph audits (`templates/schema.py`, `templates/service.py`), version-pinned derived child orders (`pulla_open_sub_order` / `OpenSubOrder`), and immutable archived-order snapshot attachment (`pulla_attach_sub_order`) without cross-locking independent order owners; includes bidirectional parent/child lighting, upstream redo protection against ancestor external writes, and causal provenance preservation.
+- **Workbench Tree, Sub-Order Cards & MCP Apps Support**: Added `SubOrderTree.vue`, `SubOrderCard.vue`, and `AttachSubOrderModal.vue` in the web workbench (`Workbench.vue`, `DesignBoard.vue`, `LampTrack.vue`, `LampCanvas.vue`, `MiniLampStrip.vue`, `LedgerPage.vue`), updated MCP server tools/orders (`src/pulla/mcp_server/`), MCP App cards (`web/mcp-apps/card.ts`), and `SKILL.md` (`pulla_skill_version: "2"`).
+
 ## [0.2.4] - 2026-12-10
 
 ### Highlights

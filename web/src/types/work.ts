@@ -1,7 +1,35 @@
 /** Mirrors the dict returned by pulla.work.view.view. */
 
 export type StepState = "grey" | "todo" | "done" | "closed";
-export type SlotKind = "delivery" | "capture" | "action";
+export type SlotKind = "delivery" | "capture" | "action" | "sub_order";
+
+export interface ParentChainNode {
+  kind: string;
+  order_id: string;
+  subject: string;
+  step: string;
+  step_label: string;
+}
+
+export interface SubOrderStepState {
+  sub_kind: string;
+  sub_title?: string;
+  kind?: string;
+  order_id?: string;
+  subject?: string;
+  mode?: "derived" | "attached";
+  status?: string;
+  progress?: { done: number; total: number };
+  current_step_label?: string;
+  frozen?: boolean;
+  truncated?: boolean;
+  has_fallback?: boolean;
+  revision?: number;
+  latest_revision?: number;
+  can_access?: boolean;
+  can_spawn?: boolean;
+  missing_opening_fields?: { name: string; label: string; type?: string; options?: string[]; required?: boolean }[];
+}
 
 export interface WorkFile {
   filename: string;
@@ -14,7 +42,8 @@ export interface WorkStep {
   label: string;
   description: string;
   kind: SlotKind;
-  provenance?: "system_issued" | "manual_verified" | "self_reported" | null;
+  provenance?: "system_issued" | "manual_verified" | "self_reported" | "sub_order" | null;
+  sub_order?: SubOrderStepState;
   is_fallback?: boolean;
   state: StepState;
   needs_confirm: boolean;
@@ -30,6 +59,7 @@ export interface FrozenAction {
 }
 
 export interface WorkView {
+  parent_chain?: ParentChainNode[];
   order_id: string;
   intent: string;
   revision: number;

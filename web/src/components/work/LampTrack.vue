@@ -11,6 +11,7 @@ import {
   post,
   progressText,
   sharePath,
+  focusSessionWork,
   type Artifact,
   type Lamp,
   type Order,
@@ -24,6 +25,7 @@ import ConfirmButton from "../ConfirmButton.vue";
 import ArtifactPreview from "./ArtifactPreview.vue";
 import WorkSubject from "./WorkSubject.vue";
 import PriorExecutionNotice from "./PriorExecutionNotice.vue";
+import SubOrderCard from "./SubOrderCard.vue";
 
 const props = defineProps<{
   order: Order;
@@ -32,7 +34,7 @@ const props = defineProps<{
   expanded?: boolean;
   trial?: string;
 }>();
-const emit = defineEmits<{ changed: [relay?: string]; result: [value: Order]; deleted: [] }>();
+const emit = defineEmits<{ changed: [relay?: string, focused?: Order]; result: [value: Order]; deleted: [] }>();
 
 const snapshot = ref<Order | null>(null);
 const selected = ref("");
@@ -229,6 +231,7 @@ const kindLabels = computed<Record<string, string>>(() => ({
   delivery: t("work.track.kind.delivery"),
   capture: t("work.track.kind.capture"),
   action: t("work.track.kind.action"),
+  sub_order: t("work.sub.kind"),
 }));
 
 function lampState(s: Lamp): string {
@@ -269,6 +272,7 @@ async function perform(
       emit("result", value);
     } else {
       const body: Record<string, unknown> = {
+        session_id: props.sid,
         step: s.id,
         revision: props.order.revision,
         reason: reason.value,
@@ -322,7 +326,7 @@ async function perform(
       const suppressRelay =
         Boolean(opts?.silent) ||
         (reachedGoal && ["confirm", "submit", "skip", "close", "reconcile", "resolve-pending"].includes(op));
-      emit("changed", suppressRelay ? undefined : relayTextFor(op, s, body));
+      emit("changed", suppressRelay ? undefined : relayTextFor(op, s, body), res as Order);
     }
   } catch (e) {
     const status = (e as { status?: number }).status;
@@ -500,10 +504,25 @@ function proposal() {
   }
   return { proposal: data };
 }
+
+async function focusParent(kind: string, oid: string) {
+  if (!props.sid || busy.value) return;
+  busy.value = true; error.value = "";
+  try { await focusSessionWork(props.sid, kind, oid); emit("changed"); }
+  catch (e) { error.value = e instanceof Error ? e.message : String(e); }
+  finally { busy.value = false; }
+}
 </script>
 
 <template>
   <section class="run-stage" :class="{ wide: expanded }">
+    <nav v-if="displayOrder.parent_chain?.length" class="sub-breadcrumb" :aria-label="t('work.sub.path')">
+      <template v-for="parent in displayOrder.parent_chain" :key="parent.order_id">
+        <button v-if="sid && !isHistorical" type="button" class="link-btn" :disabled="busy" @click="focusParent(parent.kind, parent.order_id)">{{ parent.subject }}</button>
+        <RouterLink v-else :to="{ path: '/ledger', query: { kind: parent.kind, order: parent.order_id } }">{{ parent.subject }}</RouterLink><span aria-hidden="true">›</span>
+      </template>
+      <span aria-current="page">{{ displayOrder.subject || displayOrder.intent }}</span>
+    </nav>
     <WorkSubject v-if="!trial" class="run-subject" :order="displayOrder" :editable="!isHistorical && displayOrder.can_write !== false"
       @renamed="emit('result', $event); emit('changed')" />
     <div v-if="isHistorical" class="run-banner historical" role="status">
@@ -679,7 +698,7 @@ function proposal() {
               :class="[
                 'st-' + lampState(s),
                 {
-                  'sealed-pod': s.kind !== 'delivery',
+                  'sealed-pod': ['capture', 'action'].includes(s.kind),
                   selected: selected === s.id,
                   cascading: cascade >= 0 && i > cascade,
                 },
@@ -715,7 +734,8 @@ function proposal() {
                 </p>
                 <div class="pod-badges">
                   <span v-if="s.kind !== 'delivery'" class="badge seal">{{ kindLabels[s.kind] }}</span>
-                  <span v-if="s.needs_confirm && s.kind !== 'action'" class="badge confirm">{{ t("work.track.badgeConfirm") }}</span>
+                  <span v-if="s.sub_order?.has_fallback" class="badge soft">{{ t('work.sub.fallback') }}</span>
+                  <span v-if="s.needs_confirm && !['action', 'sub_order'].includes(s.kind)" class="badge confirm">{{ t("work.track.badgeConfirm") }}</span>
                   <span v-if="s.optional" class="badge soft">{{ t("work.track.badgeOptional") }}</span>
                   <span v-if="s.stoppable" class="badge good">{{ t("work.track.badgeStoppable") }}</span>
                   <span v-if="s.skill" class="badge soft">💡 {{ s.skill }}</span>
@@ -728,7 +748,12 @@ function proposal() {
                   @click.stop
                 >
                   <!-- Historical read-only view -->
-                  <div v-if="readOnly" class="done-detail">
+                  <div v-if="s.kind === 'sub_order'">
+                    <SubOrderCard :order="displayOrder" :step="s" :sid="sid" :readonly="readOnly" :trial="!!trial" @changed="emit('changed', undefined, $event)" @redo="relightOpen[s.id] = true; relightReason = ''" />
+                    <button v-if="!readOnly && s.state === 'todo' && s.optional && !displayOrder.frozen && !s.sub_order?.frozen" class="btn ghost compact" :disabled="busy" @click="perform('skip', s, { reason: t('work.track.skipBySelf') })">{{ t('work.track.skipStep') }}</button>
+                    <ArtifactPreview v-for="f in s.files" :key="f.sha256 + f.filename" :root="root" :file="f" :revision="displayOrder.revision" />
+                  </div>
+                  <div v-else-if="readOnly" class="done-detail">
                     <div v-if="s.receipt_summary || s.evidence?.summary" class="fact-md">
                       <MarkdownText :source="String(s.receipt_summary || s.evidence.summary)" />
                     </div>
@@ -1022,7 +1047,7 @@ function proposal() {
                         v-if="!downstreamExecutedActions(s.id).length"
                         class="relight"
                         type="button"
-                        :disabled="busy || !!displayOrder.frozen"
+                        :disabled="busy || !!displayOrder.frozen || !!s.sub_order?.frozen"
                         @click="
                           relightOpen[s.id] = !relightOpen[s.id];
                           relightReason = '';
@@ -1040,7 +1065,7 @@ function proposal() {
                     </template>
                     <button class="link-btn" type="button" @click="loadHistory(s.id)">{{ t("work.track.stepHistory") }}</button>
                     <ConfirmButton
-                      v-if="s.state !== 'done' && s.state !== 'skipped' && displayOrder.can_write !== false"
+                      v-if="s.state !== 'done' && s.state !== 'skipped' && !s.sub_order?.frozen && displayOrder.can_write !== false"
                       :label="t('work.track.removeStepAndAfter')"
                       btn-class="link-btn"
                       :confirm-text="t('work.track.confirmRemove')"
@@ -1233,6 +1258,8 @@ function proposal() {
 
 <style scoped src="./lamp-canvas.css"></style>
 <style scoped>
+.sub-breadcrumb { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; padding: 12px 16px; font-size: 12px; overflow-wrap: anywhere; border-bottom: 1px solid var(--line); background: var(--card); }
+.sub-breadcrumb > * { max-width: 100%; }
 .run-subject {
   flex-shrink: 0;
   padding: 12px 16px;

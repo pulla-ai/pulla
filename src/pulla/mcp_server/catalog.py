@@ -74,10 +74,14 @@ TOOLS = {
         ),
         Tool(
             "get_order",
-            "读取工单进度、已交原件、当前待办与连带重置记录。",
-            obj({**ORDER, "filename": S, "sha256": S}, ["order_id"]),
+            "读取工单进度、已交原件、当前待办与连带重置记录；revision 可查阅指定修订的只读快照。",
+            obj({**ORDER, "filename": S, "sha256": S, "revision": I}, ["order_id"]),
             OC,
         ),
+        Tool("open_sub_order", "在当前子工单节点派生或复用专属子单，scope 补填子模板开单字段；完工自动点亮父单。",
+             obj({**STEP, "intent": S, "scope": O}, ["order_id", "step"]), OC),
+        Tool("attach_sub_order", "将本人可见的同模板已归档子单作为不可变原件快照挂载到节点；原单后续变化不改写此快照。",
+             obj({**STEP, "child_order_id": S, "child_kind": S}, ["order_id", "step", "child_order_id"]), OC),
         Tool(
             "submit_step",
             "向指定交付步骤提交原件。每项文件择一提供文本或 Base64，单份最多 64 MiB。读取步骤可用 proposal 提供读取参数。",

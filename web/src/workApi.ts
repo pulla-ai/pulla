@@ -1,5 +1,7 @@
 import { request } from "./api";
 import type { Parameter } from "./connectors";
+import type { ParentChainNode, SubOrderStepState } from "./types/work";
+export type { ParentChainNode, SubOrderStepState } from "./types/work";
 import { t, type MessageKey } from "./i18n";
 
 const domainKeys: Record<string, MessageKey> = {
@@ -36,6 +38,8 @@ export interface Field {
   options?: string[];
 }
 export interface TemplateLampPreview {
+  sub_kind?: string;
+  sub_title?: string;
   id: string;
   label: string;
   kind: string;
@@ -148,7 +152,8 @@ export interface Lamp {
   description: string;
   state: string;
   kind: string;
-  provenance?: "system_issued" | "manual_verified" | "self_reported" | null;
+  provenance?: "system_issued" | "manual_verified" | "self_reported" | "sub_order" | null;
+  sub_order?: SubOrderStepState;
   is_fallback?: boolean;
   optional: boolean;
   stoppable: boolean;
@@ -166,6 +171,8 @@ export interface Lamp {
   method?: { skill: string; hint: string };
 }
 export interface Order {
+  parent_chain?: ParentChainNode[];
+  popped_from_sub_order?: { subject: string; parent_subject: string; step_label: string };
   result_summary?: string;
   kind: string;
   title: string;
@@ -294,6 +301,16 @@ export const orderPath = (kind: string, oid: string) =>
   "/api/work/" + encodeURIComponent(kind) + "/" + encodeURIComponent(oid);
 export const sharePath = (kind: string, oid: string) =>
   "/api/ledger/" + encodeURIComponent(kind) + "/" + encodeURIComponent(oid) + "/share";
+const subOrderPath = (order: Pick<Order, "kind" | "order_id">, step: string) =>
+  orderPath(order.kind, order.order_id) + "/steps/" + encodeURIComponent(step);
+export const spawnSubOrder = (order: Order, step: string, scope: Record<string, unknown>, session_id?: string) =>
+  post<{ parent: Order; child: Order; reused: boolean; focus?: Order }>(subOrderPath(order, step) + "/spawn-sub-order", { scope, session_id });
+export const attachSubOrder = (order: Order, step: string, child: Pick<Order, "kind" | "order_id">, session_id?: string) =>
+  post<Order>(subOrderPath(order, step) + "/attach-sub-order", { child_kind: child.kind, child_order_id: child.order_id, session_id });
+export const listAttachableSubOrders = (order: Order, step: string, q = "", offset = 0) =>
+  request<{ items: LedgerRow[]; total: number }>(subOrderPath(order, step) + "/attachable-sub-orders?" + new URLSearchParams({ q, offset: String(offset), limit: "10" }));
+export const focusSessionWork = (sid: string, kind: string, order_id: string) =>
+  post<Order>("/api/sessions/" + encodeURIComponent(sid) + "/focus-work", { kind, order_id });
 export const ledgerHistoryPath = (kind: string, oid: string) =>
   "/api/ledger/" + encodeURIComponent(kind) + "/" + encodeURIComponent(oid) + "/history";
 export const ledgerDialoguePath = (kind: string, oid: string) =>

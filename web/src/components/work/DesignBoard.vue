@@ -5,7 +5,7 @@ import { useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from "vue-router";
 import { api, request } from "../../api";
 import { droppedFiles, relativeName } from "../../droppedFiles";
 import { t } from "../../i18n";
-import { domainText, post, type Order } from "../../workApi";
+import { domainText, post, type Order, type CatalogueItem } from "../../workApi";
 import TemplateAccess from "../TemplateAccess.vue";
 import LampCanvas from "./LampCanvas.vue";
 import LampTrack from "./LampTrack.vue";
@@ -64,6 +64,19 @@ const priorSlots = computed<Config[]>(() => {
 });
 const materials = ref<Config[]>([]);
 const readonlySources = ref<Config[]>([]);
+const subTemplates = ref<CatalogueItem[]>([]);
+const subTemplate = computed(() => subTemplates.value.find(item => item.kind === lamp.value?.sub_kind));
+const subWarnings = computed(() => [...(detail.value.warnings || []), ...(audit.value?.warnings || [])].filter((item, i, list) => list.findIndex(x => x.message === item.message) === i));
+function selectSubTemplate(value: string) {
+  lamp.value.sub_kind = value;
+  lamp.value.sub_scope_map = {};
+  delete lamp.value.sub_route;
+}
+function mapSubField(name: string, value: string) {
+  lamp.value.sub_scope_map ||= {};
+  if (value) lamp.value.sub_scope_map[name] = value;
+  else delete lamp.value.sub_scope_map[name];
+}
 const skills = ref<{name: string; title: string}[]>([]);
 const skillSearch = ref("");
 const visibleSkills = computed(() => {
@@ -296,7 +309,8 @@ onMounted(async () => {
   if (!alive) return;
   poll = setInterval(refresh, 1600);
   try {
-    const [personal, enterprise] = await Promise.all([api.mySkills(), api.catalogSkills()]);
+    const [personal, enterprise, templates] = await Promise.all([api.mySkills(), api.catalogSkills(), request<{templates: CatalogueItem[]}>("/api/work/templates")]);
+    subTemplates.value = templates.templates;
     skills.value = [...new Map([...enterprise.skills, ...personal.skills].map(s => [s.name, s])).values()]
       .sort((a, b) => a.title.localeCompare(b.title));
     if (detail.value.manage_connectors) readonlySources.value = await request<Config[]>(base + "/readonly-sources");
@@ -423,7 +437,7 @@ function openCredentialSlot(slot: string, env: "test" | "prod") {
   )?.[0];
   const targetLamp =
     (matchingHandler && draft.value.slots.find((s: Config) => s.handler === matchingHandler)) ||
-    draft.value.slots.find((s: Config) => s.kind !== "delivery");
+    draft.value.slots.find((s: Config) => ["capture", "action"].includes(s.kind));
   if (targetLamp) {
     selected.value = targetLamp.id;
     forge();
@@ -443,7 +457,9 @@ function add(kind: string, index: number) {
   draft.value.slots.push({
     id,
     label:
-      kind === "delivery"
+      kind === "sub_order"
+        ? t("work.sub.kind")
+        : kind === "delivery"
         ? t("studio.board.newDeliveryStep")
         : kind === "external"
           ? t("studio.board.newExternalStep")
@@ -489,7 +505,7 @@ function setFilePart(index: number, key: 'name' | 'suffix', value: string) {
   values[index] = parts.name ? parts.name + suffix : suffix ? '*' + suffix : '';
   lamp.value.expected_files = values;
 }
-const fileDeclarationsReady = computed(() => !!draft.value.slots?.length && draft.value.slots.every((s: Config) => validFiles(s.expected_files)));
+const fileDeclarationsReady = computed(() => !!draft.value.slots?.length && draft.value.slots.every((s: Config) => s.kind === "sub_order" || validFiles(s.expected_files)));
 
 function changeKind(kind: string) {
   const s = lamp.value;
@@ -497,6 +513,15 @@ function changeKind(kind: string) {
   s.kind = kind;
   delete s.tool;
   changeHandler("");
+  if (kind === "sub_order") {
+    s.expected_files = [];
+    delete s.skill;
+    delete s.confirm;
+    s.sub_scope_map ||= {};
+    for (const r of draft.value.routes) r.confirm = (r.confirm || []).filter((id: string) => id !== s.id);
+  } else {
+    delete s.sub_kind; delete s.sub_route; delete s.sub_scope_map;
+  }
   if (!s.expected_files?.some((value: string) => value.trim())) s.expected_files = kind === "capture" ? ["snapshot.json"] : kind === "action" ? ["receipt.json"] : [];
 }
 
@@ -708,7 +733,7 @@ const drawerTitles = computed<Record<string, string>>(() => ({
 }));
 
 const switchOptions = computed<Record<string, string>>(() => ({
-  confirm: t("studio.board.switchConfirm"),
+  ...(lamp.value?.kind === 'sub_order' ? {} : { confirm: t("studio.board.switchConfirm") }),
   optional: t("studio.board.switchOptional"),
   stoppable: t("studio.board.switchStoppable"),
 }));
@@ -850,8 +875,32 @@ const switchOptions = computed<Record<string, string>>(() => ({
             <label class="field">{{ t("studio.board.stepDescLabel") }}<textarea v-model="lamp.description" rows="3" :placeholder="t('studio.board.stepDescPlaceholder')" /></label>
             <div class="kind-grid" :aria-label="t('studio.board.stepKindAria')">
               <button type="button" class="kind-opt" :class="{active: lamp.kind === 'delivery'}" :aria-pressed="lamp.kind === 'delivery'" @click="changeKind('delivery')">{{ t("studio.board.kindDelivery") }}</button>
-              <button type="button" class="kind-opt" :class="{active: lamp.kind !== 'delivery'}" :aria-pressed="lamp.kind !== 'delivery'" @click="forge">{{ t("studio.board.kindExternal") }}</button>
+              <button type="button" class="kind-opt" :class="{active: ['capture', 'action'].includes(lamp.kind)}" :aria-pressed="['capture', 'action'].includes(lamp.kind)" @click="forge">{{ t("studio.board.kindExternal") }}</button>
+              <button type="button" class="kind-opt" :class="{active: lamp.kind === 'sub_order'}" :aria-pressed="lamp.kind === 'sub_order'" @click="changeKind('sub_order')">▧ {{ t('work.sub.kind') }}</button>
             </div>
+            <section v-if="lamp.kind === 'sub_order'" class="sub-template-fields">
+              <p class="muted">{{ t('work.sub.contract') }}</p>
+              <label class="field">{{ t('work.sub.target') }}
+                <select :value="lamp.sub_kind || ''" @change="selectSubTemplate(($event.target as HTMLSelectElement).value)">
+                  <option value="" disabled>{{ t('work.sub.selectTarget') }}</option>
+                  <option v-if="lamp.sub_kind && !subTemplate" :value="lamp.sub_kind">{{ lamp.sub_kind }}</option>
+                  <option v-for="item in subTemplates.filter(item => item.kind !== draft.kind)" :key="item.kind" :value="item.kind">{{ item.title }}</option>
+                </select>
+              </label>
+              <label v-if="subTemplate" class="field">{{ t('work.sub.route') }}
+                <select v-model="lamp.sub_route"><option :value="undefined">{{ t('work.sub.defaultRoute') }}</option><option v-for="(label, id) in subTemplate.route_labels" :key="id" :value="id">{{ label }}</option></select>
+              </label>
+              <template v-if="subTemplate?.opening_fields?.length">
+                <strong>{{ t('work.sub.mapping') }}</strong><p class="muted">{{ t('work.sub.mappingHint') }}</p>
+                <label v-for="field in subTemplate.opening_fields" :key="field.name" class="field">{{ field.label || field.name }}{{ field.required ? ' *' : '' }}
+                  <select :value="lamp.sub_scope_map?.[field.name] || ''" @change="mapSubField(field.name, ($event.target as HTMLSelectElement).value)">
+                    <option value="">{{ t('work.sub.unmapped') }}</option><option value="intent">{{ t('work.sub.intent') }}</option>
+                    <option v-for="source in draft.opening_fields || []" :key="source.name" :value="source.name">{{ source.label || source.name }}</option>
+                  </select>
+                </label>
+              </template>
+              <p v-else-if="subTemplate" class="muted">{{ t('work.sub.noFields') }}</p>
+            </section>
             <div class="switch-list">
               <button
                 v-for="(label, k) in switchOptions"
@@ -862,7 +911,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
                 :aria-label="label"
                 :aria-describedby="k === 'confirm' && lamp.kind === 'delivery' ? 'delivery-confirm-hint' : undefined"
                 :aria-checked="
-                  k === 'confirm' ? lamp.kind === 'action' || route?.confirm?.includes(lamp.id) : !!lamp[k]
+                  k === 'confirm' ? lamp.kind === 'action' || !!route?.confirm?.includes(lamp.id) : !!lamp[k]
                 "
                 :disabled="k === 'confirm' && lamp.kind === 'action'"
                 @click="toggle(k)"
@@ -882,10 +931,10 @@ const switchOptions = computed<Record<string, string>>(() => ({
                 />
               </button>
             </div>
-            <button v-if="lamp.kind !== 'delivery'" class="btn soft" type="button" @click="forge">
+            <button v-if="['capture', 'action'].includes(lamp.kind)" class="btn soft" type="button" @click="forge">
               {{ t("studio.board.changeCapability", { name: capabilityName(lamp) }) }}
             </button>
-            <section class="required-files" :class="{ invalid: !validFiles(lamp.expected_files) }">
+            <section v-if="lamp.kind !== 'sub_order'" class="required-files" :class="{ invalid: !validFiles(lamp.expected_files) }">
               <strong>{{ t("studio.board.requiredFilesTitle") }} <span class="required-mark">*</span></strong>
               <p class="hint">{{ t("studio.board.requiredFilesHint") }}</p>
               <div v-for="(pattern, index) in (lamp.expected_files?.length ? lamp.expected_files : [''])" :key="index" class="file-declaration-row">
@@ -1205,6 +1254,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
               </li>
             </ul>
 
+            <section v-if="subWarnings.length" class="meta-section" role="status"><strong>{{ t('work.sub.warning') }}</strong><ul><li v-for="issue in subWarnings" :key="issue.message">{{ issue.message }}</li></ul></section>
             <div v-if="audit?.prod_issues?.length" class="meta-section"><strong>{{ t("studio.board.prodIssuesTitle") }}</strong><p v-for="issue in audit.prod_issues" :key="issue.message">{{ issue.message }} <button class="btn ghost compact" @click="fixIssue(issue)">{{ t("studio.board.fixNowBtn") }}</button></p></div>
             <div v-if="audit?.handlers && Object.keys(audit.handlers).length" class="meta-section">
               <strong>{{ t("studio.board.handlersAuditTitle") }}</strong>

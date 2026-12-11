@@ -20,7 +20,7 @@ from typing import Any, Callable, Literal, Protocol
 
 from pulla.work.errors import Conflict
 
-SlotKind = Literal["delivery", "capture", "action"]
+SlotKind = Literal["delivery", "capture", "action", "sub_order"]
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,9 @@ class SlotSpec:
     compare_step: str = ""
     connector_tool: str = ""
     credential_slot: str = ""
+    sub_kind: str = ""
+    sub_route: str = ""
+    sub_scope_map: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,12 @@ class BusinessPack:
 
     tags: tuple[str, ...] = ()
     connector_names: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self):
+        sub_orders = {s.id for s in self.slots if s.kind == "sub_order"}
+        for route in self.routes:
+            if extra := sub_orders.intersection(route.confirm):
+                raise ValueError("子工单节点不支持额外人工确认，请在子模板内部设置确认边界：" + "、".join(sorted(extra)))
 
     def metadata(self):
         return {"tags": list(self.tags), "domain": self.domain, "trigger_hint": self.trigger_hint,
@@ -212,6 +221,8 @@ class BusinessPack:
                     "expected_files": list(item.expected_files),
                     **({"handler": item.handler} if item.handler else {}),
                     **({"skill": item.skill} if item.skill else {}),
+                    **({"sub_kind": item.sub_kind, "sub_route": item.sub_route,
+                        "sub_scope_map": dict(item.sub_scope_map)} if item.kind == "sub_order" else {}),
                 }
                 for item in self.slots
             ],

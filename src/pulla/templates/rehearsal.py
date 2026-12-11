@@ -48,3 +48,18 @@ def rehearsal_pack(body, route_id, *, delayed=False):
         captures={s.id: SampleCapture() for s in pack.slots if s.kind == "capture"},
         actions={s.id: SampleAction(delayed) for s in pack.slots if s.kind == "action"},
     )
+
+
+def sub_order_samples(pack):
+    """Model child completion inside the rehearsal database, never run real child effects."""
+    routes = {}
+    for slot in pack.slots:
+        if slot.kind == "sub_order":
+            routes.setdefault(slot.sub_kind, set()).add(slot.sub_route or "standard")
+    return [load_pack({
+        "kind": kind, "title": "子工单归档预演",
+        "slots": [{"id": "sample", "label": "模拟归档", "kind": "delivery", "description": "仅用于预演",
+                   "expected_files": ["sub_order_preview.txt"]}],
+        "routes": [{"id": route, "label": "模拟完成", "steps": ["sample"]} for route in sorted(names)],
+        "goals": {route: "模拟完成" for route in names},
+    }) for kind, names in routes.items()]

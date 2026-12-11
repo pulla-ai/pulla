@@ -18,7 +18,7 @@ from pulla.work.handlers import HandlerRegistry
 from pulla.work.pack import BusinessPack, Route, SlotSpec
 
 KIND_RE = re.compile(r"^[a-z][a-z0-9_]*$")
-SLOT_KINDS = {"delivery", "capture", "action"}
+SLOT_KINDS = {"delivery", "capture", "action", "sub_order"}
 CONDITION_KEYS = {"truthy", "falsy", "any_present", "all_absent", "equals", "all", "any"}
 
 
@@ -83,6 +83,8 @@ def load_pack(
     slots = tuple(_slot(item) for item in _need_list(data, "slots"))
     if not slots:
         raise ValueError("至少要有一个槽位")
+    if any(s.kind == "sub_order" and s.sub_kind == kind for s in slots):
+        raise ValueError(f"发现循环嵌套：{kind} → {kind}")
     ids = [item.id for item in slots]
     if len(ids) != len(set(ids)):
         raise ValueError("槽位 id 不能重复")
@@ -312,13 +314,25 @@ def _slot(raw) -> SlotSpec:
     slot_id = _need_str(raw, "id")
     kind = raw.get("kind") or "delivery"
     if kind not in SLOT_KINDS:
-        raise ValueError(f"槽位「{slot_id}」的 kind 只能是 delivery、capture 或 action")
+        raise ValueError(f"槽位「{slot_id}」的 kind 只能是 delivery、capture、action 或 sub_order")
     handler = str(raw.get("handler") or "")
-    if kind == "delivery" and handler:
+    if kind in {"delivery", "sub_order"} and handler:
         raise ValueError(f"槽位「{slot_id}」是常规交付步骤，不应绑定处理器")
     tool = raw.get("tool")
     if not tool:
-        tool = "PutWorkSlot" if kind == "delivery" else ""
+        tool = {"delivery": "PutWorkSlot", "sub_order": "OpenSubOrder"}.get(kind, "")
+    sub_kind = raw.get("sub_kind") or ""
+    mapping = raw.get("sub_scope_map") or {}
+    if kind == "sub_order":
+        if raw.get("confirm"):
+            raise ValueError(f"子工单节点「{slot_id}」不支持额外人工确认，请在子模板内部设置确认边界")
+        if not isinstance(sub_kind, str) or not KIND_RE.fullmatch(sub_kind):
+            raise ValueError(f"槽位「{slot_id}」需要合法的子模板标识 sub_kind")
+        if not isinstance(raw.get("sub_route", ""), str):
+            raise ValueError("sub_route 必须是字符串")
+        if not isinstance(mapping, dict) or any(not isinstance(k, str) or not k.strip()
+                or not isinstance(v, str) or not v.strip() for k, v in mapping.items()):
+            raise ValueError("sub_scope_map 必须是子单字段到父单字段的字符串映射")
     return SlotSpec(
         id=slot_id,
         label=_need_str(raw, "label"),
@@ -327,7 +341,10 @@ def _slot(raw) -> SlotSpec:
         tool=str(tool),
         handler=handler,
         optional=raw.get("optional") is True, stoppable=raw.get("stoppable") is True,
-        expected_files=require_files(raw.get("expected_files"), raw.get("label") or slot_id),
+        expected_files=() if kind == "sub_order" else require_files(raw.get("expected_files"), raw.get("label") or slot_id),
+        sub_kind=sub_kind if kind == "sub_order" else "",
+        sub_route=str(raw.get("sub_route") or "") if kind == "sub_order" else "",
+        sub_scope_map=tuple(mapping.items()) if kind == "sub_order" else (),
         skill=str(raw.get("skill") or "").strip(),
         compare_step=str(raw.get("compare_step") or "").strip(),
         connector_tool=str(raw.get("connector_tool") or "").strip(),
@@ -368,6 +385,12 @@ def _dump_slot(item: SlotSpec) -> dict:
     }
     if item.handler:
         data["handler"] = item.handler
+    if item.kind == "sub_order":
+        data["sub_kind"] = item.sub_kind
+        if item.sub_route:
+            data["sub_route"] = item.sub_route
+        if item.sub_scope_map:
+            data["sub_scope_map"] = dict(item.sub_scope_map)
     for key in ("skill", "compare_step", "connector_tool", "credential_slot"):
         if value := getattr(item, key):
             data[key] = value

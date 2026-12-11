@@ -9,7 +9,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from pulla.templates.board import operate
-from pulla.templates.rehearsal import rehearsal_pack
+from pulla.templates.rehearsal import rehearsal_pack, sub_order_samples
 from pulla.work.declaration import load_pack
 from pulla.work.errors import Conflict
 from pulla.work.hashing import fingerprint
@@ -80,7 +80,7 @@ def run_trial(board, actor, tid, data):
     revision_dir = app.data_dir / directory / tid / fingerprint(body)
     if visual:
         revision_dir /= fingerprint(pack.routes[0].id)
-    svc = WorkService(revision_dir, Registry([pack]))
+    svc = WorkService(revision_dir, Registry([pack, *(sub_order_samples(pack) if visual else [])]))
     scope = dict(data.get("scope") or {})
     oid = data.get("order_id")
     op = data.get("op", "open")
@@ -89,7 +89,11 @@ def run_trial(board, actor, tid, data):
         oid = svc.open(actor, pack.kind, "在线预演", scope, approved_goal=goal)["order_id"]
     else:
         step = data.get("step")
-        if op == "deliver":
+        if op == "sub-order" and visual:
+            child = svc.spawn_sub_order(actor, pack.kind, oid, step)["child"]
+            svc.put(actor, child["kind"], child["order_id"], "sample", uploads={
+                "sub_order_preview.txt": "仅模拟子单归档与父单联动；未运行真实子模板，也未执行外部操作。".encode()})
+        elif op == "deliver":
             uploads = {name: "工单模板预演示例".encode() for name in pack.slot(step).expected_files} if visual else {}
             svc.put(actor, pack.kind, oid, step, data=data.get("data"), uploads=uploads)
         elif op == "capture" and visual:

@@ -36,11 +36,11 @@ BUILDER = {
     "ReadLampBoard": ("读取最新草稿、draft_no、材料地址与体检结果", {}),
     "ReadBoardMaterial": ("按 SHA 读取导入的原始材料", {"sha256": "string"}),
     "ApplyLampBoard": (
-        '原子级一次性声明或更新整块工单模板草稿（首次设计或整体重构首选）。board 含 title,kind,domain,trigger_hint,opening_fields,slots(每个步骤含id,label,description,kind,optional,stoppable,expected_files(所有类型节点必填，文件名/后缀列表如["report"]、["*.pdf"]或["report.md"]，不使用泛匹配*),handler,skill),routes(每条含id,label,steps,confirm),goals',
+        '原子级一次性声明或更新整块工单模板草稿（首次设计或整体重构首选）。board 含 title,kind,domain,trigger_hint,opening_fields,slots(每个步骤含id,label,description,kind,optional,stoppable,expected_files(delivery/capture/action 必填；sub_order 不填，文件名/后缀列表如["report"]、["*.pdf"]或["report.md"]，不使用泛匹配*),handler,skill,sub_kind(已发布子模板),sub_route,sub_scope_map(子字段到本单字段或intent的映射)),routes(每条含id,label,steps,confirm),goals',
         {"board": "object"},
     ),
     "UpsertLamp": (
-        '在选定路线新增或局部微调单个步骤。lamp 含 id,label,description,kind,optional,stoppable,expected_files(所有类型节点必填，文件名/后缀列表如["report"]、["*.pdf"]或["report.md"]，不使用泛匹配*),handler,skill',
+        '在选定路线新增或局部微调单个步骤。lamp 含 id,label,description,kind,optional,stoppable,expected_files(delivery/capture/action 必填；sub_order 不填，文件名/后缀列表如["report"]、["*.pdf"]或["report.md"]，不使用泛匹配*),handler,skill,sub_kind,sub_route,sub_scope_map',
         {"lamp": "object", "route": "string", "source": "string", "confirm": "boolean"},
     ),
     "ReorderLamps": ("调整指定路线的步骤顺序", {"route": "string", "steps": "array"}),

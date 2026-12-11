@@ -273,9 +273,51 @@ class Workbench:
                     break
         return picked
 
-    def refresh(self, actor, kind, oid):
+    def require_session_work_tree(self, actor, sid, kind, order_id):
+        session = self.sessions.store.get(actor, sid)
+        if session.get("work_kind") and session.get("work_id"):
+            self.work.require_same_work_tree(actor, session["work_kind"], session["work_id"], kind, order_id)
+
+    def focus_session_order(self, actor, sid, kind, order_id, *, popped=None):
+        self.require_session_work_tree(actor, sid, kind, order_id)
+        view = self.work.read(actor, kind, order_id)
+        self.sessions.store.set_work(actor, sid, order_id, kind)
+        if popped:
+            view["popped_from_sub_order"] = popped
+        turn = self.sessions.store.latest_turn(actor, sid)
+        if turn and turn["status"] == "running":
+            self.sessions.store.append_event(turn["id"], "work_focus", {"work": view, "kind": kind, "order_id": order_id})
+        return view
+
+    def refresh(self, actor, kind, oid, *, session_id=None):
         view = self.work.advance_captures(actor, kind, oid)
         self.app.skills.store.set_order_completed(kind, oid, view["goal_met"])
+        if view["goal_met"] and view.get("parent_chain"):
+            target = None
+            for node in reversed(view["parent_chain"]):
+                parent = self.work.read(actor, node["kind"], node["order_id"])
+                if not any(s["id"] == node["step"] and s["state"] == "done" for s in parent["steps"]):
+                    break
+                target = {**node, "next": parent["next"]}
+                self.app.skills.store.set_order_completed(node["kind"], node["order_id"], parent["goal_met"])
+                if not parent["goal_met"]:
+                    break
+            if target:
+                view["parent_lit"] = target
+                sessions = [self.sessions.store.get(actor, session_id)] if session_id else []
+                if not session_id:
+                    with self.sessions.store.tx(False) as db:
+                        sessions = [dict(r) for r in db.execute(
+                            "SELECT id,work_kind,work_id FROM chat_session WHERE actor=? AND work_kind=? AND work_id=?",
+                            (actor, kind, oid))]
+                for session in sessions:
+                    if (session.get("work_kind"), session.get("work_id")) != (kind, oid):
+                        continue
+                    popped = {"kind": kind, "order_id": oid, "subject": view["subject"],
+                              "parent_subject": target["subject"], "step_label": target["step_label"]}
+                    focused = self.focus_session_order(actor, session["id"], target["kind"], target["order_id"], popped=popped)
+                    if session_id:
+                        return focused
         return view
 
     def distill(self, actor, kind, oid):
@@ -503,6 +545,10 @@ def work_routes(board):
         op = args.get("op") or request.url.path.rsplit("/", 1)[-1]
         rev_param = request.query_params.get("revision")
         rev = int(rev_param) if rev_param not in (None, "") else None
+        if op == "attachable-sub-orders":
+            return JSONResponse(await run_in_threadpool(work.list_attachable_sub_orders, actor, kind, oid, step,
+                q=request.query_params.get("q", ""), limit=int(request.query_params.get("limit", 20)),
+                offset=int(request.query_params.get("offset", 0))))
         if "sha" in args and request.url.path.endswith("/text"):
             offset = int(request.query_params.get("offset", 0))
             limit = int(request.query_params.get("limit", 32000))
@@ -566,6 +612,26 @@ def work_routes(board):
             return JSONResponse(work.put_artifact(actor, kind, oid, bytes(data)))
         raw_body = await request.body()
         body = json.loads(raw_body) if raw_body and raw_body.strip() else {}
+        if body.get("session_id"):
+            board.sessions.store.require_session(actor, body["session_id"])
+        if op in {"spawn-sub-order", "attach-sub-order"}:
+            sid = body.get("session_id")
+            if sid:
+                board.sessions.store.require_session(actor, sid)
+            if op == "spawn-sub-order":
+                if sid:
+                    await run_in_threadpool(board.require_session_work_tree, actor, sid, kind, oid)
+                result = await run_in_threadpool(work.spawn_sub_order, actor, kind, oid, step,
+                    intent=body.get("intent"), scope=body.get("scope"), session_id=sid)
+                child = result["child"]
+                if sid:
+                    board.focus_session_order(actor, sid, child["kind"], child["order_id"])
+                    result["focus"] = await run_in_threadpool(board.refresh, actor, child["kind"], child["order_id"], session_id=sid)
+                return JSONResponse(result)
+            result = await run_in_threadpool(work.attach_sub_order, actor, kind, oid, step, body["child_kind"], body["child_order_id"])
+            if sid:
+                result = await run_in_threadpool(board.refresh, actor, kind, oid, session_id=sid)
+            return JSONResponse(result)
         if op == "confirm":
             work.confirm(actor, kind, oid, body.get("step") or body.get("stage"), body.get("revision"))
         elif op == "deliver":
@@ -616,7 +682,12 @@ def work_routes(board):
             return JSONResponse(await run_in_threadpool(board.distill, actor, kind, oid))
         elif op != "capture":
             raise Missing("未知工单操作")
-        return JSONResponse(await run_in_threadpool(board.refresh, actor, kind, oid))
+        return JSONResponse(await run_in_threadpool(board.refresh, actor, kind, oid, session_id=body.get("session_id")))
+
+    async def focus_work(request):
+        body = await request.json()
+        return JSONResponse(await run_in_threadpool(board.focus_session_order, app._actor(request),
+            request.path_params["session_id"], body["kind"], body["order_id"]))
 
     async def ledger(request):
         actor = app._actor(request)
@@ -675,6 +746,8 @@ def work_routes(board):
     root = "/api/work/{kind}/{order_id}"
     routes = [
         Route("/api/work/templates", app._catch(catalogue)),
+        Route("/api/sessions/{session_id}/focus-work", app._catch(focus_work), methods=["POST"]),
+        Route(root + "/steps/{step}/attachable-sub-orders", app._catch(order)),
     ]
     routes.append(Route("/api/work/open/continue", app._catch(continuation), methods=["POST"]))
     for path in ("open/options", "open/preview", "open/draft", "open/cancel", "open"):

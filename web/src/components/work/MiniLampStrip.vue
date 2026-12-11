@@ -37,7 +37,9 @@ function nudge(dir: -1 | 1) {
 
 function lampTitle(lamp: TemplateLampPreview, index: number): string {
   const kindLabel =
-    lamp.kind === "action"
+    lamp.kind === "sub_order"
+      ? t("work.sub.kind")
+      : lamp.kind === "action"
       ? t("work.miniStrip.kindAction")
       : lamp.kind === "capture"
         ? t("work.miniStrip.kindCapture")
@@ -81,7 +83,7 @@ watch(count, async () => {
             ]"
             :title="lampTitle(lamp, idx)"
           >
-            <span class="mini-bead">{{ idx + 1 }}</span>
+            <span class="mini-bead">{{ lamp.kind === "sub_order" ? "▧" : idx + 1 }}</span>
             <span class="mini-label">{{ lamp.label || t("work.unnamedStep") }}</span>
           </div>
         </template>

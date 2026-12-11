@@ -38,6 +38,7 @@ def catalogue(ctx):
                 "label": s.label,
                 "kind": s.kind,
                 "expected_files": list(s.expected_files),
+                **({"sub_kind": s.sub_kind} if s.kind == "sub_order" else {}),
             }
             for s in pack.slots
         ]
@@ -63,19 +64,25 @@ def order_kind(ctx, args):
     raise Missing("找不到可访问的工单")
 
 
-def order_card(ctx, view):
+def order_card(ctx, view, *, revision=None):
     result = select(
         view,
-        "kind order_id intent title subject revision status goal_met steps next frozen last_cascade unresolved_receipts can_write can_approve result_summary",
+        "kind order_id intent title subject revision current_revision historical status goal_met steps next frozen last_cascade unresolved_receipts can_write can_approve result_summary parent_chain parent_lit",
     )
+    if view.get("parent_lit"):
+        p = view["parent_lit"]
+        result["parent_lit"] = {**p, "web_url": ctx.base + "/ledger?" + urlencode({"kind": p["kind"], "order": p["order_id"], "in_progress": "1"})}
     result["web_url"] = (
         ctx.base
         + "/ledger?"
         + urlencode(
-            {"kind": view["kind"], "order": view["order_id"], "in_progress": "1"}
+            {"kind": view["kind"], "order": view["order_id"], "in_progress": "1",
+             **({"rev": revision} if revision is not None else {})}
         )
     )
-    if view.get("preview"):
+    if revision is not None:
+        result.update(can_write=False, can_approve=False)
+    if view.get("preview") and revision is None:
         preview = view["preview"]
         result["preview"] = {
             **select(preview, "step prepared target current_snapshot prior_executions"),
@@ -189,7 +196,8 @@ def with_file(ctx, result, args, *, archived=False):
     if len(hashes) != 1:
         raise ValueError("有多份同名原件，请提供文件摘要或在工单网页查看")
     read = ctx.ledger.artifact if archived else ctx.work.get_artifact
-    body = read(ctx.actor, result["kind"], result["order_id"], hashes.pop())
+    body = read(ctx.actor, result["kind"], result["order_id"], hashes.pop(),
+                **({"revision": args.get("revision")} if archived else {}))
     if len(body) > FILE_LIMIT:
         raise ValueError(f"原件超过 {FILE_LIMIT // (1024 * 1024)} MiB，请从工单网页下载")
     try:
@@ -207,13 +215,25 @@ def handle_order(ctx, name, a):
         return archive(ctx, a)
     kind = order_kind(ctx, a)
     actor, oid, step = ctx.actor, a["order_id"], a.get("step")
+    if name in {"open_sub_order", "attach_sub_order"}:
+        parent = ctx.work.store(kind).read(actor, oid)
+        spec = ctx.work.store(kind).pack_for(parent).slot(step)
+        if name == "open_sub_order":
+            ctx.access.require_template_use(actor, spec.sub_kind)
+            result = ctx.work.spawn_sub_order(actor, kind, oid, step, intent=a.get("intent"), scope=a.get("scope"))
+            child = result["child"]
+            return order_card(ctx, ctx.board.refresh(actor, child["kind"], child["order_id"]))
+        child_kind = a.get("child_kind") or spec.sub_kind
+        ctx.ledger.archived(actor, child_kind, a["child_order_id"])
+        ctx.work.attach_sub_order(actor, kind, oid, step, child_kind, a["child_order_id"])
+        return order_card(ctx, ctx.board.refresh(actor, kind, oid))
     if name == "get_order":
         try:
-            view = ctx.work.read(actor, kind, oid)
+            view = ctx.work.read(actor, kind, oid, revision=a.get("revision"))
         except Missing:
-            view = ctx.ledger.archived(actor, kind, oid)
-            return with_file(ctx, order_card(ctx, view), a, archived=True)
-        return with_file(ctx, order_card(ctx, view), a)
+            view = ctx.ledger.archived(actor, kind, oid, revision=a.get("revision"))
+            return with_file(ctx, order_card(ctx, view, revision=a.get("revision")), a, archived=True)
+        return with_file(ctx, order_card(ctx, view, revision=a.get("revision")), a)
     if name == "app_order_control" and a["op"] == "continue":
         parent = ctx.ledger.archived(actor, kind, oid)
         if a["revision"] != parent["revision"]:
@@ -229,7 +249,7 @@ def handle_order(ctx, name, a):
                 "request_id": a["request_id"],
             },
         )
-    store = ctx.work.writable(actor, kind, oid)
+    ctx.work.writable(actor, kind, oid)
     if name == "submit_step":
         if "proposal" in a:
             if a.get("files"):
@@ -268,9 +288,8 @@ def handle_order(ctx, name, a):
         if op == "resolve":
             if not a["request_id"] or not a["note"].strip():
                 raise ValueError("请选择要核实的写入请求，并填写核实依据")
-            store.resolve_pending(
-                actor,
-                oid,
+            ctx.work.resolve_pending(
+                actor, kind, oid,
                 step,
                 outcome=a["outcome"],
                 note=a["note"],
@@ -290,10 +309,10 @@ def handle_order(ctx, name, a):
     else:
         op, rev = a["op"], a["revision"]
         if op == "rename":
-            store.rename(actor, oid, a["subject"], revision=rev)
+            ctx.work.rename(actor, kind, oid, a["subject"], revision=rev)
         elif op == "confirm":
             ctx.work.confirm(actor, kind, oid, a["step"], rev)
         else:
-            method = {"skip": store.skip, "redo": store.redo, "close": store.drop}[op]
-            method(actor, oid, a["step"], a.get("reason"), revision=rev)
+            method = {"skip": ctx.work.skip, "redo": ctx.work.redo, "close": ctx.work.close_step}[op]
+            method(actor, kind, oid, a["step"], a.get("reason"), revision=rev)
     return order_card(ctx, ctx.board.refresh(actor, kind, oid))

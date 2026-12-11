@@ -218,7 +218,9 @@ def test_bound_turn_dispatch_and_archive(app, monkeypatch, scenario):
         def run(self, request, controller):
             assert request.permission_level == level
             prepare = next(tool.handler for tool in request.tools if tool.name == "PrepareWorkAction")
-            results.append(prepare({"kind": "other", "order_id": "unrelated", "step": "writeback",
+            with pytest.raises(ValueError, match="SwitchWorkOrder"):
+                prepare({"kind": "other", "order_id": "unrelated", "step": "writeback"})
+            results.append(prepare({"order_id": oid, "step": "writeback",
                                     "proposal": {"comment": "已归档", "simulate_pending": scenario == "pending"}}))
             return {"text": "已处理", "tool_trace": [], "model_configured": True, "runtime": self.name}
 

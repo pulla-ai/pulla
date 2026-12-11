@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pulla"
-version = "0.2.4"
+version = "0.2.5"
 description = "Self-hosted agent work orders with versioned deliverable files and human-confirmed connectors"
 license = { file = "LICENSE" }
 keywords = ["agents", "work-orders", "self-hosted", "enterprise-connectors"]

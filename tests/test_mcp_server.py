@@ -981,3 +981,33 @@ def test_file_limits_and_rejected_content():
     ]:
         with pytest.raises(ValueError):
             uploads([f])
+
+
+def test_mcp_nested_order_spawn_attach_and_parent_lit(site):
+    from test_sub_orders import declaration, opening
+    s = site
+    w = s.app.state.work
+    for kind, child in [("sub_leaf", None), ("sub_root", "sub_leaf")]:
+        w.registry.register(load_pack(declaration(kind, child, tail=bool(child))))
+    parent = opening(w, "sub_root", actor="owner")
+    token = s.create("owner")["token"]
+    child = s.tool(token, "open_sub_order", {"kind": "sub_root", "order_id": parent, "step": "part"})
+    assert child["parent_chain"][0]["order_id"] == parent
+    assert "sub_leaf" in child["web_url"]
+    result = s.tool(token, "submit_step", {"kind": "sub_leaf", "order_id": child["order_id"], "step": "file",
+        "files": [{"filename": "report.txt", "content_text": "final"}]})
+    assert result["goal_met"] and result["parent_lit"]["order_id"] == parent
+    assert "后续" in result["parent_lit"]["next"] and parent in result["parent_lit"]["web_url"]
+    second = opening(w, "sub_root", actor="owner")
+    attached = s.tool(token, "attach_sub_order", {"kind": "sub_root", "order_id": second, "step": "part", "child_order_id": child["order_id"]})
+    assert attached["steps"][0]["sub_order"]["mode"] == "attached"
+    assert attached["steps"][0]["files"][0]["filename"] == "report.txt"
+    assert s.tool(token, "open_sub_order", {"kind": "sub_root", "order_id": second, "step": "part"}, error=True)
+    revision = attached["steps"][0]["sub_order"]["revision"]
+    snapshot_args = {"kind": "sub_leaf", "order_id": child["order_id"], "revision": revision, "filename": "report.txt"}
+    snapshot = s.tool(token, "get_order", snapshot_args)
+    assert not snapshot["can_write"] and not snapshot["can_approve"]
+    w.redo("owner", "sub_leaf", child["order_id"], "file", "更新来源")
+    snapshot = s.tool(token, "get_order", snapshot_args)
+    assert snapshot["historical"] and snapshot["goal_met"] and snapshot["file"]["content_text"] == "final"
+    assert f"rev={revision}" in snapshot["web_url"]

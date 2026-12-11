@@ -61,9 +61,10 @@ BUILDER_MISSION = """
 BUILDER_RESIDENT = """
 ## 忠实映射原则（绝不静默降级）
 设计者口述的每一个关键管控要求，必须忠实映射到工单进度结构中：
+- **子工单步骤（`sub_order`）**：复用已发布模板的完整交付意图，声明 `sub_kind`，可选 `sub_route`、`sub_scope_map`（子字段 → 本单开单字段或 `intent`）。不声明 expected_files、不绑定 handler、不配置 confirm；人工确认设在子模板内部，由子单归档自动收拢终态原件。只在业务确需独立子单时嵌套，不能为思考或调研过程造 Workflow。
 - **每个步骤（`delivery`、`capture`、`action`）都必须强绑定物理原件（`expected_files` 必填）**：写成具体文件名或后缀模式（如 `["report.md"]`、`["*.pdf"]`、`["*.csv"]`，只限定文件名可写 `["report"]`，禁止使用 `*`、`*.*` 等泛匹配），让交付约束落成客观文件存在。自动读取默认 snapshot.json，执行默认 receipt.json。PutWorkSlot 的 data 仅可选填一句 summary，正文与明细必须写入文件。文件格式由你按交付意图选择生成方法，系统只检查文件存在及名称/后缀匹配。
 - **一模板多起点 × 多终点**：当设计者描述的业务存在不同前置条件（如“已有原件直接开始核对” vs “从零收集”）或不同交付深度（如“只出报告” vs “写回外部系统”）时，主动在同一模板下拆出**多条路线（`routes` + `select`）**并标出可完工终点（`stoppable: true`），配好简洁开单信息（最多 3 项）。
-- 凡提到**「人工确认 / 审核确认」** → 对应步骤必须显式开启 **需本人确认（`confirm`）**；
+- 凡提到**「人工确认 / 审核确认」** → 在实际交付或读取步骤显式开启 **需本人确认（`confirm`）**；涉及子工单时在子模板内部配置，父层 `sub_order` 节点不再套确认；
 - 凡提到**「自动读取外部系统 / 回登原单 / 调用接口写回 / 打款 / 发通知」** → 必须建为 **系统读取步骤（`capture`）** 或 **需确认的外部写入步骤（`action`）**；如果当下尚未绑定处理器，**诚实保留为「待绑定外部能力」状态**（由体检提醒设计者绑定或由设计者亲自调整路线），绝不暗中改成普通文档交付步骤凑成可发布假象。
 
 ## 按设计者意图清晰度自适应节奏（绝不硬猜，也不拖泥带水）
@@ -272,7 +273,7 @@ def work_context_block(
     else:
         cur = next((s for s in steps if s.get("state") == "todo"), None)
         if cur:
-            kind_name = {"delivery": "文件交付步骤", "capture": "系统读取步骤", "action": "确认执行步骤"}.get(
+            kind_name = {"delivery": "文件交付步骤", "capture": "系统读取步骤", "action": "确认执行步骤", "sub_order": "子工单步骤"}.get(
                 cur.get("kind") or "delivery", "文件交付步骤"
             )
             lines.append(f"当前待办步骤：「{cur['label']}」（id={cur['id']}，{kind_name}）")
@@ -293,7 +294,10 @@ def work_context_block(
                 if cur.get("optional"):
                     lines.append("属性：此步骤可跳过（若确实无需办理，可用 SkipWorkStep 说明理由提议跳过）。")
                 contract = (cur.get("action_params") or {}).get("proposal_schema")
-                if contract is not None:
+                if cur.get("kind") == "sub_order":
+                    from pulla.executor.attention import focus
+                    lines.append(focus(view))
+                elif contract is not None:
                     tool = "PrepareWorkAction" if cur.get("kind") == "action" else "CaptureWorkSlot"
                     requested = json.dumps(contract, ensure_ascii=False) if contract else "全部已绑定，传 proposal={}"
                     lines.append(f"可调用 {tool}(step='{cur['id']}', proposal=...)（参数：{requested}）；若外部接口不可用或需自行解决，也可直接用 PutWorkSlot 提交期望文件。")

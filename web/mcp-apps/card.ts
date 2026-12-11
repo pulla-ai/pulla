@@ -264,6 +264,11 @@ function order() {
     return;
   }
   el("h1", main, data.subject || data.intent || L("工单进度", "Work Order Progress"));
+  for (const parent of data.parent_chain || [])
+    action(main, L("返回：", "Return to: ") + parent.subject, "get_order", () => ({ kind: parent.kind, order_id: parent.order_id }), false, false);
+  if (data.parent_lit)
+    action(main, L("子单已完成，继续父单：", "Sub-order complete. Continue: ") + data.parent_lit.subject,
+      "get_order", () => ({ kind: data.parent_lit.kind, order_id: data.parent_lit.order_id }), false, false);
   el("p", main, data.goal_met ? L("已归档", "Archived") : data.next || L("正在办理", "In Progress"));
   if (data.last_cascade)
     el("p", main, L("连带重置 · ", "Cascade reset · ") + data.last_cascade.cleared_labels.join(sep));
@@ -283,6 +288,19 @@ function order() {
       row,
       s.waiting_confirm ? L("待本人确认", "Pending Confirm") : states[s.state] || s.state,
     ).className = "state";
+    if (s.sub_order) {
+      const child = s.sub_order;
+      el("p", row, L("子工单 · ", "Sub-order · ") + (child.subject || child.sub_title || child.sub_kind));
+      if (child.mode) el("small", row, child.mode === "attached"
+        ? L("归档快照 r", "Archive snapshot r") + child.revision : L("自动派生", "Derived order"));
+      if (child.has_fallback) el("p", row, L("含自述替代", "Includes self-reported evidence"));
+      if (child.frozen) el("p", row, L("子单等待外部回执，请先核对。", "Sub-order awaits an external receipt. Reconcile it first."));
+      if (child.order_id && child.can_access !== false)
+        action(row, L("查看子单", "View sub-order"), "get_order", () => ({ kind: child.sub_kind, order_id: child.order_id,
+          ...(child.mode === "attached" ? { revision: child.revision } : {}) }), false, false);
+      else if (child.can_access === false)
+        el("p", row, L("无权查阅子单详情；本单归档原件仍可查阅。", "Sub-order details are not accessible; copied originals remain available."));
+    }
     if (s.expected_files?.length)
       el("p", row, L("必交 · ", "Required · ") + s.expected_files.join(sep));
     for (const f of s.files ?? [])
@@ -294,7 +312,7 @@ function order() {
         false,
         false,
       );
-    if (data.can_approve === false) continue;
+    if (data.can_approve === false || s.sub_order?.frozen) continue;
     if (s.waiting_confirm && s.kind !== "action")
       orderControl(row, L("确认步骤交付", "Confirm Deliverable"), "confirm", s.id);
     if (["done", "skipped"].includes(s.state) || s.waiting_confirm)
@@ -384,6 +402,8 @@ function template() {
           ? "submit"
           : s.waiting_confirm
             ? "confirm"
+            : s.kind === "sub_order"
+              ? "sub-order"
             : s.kind === "action"
               ? "prepare"
               : s.kind === "capture"

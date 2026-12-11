@@ -50,10 +50,12 @@ const labels = computed<Record<string, string>>(() => ({
   skipped: t("studio.canvas.stateSkipped"),
 }));
 const addOptions = computed(() => [
+  { kind: "sub_order", title: t("work.sub.kind"), desc: t("work.sub.contract") },
   { kind: "delivery", title: t("studio.canvas.addDeliveryTitle"), desc: t("studio.canvas.addDeliveryDesc") },
   { kind: "external", title: t("studio.canvas.addExternalTitle"), desc: t("studio.canvas.addExternalDesc") },
 ]);
 const types = computed<Record<string, string>>(() => ({
+  sub_order: t("work.sub.kind"),
   delivery: t("studio.canvas.typeDelivery"),
   capture: t("studio.canvas.typeCapture"),
   action: t("studio.canvas.typeAction"),
@@ -154,8 +156,8 @@ function inspect(id: string) {
           :class="[
             'st-' + state(s.id),
             {
-              'sealed-pod': s.kind !== 'delivery',
-              'invalid-files': !order && !validFiles(s.expected_files),
+              'sealed-pod': ['capture', 'action'].includes(s.kind),
+              'invalid-files': !order && s.kind !== 'sub_order' && !validFiles(s.expected_files),
               'agent-flash': flash.includes(s.id),
               dragging: dragged === s.id,
               'drag-over': dragged && over === s.id && dragged !== s.id,
@@ -198,8 +200,9 @@ function inspect(id: string) {
               <span v-if="sources?.[s.id]" class="badge source">{{ sources[s.id] }}</span>
             </div>
             <div v-else-if="state(s.id) === 'todo'" class="trial-box trial-btns">
+              <button v-if="s.kind === 'sub_order'" class="btn warm sm" :disabled="busy" @click="emit('perform', 'sub-order', s.id)">{{ t('work.sub.simulate') }}</button>
               <button
-                v-if="s.kind === 'capture'"
+                v-else-if="s.kind === 'capture'"
                 class="btn warm sm"
                 :disabled="busy"
                 @click="emit('perform', 'capture', s.id)"

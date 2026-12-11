@@ -82,6 +82,15 @@ class Store(RecordStore):
 
     def save(self, db, doc, kind, detail):
         from pulla.work.ledger import index_order
+        # Clear live links together with the line revision; reverse references are
+        # cleaned by WorkService and always checked against this authoritative link.
+        affected = list(detail.get("cleared") or detail.get("left") or [])
+        stage = detail.get("stage")
+        if kind in {"slot_changed", "executed", "sub_order_reverted"} and stage in doc["line"]:
+            affected += doc["line"][doc["line"].index(stage) + 1:]
+        detached = self.detach_sub_orders(doc, dict.fromkeys(affected))
+        if detached:
+            detail = {**detail, "detached_sub_orders": [*detail.get("detached_sub_orders", []), *detached]}
         super().save(db, doc, kind, detail)
         index_order(db, doc, self.pack_for(doc), now())
 
@@ -168,10 +177,101 @@ class Store(RecordStore):
             ).fetchall()
         return [{"type": r[0], "id": r[1], "label": r[2] or "", "at": r[3] or ""} for r in rows]
 
+    def remove_reference(self, order_id, ref_type, ref_id):
+        with self.tx() as db:
+            db.execute("DELETE FROM work_reference WHERE work_id=? AND ref_type=? AND ref_id=?",
+                       (order_id, ref_type, ref_id))
+
+    def parent_slot_references(self, order_id):
+        return [tuple(r["id"].split(":", 2)) for r in self.references(order_id)
+                if r["type"] == "parent_slot" and len(r["id"].split(":", 2)) == 3]
+
+    @staticmethod
+    def detach_sub_orders(doc, steps):
+        links = doc.setdefault("sub_orders", {})
+        return [{"step": step, **links.pop(step)} for step in steps if step in links]
+
+    def bind_sub_order(self, actor, order_id, step, child_kind, child_order_id, *, mode="derived", attached_revision=None):
+        with self.tx() as db:
+            doc = self.load(db, actor, order_id)
+            line.require(doc, self.labels_for(doc), step)
+            spec = self.pack_for(doc).slot(step)
+            if spec.kind != "sub_order" or spec.sub_kind != child_kind or mode not in {"derived", "attached"}:
+                raise Conflict("子工单模板与节点声明不一致")
+            old = doc.get("sub_orders", {}).get(step)
+            if old:
+                if (old["kind"], old["order_id"], old["mode"]) == (child_kind, child_order_id, mode):
+                    return self.render(doc)
+                raise Conflict("此节点已绑定子工单，请先重做后再挂载")
+            if line.current(doc) != step:
+                raise Conflict("只能在当前待办节点派生或挂载子工单")
+            link = {"kind": child_kind, "order_id": child_order_id, "mode": mode,
+                    "attached_revision": attached_revision, "linked_by": actor, "linked_at": now()}
+            doc.setdefault("sub_orders", {})[step] = link
+            self.save(db, doc, "sub_order_linked", {"stage": step, **link})
+            return self.render(doc)
+
+    def complete_sub_order_slot(self, actor, order_id, step, *, child_kind, child_order_id,
+                                child_revision, child_subject, mode, truncated, has_fallback, child_files, blob_loader):
+        with self.tx() as db:
+            doc = self.load(db, actor, order_id)
+            link = doc.get("sub_orders", {}).get(step) or {}
+            if (link.get("kind"), link.get("order_id"), link.get("mode")) != (child_kind, child_order_id, mode):
+                raise Conflict("子工单绑定已改变，请刷新工单")
+            old = (doc["slots"].get(step) or {}).get("data", {}).get("sub_order") or {}
+            if (old.get("kind"), old.get("order_id"), old.get("revision")) == (child_kind, child_order_id, child_revision):
+                return self.render(doc)
+            if mode == "attached" and child_revision != link.get("attached_revision"):
+                raise Conflict("挂载修订不一致")
+            files, names = [], set()
+            for item in child_files:
+                name = PurePosixPath(item["filename"]).name
+                if name in names:
+                    name = f"{item['from_step']}-{name}"
+                base, suffix = name, 2
+                while name in names:
+                    name = f"{suffix}-{base}"
+                    suffix += 1
+                names.add(name)
+                sha = self.store_bytes(db, doc, blob_loader(item["sha256"]))
+                files.append({**item, "filename": name, "sha256": sha})
+            summary = {"kind": child_kind, "order_id": child_order_id, "revision": child_revision,
+                       "subject": child_subject, "mode": mode, "truncated": truncated, "has_fallback": has_fallback}
+            if not files:
+                sha = self.store_bytes(db, doc, (json.dumps(summary, ensure_ascii=False, indent=2) + "\n").encode())
+                files = [{"filename": "sub_order_summary.json", "sha256": sha, "type": "application/json"}]
+            value = {"provenance": "sub_order", "files": files,
+                     "data": {"summary": f"子工单「{child_subject}」已完工归档（修订 #{child_revision}）", "sub_order": summary}}
+            cleared = line.put(doc, self.labels_for(doc), step, value)
+            detached = self.detach_sub_orders(doc, cleared)
+            self.save(db, doc, "slot_changed", {"stage": step, "provenance": "sub_order", "slot_kind": "sub_order",
+                      "fallback": False, "result": value["data"], "files": files, "cleared": cleared,
+                      "detached_sub_orders": detached})
+            return self.render(doc) | {"detached_sub_orders": detached}
+
+    def uncomplete_sub_order_slot(self, actor, order_id, step, *, reason=""):
+        with self.tx() as db:
+            doc = self.load(db, actor, order_id)
+            if (doc.get("sub_orders", {}).get(step) or {}).get("mode") != "derived" or step not in doc["slots"]:
+                return self.render(doc)
+            line._frozen(doc, self.labels_for(doc))
+            line.protect_downstream(doc, self.labels_for(doc), step)
+            previous = doc["revision"]
+            doc["history"].append({"step": step, "value": doc["slots"].pop(step)})
+            doc["confirmed"].pop(step, None)
+            cleared = line.clear_after(doc, step)
+            detached = self.detach_sub_orders(doc, cleared)
+            doc["last_cascade"] = {"revision": previous + 1, "prev_revision": previous, "step": step,
+                                   "cleared": [step, *cleared], "action": "sub_order_reverted", "reason": reason}
+            self.save(db, doc, "sub_order_reverted", {"stage": step, "cleared": cleared, "reason": reason,
+                                                     "detached_sub_orders": detached})
+            return self.render(doc) | {"detached_sub_orders": detached}
+
     def open(self, db, actor, request_id, intent, scope, origin, *, approved_goal=None, opening_pack=None):
         pack = opening_pack or self.pack
         for spec in pack.slots:
-            require_files(spec.expected_files, spec.label)
+            if spec.kind != "sub_order":
+                require_files(spec.expected_files, spec.label)
         signature = fingerprint([intent, scope, str((origin or {}).get("continues") or "")])
         row = db.execute(
             "SELECT body FROM work WHERE owner=? AND request=?", (actor, str(request_id))
@@ -238,6 +338,8 @@ class Store(RecordStore):
             labels = pack_obj.labels()
             line.require(doc, labels, slot)
             spec = pack_obj.slot(slot)
+            if spec.kind == "sub_order":
+                raise Conflict("子工单节点需通过派生子单完工或手动挂载已归档子单来完成")
 
             def save(body):
                 return self.store_bytes(db, doc, body)
@@ -275,6 +377,7 @@ class Store(RecordStore):
             old = doc["slots"].get(slot)
             prev_rev = doc["revision"]
             cleared = line.put(doc, labels, slot, value)
+            detached = self.detach_sub_orders(doc, cleared)
             if cleared:
                 doc["last_cascade"] = {
                     "revision": prev_rev + 1,
@@ -299,9 +402,10 @@ class Store(RecordStore):
                         "provenance": "self_reported",
                         "slot_kind": spec.kind,
                         "fallback": spec.kind in {"capture", "action"},
+                        "detached_sub_orders": detached,
                     },
                 )
-            return self.change_result(doc, cleared)
+            return self.change_result(doc, cleared) | {"detached_sub_orders": detached}
 
     def confirm(self, actor, order_id, stage, revision):
         with self.tx() as db:
@@ -322,8 +426,9 @@ class Store(RecordStore):
             if revision is not None and revision != doc["revision"]:
                 raise Conflict("工单已更新，请重新核对")
             line.skip(doc, self.labels_for(doc), step, reason)
+            detached = self.detach_sub_orders(doc, [step])
             self.save(db, doc, "skipped", {"stage": step, "reason": reason, "by": actor})
-            return self.render(doc)
+            return self.render(doc) | {"detached_sub_orders": detached}
 
     def redo(self, actor, order_id, step, reason=None, *, rehearsal=False, revision=None):
         with self.tx() as db:
@@ -333,6 +438,7 @@ class Store(RecordStore):
             waiting = doc["pending"]
             prev_rev = doc["revision"]
             cleared = line.redo(doc, self.labels_for(doc), step, rehearsal=rehearsal)
+            detached = self.detach_sub_orders(doc, doc["line"][doc["line"].index(step):])
             if cleared:
                 doc["last_cascade"] = {
                     "revision": prev_rev + 1,
@@ -344,11 +450,11 @@ class Store(RecordStore):
                 }
             review = db.execute("DELETE FROM line_review WHERE work_id=? AND step=? AND revision=?",
                                 (order_id,step,doc["revision"]))
-            if cleared or waiting != doc["pending"] or review.rowcount:
+            if cleared or detached or waiting != doc["pending"] or review.rowcount:
                 self.save(
-                    db, doc, "redo", {"stage": step, "reason": reason, "cleared": cleared, "by": actor}
+                    db, doc, "redo", {"stage": step, "reason": reason, "cleared": cleared, "by": actor, "detached_sub_orders": detached}
                 )
-            return self.render(doc) | {"cleared": cleared}
+            return self.render(doc) | {"cleared": cleared, "detached_sub_orders": detached}
 
     def drop(self, actor, order_id, step, reason=None, *, revision=None):
         """This step and everything after it leave the line."""
@@ -357,8 +463,9 @@ class Store(RecordStore):
             if revision is not None and revision != doc["revision"]:
                 raise Conflict("工单已更新，请重新核对")
             left = line.close_step(doc, self.labels_for(doc), step)
+            detached = self.detach_sub_orders(doc, left)
             self.save(db, doc, "step_closed", {"stage": step, "reason": reason, "left": left})
-            return self.render(doc) | {"cleared": left}
+            return self.render(doc) | {"cleared": left, "detached_sub_orders": detached}
 
     def restore(self, actor, order_id, step, reason=None):
         with self.tx() as db:

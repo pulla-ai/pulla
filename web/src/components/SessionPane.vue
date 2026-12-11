@@ -558,6 +558,11 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
         if (event.type === "text" && typeof data.text === "string") {
           streamText.value = data.text;
         }
+        if (event.type === "work_focus" && data.work && detail.value?.id === sessionId) {
+          const nextWork = data.work as import("../workApi").Order;
+          detail.value = { ...detail.value, work: nextWork, work_kind: nextWork.kind, work_id: nextWork.order_id, work_card: undefined };
+          emit("updated", detail.value);
+        }
         if (event.type === "work_card" && data.card && detail.value && detail.value.id === sessionId) {
           detail.value = { ...detail.value, work_card: data.card as import("../workApi").WorkCard };
           emit("updated", detail.value);

@@ -326,7 +326,7 @@ class HarnessApp:
     def _error(self, exc, status=400):
         from starlette.responses import JSONResponse
 
-        return JSONResponse({"error": str(exc)}, status_code=status)
+        return JSONResponse({"error": str(exc), **({"detail": exc.detail} if hasattr(exc, "detail") else {})}, status_code=status)
 
     def _catch(self, handler):
         async def wrapped(request):

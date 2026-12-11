@@ -40,6 +40,7 @@ def new_order(line, needs_confirm, actions=(), *, plan=None, optional=()):
         actions=sorted(actions),
         optional=sorted(optional), skipped={},
         slots={},
+        sub_orders={},
         confirmed={},
         history=[],
         pending=None,

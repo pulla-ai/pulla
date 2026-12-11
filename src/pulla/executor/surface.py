@@ -51,7 +51,7 @@ class EngineSurface:
             )
             # Attach a full view so the executor can re-centre on what is still missing.
             view = self.service.read(actor, kind, delivery.order_id)
-            return view | {k: result[k] for k in ("cleared", "states") if k in result}
+            return view | {k: result[k] for k in ("cleared", "states", "parent_lit") if k in result}
         except (Blocked, Frozen, Conflict) as exc:
             store = self.service.store(kind)
             from pulla.work.records import now

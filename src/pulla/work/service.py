@@ -12,9 +12,11 @@ from pulla.work.errors import Conflict, Missing
 from pulla.work.pack import BusinessPack
 from pulla.work.registry import Registry
 from pulla.work.store import Store
+from pulla.work.sub_orders import SubOrders
+from threading import RLock
 
 
-class WorkService:
+class WorkService(SubOrders):
     """Isolate each work kind in SQLite files or scoped PostgreSQL relations."""
 
     def __init__(self, path, registry: Registry, *, access=None):
@@ -22,6 +24,8 @@ class WorkService:
         self.access = access or Access(frozenset())
         self.path = Path(path)
         self.registry = registry
+        self._sub_locks_guard = RLock()
+        self._sub_locks = {}
         self._stores = {
             pack.kind: Store(self.path / f"{pack.kind}.sqlite", pack, registry=registry)
             for pack in registry
@@ -129,6 +133,9 @@ class WorkService:
                             "optional": bool(spec.optional),
                             "stoppable": bool(spec.stoppable),
                             "expected_files": list(spec.expected_files),
+                            **({"sub_kind": spec.sub_kind,
+                                "sub_title": self.store(spec.sub_kind).pack.title if spec.sub_kind in self.kinds() else spec.sub_kind}
+                               if spec.kind == "sub_order" else {}),
                         }
                     )
             systems = []
@@ -165,28 +172,27 @@ class WorkService:
         store = self.store(kind)
         capture_notice = None
         while True:
-            with store.tx() as db:
-                doc = store.load(db, actor, order_id, access="approve")
-                from pulla.work.line import current
-                step = current(doc)
-                if doc["pending"] or not step or step in doc["slots"] or store.pack_for(doc).slot(step).kind != "capture":
-                    break
-                from pulla.work.parameters import proposal_fields
-                spec = getattr(store.pack_for(doc).captures[step], "spec", {})
-                if any(f["required"] for f in proposal_fields(spec)):
-                    break
-                try:
-                    store.capture_in(db, doc, step)
-                except Exception as exc:
-                    capture_notice = {"step": step, "message": str(exc)}
-                    break
-        view = store.read_view(actor, order_id)
+            doc = store.read(actor, order_id)
+            from pulla.work.line import current
+            step = current(doc)
+            if doc["pending"] or not step or step in doc["slots"] or store.pack_for(doc).slot(step).kind != "capture":
+                break
+            from pulla.work.parameters import proposal_fields
+            spec = getattr(store.pack_for(doc).captures.get(step), "spec", {})
+            if any(f["required"] for f in proposal_fields(spec)):
+                break
+            try:
+                self.capture(actor, kind, order_id, step)
+            except Exception as exc:
+                capture_notice = {"step": step, "message": str(exc)}
+                break
+        view = self.read(actor, kind, order_id)
         if capture_notice:
             view["capture_notice"] = capture_notice
         return view
 
     def skip(self, actor, kind, order_id, step, reason=None, revision=None):
-        return self.writable(actor, kind, order_id).skip(actor, order_id, step, reason, revision=revision)
+        return self._mutate("skip", actor, kind, order_id, step, reason, revision=revision)
 
     def template(self, kind: str):
 
@@ -237,7 +243,12 @@ class WorkService:
             )
 
     def read(self, actor, kind, order_id, revision=None):
-        view = self.store(kind).read_view(actor, order_id, revision=revision)
+        store = self.store(kind)
+        doc = store.read(actor, order_id)
+        if revision is None and doc.get("sub_orders"):
+            with self._tree_lock(kind, order_id):
+                self._reconcile_derived_sub_orders(actor, kind, doc)
+        view = store.read_view(actor, order_id, revision=revision)
         if not self.access.can_access_template(actor, kind):
             view.update(can_write=False, can_approve=False, actions={}, preview=None)
         return self._enrich_lineage(actor, view)
@@ -265,6 +276,12 @@ class WorkService:
                         if not self._lookup_brief(actor, source_id, kind=source_kind,
                                                   allow_enterprise=True, is_admin=is_admin):
                             continue
+                    if reference["type"] == "parent_slot":
+                        pk, po, _ = reference["id"].split(":", 2)
+                        try:
+                            self._visible_doc(actor, pk, po)
+                        except Missing:
+                            continue
                     visible.append(reference)
                 view["references"] = visible
             except Exception:
@@ -275,7 +292,7 @@ class WorkService:
                 actor,
                 continues["order_id"],
                 kind=continues.get("kind"),
-                allow_enterprise=allow_enterprise,
+                allow_enterprise=True,
                 is_admin=is_admin,
             )
             if parent:
@@ -285,7 +302,7 @@ class WorkService:
         view["continued_by"] = self._find_children(
             actor, oid, allow_enterprise=allow_enterprise, is_admin=is_admin
         )
-        return view
+        return self._enrich_sub_orders(actor, view)
 
     def _lookup_brief(
         self, actor: str, order_id: str, *, kind: str | None = None, allow_enterprise: bool = False, is_admin: bool = False
@@ -410,43 +427,41 @@ class WorkService:
         return store
 
     def put(self, actor, kind, order_id, slot, data=None, files=None, uploads=None):
-        return self.writable(actor, kind, order_id).put(actor, order_id, slot, data=data, files=files, uploads=uploads)
+        return self._mutate("put", actor, kind, order_id, slot, data=data, files=files, uploads=uploads)
 
-    def rename(self, actor, kind, order_id, subject):
-        self.writable(actor, kind, order_id).rename(actor, order_id, subject)
+    def rename(self, actor, kind, order_id, subject, *, revision=None):
+        self._mutate("rename", actor, kind, order_id, subject, revision=revision)
         return self.read(actor, kind, order_id)
 
     def confirm(self, actor, kind, order_id, stage, revision):
-        return self.writable(actor, kind, order_id).confirm(actor, order_id, stage, revision)
+        return self._mutate("confirm", actor, kind, order_id, stage, revision)
 
-    def redo(self, actor, kind, order_id, step, reason=None):
-        return self.writable(actor, kind, order_id).redo(actor, order_id, step, reason)
+    def redo(self, actor, kind, order_id, step, reason=None, *, revision=None):
+        return self._mutate("redo", actor, kind, order_id, step, reason, revision=revision)
 
-    def close_step(self, actor, kind, order_id, step, reason=None):
-        return self.writable(actor, kind, order_id).drop(actor, order_id, step, reason)
+    def close_step(self, actor, kind, order_id, step, reason=None, *, revision=None):
+        return self._mutate("drop", actor, kind, order_id, step, reason, revision=revision)
 
     def restore_step(self, actor, kind, order_id, step, reason=None):
-        return self.writable(actor, kind, order_id).restore(actor, order_id, step, reason)
+        return self._mutate("restore", actor, kind, order_id, step, reason)
 
     def capture(self, actor, kind, order_id, step, proposal=None):
-        return self.writable(actor, kind, order_id).capture(actor, order_id, step, proposal)
+        return self._mutate("capture", actor, kind, order_id, step, proposal)
 
     def prepare_action(self, actor, kind, order_id, step, proposal, *, editing_token=None):
-        return self.writable(actor, kind, order_id).prepare_action(actor, order_id, step, proposal, editing_token=editing_token)
+        return self._mutate("prepare_action", actor, kind, order_id, step, proposal, editing_token=editing_token)
 
     def submit_action(self, actor, kind, order_id, step, *, token=None, user_confirmed=False, authorize_dispatch=None):
-        return self.writable(actor, kind, order_id).submit_action(
-            actor, order_id, step, token=token, user_confirmed=user_confirmed, authorize_dispatch=authorize_dispatch
+        return self._mutate("submit_action", actor, kind, order_id, step, token=token, user_confirmed=user_confirmed, authorize_dispatch=authorize_dispatch
         )
 
     def reconcile(self, actor, kind, order_id, step, *, request_id: str | None = None):
-        return self.writable(actor, kind, order_id).reconcile(actor, order_id, step, request_id=request_id)
+        return self._mutate("reconcile", actor, kind, order_id, step, request_id=request_id)
 
     def resolve_pending(
-        self, actor, kind, order_id, step, *, outcome: str, note: str, request_id: str | None = None
+        self, actor, kind, order_id, step, *, outcome: str, note: str, request_id: str | None = None, revision=None
     ):
-        return self.writable(actor, kind, order_id).resolve_pending(
-            actor, order_id, step, outcome=outcome, note=note, request_id=request_id
+        return self._mutate("resolve_pending", actor, kind, order_id, step, outcome=outcome, note=note, request_id=request_id, revision=revision
         )
 
     def put_artifact(self, actor, kind, order_id, body: bytes):
@@ -459,7 +474,7 @@ class WorkService:
         return self.store(kind).history(actor, order_id, before=before, limit=limit, step=step)
 
     def delete(self, actor, kind, order_id):
-        return self.writable(actor, kind, order_id).delete(actor, order_id)
+        return self._mutate("delete", actor, kind, order_id)
 
     def locate(self, actor, order_id):
         """Find which pack owns this order for this actor."""

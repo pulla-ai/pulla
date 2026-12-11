@@ -14,6 +14,8 @@ from pulla.work.errors import Conflict, Missing, OpeningConfirmationRequired
 
 # Tools an executor may call. Core write/verify tools are on the work order, not here.
 TOOL_SPECS = {
+    "OpenSubOrder": "从当前 sub_order 步骤派生或进入专属子工单；缺开单字段时用 scope 补齐。完成子单后自动返回父工单。",
+    "SwitchWorkOrder": "在当前工单的同一棵派生工单树内显式切换焦点，kind 与 order_id 指定目标；不可切换到无关工单。返回 active_order_id 后再交付，切单不会隔离聊天历史。",
     "WorkTemplate": "看这个模块的办理线：每条线有哪些步骤、按什么顺序、每一步要交什么。",
     "OpenWork": "申请开一张工单。由本人在开单卡上确认终点后才真正开出。",
     "ReadWork": "读这张工单现在办到哪一步、还缺什么、下一步可以做什么。可传 revision 读取只读历史快照。上下文压缩后应先读它。",
@@ -98,6 +100,15 @@ class HarnessAdapter:
                 origin=arguments.get("origin"),
             )
         order_id = arguments.get("order_id")
+        if name in {"OpenSubOrder", "SwitchWorkOrder"}:
+            if name == "OpenSubOrder":
+                view = service.spawn_sub_order(actor, kind, order_id, arguments["step"],
+                    intent=arguments.get("intent"), scope=arguments.get("scope"))["child"]
+            else:
+                view = service.read(actor, kind, order_id)
+            return {"active_order_id": view["order_id"], "active_subject": view["subject"],
+                    "active_step_ids": [s["id"] for s in view["steps"] if s["state"] == "todo"],
+                    **view, "attention": focus(view)}
         if name == "ReadWork":
             view = self.surface.read(actor, order_id, kind=kind, revision=arguments.get("revision"))
             return view | {"attention": focus(view)}

@@ -52,6 +52,14 @@ const works = ref<WorkSummary[]>([]);
 const drafts = ref<{ id: string; title: string }[]>([]);
 const chooseDraft = ref("");
 const handoff = ref(false);
+const focusNotice = ref("");
+let focusNoticeTimer: ReturnType<typeof setTimeout>;
+function showFocusNotice(order?: Order) {
+  if (!order?.popped_from_sub_order) return;
+  focusNotice.value = t("work.sub.popped", { subject: order.subject || order.intent });
+  clearTimeout(focusNoticeTimer);
+  focusNoticeTimer = setTimeout(() => { focusNotice.value = ""; }, 6000);
+}
 
 const work = computed(() => session.value?.work as Order | undefined);
 const attention = computed(() => Boolean(work.value?.frozen || work.value?.steps?.some((s) => s.waiting_confirm)));
@@ -140,6 +148,8 @@ watch(
     launchMeta.value = undefined;
     draft.value = undefined;
     session.value = null;
+    focusNotice.value = "";
+    clearTimeout(focusNoticeTimer);
     opening.value = false;
     preselectedTemplate.value = "";
     handoff.value = false;
@@ -186,6 +196,7 @@ function updated(detail: ChatSessionDetail) {
   }
   const old = session.value;
   session.value = detail;
+  showFocusNotice(detail.work as Order | undefined);
   const bound = detail.work_id || detail.builder_id;
   if (
     (bound && ((old && bound !== (old.work_id || old.builder_id)) || !workSeen.value)) ||
@@ -205,7 +216,8 @@ async function sync() {
   await pane.value?.syncWork();
 }
 
-async function onWorkChanged(relay?: string) {
+async function onWorkChanged(relay?: string, focused?: Order) {
+  showFocusNotice(focused);
   if (relay) await pane.value?.relayWork(relay);
   else await sync();
 }
@@ -309,6 +321,7 @@ onMounted(() => {
 });
 onUnmounted(() => {
   clearInterval(timer);
+  clearTimeout(focusNoticeTimer);
   window.removeEventListener("focus", onWindowFocus);
   document.removeEventListener("visibilitychange", onWindowFocus);
 });
@@ -412,6 +425,7 @@ onUnmounted(() => {
       <BrowserPane embedded v-if="active === 'browser'" :status="session?.browser" @close="show('')" />
 
       <div v-else class="wb-body" :class="{ 'wb-run-body': Boolean(work?.steps), 'wb-opening-body': !work?.steps && (opening || session?.work_card?.type === 'opening') }">
+        <p v-if="focusNotice && work?.steps" class="notice-bar" role="status">{{ focusNotice }}</p>
         <LampTrack
           v-if="work?.steps"
           :order="work"

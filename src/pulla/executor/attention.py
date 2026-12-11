@@ -7,6 +7,17 @@ that names the missing fact. It does not score quality and it does not add a gat
 
 
 def focus(view: dict) -> str:
+    prefix = ""
+    if view.get("parent_chain"):
+        path = " › ".join([*(p["subject"] for p in view["parent_chain"]), view["subject"]])
+        prefix = f"当前位于子工单「{view['subject']}」（order_id={view['order_id']}；路径：{path}）。"
+    if popped := view.get("popped_from_sub_order"):
+        prefix += (f"子工单「{popped['subject']}」已完工归档，父工单「{view['subject']}」（order_id={view['order_id']}）"
+                   f"的「{popped['step_label']}」节点已自动点亮。当前焦点已切回父工单。")
+    return prefix + _focus(view)
+
+
+def _focus(view: dict) -> str:
     if view.get("historical"):
         return (
             f"当前读取的是工单 {view['order_id']} 的只读历史快照（修订 #{view.get('revision')}，"
@@ -28,6 +39,18 @@ def focus(view: dict) -> str:
     nxt = view.get("next") or "请先读取工单，确认当前缺少的交付。"
     current = next((step for step in view.get("steps", []) if step.get("state") == "todo"), None)
     if current:
+        if current.get("kind") == "sub_order":
+            sub = current.get("sub_order") or {}
+            if sub.get("frozen"):
+                return "子工单存在未决外部请求，请调用 OpenSubOrder 或 SwitchWorkOrder 进入子工单完成只读对账或人工核实。"
+            if sub.get("order_id"):
+                progress = sub.get("progress") or {}
+                return (f"子工单「{sub.get('subject', '')}」正在办理中（{progress.get('done', 0)}/{progress.get('total', 0)}），"
+                        "请调用 OpenSubOrder 或 SwitchWorkOrder 进入子工单继续推进。")
+            fields = "、".join(f["name"] for f in sub.get("missing_opening_fields", []))
+            return (f"当前待办「{current['label']}」（{current['id']}）是子工单节点，目标模板：{sub.get('sub_title', '')}。"
+                    "请调用 OpenSubOrder 派生并进入子工单，或等待办理人手动挂载归档子单。"
+                    + (f"需在 scope 中补填：{fields}。" if fields else ""))
         extra = []
         if current.get("waiting_confirm"):
             extra.append("正在等本人在步骤卡片上确认执行确认")

@@ -732,6 +732,12 @@ def markdown(share, *, events=None):
         lines.extend([f"历史修订 r{share.get('revision')}", ""])
     for step in share.get("steps") or []:
         lines.extend([f"## {step.get('label') or step.get('id')}", ""])
+        if step.get("kind") == "sub_order":
+            sub = step.get("sub_order") or (step.get("evidence") or {}).get("sub_order") or {}
+            mode = f"手动挂载 r{sub.get('revision')}" if sub.get("mode") == "attached" else "自动派生"
+            lines.extend([f"子工单：{sub.get('subject', '')} · {mode}", ""])
+            if sub.get("has_fallback"):
+                lines.extend(["> 提示：子工单包含自述替代步骤", ""])
         if step.get("is_fallback"):
             lines.extend(["> 来源：自述替代提交（非外部系统签发）", ""])
         summary = (step.get("evidence") or {}).get("summary")

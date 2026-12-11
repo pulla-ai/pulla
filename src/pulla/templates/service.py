@@ -64,6 +64,16 @@ class TemplateService:
     def _registry(self, body):
         return self.forge.registry(body, "prod") if self.forge else self.handlers
 
+    def published_graph(self, db):
+        from pulla.work.declaration import dump_declaration
+        graph = {p.kind: dump_declaration(p) for p in self.registry}
+        for item in self.store.list(db, include_archived=True):
+            if item["kind"]:
+                graph.pop(item["kind"], None)
+            if item["status"] == "published" and item["current_version"]:
+                graph[item["kind"]] = self.store.version(db, item["kind"], item["current_version"])["body"]
+        return graph
+
     def require_admin(self, actor: str) -> str:
         return self.access.require_admin(actor)
 
@@ -326,11 +336,11 @@ class TemplateService:
                     raise Conflict("此草稿已发布")
             if self.forge:
                 body.pop("sealed_services",None)
-                audit = self.forge.audit(db, template_id, body,seal=True)
+                audit = self.forge.audit(db, template_id, body, seal=True, published=self.published_graph(db))
                 body["audit_summary"] = audit
                 blockers = audit["issues"]
             else:
-                blockers = publish_blockers(body, self.handlers)
+                blockers = publish_blockers(body, self.handlers, self.published_graph(db))
             if blockers:
                 raise Conflict("还不能发布：" + blockers[0]["message"])
             kind = body["kind"]
@@ -524,6 +534,10 @@ class TemplateService:
                         "stoppable": bool(s.get("stoppable")),
                     }
                 )
+        for lamp in lamps:
+            if lamp["kind"] == "sub_order":
+                target = slots[lamp["id"]].get("sub_kind", "")
+                lamp.update(sub_kind=target, sub_title=self.registry.get(target).title if target in self.registry else target)
         return domain, len(routes), lamps
 
     def _summary(self, item: dict, *, db=None, verified=None) -> dict:
@@ -587,11 +601,17 @@ class TemplateService:
         if self.forge:
             try:
                 with self.store.tx(False) as db:
-                    audit = self.forge.audit(db, item["id"], body)
+                    audit = self.forge.audit(db, item["id"], body, published=self.published_graph(db))
             except (ValueError, SyntaxError) as exc:
                 audit = {"ok":False, "issues":[{"code":"invalid","message":str(exc)}], "handlers":{}}
             data["audit"] = audit
         data["issues"] = data.get("audit", {}).get("issues") if self.forge else self.issues(body)
+        from pulla.templates.schema import sub_order_audit
+        with self.store.tx(False) as db:
+            nested_issues, warnings = sub_order_audit(body, self.published_graph(db))
+        if not self.forge:
+            data["issues"].extend(nested_issues)
+        data["warnings"] = warnings
         data["ready"] = not data["issues"]
         data["focus"] = data["issues"][0]["message"] if data["issues"] else "草稿已齐，可以发布。"
         if conversation is not None:
@@ -618,7 +638,7 @@ class TemplateService:
         if not data["manage_connectors"]:
             data["draft"]["body"] = self._business_body(body)
             if "audit" in data:
-                data["audit"] = {k: data["audit"][k] for k in ("ok", "issues", "prod_ready", "test_ready", "checked_routes") if k in data["audit"]}
+                data["audit"] = {k: data["audit"][k] for k in ("ok", "issues", "warnings", "prod_ready", "test_ready", "checked_routes") if k in data["audit"]}
             data.pop("turns", None)
             if "materials" in data:
                 data["materials"] = [m for m in data["materials"] if m.get("uploaded_by") == actor]

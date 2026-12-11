@@ -147,6 +147,14 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
         _validate_slot_expected_files(slot)
         sid = slot["id"]
         old = next((s for s in body["slots"] if s["id"] == sid), None)
+        if (slot.get("kind") or (old or {}).get("kind")) == "sub_order":
+            if args.get("confirm") or slot.get("confirm"):
+                raise ValueError("子工单节点不支持额外人工确认，请在子模板内部设置确认边界")
+            # Changing a delivery node into a sub-order also removes its old gate.
+            for r in body["routes"]:
+                r["confirm"] = [s for s in r.get("confirm", []) if s != sid]
+            if old:
+                old.pop("confirm", None)
         if old is None:
             body["slots"].append(slot)
         else:

@@ -136,6 +136,8 @@ def call(ctx, full_name, args, meta):
         return {"templates": catalogue(ctx)}
     if name in {
         "open_order",
+        "open_sub_order",
+        "attach_sub_order",
         "get_order",
         "submit_step",
         "prepare_action",
