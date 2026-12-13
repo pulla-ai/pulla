@@ -1,6 +1,7 @@
 """The directory is configuration. Only a test or an authorized work-order stage calls a system."""
 import json
 import os
+from pathlib import Path
 
 import pytest
 from connector_endpoint import external as external
@@ -35,6 +36,29 @@ def system(client, base):
 
 def field(name, label, kind):
     return {"name": name, "label": label, "type": kind, "required": True, "description": "由办理人核对"}
+
+
+def test_settlement_lab_pack_roundtrip(tmp_path, external):
+    base, calls = external
+    pack = json.loads((Path(__file__).parents[1] / "docs/fixtures/settlement-lab.connector.json").read_text())
+    client = client_at(tmp_path / "lab")
+    # Only the test destination is redirected to this isolated, ephemeral TLS server.
+    pack["connector"]["base_url_test"] = base + "/test/v1"
+    pack["connector"]["allowed_hosts"].append("localhost")
+    imported = good(client.post("/api/connectors/import", json={"pack": pack, "confirm": True}))
+    cid = imported["id"]
+    root = "/api/connectors/" + cid
+    good(client.put(root, json={"credentials": {"test": {"app_key": "demo-app"}}}))
+    good(client.put("/api/me/connector-credentials/" + cid,
+                    json={"environment": "test", "credentials": {"staff_token": "demo-staff"}}))
+    trial = root + "/capabilities/"
+    good(client.post(trial + "statement/test", json={"parameters": {"statement_id": "ST-1127"}}))
+    body = {"statement_id": "ST-1127", "return_id": "RT-90", "amount_fen": 218000, "expected_version": 7}
+    result = good(client.post(trial + "claim/test", json={"parameters": body}))["result"]
+    assert result["receipt"]["received"] == body
+    assert [c[0] for c in calls] == [
+        "/test/v1/statements/ST-1127", "/test/v1/claims", "/test/v1/receipts/" + result["request_id"],
+    ]
 
 
 def payment():
@@ -298,7 +322,20 @@ def test_designer_binds_verified_capability_without_access_to_implementation(ext
     assert "po_id" in str(draft["issues"])
     assert lead.post(target + "/publish", json={"confirmed": True}).status_code == 409
     body["opening_fields"] = [{"name": "po_id", "required": True}]
-    assert good(lead.put(target + "/draft", json={"draft": body}))["ready"]
+    saved = good(lead.put(target + "/draft", json={"draft": body}))
+    assert saved["ready"]
+    from pulla.templates.board import operate
+    tid = target.split("/")[-1]
+    for actor, action in (("it", "BindConnectorCapability"), ("lead", "AdoptSealedLibraryTool")):
+        with pytest.raises(ValueError) as error:
+            operate(app.state.templates, actor, tid, action, {
+                "draft_no": saved["draft"]["draft_no"], "step": "receipt", "library_name": "erp.lookup",
+                "input_bindings": {"number": {"from": "wrong-source"}},
+            })
+        msg = str(error.value)
+        assert all(key in msg for key in ("必填：number", "po_id", "receipt", "scope", "slot_files", "const", "proposal")), msg
+        assert "fixture-secret" not in msg and "不支持 slot_data" in msg
+        assert app.state.templates.get(actor, tid)["draft"]["draft_no"] == saved["draft"]["draft_no"]
     assert good(lead.post(target + "/publish", json={"confirmed": True}))["version"] == 1
     assert not good(lead.get(target))["pending_publication"] and len(calls) == 1
     assert good(member.get("/api/work/templates"))["templates"][0]["connector_names"] == ["采购系统"]

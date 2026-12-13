@@ -40,6 +40,18 @@ def _chat_request(tmp_path: Path, **overrides) -> TurnRequest:
     return TurnRequest(**defaults)
 
 
+@pytest.mark.parametrize("profile", ["chat", "template"])
+def test_no_local_model_quota(tmp_path, monkeypatch, profile):
+    pytest.importorskip("claude_agent_sdk")
+    monkeypatch.setenv("PULLA_MAX_TURNS", "1")
+    monkeypatch.setenv("PULLA_MAX_BUDGET_USD", "0.01")
+    req = _chat_request(tmp_path, profile=profile)
+    opts = build_options(req, credential=ModelCredential(api_key="fixture-key-test", model="claude-sonnet-5-5"))
+    assert req.max_seconds is None
+    assert opts.max_turns is None
+    assert opts.max_budget_usd is None
+
+
 def test_build_options_uses_claude_code_preset_and_enables_tasks_for_chat(tmp_path, monkeypatch):
     pytest.importorskip("claude_agent_sdk")
     monkeypatch.delenv("PULLA_MODEL_BETAS", raising=False)
@@ -1158,6 +1170,165 @@ def test_sdk_resume_failure_auto_rotates_to_fresh_session(tmp_path):
     assert getattr(seen_options[1], "resume", None) is None
     assert getattr(seen_options[1], "session_id", None)
     assert any(e.type == "status" and e.data.get("phase") == "recovering" for e in events)
+
+
+def test_p1_1_effective_cwd_relative_paths_and_denied_scope_memory(tmp_path):
+    from pulla.accounts.file_access import FileAccess
+    from pulla.accounts.paths import account_session_dir
+    from pulla.sdkhost.sandbox import SandboxRoots, bash_requires_explicit_confirm, decide_tool
+    from pulla.sessions.store import SessionStore
+
+    store = SessionStore(tmp_path / "sessions.db")
+    created = store.create("alice", title="p1-1", workspace=str(tmp_path))
+    sid = created["id"]
+    ws = account_session_dir(tmp_path, "alice", sid, create=True)
+    store.set_workspace("alice", sid, str(ws))
+    (ws / "work").mkdir(parents=True, exist_ok=True)
+    (ws / "uploads").mkdir(parents=True, exist_ok=True)
+    (ws / "uploads" / "a.csv").write_text("col\n1\n")
+    other = account_session_dir(tmp_path, "alice", "other_session", create=True)
+    (other / "secret.txt").write_text("top-secret")
+
+    access = FileAccess(tmp_path, "alice", sid, ws, store)
+    roots = SandboxRoots(workspace=ws, data_root=tmp_path)
+
+    # 1. `cd work && python3 run.py ../uploads/a.csv` resolves INSIDE workspace -> no cross-dir approval!
+    in_ws_cmd = "cd work && python3 run.py ../uploads/a.csv"
+    assert access.needs("Bash", {"command": in_ws_cmd}) == []
+    assert bash_requires_explicit_confirm(in_ws_cmd, container_envelope=True) is False
+    dec_in_container = decide_tool(
+        "Bash",
+        {"command": in_ws_cmd},
+        roots,
+        allow_bash=True,
+        allow_fs=True,
+        container_envelope=True,
+        file_access=access,
+    )
+    assert dec_in_container.action == "allow"
+    dec_in_local = decide_tool(
+        "Bash",
+        {"command": in_ws_cmd},
+        roots,
+        allow_bash=True,
+        allow_fs=True,
+        permission_level="full_auto",
+        container_envelope=False,
+    )
+    assert dec_in_local.action == "allow"
+
+    # 2. `cd work && cat ../../other_session/secret.txt` escapes workspace -> STILL triggers approval!
+    escape_cmd = "cd work && cat ../../other_session/secret.txt"
+    needed = access.needs("Bash", {"command": escape_cmd})
+    assert needed == [("/pulla/sessions/other_session/secret.txt", "read")]
+    assert bash_requires_explicit_confirm(escape_cmd, container_envelope=True) is True
+    dec_escape = decide_tool(
+        "Bash",
+        {"command": escape_cmd},
+        roots,
+        allow_bash=True,
+        allow_fs=True,
+        container_envelope=True,
+        file_access=access,
+    )
+    assert dec_escape.action == "confirm"
+
+    # 3. Once user denies a scope, repeating the same scope returns immediate deny (no re-prompt)
+    access.deny("/pulla/sessions/other_session/secret.txt", "read")
+    assert access.is_denied("/pulla/sessions/other_session/secret.txt", "read") is True
+    # Even a fresh FileAccess instance for the same session remembers the denial!
+    access2 = FileAccess(tmp_path, "alice", sid, ws, store)
+    dec_denied = decide_tool(
+        "Bash",
+        {"command": escape_cmd},
+        roots,
+        allow_bash=True,
+        allow_fs=True,
+        container_envelope=True,
+        file_access=access2,
+    )
+    assert dec_denied.action == "deny"
+    assert "用户已拒绝访问" in dec_denied.reason
+    dec_req_denied = decide_tool(
+        "RequestFileAccess",
+        {"source": "container", "path": "/pulla/sessions/other_session/secret.txt", "mode": "read"},
+        roots,
+        allow_bash=True,
+        allow_fs=True,
+        container_envelope=True,
+        file_access=access2,
+    )
+    assert dec_req_denied.action == "deny"
+
+    # Explicit grant clears the denial
+    access2.grant("/pulla/sessions/other_session/secret.txt", "read")
+    assert access2.is_denied("/pulla/sessions/other_session/secret.txt", "read") is False
+    assert access2.needs("Bash", {"command": escape_cmd}) == []
+
+
+def test_p1_3_progress_events_and_interrupt_summary(tmp_path):
+    import threading
+    import time as _time
+    from pulla.server.app import create_app
+    from pulla.templates.access import Access
+
+    app = create_app(tmp_path, access=Access(frozenset({"admin"})), environ={})
+    sessions = app.state.harness.sessions
+    sess = sessions.create("alice", title="长任务进度测试")
+    sid = sess["id"]
+    oid = app.state.work.open(
+        "alice", "issue_triage", "排查超时", {"goal": "verified", "ticket_id": "INC-1001"}, approved_goal="verified"
+    )["order_id"]
+    app.state.work.capture("alice", "issue_triage", oid, "snapshot")
+    app.state.work.put("alice", "issue_triage", oid, "evidence", uploads={"evidence.txt": b"log"})
+    app.state.work.put("alice", "issue_triage", oid, "report", uploads={"report.md": b"report"})
+    app.state.work.prepare_action("alice", "issue_triage", oid, "writeback", {"comment": "preview only"})
+    sessions.bind_work("alice", sid, "issue_triage", oid)
+
+    started_evt = threading.Event()
+    release_evt = threading.Event()
+
+    class _SlowProgressRuntime:
+        name = "sdk"
+
+        def run(self, request, controller):
+            controller.emit("status", phase="retrying", retry_reason="模型限流，自动重试（第 1 次）", retry_count=1)
+            controller.emit("tool", phase="start", name="Write", arguments={"file_path": "outputs/recon.xlsx"})
+            controller.emit("tool", phase="end", name="Write", arguments={"file_path": "outputs/recon.xlsx"}, ok=True)
+            started_evt.set()
+            release_evt.wait(timeout=5)
+            return {"text": "", "status": "stopped", "tool_trace": [], "runtime": "sdk"}
+
+        def interrupt(self, session_id):
+            release_evt.set()
+
+    sessions._runtime = lambda cred=None: _SlowProgressRuntime()
+    turn = sessions.start_turn("alice", sid, "开始对账")
+    tid = turn["turn_id"]
+    assert started_evt.wait(timeout=3)
+
+    # Mid-turn session fetch exposes live turn_progress + preview_not_sent external state
+    mid = sessions.get("alice", sid)
+    assert mid["turn_progress"]["retry_reason"] == "模型限流，自动重试（第 1 次）"
+    assert "recon.xlsx" in mid["turn_progress"]["produced_files"]
+    assert mid["turn_progress"]["pending_external"]["state"] == "preview_not_sent"
+
+    # Turn event stream contains structured progress events
+    ev_page = sessions.turn_events("alice", sid, tid, 0)
+    prog_events = [e for e in ev_page["events"] if e["type"] == "progress"]
+    assert prog_events
+    assert any("recon.xlsx" in (e["data"].get("produced_files") or []) for e in prog_events)
+    assert any(e["data"].get("retry_reason") for e in prog_events)
+
+    # Stopping persists interrupt_summary so reloading the session shows exact external state
+    sessions.interrupt("alice", sid, tid)
+    _time.sleep(0.05)
+    after = sessions.get("alice", sid)
+    summary = after["last_interrupt_summary"]
+    assert summary["status"] == "stopped"
+    assert "recon.xlsx" in summary["produced_files"]
+    assert summary["external_state"] == "preview_not_sent"
+    assert summary["pending_external"]["step"] == "writeback"
 
 
 

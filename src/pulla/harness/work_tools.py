@@ -22,7 +22,7 @@ DISCOVERY = {
         {"query": "string", "domain": "string", "kind": "string"},
     ),
     "ReadArchivedWork": (
-        "读取已归档事实（可传 revision 看历史修订）；可用 copy_sha256 复制原件至 imports/",
+        "用 SearchWorkLedger 同一条结果的 kind 和 order_id 读取归档（可传 revision 看历史修订）；可用 copy_sha256 复制原件至 imports/",
         {"kind": "string", "order_id": "string", "step": "string", "revision": "integer", "copy_sha256": "string"},
     ),
 }
@@ -62,7 +62,7 @@ BUILDER = {
         {"handler": "string", "library_name": "string", "title": "string", "description": "string"},
     ),
     "AdoptSealedLibraryTool": (
-        "选用企业连接器或封印库能力，可绑定到指定 step，并用 input_bindings 选择业务入参来源",
+        "选用企业连接器或封印库能力，可绑定到指定 step，并用 input_bindings 按参数名映射来源，例如 {\"参数名\":{\"from\":\"scope\",\"key\":\"开单字段名\"}}",
         {"library_name": "string", "as_name": "string", "step": "string", "input_bindings": "object"},
     ),
 }
@@ -82,7 +82,7 @@ CONNECTOR_TOOLS = {
         "driver": "string", "default_output_file": "string", "param_schema": "array", "spec": "object", "timeout_seconds": "integer"}),
     "TestConnectorCapability": ("使用测试凭证和样例参数真实运行。查看脱敏请求、回执及脚本日志", {
         "connector_slug": "string", "name": "string", "parameters": "object"}),
-    "BindConnectorCapability": ("把已试跑能力绑定到当前模板步骤，需提供刚读取的草稿版本", {
+    "BindConnectorCapability": ("把已试跑能力绑定到当前模板步骤，需提供刚读取的草稿版本。input_bindings 按参数名映射，from 取 scope、proposal、slot_files 或 const", {
         "connector_slug": "string", "capability_name": "string", "step": "string", "input_bindings": "object", "draft_no": "integer"}),
 }
 
@@ -98,7 +98,8 @@ CREDENTIAL_TOOLS = {
 }
 
 
-REQUIRED_CONNECTOR_ARGS = {
+REQUIRED_TOOL_ARGS = {
+    "ReadArchivedWork": ["kind", "order_id"],
     "UpsertEnterpriseConnector": ["slug"],
     "RegisterConnectorMcpSource": ["name", "transport"],
     "SaveConnectorCapability": ["connector_slug", "name", "kind", "driver", "default_output_file", "spec"],
@@ -116,8 +117,8 @@ def _tool(name, title, fields, call):
         if prop["type"] == "array":
             prop["items"] = {"type": "object" if key in {"auth_schema", "param_schema"} else "string"}
     schema = {"type": "object", "properties": properties}
-    if name in REQUIRED_CONNECTOR_ARGS:
-        schema["required"] = REQUIRED_CONNECTOR_ARGS[name]
+    if name in REQUIRED_TOOL_ARGS:
+        schema["required"] = REQUIRED_TOOL_ARGS[name]
     return InProcessTool(name, title, schema, call, auto_allow=True)
 
 
@@ -177,7 +178,7 @@ def connector_tools(board, actor, sid, tid=None):
         fields = (CONNECTOR_TOOLS | CREDENTIAL_TOOLS)[name][1]
         if set(args) - fields.keys():
             raise ValueError("参数包含未声明字段，请通过安全表单录入凭证")
-        missing = set(REQUIRED_CONNECTOR_ARGS.get(name, [])) - args.keys()
+        missing = set(REQUIRED_TOOL_ARGS.get(name, [])) - args.keys()
         if missing:
             raise ValueError("缺少参数：" + ", ".join(sorted(missing)))
         slug = args.get("connector_slug") or args.get("slug")

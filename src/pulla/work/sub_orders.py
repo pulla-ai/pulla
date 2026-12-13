@@ -10,7 +10,6 @@ from threading import RLock
 from pulla.work import archive, line
 from pulla.work.errors import Conflict, Frozen, Missing
 from pulla.work.ledger import Ledger
-from pulla.work.view import _slot_provenance
 
 
 class MissingOpeningFields(ValueError):
@@ -149,28 +148,17 @@ class SubOrders:
                 result["parent_lit"] = parent
             return result
 
-    @staticmethod
-    def _collect_child_terminal_files(child_doc, child_pack):
-        files, fallback = [], False
-        for step, state in line.states(child_doc).items():
-            if state != line.DONE:
-                continue
-            value = child_doc["slots"].get(step) or {}
-            kind = child_pack.slot(step).kind
-            fallback |= (kind in {"capture", "action"} and _slot_provenance(child_doc, step, kind, value) == "self_reported")
-            fallback |= bool(value.get("data", {}).get("sub_order", {}).get("has_fallback"))
-            files.extend({**f, "from_step": step} for f in value.get("files", []))
-        return files, bool(fallback)
-
     def _complete_child(self, parent, step, child, mode):
         ck, co = child["kind"], child["order_id"]
         cs = self.store(ck)
-        files, fallback = self._collect_child_terminal_files(child, cs.pack_for(child))
+        view = cs.render(child)
+        files = [{**file, "from_step": row["id"]} for row in view["steps"]
+                 if row["state"] == line.DONE for file in row["files"]]
         ps = self.store(parent["kind"])
         result = ps.complete_sub_order_slot(
             parent["owner"], parent["order_id"], step, child_kind=ck, child_order_id=co,
             child_revision=child["revision"], child_subject=child.get("subject") or child["intent"],
-            mode=mode, truncated=child["line"] != child.get("plan", child["line"]), has_fallback=fallback,
+            mode=mode, outcome=view["outcome"],
             child_files=files, blob_loader=lambda sha: cs.data(child["owner"], co, sha))
         self._cleanup_detached(parent["kind"], parent["order_id"], parent, ps.read(parent["owner"], parent["order_id"]))
         return result
@@ -353,13 +341,14 @@ class SubOrders:
                 info["can_access"] = False
                 continue
             info.update(can_access=True, sub_title=self.store(child["kind"]).pack_for(child).title)
-            if info.get("mode") == "attached":
+            if info.get("mode") == "attached" or view.get("historical"):
                 info["latest_revision"] = child["revision"]
                 continue
             state = line.states(child)
             current = line.current(child)
             info.update(subject=child.get("subject") or child["intent"], status=archive.status(child),
-                        progress={"done": sum(s in {line.DONE, line.SKIPPED} for s in state.values()), "total": len(state)},
+                        progress={"done": sum(s == line.DONE for s in state.values()),
+                                  "skipped": sum(s == line.SKIPPED for s in state.values()), "total": len(state)},
                         current_step_label=self.store(child["kind"]).labels_for(child).get(current, ""), frozen=self._child_frozen(child))
             if info["frozen"]:
                 view.get("actions", {}).pop("SkipWorkStep", None)

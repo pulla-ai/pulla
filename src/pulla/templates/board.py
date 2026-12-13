@@ -14,6 +14,27 @@ def _validate_slot_expected_files(slot: dict) -> None:
     slot["expected_files"] = [item.strip() for item in raw]
 
 
+def _binding_help(body, tool):
+    # Describe the contract only. Never include spec, credentials or draft values.
+    spec = tool.get("spec") or {}
+    fields = tool.get("param_schema") or spec.get("param_schema") or []
+    required = [f["name"] for f in fields if f.get("required")]
+    params = [f"{f['name']}({f['type']})" for f in fields] or spec.get("parameters", [])
+    opening = [f["name"] for f in body.get("opening_fields", []) if isinstance(f, dict) and f.get("name")]
+    slots = [s["id"] for s in body["slots"]]
+    typed = bool(tool.get("connector_id")) or "param_schema" in spec or "spec" not in tool
+    sources = "scope(key=开单字段)、proposal(办理时填写)、const(value=固定值)、slot_files(slot=前序步骤 ID，仅文件或文本)"
+    if typed:
+        sources += "（类型化能力不支持 slot_data）"
+    else:
+        sources += "、slot_data(slot=前序步骤 ID)"
+    return (
+        f"目标参数：{', '.join(params) or '无'}；必填：{', '.join(required) or '无'}。"
+        f"可用来源：{sources}。开单字段：{', '.join(opening) or '无'}；草稿步骤 ID：{', '.join(slots) or '无'}。"
+        'input_bindings 格式 {"参数名":{"from":"scope","key":"开单字段名"}}，仅绑定已声明参数，request 由系统生成。'
+    )
+
+
 def operate(templates, actor, tid, name, args, *, editor="human"):
     if name in {"ForgeSealedHandler", "TestSealedHandler", "SaveToSealedLibrary"}:
         templates.access.require_connector_admin(actor)
@@ -210,33 +231,48 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
     elif name in {"AdoptSealedLibraryTool", "BindConnectorCapability"}:
         if name == "BindConnectorCapability":
             templates.access.require_connector_admin(actor)
-            if not any(s["id"] == args.get("step") for s in body["slots"]):
-                raise ValueError("找不到要绑定的步骤")
+        admin = templates.access.can_manage_connectors(actor)
         lib_name = str(args.get("library_name") or args.get("name") or "").strip()
-        if not templates.access.can_manage_connectors(actor):
-            node = next((s for s in body["slots"] if s["id"] == args.get("step")), None)
-            selected = next((t for t in templates.connectors.design_tools() if t["name"] == lib_name), None)
-            if not node or not selected or node["kind"] != selected["kind"]:
-                raise ValueError("请选择目标节点和同类型的企业连接器能力")
-            node.update(connector_tool=lib_name, input_bindings=args.get("input_bindings") or {},
-                        expected_files=[selected["default_output_file"]])
-            return templates.save_draft(actor, tid, body, base_revision=draft["draft_no"], editor=editor)
-        tool = templates.get_library_tool(actor, lib_name)
-        default_name = "connector." + args["step"] if tool.get("connector_id") and args.get("step") else lib_name
-        target_name = str(args.get("as_name") or default_name).strip()
-        spec = dict(tool["spec"])
-        if tool.get("connector_id"):
-            spec = templates.connectors.binding(tool["connector_id"], lib_name, args.get("input_bindings") or {})["spec"]
-        body.setdefault("forged_handlers", {})[target_name] = spec
-        if args.get("step"):
-            slot = next((s for s in body.get("slots") or [] if s.get("id") == args["step"]), None)
-            if slot is not None:
-                if name == "BindConnectorCapability":
-                    slot["kind"] = tool["kind"]
-                slot["handler"] = target_name
+        if admin:
+            tool = templates.get_library_tool(actor, lib_name)
+        else:
+            tool = next((t for t in templates.connectors.design_tools() if t["name"] == lib_name), None)
+            if not tool:
+                raise ValueError("请用 ListSealedLibrary 查找可选的企业连接器能力名称")
+        sid = args.get("step")
+        node = next((s for s in body["slots"] if s["id"] == sid), None)
+        try:
+            if not node and (sid or not admin or name == "BindConnectorCapability"):
+                raise ValueError("找不到要绑定的步骤")
+            bindings = args.get("input_bindings", {})
+            if not isinstance(bindings, dict):
+                raise ValueError("input_bindings 需要按参数名映射的对象")
+            if not admin:
+                if node["kind"] != tool["kind"]:
+                    raise ValueError("请选择目标节点和同类型的企业连接器能力")
+                node.update(connector_tool=lib_name, input_bindings=bindings,
+                            expected_files=[tool["default_output_file"]])
+            else:
+                default_name = "connector." + sid if tool.get("connector_id") and sid else lib_name
+                target_name = str(args.get("as_name") or default_name).strip()
+                spec = dict(tool["spec"])
                 if tool.get("connector_id"):
-                    slot.update(connector_tool=tool["name"], input_bindings=spec["input_bindings"],
-                                expected_files=[tool["default_output_file"]])
+                    spec = templates.connectors.binding(tool["connector_id"], lib_name, bindings)["spec"]
+                body.setdefault("forged_handlers", {})[target_name] = spec
+                if node:
+                    if name == "BindConnectorCapability":
+                        node["kind"] = tool["kind"]
+                    node["handler"] = target_name
+                    if tool.get("connector_id"):
+                        node.update(connector_tool=tool["name"], input_bindings=spec["input_bindings"],
+                                    expected_files=[tool["default_output_file"]])
+            result = templates.save_draft(actor, tid, body, base_revision=draft["draft_no"], editor=editor)
+        except ValueError as exc:
+            raise ValueError(f"{exc}。{_binding_help(body, tool)}") from exc
+        # A partial draft can save successfully while its route audit still rejects a mapping.
+        if any(issue.get("code", "").startswith(f"binding:{sid}:") for issue in result.get("issues", [])):
+            result["binding_help"] = _binding_help(body, tool)
+        return result
     elif name == "DraftStarterSkill":
         body["starter_skill_draft"] = {"name": args["name"], "body": args["body"]}
         body["starter_skills"] = list(dict.fromkeys([*body.get("starter_skills", []), args["name"]]))

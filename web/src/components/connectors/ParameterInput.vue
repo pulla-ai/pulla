@@ -34,13 +34,27 @@ async function fileChanged(event: Event) {
     @change="updateBoolean">
     <option value="">{{ t("connector.notSet") }}</option><option value="true">{{ t("connector.boolTrue") }}</option><option value="false">{{ t("connector.boolFalse") }}</option>
   </select>
+  <select v-else-if="field.options?.length" :aria-label="field.label" :value="modelValue ?? ''" @change="updateText">
+    <option value="">{{ t("connector.notSet") }}</option>
+    <option v-for="opt in field.options" :key="opt" :value="opt">{{ opt }}</option>
+  </select>
   <textarea v-else-if="field.type === 'json'" rows="3" :aria-label="field.label" :value="text()" :placeholder="t('connector.jsonPlaceholder')"
     @input="updateText" />
   <template v-else-if="field.type === 'file'">
     <span class="btn file-choice">{{ t("connector.chooseFile") }}<input type="file" :aria-label="field.label" @change="fileChanged" /></span><small v-if="modelValue?.filename">{{ modelValue.filename }}</small>
     <small v-if="error" class="error">{{ error }}</small>
   </template>
-  <input v-else-if="field.type === 'number' || field.type === 'integer'" type="number" :step="field.type === 'integer' ? 1 : 'any'"
-    :aria-label="field.label" :value="modelValue ?? ''" @input="updateNumber" />
+  <div v-else-if="field.type === 'number' || field.type === 'integer'" class="param-num-wrap">
+    <!-- Let the panel scroll without stepping the focused amount or version. -->
+    <input type="number" :step="field.type === 'integer' ? 1 : 'any'"
+      :aria-label="field.label" :value="modelValue ?? ''" @input="updateNumber"
+      @wheel.passive="($event.currentTarget as HTMLInputElement).blur()" />
+    <span v-if="field.unit" class="param-unit">{{ field.unit }}</span>
+  </div>
   <input v-else type="text" :aria-label="field.label" :value="modelValue ?? ''" @input="updateText" />
 </template>
+<style scoped>
+.param-num-wrap { display: flex; align-items: center; gap: 6px; width: 100%; }
+.param-num-wrap input { flex: 1 1 auto; min-width: 0; }
+.param-unit { font-size: 12px; color: var(--muted, #6e685f); white-space: nowrap; }
+</style>

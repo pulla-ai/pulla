@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from pulla.browser.runtime import UnavailableBrowser
 from pulla.harness.factory import build_runtime, sdk_available
-from pulla.harness.runtime import CONFIRMATION_WAIT_SECONDS, PermissionDecision, TurnController, TurnEvent, TurnInputClosed
+from pulla.harness.runtime import CONFIRMATION_WAIT_SECONDS, PermissionDecision, TurnController, TurnEvent, TurnInputClosed, WorkQuestionClosed
 from pulla.sessions.store import SessionStore
 from pulla.sessions.workspace import Workspace, MAX_FILE
 from pulla.accounts.paths import account_session_dir, legacy_session_dir, removable_session_dir
@@ -119,6 +119,184 @@ def _compact_trace(trace: list) -> list:
     return out
 
 
+_PHASE_ACTIONS = {
+    "preparing": "正在准备会话",
+    "tools": "正在准备可用工具",
+    "container_starting": "正在连接云电脑",
+    "container_ready": "正在连接模型",
+    "running": "等待模型推理",
+    "thinking": "深度思考中",
+    "recovering": "正在恢复会话",
+    "retrying": "模型暂时繁忙，正在重试",
+    "compacting": "正在整理上下文",
+}
+
+_TOOL_ACTIONS = {
+    "Read": "读取文件",
+    "ReadWorkspaceFile": "读取文件",
+    "ReadWorkFile": "读取工单原件",
+    "ReadBoardMaterial": "读取导入材料",
+    "Write": "写入文件",
+    "WriteWorkspaceFile": "写入文件",
+    "Edit": "修改文件",
+    "MultiEdit": "修改文件",
+    "NotebookEdit": "修改文件",
+    "Bash": "运行脚本",
+    "Glob": "查找工作区文件",
+    "Grep": "搜索文件内容",
+    "LS": "查看目录",
+    "ListWorkspace": "查看工作区文件",
+    "SearchWeb": "检索外部资料",
+    "WebSearch": "检索外部资料",
+    "FetchWeb": "读取网页资料",
+    "WebFetch": "读取网页资料",
+    "Browser": "操作浏览器",
+    "BrowserExecute": "操作浏览器",
+    "CaptureWorkSlot": "调用连接器读取数据",
+    "RefreshWorkSnapshot": "只读复查外部快照",
+    "PrepareWorkAction": "生成外部变更预览",
+    "ReconcileWorkEffect": "调用连接器对账",
+    "PutWorkSlot": "归档工单原件",
+    "PutWorkArtifact": "归档工单原件",
+    "ReadWork": "查看工单状态",
+    "ReadWorkHistory": "查阅工单历史",
+    "SearchWorkLedger": "检索归档台账",
+    "ReadArchivedWork": "查阅归档原件",
+    "OpenWork": "发起开单确认",
+    "RequestFileAccess": "申请跨目录文件访问",
+}
+
+_WORK_REFRESH_TOOLS = frozenset({
+    "OpenWork",
+    "PutWorkSlot",
+    "PrepareWorkAction",
+    "ConfirmWorkEvidence",
+    "SkipWorkStep",
+    "RedoWorkStep",
+    "CloseWorkStep",
+    "RestoreWorkStep",
+    "ReconcileWorkEffect",
+    "CaptureWorkSlot",
+    "OpenSubOrder",
+    "SwitchWorkOrder",
+})
+
+
+def _readable_action_for_phase(phase: str) -> str:
+    return _PHASE_ACTIONS.get(str(phase or "").strip(), "处理中")
+
+
+def _readable_action_for_tool(name: str, arguments: dict | None = None) -> str:
+    short = str(name or "").split("__")[-1]
+    return _TOOL_ACTIONS.get(short, f"调用工具 {short}" if short else "运行工具")
+
+
+def _clean_filename(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    base = cleaned.rsplit("/", 1)[-1].strip()
+    if not base or base in {".", ".."} or base.startswith("."):
+        return ""
+    return base
+
+
+def _extract_produced_files(name: str, arguments: dict | None = None) -> list[str]:
+    short = str(name or "").split("__")[-1]
+    args = arguments if isinstance(arguments, dict) else {}
+    found: list[str] = []
+    if short in {"Write", "Edit", "MultiEdit", "NotebookEdit", "WriteWorkspaceFile", "CopyGrantedFile", "RestoreWorkFile", "PutWorkArtifact"}:
+        for key in ("file_path", "path", "filename", "target", "dest", "destination"):
+            fn = _clean_filename(args.get(key))
+            if fn and fn not in found:
+                found.append(fn)
+    elif short == "PutWorkSlot":
+        for item in args.get("workspace_files") or []:
+            fn = _clean_filename(item)
+            if fn and fn not in found:
+                found.append(fn)
+        for item in args.get("files") or []:
+            if isinstance(item, dict):
+                fn = _clean_filename(item.get("filename"))
+                if fn and fn not in found:
+                    found.append(fn)
+        if isinstance(args.get("uploads"), dict):
+            for key in args["uploads"]:
+                fn = _clean_filename(key)
+                if fn and fn not in found:
+                    found.append(fn)
+    return found
+
+
+def _scan_recent_workspace_files(workspace_root: Path, since_ts: float, *, limit: int = 8) -> list[str]:
+    found: list[tuple[float, str]] = []
+    try:
+        checked = 0
+        for item in workspace_root.rglob("*"):
+            checked += 1
+            if checked > 240:
+                break
+            if any(part.startswith(".") for part in item.relative_to(workspace_root).parts):
+                continue
+            if not item.is_file():
+                continue
+            try:
+                mtime = item.stat().st_mtime
+            except OSError:
+                continue
+            if mtime >= since_ts - 0.5:
+                fn = _clean_filename(item.name)
+                if fn:
+                    found.append((mtime, fn))
+    except OSError:
+        return []
+    found.sort(key=lambda pair: pair[0])
+    deduped: list[str] = []
+    for _, fn in found:
+        if fn in deduped:
+            deduped.remove(fn)
+        deduped.append(fn)
+    return deduped[-limit:]
+
+
+def _pending_external_snapshot(work_view: dict | None) -> dict | None:
+    if not isinstance(work_view, dict) or not work_view.get("order_id"):
+        return None
+    steps = [s for s in (work_view.get("steps") or []) if isinstance(s, dict)]
+    closed = [s for s in (work_view.get("closed_steps") or []) if isinstance(s, dict)]
+    labels = {s.get("id"): s.get("label") or s.get("id") for s in (*steps, *closed)}
+    frozen = work_view.get("frozen")
+    if isinstance(frozen, dict) and frozen.get("step"):
+        sid = str(frozen["step"])
+        return {
+            "state": "sent_pending_reconcile",
+            "step": sid,
+            "step_label": str(labels.get(sid) or sid),
+            "request_id": str(frozen.get("request") or ""),
+        }
+    preview = work_view.get("preview")
+    if isinstance(preview, dict) and preview.get("step"):
+        sid = str(preview["step"])
+        return {
+            "state": "preview_not_sent",
+            "step": sid,
+            "step_label": str(labels.get(sid) or sid),
+            "request_id": "",
+        }
+    for u in work_view.get("unresolved_receipts") or []:
+        if isinstance(u, dict) and u.get("status") == "unresolved":
+            sid = str(u.get("step") or "")
+            return {
+                "state": "sent_pending_reconcile",
+                "step": sid,
+                "step_label": str(labels.get(sid) or sid),
+                "request_id": str(u.get("request") or ""),
+            }
+    return None
+
+
 class SessionService:
     def __init__(
         self,
@@ -155,6 +333,7 @@ class SessionService:
         self._unfinalized_turns: set[str] = set()
         self._session_generations: dict[str, int] = {}
         self._turn_generations: dict[str, int] = {}
+        self._turn_progress: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._builder_lock = threading.Lock()
         self._sdk_roots_ready = False
@@ -263,10 +442,17 @@ class SessionService:
             item["pending_permissions"] = [dict(v) for v in self._permission_meta.values()
                                            if v.get("session_id") == session_id and v.get("turn_id") == item["active_turn_id"]]
             active_rt = self._active_runtimes.get(session_id)
+            live_prog = dict(self._turn_progress.get(item["active_turn_id"])) if item["active_turn_id"] and item["active_turn_id"] in self._turn_progress else None
         item["active_tasks"] = active_rt.active_tasks(session_id) if active_rt is not None and callable(getattr(active_rt, "active_tasks", None)) else []
         latest = self._maybe_close_orphan(actor, session_id, item)
         if latest and latest.get("status") == "running" and not item.get("active_turn_id"):
             item["active_turn_id"] = latest["id"]
+        work_view = item.get("work") if isinstance(item.get("work"), dict) and not item["work"].get("error") else None
+        live_pending_ext = _pending_external_snapshot(work_view)
+        if item.get("active_turn_id"):
+            if live_prog is not None:
+                live_prog["pending_external"] = live_pending_ext
+                item["turn_progress"] = live_prog
         if not item.get("active_turn_id"):
             # Re-read messages AFTER observing active_turn_id is empty so a turn that
             # finished during workspace/skills/browser enrichment can never yield a stale
@@ -284,6 +470,26 @@ class SessionService:
                 restarted = self._running.get(session_id)
                 if restarted:
                     item["active_turn_id"] = restarted
+            if not item.get("active_turn_id") and latest and latest.get("status") in {"stopped", "error", "interrupted"}:
+                raw_res = latest.get("result")
+                if isinstance(raw_res, str) and raw_res.strip():
+                    try:
+                        import json as _json
+
+                        res_obj = _json.loads(raw_res)
+                    except Exception:
+                        res_obj = {}
+                elif isinstance(raw_res, dict):
+                    res_obj = raw_res
+                else:
+                    res_obj = {}
+                raw_sum = res_obj.get("interrupt_summary") if isinstance(res_obj, dict) else None
+                if isinstance(raw_sum, dict):
+                    item["last_interrupt_summary"] = {
+                        **raw_sum,
+                        "pending_external": live_pending_ext,
+                        "external_state": live_pending_ext["state"] if live_pending_ext else "none",
+                    }
         return item
 
     def _maybe_close_orphan(self, actor: str, session_id: str, item: dict | None = None) -> dict | None:
@@ -313,13 +519,107 @@ class SessionService:
 
         text = message_for("interrupted")
         try:
-            failure = {"text": text, "error_code": "interrupted", "status": "error"}
+            summary = self._build_interrupt_summary(actor, session_id, turn_id, status="interrupted")
+            failure = {"text": text, "error_code": "interrupted", "status": "error", "interrupt_summary": summary}
             self.store.finish_turn(turn_id, "error", failure, message=failure,
-                                   event=("error", {"message": text, "code": "interrupted"}))
+                                   event=("error", {"message": text, "code": "interrupted", "interrupt_summary": summary}))
             return True
         except Exception:
             LOGGER.info("could not close orphan turn", exc_info=True)
             return False
+
+    def _current_work_view(self, actor: str, session_id: str) -> dict | None:
+        if self.work is None:
+            return None
+        try:
+            sess = self.store.get(actor, session_id)
+            if sess.get("work_id") and sess.get("work_kind"):
+                return self.work.read(actor, sess["work_kind"], sess["work_id"])
+        except Exception:
+            return None
+        return None
+
+    def _question_target(self, actor, session_id, questions, target=None):
+        # Only the two reserved single-question headers or an explicit form
+        # reference follow a lamp. Never match the free-form question body.
+        if target is None:
+            if len(questions) != 1 or str(questions[0].get("header") or "").strip() not in {"步骤确认", "交接确认"}:
+                return None
+        elif not isinstance(target, dict) or type(target.get("revision")) is not int:
+            return None
+        view = self._current_work_view(actor, session_id)
+        if not view or view.get("historical"):
+            return None
+        for row in [*view["steps"], *view.get("closed_steps", [])]:
+            if target is None:
+                if view.get("frozen") or row.get("state") != "todo" or not row.get("waiting_confirm"):
+                    continue
+                revision = view["revision"]
+            else:
+                revision = target["revision"]
+                if (target.get("order_id") != view["order_id"] or target.get("step") != row["id"]
+                        or not 0 < revision <= view["revision"]):
+                    continue
+                if revision == view["revision"] and row["state"] != "todo":
+                    continue
+            return dict(kind=view["kind"], order_id=view["order_id"], step=row["id"],
+                        label=row["label"], revision=revision)
+        return None
+
+    def _question_change(self, actor, link):
+        try:
+            store = self.work.store(link["kind"])
+            if not store.changed_since(actor, link["order_id"], link["revision"]):
+                return None
+            view = store.read_view(actor, link["order_id"])
+        except Missing:
+            return WorkQuestionClosed("关联工单已不可用。", link["revision"], link["step"])
+        if view["revision"] <= link["revision"]:
+            return None
+        rows = [*view["steps"], *view.get("closed_steps", [])]
+        row = next((s for s in rows if s["id"] == link["step"]), {})
+        result = {"done": "已完成", "skipped": "已跳过", "closed": "已关闭"}.get(row.get("state"))
+        if (view.get("frozen") or {}).get("step") == link["step"]:
+            result = "已发出，等待外部回执"
+        text = "已处理 · " + result if result else "旧提问已失效，请核对最新步骤"
+        return WorkQuestionClosed(f"「{link['label']}」{text}（工单修订 #{view['revision']}）。",
+                                  view["revision"], link["step"])
+
+    def _build_interrupt_summary(
+        self,
+        actor: str,
+        session_id: str,
+        turn_id: str,
+        *,
+        status: str,
+        progress: dict | None = None,
+    ) -> dict:
+        from pulla.persist import now as stamp_now
+
+        prog = dict(progress) if progress is not None else {}
+        if progress is None:
+            with self._lock:
+                prog = dict(self._turn_progress.get(turn_id) or {})
+        if not prog:
+            try:
+                turn_data = self.store.get_turn(actor, session_id, turn_id, 0)
+                for ev in reversed(turn_data.get("events") or []):
+                    if ev.get("type") == "progress" and isinstance(ev.get("data"), dict):
+                        prog = dict(ev["data"])
+                        break
+            except Exception:
+                pass
+        work_view = self._current_work_view(actor, session_id)
+        pending_ext = _pending_external_snapshot(work_view)
+        return {
+            "status": status,
+            "last_action": str(prog.get("action") or ""),
+            "started_at": str(prog.get("started_at") or ""),
+            "ended_at": stamp_now(),
+            "produced_files": list(prog.get("produced_files") or [])[:8],
+            "pending_external": pending_ext,
+            "external_state": pending_ext["state"] if pending_ext else "none",
+        }
 
     def rename(self, actor: str, session_id: str, title: str) -> dict:
         self.store.rename(actor, session_id, title)
@@ -349,23 +649,20 @@ class SessionService:
     def _preserve_work_dialogues(self, actor: str, session_id: str, item: dict) -> None:
         if self.work is None:
             return
-        targets: set[tuple[str, str]] = set()
-        if item.get("work_kind") and item.get("work_id"):
-            targets.add((str(item["work_kind"]), str(item["work_id"])))
+        # A chat can temporarily focus an order opened in a different chat.
+        # Only the recorded origin supplies its transcript. Upsert on retry so
+        # a partial save never fixes an earlier, incomplete snapshot in place.
         try:
-            targets.update(self.work.orders_from_session(actor, session_id))
+            targets = self.work.orders_from_session(actor, session_id)
+            if not targets:
+                return
+            lines = self._sanitize_dialogue(item)
+            title = str(item.get("title") or "来源对话")
+            for kind, oid in targets:
+                self.work.save_dialogue_snapshot(kind, oid, title, lines)
         except Exception:
-            pass
-        if not targets:
-            return
-        lines = self._sanitize_dialogue(item)
-        title = str(item.get("title") or "来源对话")
-        for kind, oid in targets:
-            try:
-                if self.work.read_dialogue_snapshot(kind, oid) is None:
-                    self.work.save_dialogue_snapshot(kind, oid, title, lines)
-            except Exception:
-                LOGGER.debug("could not preserve work dialogue for %s/%s", kind, oid, exc_info=True)
+            LOGGER.exception("could not preserve source dialogue for session %s", session_id)
+            raise Conflict("无法完成工单来源对话留存，会话未删除，请稍后重试") from None
 
     def delete(self, actor: str, session_id: str, *, if_empty=False) -> dict:
         if if_empty:
@@ -542,6 +839,7 @@ class SessionService:
             self._pending_supplements.pop(turn_id, None)
             self._turn_events.pop(turn_id, None)
             self._turn_generations.pop(turn_id, None)
+            self._turn_progress.pop(turn_id, None)
             self._stops.discard(turn_id)
             for rid, meta in list(self._permission_meta.items()):
                 if meta.get("turn_id") == turn_id:
@@ -599,10 +897,21 @@ class SessionService:
         non_interactive: bool = False,
     ) -> dict:
         from pulla.sessions.events import TurnEvents
+        from pulla.persist import now as stamp_now
         events = TurnEvents(self.store, turn_id)
         runtime = None
         frozen = None
         result = {}
+        turn_started_iso = stamp_now()
+        turn_started_wall = time.time()
+        progress_state: dict = {
+            "action": _readable_action_for_phase("preparing"),
+            "retry_reason": None,
+            "retry_count": 0,
+            "started_at": turn_started_iso,
+            "produced_files": [],
+            "pending_external": None,
+        }
         from pulla.execution import ExecutionScope, CURRENT
         suspended = threading.Event()
         scope = ExecutionScope(lambda: self._running.get(session_id) != turn_id or turn_id in self._stops, timeout=3600)
@@ -611,6 +920,7 @@ class SessionService:
             if self._running.get(session_id) == turn_id:
                 self._execution_scopes[session_id] = scope
                 self._turn_events[turn_id] = events
+                self._turn_progress[turn_id] = dict(progress_state)
         try:
             from pulla.harness.bindings import chat_request  # bindings imports sessions
 
@@ -619,8 +929,13 @@ class SessionService:
             workspace = Workspace(item["workspace"])
             self.skills.materialize(actor, workspace)
             bound = self.work.read(actor, item["work_kind"], item["work_id"]) if self.work and item.get("work_id") else {}
+            progress_state["pending_external"] = _pending_external_snapshot(bound)
+            progress_state["action"] = _readable_action_for_phase("tools")
+            with self._lock:
+                self._turn_progress[turn_id] = dict(progress_state)
             from pulla.execution import run_blocking
             events.emit("status", {"phase": "tools"})
+            events.emit("progress", dict(progress_state))
             try:
                 frozen = {"services": [], "tools": []} if item.get("source") == "connector_studio" else run_blocking(lambda: self.mcp.freeze(actor, work_tools=bound.get("readonly_tools", ()), readonly_only=True)
                                       if bound or item.get("builder_id") else self.mcp.freeze(actor),
@@ -686,6 +1001,37 @@ class SessionService:
             turn_model_name = (turn_cred.model or "").strip() if turn_cred else ""
             turn_model_preset = str(item.get("model_preset") or "")
 
+            def _push_produced_files(names: list[str]) -> None:
+                if not names:
+                    return
+                cur = list(progress_state["produced_files"])
+                for fn in names:
+                    if fn in cur:
+                        cur.remove(fn)
+                    cur.append(fn)
+                progress_state["produced_files"] = cur[-8:]
+
+            def _sync_progress_external() -> None:
+                if not self.work:
+                    return
+                try:
+                    latest_sess = self.store.get(actor, session_id)
+                    wk, wid = latest_sess.get("work_kind"), latest_sess.get("work_id")
+                    if wk and wid:
+                        progress_state["pending_external"] = _pending_external_snapshot(
+                            self.work.read(actor, wk, wid)
+                        )
+                except Exception:
+                    pass
+
+            def _emit_progress() -> None:
+                snap = dict(progress_state)
+                with self._lock:
+                    self._turn_progress[turn_id] = snap
+                events.emit("progress", snap)
+
+            question_targets = {}
+
             def emit(event: TurnEvent):
                 if suspended.is_set():
                     return
@@ -696,6 +1042,12 @@ class SessionService:
                     attention = focus(self.work.read(actor, work["kind"], work["order_id"]))
                     self.store.append(actor, session_id, "system", {"kind":"compact_work", "text":"上下文已整理，已自动对齐当前待办步骤。" + attention})
                 payload = event.public()
+                if event.type == "permission" and payload["data"].get("kind") == "question":
+                    data = payload["data"]
+                    link = self._question_target(actor, session_id, data.get("questions") or [])
+                    question_targets[data["request_id"]] = link
+                    if link:
+                        data["work_target"] = link
                 if event.type == "permission" and payload["data"].get("explicit_confirm"):
                     with self._lock:
                         explicit_requests.add(payload["data"]["request_id"])
@@ -709,18 +1061,51 @@ class SessionService:
                     )
                     payload["data"] = {**payload["data"], **ctx}
                 events.emit(payload["type"], payload["data"])
-                if event.type == "tool":
-                    name = (event.data or {}).get("name") or ""
+                if event.type == "status":
+                    edata = event.data or {}
+                    phase = str(edata.get("phase") or "")
+                    progress_state["action"] = str(edata.get("action") or _readable_action_for_phase(phase))
+                    if edata.get("retry_reason"):
+                        progress_state["retry_reason"] = str(edata["retry_reason"])
+                        progress_state["retry_count"] = int(edata.get("retry_count") or (progress_state["retry_count"] + 1))
+                    elif phase in {"retrying", "recovering"}:
+                        progress_state["retry_reason"] = str(edata.get("message") or _readable_action_for_phase(phase))
+                        progress_state["retry_count"] = int(progress_state["retry_count"]) + 1
+                    _emit_progress()
+                elif event.type == "compact":
+                    progress_state["action"] = _readable_action_for_phase("compacting")
+                    _emit_progress()
+                elif event.type == "tool":
+                    edata = event.data or {}
+                    name = edata.get("name") or ""
+                    short_name = str(name).split("__")[-1]
+                    if edata.get("phase") == "start":
+                        progress_state["action"] = _readable_action_for_tool(name, edata.get("arguments"))
+                        _emit_progress()
+                    else:
+                        if edata.get("ok") is not False:
+                            extracted = _extract_produced_files(name, edata.get("arguments"))
+                            if short_name == "Bash":
+                                extracted.extend(_scan_recent_workspace_files(workspace.root, turn_started_wall))
+                            _push_produced_files(extracted)
+                            if short_name in _WORK_REFRESH_TOOLS:
+                                _sync_progress_external()
+                        _emit_progress()
                     if name in {"Browser", "BrowserExecute"} or name.endswith("__Browser") or name.endswith("__BrowserExecute"):
                         try:
                             self.store.mark_browser_used(actor, session_id)
                         except Exception:
                             pass
 
-            def wait_for_answer(event):
+            def wait_for_answer(event, link=None):
                 from time import monotonic
                 deadline = monotonic() + PERMISSION_TIMEOUT
+                next_check = 0
                 while not event.wait(0.1) and not should_stop():
+                    if link and monotonic() >= next_check:
+                        next_check = monotonic() + 0.75
+                        if change := self._question_change(actor, link):
+                            return change
                     if monotonic() >= deadline:
                         suspended.set()
                         break
@@ -761,91 +1146,65 @@ class SessionService:
                     self._permission_events.pop(request_id, None)
                     return self._permission_decisions.pop(request_id, PermissionDecision.DENY)
 
-            def ask(request_id: str, questions: list[dict], arguments: dict) -> dict | None:
+            def await_card(request_id, arguments, link, **meta):
+                from datetime import UTC, datetime, timedelta
+                from pulla.persist import now as stamp_now
+                event = threading.Event()
+                expires = (datetime.now(UTC) + timedelta(seconds=PERMISSION_TIMEOUT)).isoformat()
+                with self._lock:
+                    self._permission_events[request_id] = event
+                    self._permission_meta[request_id] = {
+                        **meta, "request_id": request_id, "session_id": session_id, "turn_id": turn_id,
+                        "work_target": link, "arguments": arguments if isinstance(arguments, dict) else {},
+                        "created_at": stamp_now(), "expires_at": expires,
+                    }
+                try:
+                    change = wait_for_answer(event, link)
+                    if link and event.is_set() and not should_stop():
+                        change = self._question_change(actor, link)
+                finally:
+                    with self._lock:
+                        self._permission_meta.pop(request_id, None)
+                        self._permission_events.pop(request_id, None)
+                        choice = self._permission_decisions.pop(request_id, PermissionDecision.DENY)
+                        answers = self._permission_answers.pop(request_id, None)
+                if should_stop():
+                    return None
+                if change:
+                    note = {"kind": "work_question_closed", "request_id": request_id, "text": change.message,
+                            "order_id": link["order_id"], "step": link["step"], "revision": change.revision}
+                    self.store.append(actor, session_id, "system", note)
+                    events.emit("work_question_closed", note)
+                    return change
+                return answers if event.is_set() and choice != PermissionDecision.DENY else None
+
+            def ask(request_id: str, questions: list[dict], arguments: dict) -> dict | WorkQuestionClosed | None:
                 if non_interactive:
                     self.store.append_event(
-                        turn_id,
-                        "notice",
+                        turn_id, "notice",
                         {"message": "超出自动任务能力边界，需要人工回答问题", "tool": "AskUserQuestion", "non_interactive": True},
                     )
                     return None
-                event = threading.Event()
-                from datetime import UTC, datetime, timedelta
-                from pulla.persist import now as stamp_now
-                expires = (datetime.now(UTC) + timedelta(seconds=PERMISSION_TIMEOUT)).isoformat()
-                with self._lock:
-                    self._permission_events[request_id] = event
-                    self._permission_meta[request_id] = {
-                        "kind": "question",
-                        "request_id": request_id,
-                        "session_id": session_id,
-                        "turn_id": turn_id,
-                        "tool": "AskUserQuestion",
-                        "questions": questions,
-                        "arguments": arguments if isinstance(arguments, dict) else {},
-                        "created_at": stamp_now(),
-                        "expires_at": expires,
-                    }
-                wait_for_answer(event)
-                if not event.is_set() or should_stop():
-                    with self._lock:
-                        self._permission_meta.pop(request_id, None)
-                        self._permission_events.pop(request_id, None)
-                        self._permission_answers.pop(request_id, None)
-                    return None
-                with self._lock:
-                    self._permission_meta.pop(request_id, None)
-                    self._permission_events.pop(request_id, None)
-                    choice = self._permission_decisions.pop(request_id, PermissionDecision.DENY)
-                    answers = self._permission_answers.pop(request_id, None)
-                if choice == PermissionDecision.DENY or not answers:
-                    return None
-                return answers
+                link = (question_targets.pop(request_id) if request_id in question_targets
+                        else self._question_target(actor, session_id, questions))
+                return await_card(request_id, arguments, link, kind="question",
+                                  tool="AskUserQuestion", questions=questions) or None
 
-            def interact(request_id: str, form: dict, arguments: dict) -> dict | None:
+            def interact(request_id: str, form: dict, arguments: dict) -> dict | WorkQuestionClosed | None:
                 if non_interactive:
                     self.store.append_event(
-                        turn_id,
-                        "notice",
+                        turn_id, "notice",
                         {"message": "超出自动任务能力边界，需要人工填写表单", "tool": "RequestUserInteraction", "non_interactive": True},
                     )
                     return None
-                event = threading.Event()
-                from datetime import UTC, datetime, timedelta
-                from pulla.persist import now as stamp_now
-                expires = (datetime.now(UTC) + timedelta(seconds=PERMISSION_TIMEOUT)).isoformat()
-                with self._lock:
-                    self._permission_events[request_id] = event
-                    self._permission_meta[request_id] = {
-                        "kind": "form",
-                        "request_id": request_id,
-                        "session_id": session_id,
-                        "turn_id": turn_id,
-                        "tool": "RequestUserInteraction",
-                        "title": form.get("title") or "请填写信息",
-                        "description": form.get("description") or "",
-                        "fields": form.get("fields") or [],
-                        "confirm_label": form.get("confirm_label") or "提交",
-                        "cancel_label": form.get("cancel_label") or "取消",
-                        "arguments": arguments if isinstance(arguments, dict) else {},
-                        "created_at": stamp_now(),
-                        "expires_at": expires,
-                    }
-                wait_for_answer(event)
-                if not event.is_set() or should_stop():
-                    with self._lock:
-                        self._permission_meta.pop(request_id, None)
-                        self._permission_events.pop(request_id, None)
-                        self._permission_answers.pop(request_id, None)
-                    return None
-                with self._lock:
-                    self._permission_meta.pop(request_id, None)
-                    self._permission_events.pop(request_id, None)
-                    choice = self._permission_decisions.pop(request_id, PermissionDecision.DENY)
-                    answers = self._permission_answers.pop(request_id, None)
-                if choice == PermissionDecision.DENY or answers is None:
-                    return None
-                return answers
+                target = (arguments or {}).get("work_target")
+                link = self._question_target(actor, session_id, [], target) if target else None
+                return await_card(
+                    request_id, arguments, link, kind="form", tool="RequestUserInteraction",
+                    title=form.get("title") or "请填写信息", description=form.get("description") or "",
+                    fields=form.get("fields") or [], confirm_label=form.get("confirm_label") or "提交",
+                    cancel_label=form.get("cancel_label") or "取消",
+                )
 
             def should_stop() -> bool:
                 with self._lock:
@@ -910,6 +1269,15 @@ class SessionService:
                 body["error_code"] = result["error_code"]
             elif status == "stopped":
                 body["error_code"] = "stopped"
+            summary = self._build_interrupt_summary(
+                actor,
+                session_id,
+                turn_id,
+                status="interrupted" if result.get("error_code") == "interrupted" else status,
+                progress=progress_state,
+            )
+            body["interrupt_summary"] = summary
+            result["interrupt_summary"] = summary
         public = self.mcp.public_freeze(frozen) if frozen is not None else {}
         sdk_id = None if result.get("reset_sdk_session") else result.get("sdk_session_id") or item.get("sdk_session_id")
         if not self.store.finish_turn(turn_id, status, result, message=body, session_update=(public, result.get("runtime"), sdk_id)):
@@ -949,13 +1317,20 @@ class SessionService:
             if not running:
                 latest = self.store.latest_turn(actor, session_id)
                 if latest and latest["status"] == "running" and turn_id in {None, "current", latest["id"]}:
-                    self.store.finish_turn(latest["id"], "stopped", {"text": "已停止", "error_code": "stopped"},
-                                           event=("stopped", {"message": "已停止"}), preserve_stream=True)
+                    summary = self._build_interrupt_summary(actor, session_id, latest["id"], status="stopped", progress={})
+                    self.store.finish_turn(
+                        latest["id"],
+                        "stopped",
+                        {"text": "已停止", "error_code": "stopped", "interrupt_summary": summary},
+                        event=("stopped", {"message": "已停止", "interrupt_summary": summary}),
+                        preserve_stream=True,
+                    )
                 return {"ok": True, "session_id": session_id, "turn_id": turn_id, "running": False}
             self._stops.add(running)
             scope = self._execution_scopes.get(session_id)
             runtime = self._active_runtimes.get(session_id)
             events = self._turn_events.get(running)
+            prog_snap = dict(self._turn_progress.get(running) or {})
             pending = [(rid, event) for rid, event in self._permission_events.items()
                        if self._permission_meta.get(rid, {}).get("turn_id") == running]
             for rid, event in pending:
@@ -972,8 +1347,14 @@ class SessionService:
                     LOGGER.exception("runtime interrupt failed session=%s turn=%s", session_id, running)
             if events:
                 events.close()
-            self.store.finish_turn(running, "stopped", {"text": "已停止", "error_code": "stopped"},
-                                   event=("stopped", {"message": "已停止"}), preserve_stream=not compacting)
+            summary = self._build_interrupt_summary(actor, session_id, running, status="stopped", progress=prog_snap)
+            self.store.finish_turn(
+                running,
+                "stopped",
+                {"text": "已停止", "error_code": "stopped", "interrupt_summary": summary},
+                event=("stopped", {"message": "已停止", "interrupt_summary": summary}),
+                preserve_stream=not compacting,
+            )
             if not compacting:
                 self._running.pop(session_id, None)
                 self._active_runtimes.pop(session_id, None)
@@ -1182,6 +1563,17 @@ class SessionService:
                     "urgent": False,
                 }
             )
+        for uid, sender, kind, oid, revision, stamp in self.store.handoffs(actor):
+            # No title, content, dialogue or access grant travels with the link.
+            nid = f"handoff:{uid}"
+            items.append({
+                "id": nid, "kind": "archive_handoff", "session_id": None,
+                "work_kind": kind, "work_id": oid, "revision": revision,
+                "title": f"{sender} 请你承接归档原件",
+                "body": f"在台账查看修订 #{revision}，按需继续办理",
+                "created_at": stamp, "read": nid in read_ids, "urgent": False,
+            })
+        items.sort(key=lambda item: (item["urgent"], item["created_at"]), reverse=True)
         dismissed = self.store.dismissed_notification_ids(actor)
         items = [item for item in items if item["id"] not in dismissed]
         unread = sum(1 for item in items if not item["read"])

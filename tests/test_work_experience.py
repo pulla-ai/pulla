@@ -352,6 +352,7 @@ async def test_source_dialogue_preserved_on_session_delete_and_order_chaining(tm
             )
         ).json()
         assert done1["goal_met"] is True
+        assert done1["outcome"]["flags"] == ["skipped"]
 
         # Delete the originating session -> dialogue snapshot MUST survive for colleagues!
         assert (await client.delete(f"/api/sessions/{sid}", headers=admin_h)).status_code == 200

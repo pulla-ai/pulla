@@ -153,13 +153,7 @@ def build_options(
         sandbox=sandbox_settings(allow_bash=request.allow_bash),
         # NativeSession matches each streamed input UUID against its CLI acknowledgement.
         extra_args={"replay-user-messages": None},
-        # A runaway tool loop must end on its own; the template assistant only
-        # needs a few draft edits per reply (or slightly more during sandbox probing).
-        max_turns=(24 if request.allow_fs else 12) if request.profile == "template" else int(os.environ.get("PULLA_MAX_TURNS") or 300),
     )
-    budget_raw = request.max_budget_usd if request.max_budget_usd is not None else os.environ.get("PULLA_MAX_BUDGET_USD")
-    if budget_raw not in (None, ""):
-        kwargs["max_budget_usd"] = float(budget_raw)
     if credential.effort:
         kwargs["effort"] = credential.effort
     if betas:

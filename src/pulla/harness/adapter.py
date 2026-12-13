@@ -22,9 +22,10 @@ TOOL_SPECS = {
     "PutWorkSlot": "把文件交到当前待办节点，满足其必交文件声明。data 仅可选填一句 summary，正文与明细必须写在文件里。外部接口不可用或需自行解决/替代时也可直接提交文件推进。",
     "SkipWorkStep": "提议跳过当前可选步骤，填写 step 和 reason，由本人确认。",
     "PrepareWorkAction": "按当前节点的 proposal_schema 提供参数，生成变更预览。按当前会话授权返回待确认预览或外部执行回执，回执未知时只读对账。",
+    "RefreshWorkSnapshot": "只读复查已完成的系统读取步骤，step 为原 capture 步骤 ID。用于提出登记建议或交接前核实现状，不替换原件、不改预览。",
     "CaptureWorkSlot": "调用当前节点绑定的外部接口读取数据并归档；如外部接口不可用或超时，可将其作为提示由你自行解决或改用 PutWorkSlot 提交文件。",
     "ConfirmWorkEvidence": "请本人在确认卡上认可当前待确认的内容。",
-    "RedoWorkStep": "要求某一步重新办理。任何时候都能用，包括整张单冻结的时候。",
+    "RedoWorkStep": "要求某一步重新办理。回执未知时先对账，下游已有真实写入时不能回退上游。",
     "CloseWorkStep": "把这一步和它后面的步骤从本单移出。用户说办到这里就行时用。",
     "RestoreWorkStep": "把被移出的步骤接回线上。",
     "ReconcileWorkEffect": "一个对外动作发出后没有回执时，只读查远端实际状态，不会重发。",
@@ -46,7 +47,21 @@ def agent_work_view(view):
     def compact(row):
         if "filenames" in row or row["id"] in recent or row["id"] == frozen or row["state"] == "todo" or row.get("waiting_confirm"):
             return row
+        from pulla.work.view import evidence_metadata
         item = {k: row[k] for k in ("id", "label", "state")}
+        if row.get("later_status"):
+            item["later_status"] = row["later_status"]
+        if row.get("kind") in {"action", "capture"}:
+            item.update(evidence_metadata(row))
+            item.update(
+                {
+                    k: row[k]
+                    for k in ("kind", "provenance", "is_fallback", "confirmation_mode", "verification", "last_unapplied_action")
+                    if row.get(k)
+                }
+            )
+        elif row.get("kind") == "sub_order":
+            item.update(kind="sub_order", outcome=(row.get("sub_order") or {}).get("outcome"))
         item["filenames"] = [f["filename"] for f in row.get("files", []) if f.get("filename")]
         if row["state"] == "grey" and row.get("expected_files"):
             item["expected_files"] = row["expected_files"]
@@ -134,6 +149,9 @@ class HarnessAdapter:
                     "view": result.view,
                 }
             return result | {"attention": focus(result), "rejected": False}
+        if name == "RefreshWorkSnapshot":
+            service.access.require_template_use(actor, kind)
+            return service.store(kind).refresh_snapshot(actor, order_id, arguments.get("step"))
         if name == "CaptureWorkSlot":
             return service.capture(actor, kind, order_id, arguments["step"], arguments.get("proposal"))
         if name == "PrepareWorkAction":

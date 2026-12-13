@@ -80,8 +80,8 @@ class TurnRequest:
     file_context: Callable[[], str] | None = field(default=None, repr=False)
     turn_id: str = ""
     compact_before: bool = False
-    max_seconds: float = 3600
-    max_budget_usd: float | None = None
+    # Optional deadline for bounded operations such as explicit compaction.
+    max_seconds: float | None = None
 
 
 @dataclass
@@ -122,6 +122,14 @@ class PermissionRequired(Exception):
         super().__init__(reason or tool)
 
 
+@dataclass(frozen=True)
+class WorkQuestionClosed:
+    """UI invalidation, never an answer or an authorization."""
+    message: str
+    revision: int
+    step: str
+
+
 class TurnController:
     """Bridge between a runtime and the session/turn service."""
 
@@ -130,8 +138,8 @@ class TurnController:
         *,
         emit: Callable[[TurnEvent], None],
         decide: Callable[[str, str, dict], str] | None = None,
-        ask: Callable[[str, list[dict], dict], dict | None] | None = None,
-        interact: Callable[[str, dict, dict], dict | None] | None = None,
+        ask: Callable[[str, list[dict], dict], dict | WorkQuestionClosed | None] | None = None,
+        interact: Callable[[str, dict, dict], dict | WorkQuestionClosed | None] | None = None,
         should_stop: Callable[[], bool] | None = None,
     ):
         self._emit = emit
@@ -151,12 +159,12 @@ class TurnController:
             return PermissionDecision.DENY
         return self._decide(request_id, tool, arguments)
 
-    def ask_question(self, request_id: str, questions: list[dict], arguments: dict) -> dict | None:
+    def ask_question(self, request_id: str, questions: list[dict], arguments: dict) -> dict | WorkQuestionClosed | None:
         if self._ask is None:
             return None
         return self._ask(request_id, questions, arguments)
 
-    def ask_form(self, request_id: str, form: dict, arguments: dict) -> dict | None:
+    def ask_form(self, request_id: str, form: dict, arguments: dict) -> dict | WorkQuestionClosed | None:
         if self._interact is None:
             return None
         return self._interact(request_id, form, arguments)

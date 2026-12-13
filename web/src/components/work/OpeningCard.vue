@@ -232,6 +232,9 @@ async function act(action: "open" | "cancel") {
           <span>{{ preview.expected_files?.[stepId]?.join(t("work.listSep")) }}</span>
         </li>
       </ul>
+      <p class="muted opening-disclosure">
+        {{ t(preview.visibility === 'private' ? "work.opening.privateDialogue" : "work.opening.sharedDialogue") }}
+      </p>
     </section>
 
     <p v-if="error" class="error" role="alert">{{ error }}</p>
@@ -253,6 +256,7 @@ async function act(action: "open" | "cancel") {
 .opening-deliverables { list-style: none; padding: 0; margin: 12px 0 0; }
 .opening-deliverables li { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 6px 0; font-size: 13px; }
 .opening-deliverables span { color: var(--muted); }
+.opening-disclosure { margin: 10px 0 0; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12.5px; line-height: 1.65; }
 .opening-panel {
   background: #fff;
   border: 1px solid var(--line);

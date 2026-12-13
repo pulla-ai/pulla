@@ -2,7 +2,7 @@ import { t } from "./i18n";
 
 export type PhysicalType = "string" | "number" | "integer" | "boolean" | "json" | "file";
 export interface Parameter {
-  name: string; label: string; description?: string; type: PhysicalType; required?: boolean; default?: any;
+  name: string; label: string; description?: string; type: PhysicalType; required?: boolean; default?: any; unit?: string; options?: string[];
 }
 export interface Capability {
   name: string; title: string; description: string; kind: "capture" | "action"; driver: string;

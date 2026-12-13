@@ -536,7 +536,7 @@ export function setTimezone(zone: string) {
   localStorage.setItem(timezoneKey, value);
 }
 
-export function formatTime(iso?: string | null, timeZone = getTimezone()): string {
+export function formatTime(iso?: string | null, timeZone = getTimezone(), withSeconds = false): string {
   if (!iso) return "—";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
@@ -549,6 +549,7 @@ export function formatTime(iso?: string | null, timeZone = getTimezone()): strin
       day: "2-digit",
       hour: "2-digit",
       minute: "2-digit",
+      second: withSeconds ? "2-digit" : undefined,
       hour12: false,
     }).format(date);
   } catch {
@@ -559,6 +560,7 @@ export function formatTime(iso?: string | null, timeZone = getTimezone()): strin
       day: "2-digit",
       hour: "2-digit",
       minute: "2-digit",
+      second: withSeconds ? "2-digit" : undefined,
       hour12: false,
     }).format(date);
   }
@@ -752,6 +754,32 @@ export const executionApi = {
   }),
 };
 
+export type PendingExternalState = {
+  state: "preview_not_sent" | "sent_pending_reconcile";
+  step: string;
+  step_label: string;
+  request_id?: string;
+};
+
+export type TurnProgress = {
+  action: string;
+  retry_reason?: string | null;
+  retry_count?: number;
+  started_at?: string;
+  produced_files: string[];
+  pending_external?: PendingExternalState | null;
+};
+
+export type TurnInterruptSummary = {
+  status: string;
+  last_action?: string;
+  started_at?: string;
+  ended_at?: string;
+  produced_files: string[];
+  pending_external?: PendingExternalState | null;
+  external_state: "none" | "preview_not_sent" | "sent_pending_reconcile";
+};
+
 export type ChatSessionDetail = ChatSessionSummary & Partial<SessionPermission> & {
   messages: ChatTurn[];
   files: WorkspaceFile[];
@@ -769,6 +797,8 @@ export type ChatSessionDetail = ChatSessionSummary & Partial<SessionPermission> 
   sdk_available?: boolean;
   active_turn_id?: string | null;
   pending_permissions?: PendingPermission[];
+  turn_progress?: TurnProgress | null;
+  last_interrupt_summary?: TurnInterruptSummary | null;
   workspace?: string;
 };
 
@@ -1009,6 +1039,7 @@ export type NotificationItem = {
   builder_id?: string;
   work_kind?: string;
   work_id?: string;
+  revision?: number;
   title: string;
   body: string;
   created_at?: string;

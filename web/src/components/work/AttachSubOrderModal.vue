@@ -4,6 +4,7 @@ import { formatTime, request } from "../../api";
 import { t } from "../../i18n";
 import { attachSubOrder, listAttachableSubOrders, orderPath, sharePath, type LedgerRow, type Order } from "../../workApi";
 import ArtifactPreview from "./ArtifactPreview.vue";
+import OutcomeNotes from "./OutcomeNotes.vue";
 
 const props = defineProps<{ order: Order; step: string; sid?: string }>();
 const emit = defineEmits<{ close: []; attached: [value: Order] }>();
@@ -54,6 +55,7 @@ onUnmounted(() => { clearTimeout(timer); ++serial; ++previewSerial; });
       <article v-for="row in rows" :key="row.order_id">
         <strong>{{ row.subject || row.intent }}</strong>
         <small class="muted">{{ row.owner }} · {{ formatTime(row.updated) }} · r{{ row.revision }}</small>
+        <OutcomeNotes :outcome="row.outcome" />
         <div class="sub-actions"><button class="btn ghost compact" :disabled="busy" @click="preview(row)">{{ t('work.sub.files') }}</button><button class="btn soft compact" :disabled="busy" @click="attach(row)">{{ t('work.sub.attachConfirm') }}</button></div>
         <div v-if="selected?.order_id === row.order_id" class="sub-originals">
           <template v-for="step in selected.steps" :key="step.id"><ArtifactPreview v-for="f in step.files" :key="step.id + f.sha256 + f.filename" :root="orderPath(selected.kind, selected.order_id)" :file="f" :revision="selected.revision" /></template>

@@ -10,7 +10,6 @@ import asyncio
 import base64
 import inspect
 import json
-import os
 from pathlib import Path
 from typing import Any
 
@@ -22,24 +21,8 @@ from pulla.browser.session import BrowserRuntimeError
 
 # Browser and web tools can take minutes; run them off the turn loop so the
 # interrupt watcher and streaming stay live.
-OFFLOAD_TOOLS = frozenset({"Browser", "BrowserExecute", "SearchWeb", "FetchWeb", "TestSealedHandler", "CaptureWorkSlot", "PrepareWorkAction", "ReconcileWorkEffect"})
-# Core work-order delivery/state tools must stay callable even after heavy research
-# output so an agent can always finish submitting already-prepared files.
-BUDGET_EXEMPT_TOOLS = frozenset({
-    "ReadWork",
-    "PutWorkSlot",
-    "PutWorkArtifact",
-    "PrepareWorkAction",
-    "CaptureWorkSlot",
-    "ConfirmWorkEvidence",
-    "ReconcileWorkEffect",
-    "SkipWorkStep",
-    "CloseWorkStep",
-    "RestoreWorkStep",
-    "RedoWorkStep",
-})
+OFFLOAD_TOOLS = frozenset({"Browser", "BrowserExecute", "SearchWeb", "FetchWeb", "TestSealedHandler", "CaptureWorkSlot", "RefreshWorkSnapshot", "PrepareWorkAction", "ReconcileWorkEffect"})
 IMAGE_MAX_BYTES = 5_000_000
-TURN_RESULT_BUDGET_BYTES = int(os.environ.get("PULLA_TURN_RESULT_BUDGET_BYTES") or 16 * 1024 * 1024)
 
 
 def _image_block(value: Any) -> dict | None:
@@ -86,11 +69,9 @@ def build_mcp_servers(
     from claude_agent_sdk import create_sdk_mcp_server, tool as sdk_tool
 
     decorated = []
-    result_bytes = 0
     for spec in tools:
         def make(spec=spec):
             async def handler(args):
-                nonlocal result_bytes
                 from pulla.execution import run_tool
                 timeout = 120
                 if spec.name in {"Browser", "BrowserExecute"}:
@@ -102,18 +83,7 @@ def build_mcp_servers(
                                             timeout=timeout)
                     if inspect.isawaitable(result):
                         result = await asyncio.wait_for(result, timeout)
-                    formatted = _as_result(result, credential)
-                    size = sum(
-                        len(c.get("text", "").encode("utf-8"))
-                        + (min(len(str(c.get("data") or "")), 256 * 1024) if c.get("type") == "image" else 0)
-                        for c in formatted["content"]
-                    )
-                    if spec.name not in BUDGET_EXEMPT_TOOLS:
-                        result_bytes += size
-                        if result_bytes > TURN_RESULT_BUDGET_BYTES:
-                            mb = max(1, round(TURN_RESULT_BUDGET_BYTES / (1024 * 1024)))
-                            return {"content": [{"type": "text", "text": f"本轮工具输出达到 {mb} MiB 预算。请整理当前成果（若在办理工单仍可直接提交交付文件）后结束本轮，在下一轮继续读取。"}], "is_error": True}
-                    return formatted
+                    return _as_result(result, credential)
                 except (TimeoutError, InterruptedError) as exc:
                     return {**_as_result({"error": str(exc), "code": "tool_timeout" if isinstance(exc, TimeoutError) else "stopped"}, credential), "is_error": True}
                 except BrowserRuntimeError as exc:

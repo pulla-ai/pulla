@@ -3,6 +3,7 @@ import { computed, ref, watch } from "vue";
 import { request } from "../../api";
 import { t } from "../../i18n";
 import { orderPath, sharePath, type Order, type SubOrderStepState } from "../../workApi";
+import OutcomeNotes from "./OutcomeNotes.vue";
 import ArtifactPreview from "./ArtifactPreview.vue";
 
 const props = withDefaults(defineProps<{ child: SubOrderStepState; ancestors?: string[] }>(), { ancestors: () => [] });
@@ -29,7 +30,15 @@ async function toggle() {
 
 <template>
   <section class="sub-tree">
-    <div class="sub-tree-heading"><strong>▧ {{ child.subject || child.sub_title || child.sub_kind }}</strong><span class="tag">{{ child.mode === 'attached' ? t('work.sub.attached', { revision: child.revision || 1 }) : t('work.sub.derived') }}</span><span v-if="child.has_fallback" class="tag">{{ t('work.sub.fallback') }}</span><span v-if="child.truncated" class="tag">{{ t('work.sub.truncated') }}</span></div>
+    <div class="sub-tree-heading">
+      <strong>▧ {{ child.subject || child.sub_title || child.sub_kind }}</strong>
+      <span v-if="child.order_id" class="tag">
+        {{ child.mode === 'attached' ? t('work.sub.attached', { revision: child.revision || 1 }) : t('work.sub.derived') }}
+      </span>
+      <span v-if="!child.outcome && child.has_fallback" class="tag">{{ t('work.sub.fallback') }}</span>
+      <span v-if="!child.outcome && child.truncated" class="tag">{{ t('work.sub.truncated') }}</span>
+    </div>
+    <OutcomeNotes :outcome="child.outcome" />
     <p v-if="child.can_access === false" class="muted">{{ t('work.sub.noAccess') }}</p>
     <template v-else-if="child.order_id && !ancestors.includes(key)">
       <button class="btn ghost compact" :aria-expanded="opened" @click="toggle">{{ t(opened ? 'work.sub.collapse' : 'work.sub.expand') }}</button>

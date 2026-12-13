@@ -39,6 +39,18 @@ def _ticket_key(scope):
     return scope.get("ticket_id")
 
 
+def _receipt_status(result, key, request):
+    """An ambiguous response cannot establish success or authorize another write."""
+    if result.get("request") != request or result.get("key", key) != key:
+        return "pending"
+    ticket = result.get("ticket")
+    if ticket is not None and (not isinstance(ticket, dict) or ticket.get("key") != key):
+        return "pending"
+    # A final receipt can settle a request without providing the ticket itself.
+    status = result.get("status")
+    return status if status in ("done", "failed") else "pending"
+
+
 def normalize(doc, key, data, files, read, artifact):
     value = dict(data)
     for digest in value.get("references", []):
@@ -70,15 +82,17 @@ class TicketCapture:
         # verified: read back the last write and verify intended changes actually landed.
         written = content(doc, "writeback") or {}
         request = written.get("request")
-        if request:
-            found = self.backend.read_back(key, request)
-            if not found or found.get("status") == "pending":
-                raise Conflict("还没有读到写回回执")
-            ticket = found.get("ticket") or found
-        else:
-            ticket = self.backend.snapshot(key)
+        if not request or doc["slots"]["writeback"].get("provenance") == "self_reported":
+            return {"key": key, "verified": False, "ticket": self.backend.snapshot(key),
+                    "summary": "仅读取单据快照，未核验写回请求"}
+        found = self.backend.read_back(key, request)
+        if not found or _receipt_status(found, key, request) != "done":
+            raise Conflict("未读到与本单及原请求匹配的成功回执，请核对外部状态")
+        if not found.get("ticket"):
+            raise Conflict("已收到成功回执，但未读到对应单据，无法核验写回内容")
+        ticket = found["ticket"]
         intended = written.get("intended_change") or {}
-        if isinstance(ticket, dict) and isinstance(intended, dict):
+        if isinstance(intended, dict):
             if intended.get("comment"):
                 comments = [str(c.get("body") or "") for c in (ticket.get("comments") or []) if isinstance(c, dict)]
                 if str(intended["comment"]) not in comments:
@@ -87,7 +101,10 @@ class TicketCapture:
                 raise Conflict(f"外部单据状态读回不符：期望 {intended['status']}，实际 {ticket.get('status')}")
             if "assignee" in intended and ticket.get("assignee") != intended["assignee"]:
                 raise Conflict(f"外部单据负责人读回不符：期望 {intended['assignee']}，实际 {ticket.get('assignee')}")
-        return {"key": key, "verified": True, "ticket": ticket}
+            for name, value in (intended.get("fields") or {}).items():
+                if name not in ticket or ticket[name] != value:
+                    raise Conflict("外部单据字段读回不符，请核对外部状态")
+        return {"key": key, "verified": True, "verified_request": request, "ticket": ticket}
 
 
 class TicketWrite:
@@ -143,30 +160,21 @@ class TicketWrite:
 
     def execute(self, doc: dict, prepared: dict, request: str) -> ActionResult:
         result = self.backend.write(prepared["key"], prepared["change"], request)
-        status = result.get("status") or "done"
+        status = _receipt_status(result, prepared["key"], request)
         data = dict(result)
         data["intended_change"] = {
             k: v
             for k, v in (prepared.get("change") or {}).items()
             if k in {"comment", "status", "assignee", "fields"} and v not in (None, "", {})
         }
-        if status == "pending":
-            return ActionResult(status="pending", request=request, data=data)
-        if status == "failed":
-            return ActionResult(status="failed", request=request, data=data)
-        return ActionResult(status="done", request=request, data=data)
+        return ActionResult(status=status, request=request, data=data)
 
     def reconcile(self, doc: dict, request: str) -> ActionResult:
         key = _ticket_key(doc["scope"])
         found = self.backend.read_back(key, request)
         if found is None:
             return ActionResult(status="absent", request=request)
-        status = found.get("status") or "done"
-        if status == "failed":
-            return ActionResult(status="failed", request=request, data=found)
-        if status == "pending":
-            return ActionResult(status="pending", request=request, data=found)
-        return ActionResult(status="done", request=request, data=found)
+        return ActionResult(status=_receipt_status(found, key, request), request=request, data=found)
 
 
 def issue_triage_handlers(backend: TicketBackend | None = None) -> HandlerRegistry:

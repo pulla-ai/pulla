@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import OutcomeNotes from "./OutcomeNotes.vue";
 import { computed, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { t } from "../../i18n";
-import { focusSessionWork, spawnSubOrder, type Lamp, type Order } from "../../workApi";
+import { focusSessionWork, progressText, spawnSubOrder, type Lamp, type Order } from "../../workApi";
 import AttachSubOrderModal from "./AttachSubOrderModal.vue";
 
 const props = defineProps<{ order: Order; step: Lamp; sid?: string; readonly?: boolean; trial?: boolean }>();
@@ -13,7 +14,8 @@ const scope = ref<Record<string, unknown>>({});
 const attachOpen = ref(false), busy = ref(false), error = ref("");
 const editable = computed(() => !props.readonly && !props.trial && props.step.state === 'todo' && !props.order.frozen);
 const ready = computed(() => missing.value.every(f => scope.value[f.name] !== undefined && scope.value[f.name] !== ""));
-const destination = computed(() => ({ path: '/ledger', query: { kind: child.value?.sub_kind, order: child.value?.order_id, ...(child.value?.mode === 'attached' && child.value.revision ? { rev: String(child.value.revision) } : {}) } }));
+const destination = computed(() => ({ path: '/ledger', query: { kind: child.value?.sub_kind, order: child.value?.order_id,
+  ...((child.value?.mode === 'attached' || props.order.historical) && child.value?.revision ? { rev: String(child.value.revision) } : {}) } }));
 watch(() => props.order.order_id + props.step.id, () => { scope.value = {}; error.value = ""; attachOpen.value = false; });
 async function run(action: () => Promise<Order | { child: Order; focus?: Order }>) {
   if (busy.value) return;
@@ -32,13 +34,17 @@ function enter() {
     <strong class="sub-title">▧ {{ child?.subject || child?.sub_title || child?.sub_kind || t('work.sub.kind') }}</strong>
     <div v-if="child?.order_id" class="sub-badges">
       <span class="badge soft">{{ child.mode === 'attached' ? t('work.sub.attached', { revision: child.revision || 1 }) : t('work.sub.derived') }}</span>
-      <span v-if="child.truncated" class="badge soft">{{ t('work.sub.truncated') }}</span>
-      <span v-if="child.has_fallback" class="badge soft">{{ t('work.sub.fallback') }}</span>
+      <span v-if="!child.outcome && child.truncated" class="badge soft">{{ t('work.sub.truncated') }}</span>
+      <span v-if="!child.outcome && child.has_fallback" class="badge soft">{{ t('work.sub.fallback') }}</span>
     </div>
+    <OutcomeNotes :outcome="child?.outcome" />
     <template v-if="child?.order_id">
       <p v-if="child.can_access === false" class="muted">{{ t('work.sub.noAccess') }}</p>
       <template v-else>
-        <p v-if="step.state !== 'done' && child.progress" class="muted">{{ t('work.sub.progress', { ...child.progress, step: child.current_step_label || '' }) }}</p>
+        <p v-if="step.state !== 'done' && child.progress" class="muted">
+          {{ progressText(child.progress.done, child.progress.skipped || 0, child.progress.total) }}
+          <template v-if="child.current_step_label"> · {{ child.current_step_label }}</template>
+        </p>
         <p v-if="child.frozen" class="notice-bar" role="status">{{ t('work.sub.frozen') }}</p>
         <button v-if="sid && child.mode === 'derived' && !readonly" class="btn soft compact" :disabled="busy" @click="enter">{{ t(step.state === 'done' ? 'work.sub.view' : 'work.sub.enter') }}</button>
         <RouterLink v-else class="btn soft compact" :to="destination">{{ t('work.sub.view') }}</RouterLink>

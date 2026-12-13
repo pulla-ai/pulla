@@ -58,6 +58,10 @@ def schema(fields):
             raise ValueError(f"请检查 {name} 的类型与必填标记")
         field = dict(name=name, label=str(item.get("label") or name), description=str(item.get("description") or ""),
                      type=kind, required=item.get("required", False))
+        if item.get("unit"):
+            field["unit"] = str(item["unit"])
+        if isinstance(item.get("options"), list) and item["options"]:
+            field["options"] = [str(opt) for opt in item["options"] if opt is not None]
         if item.get("default") is not None:
             field["default"] = coerce(field, item["default"])
         result.append(field)

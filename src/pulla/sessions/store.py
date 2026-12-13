@@ -117,6 +117,17 @@ class SessionStore(SqliteStore):
                     PRIMARY KEY(turn_id, seq)
                 );
                 CREATE TABLE IF NOT EXISTS session_upload (session_id TEXT, path TEXT, PRIMARY KEY(session_id,path));
+                CREATE TABLE IF NOT EXISTS archive_handoff (
+                    id TEXT PRIMARY KEY,
+                    recipient TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    work_kind TEXT NOT NULL,
+                    work_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(recipient,work_kind,work_id,revision)
+                );
+                CREATE INDEX IF NOT EXISTS archive_handoff_recent ON archive_handoff(recipient,created_at);
                 CREATE TABLE IF NOT EXISTS notification_read (
                     actor TEXT NOT NULL,
                     item_id TEXT NOT NULL,
@@ -629,6 +640,22 @@ class SessionStore(SqliteStore):
                 (actor, limit),
             ).fetchall()
         return [row_dict(r) for r in rows]
+
+    def send_handoff(self, sender, recipient, kind, oid, revision):
+        with self.tx() as db:
+            result = db.execute(
+                """INSERT INTO archive_handoff(id,recipient,sender,work_kind,work_id,revision,created_at)
+                   VALUES(?,?,?,?,?,?,?) ON CONFLICT(recipient,work_kind,work_id,revision) DO NOTHING""",
+                (str(uuid4()), recipient, sender, kind, oid, revision, now()),
+            )
+            return result.rowcount == 1
+
+    def handoffs(self, actor):
+        with self.tx(write=False) as db:
+            return db.execute(
+                """SELECT id,sender,work_kind,work_id,revision,created_at FROM archive_handoff
+                   WHERE recipient=? ORDER BY created_at DESC LIMIT 25""", (actor,)
+            ).fetchall()
 
     def read_notification_ids(self, actor: str) -> set[str]:
         with self.tx(write=False) as db:

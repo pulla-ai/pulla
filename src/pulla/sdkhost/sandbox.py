@@ -9,10 +9,13 @@ without the optional extra.
 
 from __future__ import annotations
 
+import posixpath
 import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from pulla.accounts.file_access import _iter_shell_events, _parse_cd_target
 
 SAFE_BASH_PREFIXES = (
     "ls",
@@ -340,11 +343,44 @@ def _iter_command_positions(command: str) -> list[tuple[str, list[str]]]:
     return parsed
 
 
+def _bash_has_escaping_parent_ref(command: str) -> bool:
+    """Return True if any `cd` or `..` path escapes the session workspace root."""
+    eff_cwd = ""
+    stack: list[str] = []
+    for kind, stmt in _iter_shell_events(command):
+        if kind == "push":
+            stack.append(eff_cwd)
+            continue
+        if kind == "pop":
+            if stack:
+                eff_cwd = stack.pop()
+            continue
+        cd_target = _parse_cd_target(stmt)
+        if cd_target is not None:
+            if not cd_target or cd_target == "-" or cd_target.startswith(("/", "\\", "~")) or _WIN_DRIVE_RE.match(cd_target):
+                return True
+            norm = posixpath.normpath(posixpath.join(eff_cwd or ".", cd_target.replace("\\", "/")))
+            if norm == ".." or norm.startswith("../"):
+                return True
+            eff_cwd = "" if norm == "." else norm
+            continue
+        quoted = re.findall(r'''["']((?:\.\.(?:/|$)|[^"'\s]*/\.\.(?:/|$))[^"']*)["']''', stmt)
+        unquoted = re.sub(r'''["'][^"']*["']''', " ", stmt)
+        unquoted_refs = re.findall(
+            r'(?<![\w.])\.\.(?:/[^\s"\'`;|<>()]*)?|[^\s"\'`;|<>()]*/\.\.(?:/[^\s"\'`;|<>()]*)?',
+            unquoted,
+        )
+        for raw in (*quoted, *unquoted_refs):
+            norm = posixpath.normpath(posixpath.join(eff_cwd or ".", raw.replace("\\", "/")))
+            if norm == ".." or norm.startswith("../"):
+                return True
+    return False
+
+
 def bash_denied(
     command: str,
     *,
     container_envelope: bool = False,
-    allow_outside_read: bool = False,
 ) -> str | None:
     text = (command or "").strip()
     if not text:
@@ -363,16 +399,27 @@ def bash_denied(
             return "这条命令不允许自动执行"
         if not container_envelope and cmd in _HOST_ONLY_DENIED_CMDS:
             return "这条命令不允许自动执行"
-        # Keep cwd locked inside the session workspace so relative writes can never land outside.
-        if cmd == "cd":
-            target = next((a for a in args if a.lower() != "/d" and not a.startswith("-")), "")
-            if not target or target.startswith(("..", "/", "\\", "~")) or _WIN_DRIVE_RE.match(target):
+    # Keep cwd locked inside the session workspace so relative writes can never land outside.
+    eff_cwd = ""
+    stack: list[str] = []
+    for kind, stmt in _iter_shell_events(text):
+        if kind == "push":
+            stack.append(eff_cwd)
+            continue
+        if kind == "pop":
+            if stack:
+                eff_cwd = stack.pop()
+            continue
+        cd_target = _parse_cd_target(stmt)
+        if cd_target is not None:
+            if not cd_target or cd_target == "-" or cd_target.startswith(("/", "\\", "~")) or _WIN_DRIVE_RE.match(cd_target):
                 return "不能离开本会话工作目录"
-    if not allow_outside_read and ("../" in text or "/secrets" in text or "~/.ssh" in text):
-        # Still allow a confirm rather than a hard deny for some of these;
-        # hard-deny the clearly sensitive ones.
-        if "secrets" in text or ".ssh" in text or ".gnupg" in text:
-            return "不能访问密钥或敏感目录"
+            norm = posixpath.normpath(posixpath.join(eff_cwd or ".", cd_target.replace("\\", "/")))
+            if norm == ".." or norm.startswith("../"):
+                return "不能离开本会话工作目录"
+            eff_cwd = "" if norm == "." else norm
+    if "/secrets" in text or "~/.ssh" in text or ".ssh" in text or ".gnupg" in text:
+        return "不能访问密钥或敏感目录"
     return None
 
 
@@ -407,15 +454,16 @@ def bash_requires_explicit_confirm(
     command: str,
     *,
     container_envelope: bool = False,
-    allow_outside_read: bool = False,
 ) -> bool:
     """Commands that probe host network/ports/environment must never inherit broad session allows."""
     text = (command or "").strip()
     if not text:
         return True
-    if bash_denied(text, container_envelope=container_envelope, allow_outside_read=allow_outside_read):
+    if bash_denied(text, container_envelope=container_envelope):
         return True
-    if not allow_outside_read and ("../" in text or "/etc" in text or "/proc" in text):
+    if "/etc" in text or "/proc" in text or "/secrets" in text or "~/.ssh" in text:
+        return True
+    if ".." in text and _bash_has_escaping_parent_ref(text):
         return True
     if any(cmd in _SENSITIVE_PROBE_CMDS for cmd, _ in _iter_command_positions(text)):
         return True
@@ -463,7 +511,7 @@ def _shell_tokens(command: str) -> list[str]:
         return re.findall(r"[^\s;|<>()&\"'`]+", command)
 
 
-def _is_outside_workspace_target(raw: str, roots: SandboxRoots) -> bool:
+def _is_outside_workspace_target(raw: str, roots: SandboxRoots, *, base: Path | None = None) -> bool:
     """Return True when `raw` (POSIX or Windows path) resolves outside `roots.workspace`."""
     text = (raw or "").strip().strip("'\"")
     if not text or text in _SHELL_OPERATORS or text.lower() in _NULL_SINKS:
@@ -471,8 +519,9 @@ def _is_outside_workspace_target(raw: str, roots: SandboxRoots) -> bool:
     if (text.startswith("&") and text[1:].isdigit()) or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", text):
         return False
     ws = roots.workspace.resolve()
+    anchor = (base or ws).resolve()
     home = str(Path.home().resolve())
-    text = text.replace("${PWD}", str(ws)).replace("$PWD", str(ws))
+    text = text.replace("${PWD}", str(anchor)).replace("$PWD", str(anchor))
     text = text.replace("${HOME}", home).replace("$HOME", home)
     # Cross-platform guard: a Windows drive path (e.g. C:\temp\a) on POSIX or outside ws is outside.
     if _WIN_DRIVE_RE.match(text):
@@ -482,115 +531,151 @@ def _is_outside_workspace_target(raw: str, roots: SandboxRoots) -> bool:
     try:
         candidate = Path(text).expanduser()
         if not candidate.is_absolute():
-            candidate = ws / candidate
+            candidate = anchor / candidate
         return not _is_relative_to(candidate, ws)
     except (OSError, RuntimeError, ValueError):
         return True
 
 
+def _advance_workspace_cwd(stmt: str, current: Path, ws: Path) -> tuple[bool, Path]:
+    """If `stmt` is a `cd`, return (True, next_cwd_or_unchanged); else (False, current)."""
+    cd_target = _parse_cd_target(stmt)
+    if cd_target is None:
+        return False, current
+    if not cd_target or cd_target == "-" or cd_target.startswith(("~", "/", "\\")) or _WIN_DRIVE_RE.match(cd_target):
+        return True, current
+    try:
+        candidate = (current / cd_target).resolve()
+        if _is_relative_to(candidate, ws):
+            return True, candidate
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return True, current
+
+
 def _bash_writes_outside_workspace(command: str, roots: SandboxRoots) -> bool:
     """Lightweight cross-platform check for explicit writes/deletes targeting paths outside the session workspace."""
-    tokens = _shell_tokens(command)
-    # 1. Output redirections (`> /tmp/x`, `>> ~/x`, `> C:/temp/x`).
-    for idx, tok in enumerate(tokens):
-        if tok in _SHELL_WRITE_REDIRS and idx + 1 < len(tokens):
-            target = tokens[idx + 1]
-            if tok == ">&" and (target.isdigit() or target == "-"):
-                continue
-            if _is_outside_workspace_target(target, roots):
+    ws = roots.workspace.resolve()
+    eff_cwd = ws
+    cwd_stack: list[Path] = []
+    for kind, stmt in _iter_shell_events(command):
+        if kind == "push":
+            cwd_stack.append(eff_cwd)
+            continue
+        if kind == "pop":
+            if cwd_stack:
+                eff_cwd = cwd_stack.pop()
+            continue
+        is_cd, next_cwd = _advance_workspace_cwd(stmt, eff_cwd, ws)
+        if is_cd:
+            eff_cwd = next_cwd
+            continue
+        tokens = _shell_tokens(stmt)
+        # 1. Output redirections (`> /tmp/x`, `>> ~/x`, `> C:/temp/x`).
+        for idx, tok in enumerate(tokens):
+            if tok in _SHELL_WRITE_REDIRS and idx + 1 < len(tokens):
+                target = tokens[idx + 1]
+                if tok == ">&" and (target.isdigit() or target == "-"):
+                    continue
+                if _is_outside_workspace_target(target, roots, base=eff_cwd):
+                    return True
+        for match in re.finditer(r"""(?:^|[\s;()|&])(?:\d*&?>>?\|?)\s*([^\s;&|<>\"'`]+|\"[^\"]+\"|'[^']+')""", stmt):
+            target = match.group(1).strip("'\"")
+            if not target.startswith("&") and _is_outside_workspace_target(target, roots, base=eff_cwd):
                 return True
-    for match in re.finditer(r"""(?:^|[\s;()|&])(?:\d*&?>>?\|?)\s*([^\s;&|<>\"'`]+|\"[^\"]+\"|'[^']+')""", command):
-        target = match.group(1).strip("'\"")
-        if not target.startswith("&") and _is_outside_workspace_target(target, roots):
-            return True
 
-    # 2. Mutating shell commands per pipeline/statement segment.
-    stmts: list[list[str]] = []
-    cur: list[str] = []
-    for tok in tokens:
-        if tok in _SHELL_STMT_SEPS:
-            if cur:
-                stmts.append(cur)
-                cur = []
-        else:
-            cur.append(tok)
-    if cur:
-        stmts.append(cur)
-
-    for stmt in stmts:
+        # 2. Mutating shell commands in this statement.
         clean: list[str] = []
         i = 0
-        while i < len(stmt):
-            if stmt[i] in _SHELL_WRITE_REDIRS or stmt[i] in {"<", "<<", "<&"}:
+        while i < len(tokens):
+            if tokens[i] in _SHELL_WRITE_REDIRS or tokens[i] in {"<", "<<", "<&"}:
                 if clean and clean[-1].isdigit():
                     clean.pop()
                 i += 2
                 continue
-            clean.append(stmt[i])
+            clean.append(tokens[i])
             i += 1
         while clean and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", clean[0]):
             clean.pop(0)
-        if not clean:
-            continue
-        cmd = Path(clean[0].replace("\\", "/")).name.lower().removesuffix(".exe")
-        args = clean[1:]
-        if cmd in _WRITE_ALL_CMDS:
-            if any(not a.startswith("-") and _is_outside_workspace_target(a, roots) for a in args):
-                return True
-        elif cmd in _WRITE_DEST_CMDS:
-            dest = None
-            positionals: list[str] = []
-            for j, a in enumerate(args):
-                if a == "-t" and j + 1 < len(args):
-                    dest = args[j + 1]
-                elif a.startswith("--target-directory="):
-                    dest = a.partition("=")[2]
-                elif not a.startswith("-") and not (j > 0 and args[j - 1] in {"-t", "-m", "-o", "-g"}):
-                    positionals.append(a)
-            target = dest or (positionals[-1] if positionals else None)
-            if target and _is_outside_workspace_target(target, roots):
-                return True
-        elif cmd in {"sed", "perl"} and any(a == "-i" or a.startswith("-i") for a in args):
-            if any(not a.startswith("-") and not re.match(r"^[sy]/", a) and ("/" in a or "\\" in a or a.startswith(("~", ".", "$"))) and _is_outside_workspace_target(a, roots) for a in args):
-                return True
-        elif cmd == "dd":
-            if any(a.startswith("of=") and _is_outside_workspace_target(a[3:], roots) for a in args):
-                return True
-        elif cmd in {"tar", "unzip"}:
-            for j, a in enumerate(args):
-                if a in {"-C", "-d"} and j + 1 < len(args) and _is_outside_workspace_target(args[j + 1], roots):
+        if clean:
+            cmd = Path(clean[0].replace("\\", "/")).name.lower().removesuffix(".exe")
+            args = clean[1:]
+            if cmd in _WRITE_ALL_CMDS:
+                if any(not a.startswith("-") and _is_outside_workspace_target(a, roots, base=eff_cwd) for a in args):
                     return True
-                if a.startswith("--directory=") and _is_outside_workspace_target(a.partition("=")[2], roots):
+            elif cmd in _WRITE_DEST_CMDS:
+                dest = None
+                positionals: list[str] = []
+                for j, a in enumerate(args):
+                    if a == "-t" and j + 1 < len(args):
+                        dest = args[j + 1]
+                    elif a.startswith("--target-directory="):
+                        dest = a.partition("=")[2]
+                    elif not a.startswith("-") and not (j > 0 and args[j - 1] in {"-t", "-m", "-o", "-g"}):
+                        positionals.append(a)
+                target = dest or (positionals[-1] if positionals else None)
+                if target and _is_outside_workspace_target(target, roots, base=eff_cwd):
                     return True
-        elif cmd in {"pip", "pip3", "uv", "python", "python3"} and "install" in args:
-            for j, a in enumerate(args):
-                if a in {"-t", "--target", "--prefix"} and j + 1 < len(args) and _is_outside_workspace_target(args[j + 1], roots):
+            elif cmd in {"sed", "perl"} and any(a == "-i" or a.startswith("-i") for a in args):
+                if any(not a.startswith("-") and not re.match(r"^[sy]/", a) and ("/" in a or "\\" in a or a.startswith(("~", ".", "$"))) and _is_outside_workspace_target(a, roots, base=eff_cwd) for a in args):
                     return True
-                if a.startswith(("--target=", "--prefix=")) and _is_outside_workspace_target(a.partition("=")[2], roots):
+            elif cmd == "dd":
+                if any(a.startswith("of=") and _is_outside_workspace_target(a[3:], roots, base=eff_cwd) for a in args):
                     return True
+            elif cmd in {"tar", "unzip"}:
+                for j, a in enumerate(args):
+                    if a in {"-C", "-d"} and j + 1 < len(args) and _is_outside_workspace_target(args[j + 1], roots, base=eff_cwd):
+                        return True
+                    if a.startswith("--directory=") and _is_outside_workspace_target(a.partition("=")[2], roots, base=eff_cwd):
+                        return True
+            elif cmd in {"pip", "pip3", "uv", "python", "python3"} and "install" in args:
+                for j, a in enumerate(args):
+                    if a in {"-t", "--target", "--prefix"} and j + 1 < len(args) and _is_outside_workspace_target(args[j + 1], roots, base=eff_cwd):
+                        return True
+                    if a.startswith(("--target=", "--prefix=")) and _is_outside_workspace_target(a.partition("=")[2], roots, base=eff_cwd):
+                        return True
 
-    # 3. Common inline Python / Node write or delete calls.
-    return any(_is_outside_workspace_target(m.group(1), roots) for rx in _INLINE_WRITE_RES for m in rx.finditer(command))
+        # 3. Common inline Python / Node write or delete calls.
+        if any(_is_outside_workspace_target(m.group(1), roots, base=eff_cwd) for rx in _INLINE_WRITE_RES for m in rx.finditer(stmt)):
+            return True
+    return False
 
 
 def _outside_shell_path(command: str, roots: SandboxRoots) -> bool:
-    """Keep non-full-auto local commands behind the workspace boundary."""
-    for word in _shell_tokens(command):
-        if not word or word in _SHELL_OPERATORS:
+    """Check explicit local paths before applying any automatic or saved approval."""
+    ws = roots.workspace.resolve()
+    eff_cwd = ws
+    cwd_stack: list[Path] = []
+    for kind, stmt in _iter_shell_events(command):
+        if kind == "push":
+            cwd_stack.append(eff_cwd)
             continue
-        value = word.partition("=")[2] if word.startswith("-") and "=" in word else word
-        if not value or value.startswith("-") or value.lower() in _NULL_SINKS:
+        if kind == "pop":
+            if cwd_stack:
+                eff_cwd = cwd_stack.pop()
             continue
-        if "/" not in value and not value.startswith(("~", ".")):
-            try:
-                if len(value.encode()) > 255 or not (roots.workspace / value).is_symlink():
-                    continue
-            except OSError:
+        cd_target = _parse_cd_target(stmt)
+        if cd_target is not None:
+            if not cd_target or cd_target == "-" or _is_outside_workspace_target(cd_target, roots, base=eff_cwd):
                 return True
-        if _is_outside_workspace_target(value, roots):
-            return True
+            _, eff_cwd = _advance_workspace_cwd(stmt, eff_cwd, ws)
+            continue
+        for word in _shell_tokens(stmt):
+            if not word or word in _SHELL_OPERATORS:
+                continue
+            value = word.partition("=")[2] if word.startswith("-") and "=" in word else word
+            if not value or value.startswith("-") or value.lower() in _NULL_SINKS:
+                continue
+            if "/" not in value and not value.startswith(("~", ".")):
+                try:
+                    if len(value.encode()) > 255 or not (eff_cwd / value).is_symlink():
+                        continue
+                except OSError:
+                    return True
+            if _is_outside_workspace_target(value, roots, base=eff_cwd):
+                return True
     try:
-        escaping = [e.name for e in roots.workspace.iterdir() if e.is_symlink() and not _is_relative_to(e, roots.workspace)]
+        escaping = [e.name for e in ws.iterdir() if e.is_symlink() and not _is_relative_to(e, ws)]
     except OSError:
         escaping = []
     if any(re.search(rf"""(^|[\s"'`(=,:;]){re.escape(name)}(?:/|$|[\s"'`),;])""", command) for name in escaping):
@@ -650,8 +735,16 @@ def decide_tool(
             return _apply_policy(ToolDecision("allow", "已授权的 MCP 工具", auto=True), user_policy)
         return ToolDecision("confirm", "此 MCP 工具可能修改数据，请确认")
     if short == "RequestFileAccess":
-        if file_access is not None and not file_access.needs(name, args):
-            return ToolDecision("allow", "指定目录已授权", auto=True)
+        if file_access is not None:
+            needed = file_access.needs(name, args)
+            if not needed:
+                return ToolDecision("allow", "指定目录已授权", auto=True)
+            for target, mode in needed:
+                if file_access.is_denied(target, mode):
+                    return ToolDecision(
+                        "deny",
+                        f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料",
+                    )
         src = str(args.get("source") or "").strip() or "其他位置"
         sub = str(args.get("path") or "").strip()
         why = str(args.get("reason") or "").strip()
@@ -660,29 +753,32 @@ def decide_tool(
         return ToolDecision("confirm", msg, explicit_confirm=True)
 
     # Path tools first — always enforce workspace boundary before any session_allow shortcut.
-    local_full_auto = permission_level == "full_auto" and not container_envelope
     if short in {"Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS", "ReadWorkspaceFile", "WriteWorkspaceFile", "ListWorkspace"}:
         is_write = short in {"Write", "Edit", "MultiEdit", "NotebookEdit", "WriteWorkspaceFile"}
         if not allow_fs and is_write:
             return _apply_policy(ToolDecision("deny", "当前会话不能写入通用文件系统"), user_policy)
-        for raw in extract_paths(args):
-            if file_access is not None:
-                mode = "write" if is_write else "read"
-                if not file_access.permitted(raw, mode):
-                    return ToolDecision("confirm", "访问会话目录之外的文件需要授权", explicit_confirm=True)
-                continue
-            if not is_write and local_full_auto:
-                continue
-            path = resolve_in_workspace(raw, roots)
-            if path is None:
-                return _apply_policy(ToolDecision("deny", "无法解析路径"), user_policy)
-            if any(_is_relative_to(path, ro) for ro in roots.readonly):
-                if is_write:
-                    return _apply_policy(ToolDecision("deny", "shared/ 是个人跨会话资料库，会话里只读"), user_policy)
-                return ToolDecision("confirm", "读取个人共享文件需要授权", explicit_confirm=True)
-            reason = path_forbidden(path, roots)
-            if reason:
-                return _apply_policy(ToolDecision("deny", reason), user_policy)
+        if file_access is not None:
+            needed = file_access.needs(name, args)
+            for target, mode in needed:
+                if file_access.is_denied(target, mode):
+                    return ToolDecision(
+                        "deny",
+                        f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料",
+                    )
+            if needed:
+                return ToolDecision("confirm", "访问会话目录之外的文件需要授权", explicit_confirm=True)
+        else:
+            for raw in extract_paths(args):
+                path = resolve_in_workspace(raw, roots)
+                if path is None:
+                    return _apply_policy(ToolDecision("deny", "无法解析路径"), user_policy)
+                if any(_is_relative_to(path, ro) for ro in roots.readonly):
+                    if is_write:
+                        return _apply_policy(ToolDecision("deny", "shared/ 是个人跨会话资料库，会话里只读"), user_policy)
+                    return ToolDecision("confirm", "读取个人共享文件需要授权", explicit_confirm=True)
+                reason = path_forbidden(path, roots)
+                if reason:
+                    return _apply_policy(ToolDecision("deny", reason), user_policy)
         if not is_write:
             return _apply_policy(ToolDecision("allow", "读和搜索自动放行", auto=True), user_policy)
         if permission_level == "strict":
@@ -707,7 +803,7 @@ def decide_tool(
                 ),
                 user_policy,
             )
-        denied = bash_denied(command, container_envelope=container_envelope, allow_outside_read=local_full_auto)
+        denied = bash_denied(command, container_envelope=container_envelope)
         if file_access is not None and denied == "不能离开本会话工作目录":
             denied = None  # Directory grants and Landlock enforce the actual I/O.
         if denied and ("密钥" in denied or "敏感" in denied or "离开" in denied):
@@ -717,12 +813,19 @@ def decide_tool(
         explicit_confirm = bash_requires_explicit_confirm(
             command,
             container_envelope=container_envelope,
-            allow_outside_read=local_full_auto,
         )
-        if file_access is not None and file_access.needs(name, args):
-            return ToolDecision("confirm", "访问会话目录之外的文件需要授权", explicit_confirm=True)
-        if not container_envelope and not local_full_auto and _outside_shell_path(command, roots):
-            explicit_confirm = True
+        if file_access is not None:
+            needed = file_access.needs(name, args)
+            for target, mode in needed:
+                if file_access.is_denied(target, mode):
+                    return ToolDecision(
+                        "deny",
+                        f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料",
+                    )
+            if needed:
+                return ToolDecision("confirm", "访问会话目录之外的文件需要授权", explicit_confirm=True)
+        if not container_envelope and _outside_shell_path(command, roots):
+            return ToolDecision("confirm", "命令涉及会话目录外的路径，请核对后授权本次执行", explicit_confirm=True)
         if strict or explicit_confirm:
             return ToolDecision("confirm", denied or "此命令需要逐次确认", explicit_confirm=True)
         is_public_net = bool(_PUBLIC_NET_BASH.search(command))

@@ -152,6 +152,11 @@ _BUILDER_CODE_SUFFIXES = {
 }
 
 _CURRENT_FILES_NOTICE = '文件状态以每条输入附带的 current_session_files 和实际文件工具结果为准，不沿用此前目录为空的结论。'
+_LOCAL_FILES_NOTICE = (
+    "本机模式下脚本以系统用户身份运行，没有容器隔离。全自动执行也不代表获得会话外文件授权。"
+    "需要本人其他目录的文件时，用 RequestFileAccess 申请本轮只读授权，source 可填 personal、sessions 或本人会话 ID/标题。"
+    "获批后用 InspectGrantedFiles 查阅，或用 CopyGrantedFile 复制到当前会话。未获授权时请用户提供文件，不得用脚本绕过。"
+)
 
 
 def _desktop_files_summary(workspace, *, limit: int = 20) -> str:
@@ -325,14 +330,16 @@ def chat_request(
         prompt = "\n\n".join(builder_env_parts)
         if allow_fs:
             prompt += (
-                "\n\n当前已开启云电脑探路环境：当前工作目录为 .（本会话独立目录；个人容器文件位于 /pulla，首次访问会话外文件须申请授权），可使用 Read、Write、Edit、Glob、Grep 与沙箱 Bash 来读入脚本、跑通真实样例或验证接口契约。"
+                "\n\n当前已开启探路环境。工作目录为 .（本会话独立目录），可使用 Read、Write、Edit、Glob、Grep 处理脚本和样例。"
                 "需要一次向管理员确认多个选项时，可用 RequestUserInteraction 弹出表单，简单选择优先用 AskUserQuestion。"
                 f"\n{_CURRENT_FILES_NOTICE if use_native_fs else _desktop_files_summary(workspace)}"
             )
             if runtime_name == "docker":
                 prompt += (
-                    "\n当前运行在构建云电脑容器中：预装了 Python 办公/网络库、Node/npm、uv、jq、rg、sqlite3 等工具；网页探路统一走内置浏览器。"
+                    "\n当前运行在构建云电脑容器中。个人容器文件位于 /pulla，首次访问会话外文件须申请授权。网页探路统一走内置浏览器。"
                 )
+            else:
+                prompt += _LOCAL_FILES_NOTICE
             tools.extend(
                 _as_tools(
                     CHAT_TOOL_SPECS,
@@ -389,8 +396,9 @@ def chat_request(
                 )
             else:
                 prompt += (
-                    "\n\n当前运行在本机免 Docker 模式：当前工作目录为 .（本会话独立目录），会话内优先使用相对路径，可使用 Read、Write、Edit、Glob、Grep 与沙箱 Bash。"
-                    "所有新建、修改、删除与临时依赖安装都只能写入当前会话目录 . 内（如需临时安装 Python 包，请使用 `python3 -m pip install --target .pulla/libs ...` 并配合 `PYTHONPATH=.pulla/libs python3 ...`）；全自动执行模式下允许读取会话目录外的本机文件与系统资源（如工具、字体、参考资料），但依然禁止向会话目录外写入。工单交付必须使用本会话内的真实文件。"
+                    "\n\n当前工作目录为 .（本会话独立目录），会话内优先使用相对路径，可使用 Read、Write、Edit、Glob、Grep。"
+                    f"{_LOCAL_FILES_NOTICE}"
+                    "所有新建、修改、删除与临时依赖安装都只在当前会话目录 . 内进行（如需临时安装 Python 包，请使用 `python3 -m pip install --target .pulla/libs ...` 并配合 `PYTHONPATH=.pulla/libs python3 ...`）。工单交付必须使用本会话内的真实文件。"
                     "技能仍用 ListSkills / ReadSkill 阅读，迭代个人技能用 CheckoutPersonalSkill / SavePersonalSkill；不要使用 SDK 自带的 Skill 工具。"
                     "需要一次向用户收集多个结构化字段或确认参数时，用 RequestUserInteraction 弹出交互表单；简单单选/多选优先用 AskUserQuestion。"
                 )
@@ -419,9 +427,9 @@ def chat_request(
                 )
             )
             if sandbox_ok:
-                prompt += "当前系统沙箱可用。"
+                prompt += "当前可按工具权限使用 Bash。"
             else:
-                prompt += "当前系统沙箱不可用，不要使用 Bash，只使用读写和搜索。"
+                prompt += "当前不可使用 Bash，只使用读写和搜索。"
         else:
             tools.extend(
                 _as_tools(
@@ -718,6 +726,7 @@ def _work_tools(
             "revision": {"type": "integer", "description": "可选：指定历史修订号"},
         },
         "SkipWorkStep": {"step": {"type": "string"}, "reason": {"type": "string"}},
+        "RefreshWorkSnapshot": {"step": {"type": "string"}},
         "CaptureWorkSlot": {"step": {"type": "string"}, "proposal": {"type": "object"}},
         "PrepareWorkAction": {
             "step": {"type": "string"},
@@ -790,7 +799,9 @@ def _work_tools(
                     view = work_service.read(actor, target_kind, target_id)
                 return focus_result(view)
             if args.get("order_id") and args["order_id"] != order_id:
-                raise ValueError(f"当前焦点在工单 {order_id}，而你要写入工单 {args['order_id']}；请先调用 SwitchWorkOrder 切换焦点或确认目标工单")
+                if _name in {"ReadWork", "ReadWorkFile", "ReadWorkHistory", "RefreshWorkSnapshot", "RestoreWorkFile", "WorkTemplate"}:
+                    raise ValueError(f"当前焦点在工单 {order_id}，要读取的是 {args['order_id']}。同树才可 SwitchWorkOrder；其他已归档工单请用 ReadArchivedWork(kind, order_id)。")
+                raise ValueError(f"当前焦点在工单 {order_id}，而你要写入工单 {args['order_id']}；请确认目标工单，仅同树可用 SwitchWorkOrder 切换焦点")
             args.update(order_id=order_id, kind=kind)
             if _name == "OpenSubOrder":
                 result = work_service.spawn_sub_order(actor, kind, order_id, args["step"],

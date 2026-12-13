@@ -485,7 +485,14 @@ def test_shannon_snr_raw_friction_readonly_trail_and_action_params(tmp_path):
     wsvc.put("alice", "auto_param_demo", o_auto["order_id"], "report", data={"summary": "ok"}, uploads={"report.md": b"# ok"})
     v_auto = wsvc.read("alice", "auto_param_demo", o_auto["order_id"])
     push_step = next(s for s in v_auto["steps"] if s["id"] == "push")
-    assert push_step["action_params"] == {"auto_bound": ["ticket_id", "summary"], "proposal_keys": []}
+    assert push_step["action_params"] == {
+        "auto_bound": ["ticket_id", "summary"],
+        "proposal_keys": [],
+        "bound_preview": [
+            {"name": "ticket_id", "label": "ticket_id", "value": "T-1"},
+            {"name": "summary", "label": "summary", "value": "ok"},
+        ],
+    }
     ctx_auto = work_context_block(v_auto)
     assert "本步骤全部业务参数已由引擎自动绑定" in ctx_auto
     assert "proposal={}" in ctx_auto

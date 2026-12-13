@@ -24,6 +24,25 @@ class Workbench:
         self.templates = templates
         self.ledger = Ledger(app.work, app.access)
 
+    def handoff(self, actor, kind, oid, body):
+        share = self.ledger.archived(actor, kind, oid)
+        if share["owner"] != actor:
+            raise Conflict("仅工单本人可以发起归档交接")
+        if body.get("revision") != share["revision"]:
+            raise Conflict("工单已更新，请刷新后核对要交接的修订")
+        recipient = str(body.get("recipient") or "").strip()
+        if not recipient or recipient == actor:
+            raise ValueError("请填写其他同事的账号")
+        # A notification only links to a revision already visible to its recipient.
+        if not self.app.accounts.exists(recipient):
+            raise Missing("同事账号不存在或无权查看该归档")
+        try:
+            self.ledger.archived(recipient, kind, oid, revision=share["revision"])
+        except Missing:
+            raise Missing("同事账号不存在或无权查看该归档") from None
+        sent = self.sessions.store.send_handoff(actor, recipient, kind, oid, share["revision"])
+        return {"sent": sent, "revision": share["revision"]}
+
     def preview(self, actor, sid, kind, intent, scope, *, continues=None, continues_kind=None,
                 allow_partial=False, merge_partial=True, turn_id=None, intended_kind=None, expected_card_id=None):
         store = self.sessions.store
@@ -188,18 +207,20 @@ class Workbench:
         owner = info["owner"]
         origin = info["origin"]
         saved = info["saved"]
-        if saved is not None:
-            return saved
         if origin.get("kind") == "session" and origin.get("session_id"):
             try:
                 item = self.sessions.store.get(owner, origin["session_id"])
             except Missing:
+                if saved is not None:
+                    return saved
                 raise Missing("原办理会话已删除，且没有归档对话记录") from None
             return {
                 "title": str(item.get("title") or "来源对话"),
                 "items": self.sessions._sanitize_dialogue(item),
                 "archived": False,
             }
+        if saved is not None:
+            return saved
         raise Missing("该工单暂无可查阅的来源对话")
 
     def search_ledger(self, actor, **kwargs):
@@ -266,6 +287,7 @@ class Workbench:
                         "intent": item.get("intent") or "",
                         "owner": item.get("owner") or "",
                         "updated": item.get("updated") or "",
+                        "outcome": item.get("outcome"),
                         "matches": item.get("matches") or [],
                     }
                 )
@@ -450,7 +472,9 @@ class Workbench:
                 )
             return res
         if name == "ReadArchivedWork":
-            kind, oid = args["kind"], args["order_id"]
+            kind, oid = args.get("kind"), args.get("order_id")
+            if not all(isinstance(v, str) and v.strip() for v in (kind, oid)):
+                raise ValueError("ReadArchivedWork 必须同时提供 kind（模板标识）和 order_id（工单 ID）。请从 SearchWorkLedger 同一条结果复制。")
             rev = args.get("revision")
             share = self.ledger.archived(actor, kind, oid, revision=rev)
             try:
@@ -689,6 +713,12 @@ def work_routes(board):
         return JSONResponse(await run_in_threadpool(board.focus_session_order, app._actor(request),
             request.path_params["session_id"], body["kind"], body["order_id"]))
 
+    async def handoff(request):
+        return JSONResponse(await run_in_threadpool(
+            board.handoff, app._actor(request), request.path_params["kind"],
+            request.path_params["order_id"], await request.json(),
+        ))
+
     async def ledger(request):
         actor = app._actor(request)
         args = request.query_params
@@ -765,6 +795,7 @@ def work_routes(board):
         routes.append(Route(root + suffix, app._catch(order), methods=["POST"]))
     return routes + [
         Route("/api/ledger", app._catch(ledger)),
+        Route("/api/ledger/{kind}/{order_id}/handoff", app._catch(handoff), methods=["POST"]),
         Route("/api/ledger/{kind}/{order_id}/share", app._catch(ledger)),
         Route("/api/ledger/{kind}/{order_id}/history", app._catch(ledger)),
         Route("/api/ledger/{kind}/{order_id}/dialogue", app._catch(ledger)),

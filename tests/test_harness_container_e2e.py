@@ -215,10 +215,12 @@ def test_real_sdk_file_approval_persistence_and_revoke(environment, model_endpoi
     from pulla.container.files import ContainerFiles
     root, manager, actor = environment
     store = SessionStore(root / 'sessions.db')
-    session = store.create(actor, title='File access', workspace=str(root))
-    sid = session['id']
-    workspace = account_session_dir(root, actor, sid, create=True)
-    store.set_workspace(actor, sid, str(workspace))
+    def new_session():
+        sid = store.create(actor, title='File access', workspace=str(root))['id']
+        workspace = account_session_dir(root, actor, sid, create=True)
+        store.set_workspace(actor, sid, str(workspace))
+        return sid, workspace
+    sid, workspace = new_session()
     account_shared_dir(root, actor, create=True).joinpath('outside.txt').write_text('AUTHORIZED_FILE_CONTENT')
     runtime = DockerRuntime(credential=ModelCredential(api_key='synthetic-test-key', base_url=model_endpoint, model='test'), manager=manager)
     decisions = []
@@ -236,6 +238,12 @@ def test_real_sdk_file_approval_persistence_and_revoke(environment, model_endpoi
     run(PermissionDecision.DENY)
     assert not (workspace / 'approved.txt').exists()
     assert len(decisions) == 1 and decisions[0][0] == 'RequestFileAccess'
+    # A denied path must not prompt again in the same session, even in another turn.
+    repeated = run(PermissionDecision.ALLOW_SESSION)
+    assert len(decisions) == 1 and not (workspace / 'approved.txt').exists()
+    assert '用户已拒绝访问' in str(repeated['tool_trace'])
+    # Exercise a real approval prompt in a fresh session, then persistence and revocation.
+    sid, workspace = new_session()
     run(PermissionDecision.ALLOW_SESSION)
     assert (workspace / 'approved.txt').read_text() == 'AUTHORIZED_FILE_CONTENT'
     assert len(decisions) == 2

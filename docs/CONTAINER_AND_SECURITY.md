@@ -13,6 +13,10 @@ The server authenticates account tokens and checks permissions on every business
 | **Browser runtime** | Auto-bootstrapped portable Node + `playwright-core` + Chrome/Edge or bundled Chromium (`--no-browser` to skip) | Containerized Chromium + Xvfb + noVNC (`--with-browser`) or browser-free `:slim` |
 | **Python packages** | Shared local venv (core Pulla/server packages protected from UI overwrite) | Isolated per-account `--user` site inside container |
 
+## File access and chat permissions
+
+Full Auto applies to one authorized chat. It does not grant access to other chats’ files. In local mode, Pulla checks file tools and recognizable paths in shell commands. Request read access to personal or other session files before inspecting or copying them into the current workspace. A script still runs with the host OS user's permissions. Use Docker mode when you need OS-enforced separation.
+
 ## Docker Mode Details
 
 Each account gets a reusable runner. The active directory is under `/pulla/sessions`. Account files live in `/pulla/shared`, `/pulla/projects` and `/pulla/downloads`. Agent access outside a session requires approval. Users can browse their own container and session files in the file manager. Browser profiles and agent runtime state use dedicated account mounts. The server performs Docker operations via its socket. That socket and other accounts’ mounts must stay out of the runner.

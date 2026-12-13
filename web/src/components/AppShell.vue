@@ -82,6 +82,10 @@ async function openNotice(item: NotificationItem) {
     }
   }
   if (!mounted || getActor() !== actor.value) return;
+  if (item.kind === "archive_handoff" && item.work_kind && item.work_id && item.revision != null) {
+    await router.push({ path: "/ledger", query: { kind: item.work_kind, order: item.work_id, rev: String(item.revision) } });
+    return;
+  }
   if (item.kind === "skill_review") {
     await router.push("/admin/skills");
     return;

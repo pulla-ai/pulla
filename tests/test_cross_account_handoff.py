@@ -7,6 +7,9 @@
 
 from __future__ import annotations
 
+import time
+
+import pytest
 from starlette.testclient import TestClient
 
 from pulla.harness.bindings import chat_request
@@ -92,8 +95,34 @@ def test_single_owner_in_progress_isolation_and_enterprise_archive_handoff(tmp_p
     assert chen_share["owner"] == "alice"
     assert chen_share["can_write"] is False
 
+    from pulla.harness.work_tools import discovery_tools
+    read = next(t for t in discovery_tools(app.state.harness.sessions.workbench, "alice", sid) if t.name == "ReadArchivedWork")
+    assert read.input_schema["required"] == ["kind", "order_id"]
+    with pytest.raises(ValueError, match="SearchWorkLedger"):
+        read.handler({"order_id": oid})
 
-def test_owner_confirms_delivery_lamp_directly(tmp_path):
+    # Send a link, not ownership or permissions. Repeated clicks are idempotent.
+    accounts = app.state.harness.accounts
+    def login(name):
+        accounts.set_password(name, "test-handoff-only")
+        return TestClient(app, headers={"Authorization": "Bearer " + accounts.issue(name)})
+    alice, chen, bob = map(login, ("alice", "chen_expert", "bob"))
+    url = f"/api/ledger/issue_triage/{oid}/handoff"
+    data = {"recipient": "chen_expert", "revision": done["revision"]}
+    assert bob.post(url, json=data).status_code == 409
+    assert alice.post(url, json=dict(data, revision=1)).status_code == 409
+    assert alice.post(url, json=dict(data, recipient="missing")).status_code == 404
+    assert _ok(alice.post(url, json=data))["sent"]
+    assert not _ok(alice.post(url, json=data))["sent"]
+    item, = _ok(chen.get("/api/notifications"))["items"]
+    assert item["kind"] == "archive_handoff" and item["revision"] == done["revision"]
+    assert item["work_id"] == oid and not item["read"]
+    assert not _ok(bob.get("/api/notifications"))["items"]
+    assert _ok(chen.get(f"/api/ledger/issue_triage/{oid}/share"))["owner"] == "alice"
+
+
+@pytest.mark.parametrize("card_kind", ["question", "form"])
+def test_owner_confirms_delivery_lamp_directly(tmp_path, monkeypatch, card_kind):
     """Pure Pull model: owner directly confirms delivery lamps requiring human sign-off."""
     app, admin, alice, chen, bob = _setup(tmp_path)
     created = _ok(admin.post("/api/templates", json={"title": "人工确认执行交付单"}))
@@ -139,9 +168,42 @@ def test_owner_confirms_delivery_lamp_directly(tmp_path):
     assert delivered["goal_met"] is False
     # Other user cannot touch alice's in-progress order.
     assert chen.post(root + "/confirm", json={"step": "final_report", "revision": delivered["revision"]}).status_code == 404
+    from pulla.harness.runtime import WorkQuestionClosed
+    sessions = app.state.harness.sessions
+    assert sessions._question_target("alice", sid, [{"header": "金额确认"}]) is None
+    answers = []
+    class Waiting:
+        name = "waiting"
+        def run(self, request, controller):
+            if card_kind == "form":
+                target = {"order_id": view["order_id"], "revision": delivered["revision"], "step": "final_report"}
+                form = {"title": "交接", "fields": [{"name": "note", "type": "text", "label": "备注"}]}
+                controller.emit("permission", kind="form", request_id="q1", tool="RequestUserInteraction", **form)
+                answers.append(controller.ask_form("q1", form, {"work_target": target}))
+            else:
+                questions = [{"header": "交接确认", "question": "是否交接？"}]
+                controller.emit("permission", kind="question", questions=questions, request_id="q1", tool="AskUserQuestion")
+                answers.append(controller.ask_question("q1", questions, {}))
+            return {"text": "已读取最新进度"}
+    monkeypatch.setattr(sessions, "_runtime", lambda *_: Waiting())
+    turn = sessions.start_turn("alice", sid, "查看交接", include_session=False)["turn_id"]
+    deadline = time.monotonic() + 5
+    while "q1" not in sessions._permission_meta and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert sessions._permission_meta["q1"]["work_target"]["step"] == "final_report"
     confirmed = _ok(alice.post(root + "/confirm", json={"step": "final_report", "revision": delivered["revision"]}))
     assert confirmed["goal_met"] is True
     assert confirmed["steps"][0]["confirmed_by"] == "alice"
+    deadline = time.monotonic() + 4
+    while not answers and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert isinstance(answers[0], WorkQuestionClosed)
+    assert answers[0].revision == confirmed["revision"]
+    assert "q1" not in sessions._permission_meta
+    events = sessions.turn_events("alice", sid, turn)["events"]
+    note, = [e["data"] for e in events if e["type"] == "work_question_closed"]
+    assert note["request_id"] == "q1" and "已处理" in note["text"]
+    assert any(m["body"] == note for m in sessions.store.get("alice", sid)["messages"])
 
 
 def test_auto_injected_related_archived_cases_on_opening(tmp_path):
@@ -177,7 +239,8 @@ def test_auto_injected_related_archived_cases_on_opening(tmp_path):
         work={"kind": "issue_triage", "order_id": oid_b},
         board=harness.sessions.workbench,
     )
-    assert "同类已归档标杆案例" in req.system_prompt
+    assert "同模板历史归档" in req.system_prompt
+    assert "标杆案例" not in req.system_prompt
     assert oid_a in req.system_prompt
     assert "本次真实材料为准" in req.system_prompt or "本次真实材料" in req.system_prompt
 

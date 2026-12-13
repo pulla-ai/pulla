@@ -1,0 +1,20 @@
+{
+  "rules": "haiyue-ap/1",
+  "sha256": {
+    "seed.json": "c0ad00992fa021a3021c38f8ec367bcf51b8d4a8a6d72a57d70b1b67050036cd",
+    "policy.txt": "23432b3b4c1f581b165b7cc7b13d417e119b2765e57342ffdf027ad97cc7422c",
+    "inbox.json": "9791a1126b978d3d7cd98d2086dc54c384dc22769fc58db64287e77d8dbe2ec8",
+    "hold.json": "09f5e58c46965fb669194399363166447176a3bda51e0e90561cb84701417dd9",
+    "answers.json": "7d549b8f92817be5a62b80bfb26fc8e7d11115a58fc0e4af60df0dcc1ce9e7cd"
+  },
+  "case_ids": [
+    "fcae2f175f",
+    "801d6b6798",
+    "abf8a57ffe",
+    "b07873642f",
+    "bae224753d",
+    "f239b83af1",
+    "7734ff7261",
+    "811bb7dc48"
+  ]
+}

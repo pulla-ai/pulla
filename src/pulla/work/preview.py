@@ -14,6 +14,10 @@ def _source(pack, slot):
 
 
 def current_snapshot(pack, doc, step):
+    return (snapshot_slot(pack, doc, step) or {}).get("data")
+
+
+def snapshot_slot(pack, doc, step):
     action = pack.slot(step)
     reference, credential, namespace = _source(pack, action)
     explicit = action.compare_step or getattr(pack.actions.get(step), "spec", {}).get("compare_step")
@@ -26,22 +30,24 @@ def current_snapshot(pack, doc, step):
         slot = pack.slot(sid)
         if slot.kind != "capture" or states[sid] != line.DONE:
             continue
-        data = doc["slots"][sid].get("data")
+        value = doc["slots"][sid]
+        if value.get("provenance") == "self_reported":
+            continue
         if explicit:
             if sid == explicit:
-                return data
+                return value
             continue
-        if data is None:
+        if value.get("data") is None:
             continue
         ref, cred, ns = _source(pack, slot)
         if reference and ref:
             if reference.split(".", 1)[0] == ref.split(".", 1)[0]:
-                return data
+                return value
         elif credential and cred:
             if credential == cred and best_rank < 2:
-                best, best_rank = data, 2
+                best, best_rank = value, 2
         elif namespace and namespace == ns and best_rank < 1:
-            best, best_rank = data, 1
+            best, best_rank = value, 1
     return best
 
 

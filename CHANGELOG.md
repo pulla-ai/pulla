@@ -2,6 +2,15 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.2.6] - 2026-12-13
+
+### Highlights
+
+- **Order Outcome & Receipt Attribution Hardening**: Added `src/pulla/work/outcome.py` (`summarize`, `details`, `archive_label`) along with web UI helpers and components (`orderOutcome.ts`, `OutcomeNotes.vue`, `EvidenceTime.vue`, `StepVerificationCard.vue`, `LampTrack.vue`, `LedgerPage.vue`) to surface qualified delivery vs. unresolved receipts, skipped steps, early closes, fallback notes, and child-order outcome flags; updated `src/pulla/work/preview.py` (`snapshot_slot`, `action_target`) and `src/pulla/work/view.py` (`_bound_preview`) to separate external receipts, manual portal verifications, and per-actor request conflicts cleanly.
+- **Structured Manual Proposals & Wheel-Scroll Guard**: Added schema-driven manual proposal initialization and payload serialization (`hasStructuredProposalSchema`, `initManualProposalDraft`, `buildManualProposalPayload`, `retainManualProposalDrafts` in `web/src/utils/manualProposal.ts`) so manual step confirmations use the same parameter schema as agent-prepared previews, and updated `ParameterInput.vue` to blur numeric inputs on passive wheel events so scrolling does not accidentally alter numbers.
+- **Session File Access, Harness & MCP App Updates**: Updated session-scoped file access checks (`src/pulla/accounts/file_access.py`), removed SDK turn/budget/tool-output caps that interrupted long runs while retaining cancellation, permission gates, container isolation, and timeouts, and refreshed session/MCP Apps views (`src/pulla/sessions/service.py`, `src/pulla/sdkhost/`, `web/mcp-apps/card.ts`).
+- **Business Simulation Lab & Pilot Reports**: Added the offline business simulation service and judge (`lab/haiyue/`, `docs/fixtures/settlement-lab.connector.json`), blind-trial runbook and simulation plan (`docs/AGENT_BLIND_TRIAL_RUNBOOK.md`, `docs/AGENT_BUSINESS_SIMULATION_PLAN.md`), and the Haiyue and Xinghe pilot reports (`docs/HAIYUE_PILOT_REPORT.md`, `docs/XINGHE_PILOT_REPORT.md`).
+
 ## [0.2.5] - 2026-12-11
 
 ### Highlights

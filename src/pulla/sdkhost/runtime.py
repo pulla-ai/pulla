@@ -24,6 +24,7 @@ from pulla.harness.runtime import (
     ModelCredential,
     PermissionDecision,
     TurnController,
+    WorkQuestionClosed,
     TurnInputClosed,
     TurnRequest,
     history_prelude,
@@ -199,8 +200,25 @@ class SdkRuntime:
         transient = result.get("retry_safe") and result.get("error_code") in {"rate_limit", "upstream", "network", "timeout"}
         if (fresh or transient) and not controller.stopped():
             pending.clear()
-            controller.emit("status", phase="recovering" if fresh else "retrying",
-                            message="正在恢复会话…" if fresh else "模型暂时繁忙，正在重试一次…")
+            err_code = result.get("error_code") or "transient"
+            reason_labels = {
+                "rate_limit": "模型限流",
+                "upstream": "上游服务暂时异常",
+                "network": "网络波动",
+                "timeout": "模型响应超时",
+            }
+            retry_reason = (
+                "恢复会话上下文后自动重试（第 1 次）"
+                if fresh
+                else f"{reason_labels.get(err_code, '模型暂时繁忙')}，自动重试（第 1 次）"
+            )
+            controller.emit(
+                "status",
+                phase="recovering" if fresh else "retrying",
+                message="正在恢复会话…" if fresh else "模型暂时繁忙，正在重试一次…",
+                retry_reason=retry_reason,
+                retry_count=1,
+            )
             until = time.monotonic() + random.uniform(0.4, 1.0)
             while time.monotonic() < until:
                 if controller.stopped():
@@ -263,6 +281,7 @@ class SdkRuntime:
             return arguments
 
         async def authorize_files(name, arguments):
+            nonlocal waiting_for_user, last_activity
             access = request.file_access
             if access is None:
                 return None
@@ -274,15 +293,27 @@ class SdkRuntime:
             if short in WRITE_TOOLS and not request.allow_fs or short == 'Bash' and not request.allow_bash:
                 raise ValueError('当前会话未开放此工具')
             for target, mode in access.needs(name, arguments):
+                if access.is_denied(target, mode):
+                    raise ValueError(
+                        f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料"
+                    )
                 if request.non_interactive:
                     raise ValueError("此任务尚未获得会话外文件授权，请在对话中先批准指定目录")
                 rid = str(uuid.uuid4())
                 reason = f"申请{'修改' if mode == 'write' else '读取'}「{target}」" + (f"：{arguments['reason']}" if arguments.get('reason') else "，它位于当前会话目录之外")
                 args = {"source": "container", "path": target, "mode": mode}
                 emit_safe('permission', request_id=rid, tool='RequestFileAccess', arguments=args, reason=reason)
-                choice = await asyncio.to_thread(controller.decide, rid, 'RequestFileAccess', args)
+                waiting_for_user += 1
+                try:
+                    choice = await asyncio.to_thread(controller.decide, rid, 'RequestFileAccess', args)
+                finally:
+                    waiting_for_user -= 1
+                    last_activity = time.monotonic()
                 if choice not in {PermissionDecision.ALLOW, PermissionDecision.ALLOW_SESSION, PermissionDecision.ALLOW_ALWAYS}:
-                    raise ValueError("此目录访问尚未获准")
+                    access.deny(target, mode)
+                    raise ValueError(
+                        f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料"
+                    )
                 access.grant(target, mode, persistent=choice != PermissionDecision.ALLOW)
             short = name.split('__')[-1]
             updated = dict(arguments)
@@ -299,9 +330,10 @@ class SdkRuntime:
             else:
                 from pulla.accounts.file_access import PATH_KEYS, READ_TOOLS
                 if short in (READ_TOOLS | WRITE_TOOLS) - {'ReadWorkspaceFile', 'WriteWorkspaceFile', 'ListWorkspace'}:
+                    base_dir = access.resolve(updated['cwd']) if isinstance(updated.get('cwd'), str) and updated['cwd'].strip() else None
                     for key in PATH_KEYS:
                         if isinstance(updated.get(key), str):
-                            updated[key] = access.resolve(updated[key])
+                            updated[key] = access.resolve(updated[key], base=base_dir)
             return updated
 
         async def evaluate_tool(name: str, args_dict: dict, *, emit_denial: bool) -> tuple[str, str, dict | None]:
@@ -336,6 +368,8 @@ class SdkRuntime:
                 finally:
                     waiting_for_user -= 1
                     last_activity = time.monotonic()
+                if isinstance(answers, WorkQuestionClosed):
+                    return "deny", answers.message + " 未代用户回答或授权。请重新 ReadWork 对齐，不要重复操作。", None
                 if not answers:
                     if emit_denial:
                         emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error="已跳过")
@@ -377,6 +411,8 @@ class SdkRuntime:
                 finally:
                     waiting_for_user -= 1
                     last_activity = time.monotonic()
+                if isinstance(values, WorkQuestionClosed):
+                    return "deny", values.message + " 未代用户填写表单。请重新 ReadWork 对齐，不要重复操作。", None
                 if values is None:
                     if emit_denial:
                         emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error="已取消")
@@ -614,7 +650,7 @@ class SdkRuntime:
                     and now_mono - last_activity > STREAM_IDLE_SECONDS
                 ):
                     raise TimeoutError("model stream stalled after response started")
-                if now_mono - started > request.max_seconds:
+                if request.max_seconds is not None and now_mono - started > request.max_seconds:
                     self.interrupt(request.session_id)
                     raise TimeoutError("turn_budget_exceeded")
                 if not task.done() and stop_requested():

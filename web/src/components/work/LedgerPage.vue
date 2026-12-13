@@ -1,9 +1,13 @@
 <script setup lang="ts">
+import EvidenceTime from "./EvidenceTime.vue";
 import SubOrderTree from "./SubOrderTree.vue";
 import { domainText, openingLocation } from "../../workApi";
 import { downloadFile } from "../../api";
 import { t } from "../../i18n";
 import ActionComparison from "./ActionComparison.vue";
+import OutcomeNotes from "./OutcomeNotes.vue";
+import StepVerificationCard from "./StepVerificationCard.vue";
+import { delivered } from "../../utils/orderOutcome";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api, formatTime, request } from "../../api";
@@ -16,6 +20,7 @@ import {
   post,
   progressText,
   sharePath,
+  notifyColleague,
   type CatalogueItem,
   type Lamp,
   type LedgerLamp,
@@ -62,6 +67,29 @@ const catalogLoading = ref(false);
 const launchingKind = ref("");
 
 const detail = ref<Order | null>(null);
+const handoffOpen = ref(false);
+const recipient = ref("");
+const sending = ref(false);
+const handoffResult = ref("");
+watch(detail, () => {
+  handoffOpen.value = false;
+  recipient.value = "";
+  handoffResult.value = "";
+});
+async function handoff() {
+  const order = detail.value;
+  if (!order || sending.value || !recipient.value.trim()) return;
+  sending.value = true;
+  handoffResult.value = "";
+  try {
+    const { sent } = await notifyColleague(order, recipient.value.trim());
+    if (detail.value === order) handoffResult.value = sent ? t("ledger.sent") : t("ledger.alreadySent");
+  } catch (e) {
+    if (detail.value === order) handoffResult.value = e instanceof Error ? e.message : t("work.operationFailed");
+  } finally {
+    sending.value = false;
+  }
+}
 const detailTab = ref<"content" | "history" | "dialogue">("content");
 const detailHistory = ref<Record<string, any>[]>([]);
 const historyLoading = ref(false);
@@ -103,6 +131,7 @@ const filteredCatalog = computed(() => {
 const detailStepLabels = computed(() => {
   const map: Record<string, string> = {};
   for (const s of detail.value?.steps || []) map[s.id] = s.label;
+  for (const s of detail.value?.closed_steps || []) map[s.id] = s.label;
   return map;
 });
 
@@ -149,7 +178,9 @@ function lampState(lamp: LedgerLamp): string {
 }
 
 function cardBadge(row: LedgerRow): { cls: string; text: string } {
-  if (row.status === "goal_met") return { cls: "done", text: t("ledger.badge.done") };
+  if (row.status === "goal_met") return delivered(row.outcome)
+    ? { cls: "done", text: t("ledger.badge.done") }
+    : { cls: "archived", text: t("work.outcome.archived") };
   if (row.status === "pending" || row.lamps?.some((l) => l.state === "pending")) {
     return { cls: "pending", text: t("ledger.badge.pending") };
   }
@@ -766,6 +797,7 @@ function closeDetail() {
           </header>
           <div class="toolbar" v-if="r.tags?.length"><span v-for="tagItem in r.tags" :key="tagItem" class="pill">{{ tagItem }}</span></div>
 
+          <OutcomeNotes :outcome="r.outcome" />
           <p v-if="r.result_summary" class="result-summary" :title="r.result_summary">{{ r.result_summary }}</p>
           <div v-if="r.continues_summary || r.continued_count" class="lineage-row">
             <span v-if="r.continues_summary" class="lineage-chip" :title="r.continues_summary">{{ t("ledger.continuesFrom", { summary: r.continues_summary }) }}</span>
@@ -879,14 +911,19 @@ function closeDetail() {
             <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
               <WorkSubject :order="detail" :editable="!!detail.can_write && !detail.historical"
                 @renamed="detail = $event; load()" />
-              <span v-if="!detail.goal_met && detail.can_approve" class="pill pending">{{ t("ledger.badge.waiting") }}</span>
-              <span v-else-if="detail.goal_met" class="pill published">{{ t("ledger.badge.done") }}</span>
+              <span v-if="detail.goal_met" class="pill" :class="{ published: delivered(detail.outcome) }">
+                {{ t(delivered(detail.outcome) ? "ledger.badge.done" : "work.outcome.archived") }}
+              </span>
+              <span v-else-if="detail.frozen" class="pill pending">{{ t("ledger.badge.pending") }}</span>
+              <span v-else-if="detailActionableLamp" class="pill pending">{{ t("ledger.badge.waiting") }}</span>
+              <span v-else-if="detail.can_write" class="pill">{{ t("ledger.badge.todo") }}</span>
               <span v-else class="pill">{{ t("ledger.inProgressReadOnly") }}</span>
             </div>
             <p class="muted" style="margin: 4px 0 0; font-size: 12.5px">
               {{ t("ledger.detailMeta", { title: detail.title, version: detail.template_version, rev: detail.revision }) }}
               <template v-if="detail.owner">{{ t("ledger.detailOwner", { owner: detail.owner }) }}</template>
             </p>
+            <OutcomeNotes :outcome="detail.outcome" />
             <p v-if="detail.result_summary" class="result-summary">{{ detail.result_summary }}</p>
             <div v-if="detail.continues || detail.continued_by?.length" class="lineage-row">
               <button
@@ -930,12 +967,24 @@ function closeDetail() {
             >
               {{ t("ledger.continueAsNew") }}
             </button>
+            <button v-if="detail.goal_met && detail.role === 'owner' && !detail.historical"
+              class="btn soft compact" type="button" :aria-expanded="handoffOpen" @click="handoffOpen = !handoffOpen">
+              {{ t("ledger.handoff") }}
+            </button>
             <button class="btn ghost compact" type="button" @click="copyLink">
               {{ copied ? t("ledger.copied") : t("ledger.copyLink") }}
             </button>
 
           </div>
         </header>
+
+        <form v-if="handoffOpen" class="handoff" @submit.prevent="handoff">
+          <p class="hint">{{ t("ledger.handoffHint", { rev: detail.revision }) }}</p>
+          <input v-model="recipient" required :disabled="sending" :placeholder="t('ledger.recipient')"
+            :aria-label="t('ledger.recipient')" @input="handoffResult = ''" />
+          <button type="submit" class="btn primary compact" :disabled="sending || !recipient.trim()">{{ t("ledger.notify") }}</button>
+          <span role="status">{{ handoffResult }}</span>
+        </form>
 
         <div v-if="detail.historical" class="historical-strip">
           <span>{{ t("ledger.viewingHistorical", { rev: detail.revision, currentRev: detail.current_revision ?? detail.revision }) }}</span>
@@ -1051,6 +1100,23 @@ function closeDetail() {
         <div class="modal-body archive-body">
           <!-- Tab 1: Delivery Content -->
           <template v-if="detailTab === 'content'">
+            <section v-if="detail.closed_steps?.length || detail.unresolved_receipts?.length" class="archive-step">
+              <p v-if="detail.closed_steps?.length">
+                <strong>{{ t("work.outcome.removed") }}</strong>
+                {{ detail.closed_steps.map(s => s.label).join(t("work.listSep")) }}
+              </p>
+              <div v-for="r in detail.unresolved_receipts" :key="r.request" class="result-summary">
+                {{ t("work.track.unresolvedItem", { step: detailStepLabels[r.step] || r.step }) }}
+                <code>{{ r.request }}</code>
+                <span class="tag">{{ t(`work.outcome.receipt.${r.status}`) }}</span>
+                <span v-if="r.provenance === 'manual_verified'" class="tag">{{ t("work.track.provenanceManual") }}</span>
+                <EvidenceTime :item="r" />
+                <StepVerificationCard :verification="r.verification" />
+                <ArtifactPreview v-for="f in r.files" :key="f.sha256 + f.filename"
+                  :root="orderPath(detail.kind, detail.order_id)" :file="f"
+                  :revision="detail.historical ? detail.revision : undefined" />
+              </div>
+            </section>
             <article
               v-for="(s, idx) in detail.steps"
               :key="s.id"
@@ -1075,6 +1141,8 @@ function closeDetail() {
                 </span>
               </div>
 
+              <EvidenceTime :item="s" />
+              <StepVerificationCard :verification="s.verification" />
               <div v-if="s.evidence?.summary" class="archive-summary">
                 <MarkdownText :source="String(s.evidence.summary)" />
               </div>
@@ -1122,6 +1190,7 @@ function closeDetail() {
                   {{ dialogue.title }}{{ dialogue.archived ? t("ledger.dialogueArchivedNote") : "" }}
                 </span>
               </div>
+              <p class="muted">{{ t(dialogue.archived ? "ledger.dialogueSnapshot" : "ledger.dialogueLive") }}</p>
               <p v-if="!dialogue.items.length" class="muted">{{ t("ledger.dialogueEmpty") }}</p>
               <article
                 v-for="(m, mi) in dialogue.items"
@@ -1147,6 +1216,9 @@ function closeDetail() {
 </template>
 
 <style scoped>
+.handoff { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.handoff p { flex-basis: 100%; margin: 0; }
+.handoff input { width: min(100%, 240px); }
 .tpl-files, .result-summary { margin: 0 0 14px; font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
 .result-summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .route-labels { display: flex; flex-wrap: wrap; gap: 6px; min-height: 22px; }

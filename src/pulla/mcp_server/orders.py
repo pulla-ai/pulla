@@ -67,7 +67,7 @@ def order_kind(ctx, args):
 def order_card(ctx, view, *, revision=None):
     result = select(
         view,
-        "kind order_id intent title subject revision current_revision historical status goal_met steps next frozen last_cascade unresolved_receipts can_write can_approve result_summary parent_chain parent_lit",
+        "kind order_id intent title subject revision current_revision historical status goal_met outcome steps closed_steps next frozen last_cascade unresolved_receipts can_write can_approve result_summary parent_chain parent_lit",
     )
     if view.get("parent_lit"):
         p = view["parent_lit"]
@@ -163,7 +163,7 @@ def archive(ctx, a):
             "items": [
                 select(
                     row,
-                    "order_id kind title subject intent owner updated revision status",
+                    "order_id kind title subject intent owner updated revision status outcome",
                 )
                 for row in result["items"]
             ],

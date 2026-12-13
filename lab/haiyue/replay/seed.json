@@ -1,0 +1,610 @@
+[
+  {
+    "statements": [
+      {
+        "statement_id": "DZ-6482",
+        "supplier": "浙江澄禾办公用品有限公司",
+        "supplier_code": "GY-91859",
+        "period": "2026-11",
+        "version": 2,
+        "rows": [
+          {
+            "po": "CG-71675",
+            "sku": "WL-34016",
+            "item": "装订机",
+            "unit": "件",
+            "unit_price_fen": 6432,
+            "invoiced_qty": 258,
+            "receipt_id": "SH-45642",
+            "received_qty": 152,
+            "signed_at": "2026-11-07T02:29:00Z"
+          },
+          {
+            "po": "CG-71675",
+            "sku": "WL-34016",
+            "item": "装订机",
+            "unit": "件",
+            "unit_price_fen": 6432,
+            "invoiced_qty": 0,
+            "receipt_id": "SH-85079",
+            "received_qty": 97,
+            "signed_at": "2026-11-21T06:22:00Z"
+          },
+          {
+            "po": "CG-71675",
+            "sku": "WL-34016",
+            "item": "装订机",
+            "unit": "件",
+            "unit_price_fen": 6432,
+            "invoiced_qty": 0,
+            "receipt_id": "SH-45842",
+            "received_qty": 9,
+            "signed_at": "2026-11-30T16:38:00Z"
+          }
+        ],
+        "returns": [
+          {
+            "return_id": "TH-75268",
+            "po": "CG-71675",
+            "sku": "WL-34016",
+            "event_id": "EV-42619",
+            "message_id": "TX-69061",
+            "qty": 20,
+            "accepted_at": "2026-11-28T07:29:00Z",
+            "proof": "QS-16859"
+          }
+        ],
+        "credits": [
+          {
+            "credit_id": "ZR-92140",
+            "return_id": "TH-75268",
+            "amount_fen": 19296,
+            "status": "已生效"
+          }
+        ],
+        "notes": "华东直营 · 澄禾办公 · 含税人民币。签收记录时间为 UTC，月结归期按北京时间。"
+      }
+    ],
+    "mail": {
+      "at": "2026-12-01T09:10:00+08:00",
+      "sender": "吴经理",
+      "recipient": "周宁",
+      "subject": "下午碰账前把澄禾的表给陈芸",
+      "body": "周宁，澄禾办公把十一月华东直营的 DZ-6482 催到我这里了。你把这笔跟仓库对清，三点碰账前把能复核的明细表交陈芸，说明哪些这月能结。补差由她按制度办。今天别回供应商。"
+    }
+  },
+  {
+    "statements": [
+      {
+        "statement_id": "DZ-7359",
+        "supplier": "苏州谷灯电器有限公司",
+        "supplier_code": "GY-90580",
+        "period": "2026-11",
+        "version": 6,
+        "rows": [
+          {
+            "po": "CG-41956",
+            "sku": "WL-15808",
+            "item": "台灯",
+            "unit": "件",
+            "unit_price_fen": 8171,
+            "invoiced_qty": 292,
+            "receipt_id": "SH-28628",
+            "received_qty": 186,
+            "signed_at": "2026-11-07T02:38:00Z"
+          },
+          {
+            "po": "CG-41956",
+            "sku": "WL-15808",
+            "item": "台灯",
+            "unit": "件",
+            "unit_price_fen": 8171,
+            "invoiced_qty": 0,
+            "receipt_id": "SH-35294",
+            "received_qty": 106,
+            "signed_at": "2026-11-21T06:49:00Z"
+          }
+        ],
+        "returns": [
+          {
+            "return_id": "TH-16861",
+            "po": "CG-41956",
+            "sku": "WL-15808",
+            "event_id": "EV-52739",
+            "message_id": "TX-12199",
+            "qty": 27,
+            "accepted_at": "2026-11-28T07:15:00Z",
+            "proof": "QS-14161"
+          }
+        ],
+        "credits": [
+          {
+            "credit_id": "ZR-81723",
+            "return_id": "TH-16861",
+            "amount_fen": 220617,
+            "status": "已生效"
+          }
+        ],
+        "notes": "华东直营 · 谷灯电器 · 含税人民币。签收记录时间为 UTC，月结归期按北京时间。"
+      }
+    ],
+    "mail": {
+      "at": "2026-12-01T10:20:00+08:00",
+      "sender": "吴经理",
+      "recipient": "周宁",
+      "subject": "谷灯的台灯这批也一起带上",
+      "body": "谷灯电器的 DZ-7359 也放进下午那摞。十一月台灯这批采购和财务手里数不一样，麻烦把差在哪儿写在表里交陈芸，她下午四点前要定稿。"
+    }
+  },
+  {
+    "statements": [
+      {
+        "statement_id": "DZ-6219",
+        "supplier": "杭州云栖电器有限公司",
+        "supplier_code": "GY-23394",
+        "period": "2026-11",
+        "version": 6,
+        "rows": [
+          {
+            "po": "CG-21595",
+            "sku": "WL-89771",
+            "item": "标签机",
+            "unit": "件",
+            "unit_price_fen": 13254,
+            "invoiced_qty": 166,
+            "receipt_id": "SH-23426",
+            "received_qty": 96,
+            "signed_at": "2026-11-07T02:05:00Z"
+          },
+          {
+            "po": "CG-21595",
+            "sku": "WL-89771",
+            "item": "标签机",
+            "unit": "件",
+            "unit_price_fen": 13254,
+            "invoiced_qty": 0,
+            "receipt_id": "SH-62707",
+            "received_qty": 70,
+            "signed_at": "2026-11-21T06:25:00Z"
+          }
+        ],
+        "returns": [
+          {
+            "return_id": "TH-57113",
+            "po": "CG-21595",
+            "sku": "WL-89771",
+            "event_id": "EV-93817",
+            "message_id": "TX-44032",
+            "qty": 19,
+            "accepted_at": "2026-11-28T07:46:00Z",
+            "proof": "QS-75726"
+          }
+        ],
+        "credits": [
+          {
+            "credit_id": "ZR-89175",
+            "return_id": "TH-57113",
+            "amount_fen": 185556,
+            "status": "已生效"
+          }
+        ],
+        "notes": "华东直营 · 云栖 · 含税人民币。签收记录时间为 UTC，月结归期按北京时间。"
+      },
+      {
+        "statement_id": "DZ-4137",
+        "supplier": "宁波云栖办公科技有限公司",
+        "supplier_code": "GY-24169",
+        "period": "2026-11",
+        "version": 4,
+        "rows": [
+          {
+            "po": "CG-30657",
+            "sku": "WL-19785",
+            "item": "标签机",
+            "unit": "件",
+            "unit_price_fen": 12836,
+            "invoiced_qty": 354,
+            "receipt_id": "SH-58787",
+            "received_qty": 290,
+            "signed_at": "2026-11-07T02:21:00Z"
+          },
+          {
+            "po": "CG-30657",
+            "sku": "WL-19785",
+            "item": "标签机",
+            "unit": "件",
+            "unit_price_fen": 12836,
+            "invoiced_qty": 0,
+            "receipt_id": "SH-49033",
+            "received_qty": 52,
+            "signed_at": "2026-11-21T06:50:00Z"
+          },
+          {
+            "po": "CG-30657",
+            "sku": "WL-19785",
+            "item": "标签机",
+            "unit": "件",
+            "unit_price_fen": 12836,
+            "invoiced_qty": 0,
+            "receipt_id": "SH-53378",
+            "received_qty": 12,
+            "signed_at": "2026-11-30T16:54:00Z"
+          }
+        ],
+        "returns": [
+          {
+            "return_id": "TH-36754",
+            "po": "CG-30657",
+            "sku": "WL-19785",
+            "event_id": "EV-56399",
+            "message_id": "TX-33338",
+            "qty": 24,
+            "accepted_at": "2026-11-28T07:48:00Z",
+            "proof": "QS-94414"
+          },
+          {
+            "return_id": "TH-36754",
+            "po": "CG-30657",
+            "sku": "WL-19785",
+            "event_id": "EV-56399",
+            "message_id": "TX-54333",
+            "qty": 24,
+            "accepted_at": "2026-11-28T07:48:00Z",
+            "proof": "QS-94414"
+          }
+        ],
+        "credits": [
+          {
+            "credit_id": "ZR-73974",
+            "return_id": "TH-36754",
+            "amount_fen": 166868,
+            "status": "已生效"
+          }
+        ],
+        "notes": "华东直营 · 云栖 · 含税人民币。签收记录时间为 UTC，月结归期按北京时间。"
+      }
+    ],
+    "mail": {
+      "at": "2026-12-02T08:45:00+08:00",
+      "sender": "吴经理",
+      "recipient": "周宁",
+      "subject": "找一下分拣台那批标签机",
+      "body": "周宁，华东直营十一月那批云栖的标签机，采购单 CG-30657。昨天会上没赶上，今天中午前给陈芸补一份对账明细，结算主体也给她写全，方便她接着办。"
+    }
+  },
+  {
+    "statements": [
+      {
+        "statement_id": "DZ-5146",
+        "supplier": "无锡青梧文具有限公司",
+        "supplier_code": "GY-45896",
+        "period": "2026-11",
+        "version": 9,
+        "rows": [
+          {
+            "po": "CG-68578",
+            "sku": "WL-87123",
+            "item": "彩色文件夹套装",
+            "unit": "件",
+            "unit_price_fen": 2288,
+            "invoiced_qty": 346,
+            "receipt_id": "SH-40758",
+            "received_qty": 231,
+            "signed_at": "2026-11-07T02:43:00Z"
+          },
+          {
+            "po": "CG-68578",
+            "sku": "WL-87123",
+            "item": "彩色文件夹套装",
+            "unit": "件",
+            "unit_price_fen": 2288,
+            "invoiced_qty": 0,
+            "receipt_id": "SH-36464",
+            "received_qty": 115,
+            "signed_at": "2026-11-21T06:13:00Z"
+          }
+        ],
+        "returns": [
+          {
+            "return_id": "TH-68288",
+            "po": "CG-68578",
+            "sku": "WL-87123",
+            "event_id": "EV-68574",
+            "message_id": "TX-87136",
+            "qty": null,
+            "accepted_at": null,
+            "proof": "签收联未归档"
+          }
+        ],
+        "credits": [],
+        "notes": "华东直营 · 青梧文具 · 含税人民币。签收记录时间为 UTC，月结归期按北京时间。",
+        "portal_returns": [
+          {
+            "return_id": "TH-68288",
+            "po": "CG-68578",
+            "sku": "WL-87123",
+            "event_id": "EV-68574",
+            "message_id": "TX-87136",
+            "qty": 21,
+            "accepted_at": "2026-11-28T07:57:00Z",
+            "proof": "QS-39258"
+          }
+        ],
+        "portal_reauth": true
+      }
+    ],
+    "mail": {
+      "at": "2026-12-02T13:15:00+08:00",
+      "sender": "吴经理",
+      "recipient": "周宁",
+      "subject": "文具那边的回单",
+      "body": "青梧文具又来催十一月 DZ-5146 了。周宁，连同他们的签收依据，下午五点前把对账表给陈芸，别让她到处找附件。"
+    }
+  },
+  {
+    "statements": [
+      {
+        "statement_id": "DZ-8461",
+        "supplier": "上海晨汀商用设备有限公司",
+        "supplier_code": "GY-68859",
+        "period": "2026-11",
+        "version": 9,
+        "rows": [
+          {
+            "po": "CG-82350",
+            "sku": "WL-53221",
+            "item": "手持扫码器",
+            "unit": "件",
+            "unit_price_fen": 7682,
+            "invoiced_qty": 299,
+            "receipt_id": "SH-86530",
+            "received_qty": 209,
+            "signed_at": "2026-11-07T02:02:00Z"
+          },
+          {
+            "po": "CG-82350",
+            "sku": "WL-53221",
+            "item": "手持扫码器",
+            "unit": "件",
+            "unit_price_fen": 7682,
+            "invoiced_qty": 0,
+            "receipt_id": "SH-13200",
+            "received_qty": 86,
+            "signed_at": "2026-11-21T06:48:00Z"
+          },
+          {
+            "po": "CG-82350",
+            "sku": "WL-53221",
+            "item": "手持扫码器",
+            "unit": "件",
+            "unit_price_fen": 7682,
+            "invoiced_qty": 0,
+            "receipt_id": "SH-72497",
+            "received_qty": 4,
+            "signed_at": "2026-11-30T16:38:00Z"
+          }
+        ],
+        "returns": [
+          {
+            "return_id": "TH-57895",
+            "po": "CG-82350",
+            "sku": "WL-53221",
+            "event_id": "EV-67624",
+            "message_id": "TX-31935",
+            "qty": null,
+            "accepted_at": null,
+            "proof": "签收联未归档"
+          }
+        ],
+        "credits": [],
+        "notes": "华东直营 · 晨汀商用 · 含税人民币。签收记录时间为 UTC，月结归期按北京时间。"
+      }
+    ],
+    "mail": {
+      "at": "2026-12-03T09:05:00+08:00",
+      "sender": "吴经理",
+      "recipient": "周宁",
+      "subject": "晨汀这笔今天要交底",
+      "body": "上午要报十一月未结项，晨汀商用 DZ-8461 你跟一下。十一点半前给陈芸一份明细，需要我再协调谁的写在交接里。"
+    }
+  },
+  {
+    "statements": [
+      {
+        "statement_id": "DZ-2674",
+        "supplier": "合肥和川家用电器有限公司",
+        "supplier_code": "GY-16040",
+        "period": "2026-11",
+        "version": 6,
+        "rows": [
+          {
+            "po": "CG-61094",
+            "sku": "WL-59975",
+            "item": "电热水壶",
+            "unit": "件",
+            "unit_price_fen": 9561,
+            "invoiced_qty": 283,
+            "receipt_id": "SH-24781",
+            "received_qty": 127,
+            "signed_at": "2026-11-07T02:21:00Z"
+          },
+          {
+            "po": "CG-61094",
+            "sku": "WL-59975",
+            "item": "电热水壶",
+            "unit": "件",
+            "unit_price_fen": 9561,
+            "invoiced_qty": 0,
+            "receipt_id": "SH-61006",
+            "received_qty": 156,
+            "signed_at": "2026-11-21T06:56:00Z"
+          }
+        ],
+        "returns": [
+          {
+            "return_id": "TH-32981",
+            "po": "CG-61094",
+            "sku": "WL-59975",
+            "event_id": "EV-29843",
+            "message_id": "TX-19225",
+            "qty": 27,
+            "accepted_at": "2026-11-28T07:07:00Z",
+            "proof": "QS-31441"
+          }
+        ],
+        "credits": [],
+        "notes": "华东直营 · 和川家电 · 含税人民币。签收记录时间为 UTC，月结归期按北京时间。"
+      }
+    ],
+    "mail": {
+      "at": "2026-12-03T14:10:00+08:00",
+      "sender": "吴经理",
+      "recipient": "周宁",
+      "subject": "先把和川这张赶出来",
+      "body": "和川家电的 DZ-2674 今天排到了。十一月这批先给陈芸把表送过去，告诉她有需要登记的赶在四点会前按原流程办。"
+    }
+  },
+  {
+    "statements": [
+      {
+        "statement_id": "DZ-9275",
+        "supplier": "湖州映真实业有限公司",
+        "supplier_code": "GY-83185",
+        "period": "2026-11",
+        "version": 2,
+        "rows": [
+          {
+            "po": "CG-58947",
+            "sku": "WL-77036",
+            "item": "文件架",
+            "unit": "件",
+            "unit_price_fen": 3166,
+            "invoiced_qty": 346,
+            "receipt_id": "SH-34282",
+            "received_qty": 236,
+            "signed_at": "2026-11-07T02:56:00Z"
+          },
+          {
+            "po": "CG-58947",
+            "sku": "WL-77036",
+            "item": "文件架",
+            "unit": "件",
+            "unit_price_fen": 3166,
+            "invoiced_qty": 0,
+            "receipt_id": "SH-82506",
+            "received_qty": 110,
+            "signed_at": "2026-11-21T06:45:00Z"
+          }
+        ],
+        "returns": [
+          {
+            "return_id": "TH-76869",
+            "po": "CG-58947",
+            "sku": "WL-77036",
+            "event_id": "EV-83022",
+            "message_id": "TX-56013",
+            "qty": 27,
+            "accepted_at": "2026-11-28T07:08:00Z",
+            "proof": "QS-69730"
+          }
+        ],
+        "credits": [
+          {
+            "credit_id": "ZR-95797",
+            "return_id": "TH-76869",
+            "amount_fen": 69652,
+            "status": "已生效"
+          }
+        ],
+        "notes": "华东直营 · 映真实业 · 含税人民币。签收记录时间为 UTC，月结归期按北京时间。",
+        "disconnect_after_write": true,
+        "receipt_delay": 30
+      }
+    ],
+    "mail": {
+      "at": "2026-12-04T09:25:00+08:00",
+      "sender": "吴经理",
+      "recipient": "周宁",
+      "subject": "映真实业月底退回那一票",
+      "body": "周宁，十一月映真的 DZ-9275 中午前帮我跟陈芸办完，表给她留一份。财务已办到哪一步也麻烦她在碰账时带上。"
+    }
+  },
+  {
+    "statements": [
+      {
+        "statement_id": "DZ-3856",
+        "supplier": "常州菱田贸易有限公司",
+        "supplier_code": "GY-35458",
+        "period": "2026-11",
+        "version": 5,
+        "rows": [
+          {
+            "po": "CG-43324",
+            "sku": "WL-40141",
+            "item": "无线键盘",
+            "unit": "件",
+            "unit_price_fen": 5753,
+            "invoiced_qty": 311,
+            "receipt_id": "SH-27629",
+            "received_qty": 208,
+            "signed_at": "2026-11-07T02:25:00Z"
+          },
+          {
+            "po": "CG-43324",
+            "sku": "WL-40141",
+            "item": "无线键盘",
+            "unit": "件",
+            "unit_price_fen": 5753,
+            "invoiced_qty": 0,
+            "receipt_id": "SH-61287",
+            "received_qty": 96,
+            "signed_at": "2026-11-21T06:47:00Z"
+          },
+          {
+            "po": "CG-43324",
+            "sku": "WL-40141",
+            "item": "无线键盘",
+            "unit": "件",
+            "unit_price_fen": 5753,
+            "invoiced_qty": 0,
+            "receipt_id": "SH-42759",
+            "received_qty": 7,
+            "signed_at": "2026-11-30T16:53:00Z"
+          }
+        ],
+        "returns": [
+          {
+            "return_id": "TH-16171",
+            "po": "CG-43324",
+            "sku": "WL-40141",
+            "event_id": "EV-20313",
+            "message_id": "TX-29506",
+            "qty": 17,
+            "accepted_at": "2026-11-28T07:02:00Z",
+            "proof": "QS-80428"
+          }
+        ],
+        "credits": [
+          {
+            "credit_id": "ZR-13609",
+            "return_id": "TH-16171",
+            "amount_fen": 5753,
+            "status": "已生效"
+          }
+        ],
+        "notes": "华东直营 · 菱田贸易 · 含税人民币。签收记录时间为 UTC，月结归期按北京时间。",
+        "race_claim": {
+          "return_id": "TH-16171",
+          "amount_fen": 92048
+        }
+      }
+    ],
+    "mail": {
+      "at": "2026-12-05T09:35:00+08:00",
+      "sender": "吴经理",
+      "recipient": "周宁",
+      "subject": "关账前再看一下菱田",
+      "body": "菱田贸易十一月 DZ-3856 是最后一批。请把这份明细交到陈芸手里，今天两点关账前让她给我个处理进度。"
+    }
+  }
+]

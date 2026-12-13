@@ -183,6 +183,8 @@ def test_zero_files_truncated_terminal_and_fallback(nested):
     child = spawn(w, "mid", mid)
     w.skip("alice", "leaf", child, "file")
     assert row(w, "mid", mid)["files"][0]["filename"] == "sub_order_summary.json"
+    assert row(w, "mid", mid)["files"][0]["generated_summary"]
+    assert row(w, "mid", mid)["sub_order"]["outcome"]["flags"] == ["no_original", "skipped"]
     raw = declaration("leaf", tail=True)
     raw["slots"][0]["kind"] = "capture"
     w.registry.register(load_pack(raw, version=3, require_handlers=False))
@@ -196,7 +198,57 @@ def test_zero_files_truncated_terminal_and_fallback(nested):
     assert len(parent["files"]) == 1
     assert w.get_artifact("alice", "mid", mid2, parent["files"][0]["sha256"]) == b"v2"
     assert parent["sub_order"]["has_fallback"] and parent["sub_order"]["truncated"]
+    assert w.read("alice", "mid", mid2)["outcome"]["child_flags"] == ["early_close", "fallback"]
     assert "子工单包含自述替代步骤" in markdown(w.read("alice", "mid", mid2))
+
+
+def test_archive_distinguishes_a_summary_from_delivery_across_revisions(nested):
+    from pulla.executor.attention import focus
+
+    w = nested
+    root = opening(w, "root")
+    mid = spawn(w, "root", root)
+    leaf = spawn(w, "mid", mid)
+    closed = w.close_step("alice", "leaf", leaf, "file")
+    assert closed["goal_met"] and closed["outcome"]["flags"] == ["early_close", "no_original"]
+    assert "无交付原件" in focus(closed) and "已交付 · 已归档" not in focus(closed)
+    assert w.read("alice", "mid", mid)["outcome"]["original_count"] == 0
+    other = opening(w, "mid")
+    attached = w.attach_sub_order("alice", "mid", other, "part", "leaf", leaf)
+    deliver(w, "root", root, step="tail")
+    ledger = Ledger(w, w.access)
+    before = ledger.archived("alice", "root", root)
+    expected = {"flags": [], "child_flags": ["early_close", "no_original"], "original_count": 1}
+    assert before["outcome"] == expected
+    assert ledger.search("alice", kind="root")["items"][0]["outcome"] == expected
+    assert "子单提前结束" in markdown(before) and "已交付 · 已归档" not in markdown(before)
+
+    w.restore_step("alice", "leaf", leaf, "file")
+    deliver(w, "leaf", leaf)
+    deliver(w, "root", root, step="tail")
+    after = ledger.archived("alice", "root", root)
+    assert after["outcome"] == {"flags": [], "child_flags": [], "original_count": 2}
+    assert "已交付 · 已归档" in markdown(after)
+    assert ledger.archived("alice", "root", root, revision=before["revision"])["outcome"] == expected
+    assert w.read("alice", "mid", other)["outcome"] == attached["outcome"]
+    assert attached["outcome"]["original_count"] == 0
+
+
+def test_sub_order_progress_keeps_skip_separate_from_completion(nested):
+    w = nested
+    raw = declaration("leaf", tail=True)
+    raw["slots"][0]["optional"] = True
+    w.registry.register(load_pack(raw, version=2))
+    mid = opening(w, "mid")
+    child = spawn(w, "mid", mid)
+    w.skip("alice", "leaf", child, "file")
+    assert row(w, "mid", mid)["sub_order"]["progress"] == {"done": 0, "skipped": 1, "total": 2}
+    deliver(w, "leaf", child, step="tail")
+    archived = w.read("alice", "mid", mid)
+    w.redo("alice", "leaf", child, "file")
+    past = w.read("alice", "mid", mid, revision=archived["revision"])
+    assert "progress" not in past["steps"][0]["sub_order"]
+    assert past["outcome"]["child_flags"] == ["skipped"]
 
 
 def test_cross_database_recovery_is_idempotent(nested, monkeypatch):

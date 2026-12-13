@@ -111,7 +111,7 @@ In messy real-world operations, hard-coding fragile flowcharts and 100 edge-case
 
 1. **The business intent** — what outcome and stopping goal this order exists to achieve.
 2. **Real file deliverables** — which openable original files each milestone must leave behind (distinguishing agent deliverables from engine-issued external system receipts).
-3. **Human confirmation boundaries** — which irreversible external writes must be previewed and confirmed before dispatch (already-executed external writes are protected against silent upstream rollback).
+3. **Confirmation boundaries** — External writes require individual approval by default. When enabled by the enterprise, the owner can authorize Full Auto for one chat. Pulla protects completed external writes from silent upstream rollback.
 
 Everything in between stays open for the person and the agent to explore freely. Pulla does not pretend to replace human judgment — **the system guarantees the required artifacts are present; humans guarantee they are trustworthy** (see [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md) for the full philosophy and scope).
 
@@ -129,9 +129,9 @@ Everything in between stays open for the person and the agent to explore freely.
 Whether it is a 50-step month-end financial close, procurement payout, or release bundle:
 
 1. **Start from a template** — Open an order directly in the Pulla workbench (or let your personal agent suggest a matching published template).
-2. **Work freely, deliver real files** — Explore data, run scripts, or browse internal portals inside an isolated per-account sandbox container. Every step requires real, openable files — never hand-wavy chat summaries.
-3. **Revise freely without breaking state** — Spot an error in step 1? Upload a new revision; Pulla preserves the old snapshot and resets only the affected downstream steps.
-4. **Confirm external writes & archive** — Before touching ERP, CRM, GitHub, or Feishu, Pulla renders a **Before → After** proposal. A human approves execution, stores the real external receipt, and archives the originals for teammates to continue from.
+2. **Work freely, deliver files** — Investigate data, run scripts, or browse portals and deliver the agreed files. Docker mode runs an isolated container per account. Local mode runs as the host OS user.
+3. **Revise with history** — Revising upstream material resets affected downstream steps. Pulla protects irreversible writes that have already taken effect.
+4. **Review writes and share results** — By default, review the change before dispatch. Archives identify early closure, skipped steps, self-reported substitutes and unresolved receipts. Authorized readers can view the originals and all user and assistant text in the source chat, including later messages. See [Accounts and permissions](docs/ACCOUNTS_AND_PERMISSIONS.md).
 
 ---
 
@@ -150,9 +150,9 @@ Don't force engineers or analysts to abandon the tools they already love. Pulla 
 
 ## Built for Real Teams
 
-- **File Iron Law** — Every step (`delivery`, `capture`, `action`) archives real files with content digests and revision history. No empty placeholders, no audit-theater boilerplate.
+- **File deliverables** — Pulla keeps files, digests, revision history and the source of external evidence. A generated summary for a sub-order without files does not count as an original deliverable.
 - **Enterprise Connectors (Isolated from Daily MCP)** — Organize external systems with host allowlists, encrypted test/prod credentials, typed custom parameter bindings (`HTTP`, `MCP`, `Python`), and zero-secret `.connector.json` packs. Daily chat MCP tools stay cleanly separated from work-order connectors.
-- **Irreversible Write Safety** — Human-confirmed dispatch with idempotency keys. If an external API times out with an unknown outcome, Pulla enters read-only reconciliation instead of blindly double-sending.
+- **Irreversible writes** — Full Auto dispatches are labeled separately from individual approvals. Reconcile an unknown outcome using the original request ID, even after removing the step. Preventing duplicate external effects also requires the receiving system to honor idempotency keys.
 - **Lightweight Enterprise Governance** — Combine 5 module admin roles (`Super`, `Template`, `Connector`, `Skill`, `MCP`), organize teams with flat groups, tag templates, and enforce **strict cross-department archive isolation** (if you cannot access a template, you cannot see colleagues' orders or files under it).
 - **Per-Account Sandbox Containers & Bilingual UI** — Every user gets an isolated Docker sandbox (`/pulla/*` virtual workspace + Chromium profile) and one-click **English / 简体中文** UI switching.
 

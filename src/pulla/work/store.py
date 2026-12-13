@@ -16,6 +16,7 @@ from uuid import uuid4
 from pulla import blobs
 from pulla.persist import table_columns
 from pulla.work import archive, connector_files, line, preview, view as policy
+from pulla.work.outcome import archive_label
 from pulla.work.errors import Conflict, OpeningConfirmationRequired
 from pulla.work.hashing import fingerprint, pack
 from pulla.work.file_contract import require_files, missing_files as _missing_expected_files
@@ -212,7 +213,7 @@ class Store(RecordStore):
             return self.render(doc)
 
     def complete_sub_order_slot(self, actor, order_id, step, *, child_kind, child_order_id,
-                                child_revision, child_subject, mode, truncated, has_fallback, child_files, blob_loader):
+                                child_revision, child_subject, mode, outcome, child_files, blob_loader):
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
             link = doc.get("sub_orders", {}).get(step) or {}
@@ -236,12 +237,17 @@ class Store(RecordStore):
                 sha = self.store_bytes(db, doc, blob_loader(item["sha256"]))
                 files.append({**item, "filename": name, "sha256": sha})
             summary = {"kind": child_kind, "order_id": child_order_id, "revision": child_revision,
-                       "subject": child_subject, "mode": mode, "truncated": truncated, "has_fallback": has_fallback}
+                       "subject": child_subject, "mode": mode, "outcome": outcome,
+                       "truncated": "early_close" in outcome["flags"],
+                       "has_fallback": "fallback" in outcome["flags"] + outcome["child_flags"]}
             if not files:
                 sha = self.store_bytes(db, doc, (json.dumps(summary, ensure_ascii=False, indent=2) + "\n").encode())
-                files = [{"filename": "sub_order_summary.json", "sha256": sha, "type": "application/json"}]
+                files = [{"filename": "sub_order_summary.json", "sha256": sha, "type": "application/json",
+                          "generated_summary": True}]
             value = {"provenance": "sub_order", "files": files,
-                     "data": {"summary": f"子工单「{child_subject}」已完工归档（修订 #{child_revision}）", "sub_order": summary}}
+                     "recorded_at": now(), "recorded_revision": doc["revision"] + 1,
+                     "data": {"summary": f"子工单「{child_subject}」{archive_label(outcome)}（修订 #{child_revision}）",
+                              "sub_order": summary}}
             cleared = line.put(doc, self.labels_for(doc), step, value)
             detached = self.detach_sub_orders(doc, cleared)
             self.save(db, doc, "slot_changed", {"stage": step, "provenance": "sub_order", "slot_kind": "sub_order",
@@ -375,6 +381,10 @@ class Store(RecordStore):
                 data = pack_obj.normalize(doc, slot, data, stored, read, lambda value: save(pack(value).encode()))
             value = dict(data=data, files=stored, provenance="self_reported")
             old = doc["slots"].get(slot)
+            if old and all(old.get(k) == v for k, v in value.items()):
+                value = old  # resubmitting unchanged files must not invalidate later steps
+            else:
+                value.update(recorded_at=now(), recorded_revision=doc["revision"] + 1)
             prev_rev = doc["revision"]
             cleared = line.put(doc, labels, slot, value)
             detached = self.detach_sub_orders(doc, cleared)
@@ -500,6 +510,7 @@ class Store(RecordStore):
                 target_rev = int(revision)
                 hist = archive.document_at(db, doc, target_rev)
                 rendered = self.render(hist)
+                policy.annotate_history(rendered, doc)
                 rendered["owner"] = owner
                 rendered["role"] = "owner"
                 rendered["actions"] = {}
@@ -563,7 +574,16 @@ class Store(RecordStore):
                     raise Missing("该修订未记录此文件")
             else:
                 filename = self.artifact_filename(doc, sha)
-            return archive.read_text_page(db, oid, sha, offset=offset, limit=limit, filename=filename)
+            page = archive.read_text_page(db, oid, sha, offset=offset, limit=limit, filename=filename)
+            page.update(revision=target["revision"], current_revision=doc["revision"])
+            refs = [{"id": sid, "files": value.get("files", []), **policy.evidence_metadata(value)}
+                    for sid, value in target["slots"].items()
+                    if any(f.get("sha256") == sha for f in value.get("files", []))
+                    or (value.get("data") or {}).get("receipt_document") == sha]
+            if target is not doc:
+                policy.annotate_history({"steps": refs}, doc)
+            page["sources"] = [{k: v for k, v in ref.items() if k != "files"} for ref in refs]
+            return page
 
     def save_dialogue_snapshot(self, oid: str, title: str, items: list[dict]) -> None:
         with self.tx() as db:
@@ -580,6 +600,7 @@ class Store(RecordStore):
             "cleared": cleared,
             "next": rendered["next"],
             "goal_met": rendered["goal_met"],
+            "outcome": rendered["outcome"],
         }
 
     def data(self, actor, oid, sha):
@@ -651,24 +672,58 @@ class Store(RecordStore):
         require_capture_data(data)
         before = doc["slots"].get(step)
         data, files = self._receipt_files(db, doc, step, data)
-        value = {"data": data, "files": files, "provenance": "system_issued"}
+        if (before and before.get("provenance") == "system_issued"
+                and before.get("data") == data and before.get("files") == files):
+            return self.render(doc)
+        stamp = now()
+        value = {"data": data, "files": files, "provenance": "system_issued",
+                 "captured_at": stamp, "snapshot_version": policy.snapshot_version(data),
+                 "recorded_at": stamp, "recorded_revision": doc["revision"] + 1}
         cleared = line.put(doc, pack_obj.labels(), step, value)
         if before != value:
             self.save(db, doc, "slot_changed", {
-                "stage": step, "result": data, "cleared": cleared,
+                "stage": step, "result": data, "cleared": cleared, **policy.evidence_metadata(value),
                 "provenance": "system_issued", "slot_kind": "capture", "fallback": False,
             })
         return self.render(doc)
+
+    def refresh_snapshot(self, actor, order_id, step):
+        """Re-read a bound source for comparison, without reopening or editing the order."""
+        with self.tx(False) as db:
+            doc = self.load(db, actor, order_id)
+            pack_obj = self.pack_for(doc)
+            handler = pack_obj.captures.get(step)
+            slot = doc["slots"].get(step) or {}
+            if (not handler or slot.get("provenance") != "system_issued"
+                    or line.states(doc).get(step) != line.DONE):
+                raise Conflict("只能复查本单已完成的系统读取步骤，请用 ReadWork 核对 step")
+            spec = getattr(handler, "spec", {})
+            if "param_schema" in spec and policy.proposal_fields(spec):
+                raise Conflict("该读取依赖手填参数，无法自动重现原查询。请另用授权只读来源核实。")
+            ctx = handler.blob_context(lambda sha: self.blob(db, doc, sha),
+                                       output=(step, pack_obj.slot(step).expected_files)) if hasattr(handler, "blob_context") else nullcontext()
+            with ctx:
+                data = handler.capture(doc)
+        from pulla.work.file_contract import require_capture_data
+        require_capture_data(data)
+        if "_files" in data:
+            data = {k: v for k, v in data.items() if k != "_files"}
+            require_capture_data(data)
+        return {"step": step, "captured_at": now(), "snapshot_version": policy.snapshot_version(data),
+                "evidence": data, "archived": False, "original": policy.evidence_metadata(slot),
+                "notice": "仅本次只读复查，原件和预览未变。若依据改变，先核实再办理。"}
 
     def current_snapshot(self, doc, step):
         return preview.current_snapshot(self.pack_for(doc), doc, step)
 
     def action_preview(self, doc, step, prepared):
+        source = preview.snapshot_slot(self.pack_for(doc), doc, step) or {}
         return {
             "step": step,
             "prepared": prepared,
             "target": preview.action_target(self.pack_for(doc), step, prepared),
-            "current_snapshot": self.current_snapshot(doc, step),
+            "current_snapshot": source.get("data"),
+            "snapshot_metadata": policy.evidence_metadata(source),
             "prior_executions": self.prior_executions(doc, step),
             "token": fingerprint([doc["order_id"], step, prepared, doc["revision"]]),
         }
@@ -773,7 +828,7 @@ class Store(RecordStore):
             if pending and pending.get("step") == step and (not request_id or pending.get("request") == request_id):
                 with self._reconcile_context(handler, db, doc, step):
                     result = handler.reconcile(doc, pending["request"])
-                return self._apply_action(db, doc, step, pending["request"], result, by=actor)
+                return self._apply_action(db, doc, step, pending["request"], result, by=actor, reconciled_at=now())
             # Read-only reconciliation for previously closed unresolved_receipts entries.
             unresolved = doc.setdefault("unresolved_receipts", [])
             entry = next(
@@ -794,7 +849,7 @@ class Store(RecordStore):
             receipt = dict(result.data or {})
             receipt, files = self._receipt_files(db, doc, step, receipt, receipt_document=result.status != "pending", complete=result.status == "done")
             entry["status"] = "unresolved" if result.status == "pending" else result.status
-            entry["checked_at"] = now()
+            entry["checked_at"] = entry["reconciled_at"] = now()
             if receipt:
                 entry["receipt"] = receipt
             if result.status == "done":
@@ -802,6 +857,8 @@ class Store(RecordStore):
                 entry["provenance"] = "system_issued"
                 value = {"data": receipt, "files": files, "confirmation_mode": entry.get("confirmation_mode", "manual"),
                          "dispatched_by": entry.get("by"), "provenance": "system_issued"}
+                value.update(self._receipt_times(doc, receipt, entry, entry["reconciled_at"]))
+                entry.update(policy.evidence_metadata(value))
                 self.remember_success(db, doc, step, target_req, value=value)
                 if step not in doc["line"]:
                     doc["slots"][step] = value
@@ -849,7 +906,8 @@ class Store(RecordStore):
                 record["receipt_document"] = self.store_bytes(db, doc, pack(record).encode())
                 if clean_outcome == "confirmed_done":
                     record, files = self._receipt_files(db, doc, step, record)
-                    value = {"data": record, "files": files,
+                    value = {"data": record, "files": files, **policy.evidence_metadata(pending),
+                             "recorded_at": ts, "recorded_revision": doc["revision"] + 1,
                              "confirmation_mode": pending.get("confirmation_mode", "manual"),
                              "provenance": "manual_verified"}
                     cleared = line.finish(doc, labels, step, value)
@@ -898,7 +956,9 @@ class Store(RecordStore):
                     "verified_by": actor, "verified_at": ts, "note": clean_note,
                 }
                 record, files = self._receipt_files(db, doc, step, record)
+                entry.update(recorded_at=ts, recorded_revision=doc["revision"] + 1)
                 value = {
+                    **policy.evidence_metadata(entry),
                     "data": record, "files": files, "provenance": "manual_verified",
                     "confirmation_mode": entry.get("confirmation_mode", "manual"),
                     "dispatched_by": entry.get("by"),
@@ -922,23 +982,58 @@ class Store(RecordStore):
             )
             return self.render(doc)
 
-    def _apply_action(self, db, doc, step, request, result: ActionResult, *, by: str | None = None):
+    @staticmethod
+    def _receipt_times(doc, receipt, pending, reconciled_at):
+        # Only a provider can attest when its write happened. Never substitute
+        # a dispatch time, document creation time, or the time we polled.
+        info = dict(recorded_at=now(), recorded_revision=doc["revision"] + 1)
+        if pending.get("sent_at"):
+            info["sent_at"] = pending["sent_at"]
+        if reconciled_at:
+            info["reconciled_at"] = reconciled_at
+        for obj in (receipt, receipt.get("received"), receipt.get("response")):
+            if isinstance(obj, dict) and isinstance(obj.get("executed_at"), str) and obj["executed_at"].strip():
+                info["executed_at"] = obj["executed_at"]
+                break
+        return info
+
+    def _apply_action(self, db, doc, step, request, result: ActionResult, *, by: str | None = None, reconciled_at=None):
         cur_pending = doc.get("pending") or {}
         mode = cur_pending.get("confirmation_mode", "manual")
         by = cur_pending.get("by") or by
-        if result.status == "pending":
-            if doc.get("wait_recorded") != request:
-                doc["wait_recorded"] = request
-                self.save(db, doc, "pending", {"stage": step, "request": request, "confirmation_mode": mode, **({"by": by} if by else {})})
-            return self.render(doc)
         if cur_pending.get("step") != step or cur_pending.get("request") != request:
             raise Conflict("该请求已关闭或已核对")
+        if result.status == "pending":
+            if reconciled_at:
+                cur_pending["reconciled_at"] = reconciled_at
+            if doc.get("wait_recorded") != request or reconciled_at:
+                doc["wait_recorded"] = request
+                self.save(db, doc, "pending", {"stage": step, "request": request, "confirmation_mode": mode,
+                                               **policy.evidence_metadata(cur_pending), **({"by": by} if by else {})})
+            return self.render(doc)
         receipt = dict(result.data or {})
         receipt, files = self._receipt_files(db, doc, step, receipt, receipt_document=True, complete=result.status == "done")
+        times = self._receipt_times(doc, receipt, cur_pending, reconciled_at)
+        if result.status != "done":
+            times.pop("executed_at", None)
         if result.status == "absent":
             doc["pending"] = None
             doc.pop("wait_recorded", None)
-            doc["history"].append({"step": step, "absent": request, "result": receipt})
+            conflict = policy.extract_external_conflict(receipt)
+            hist_entry = {
+                "step": step,
+                "absent": request,
+                **times,
+                "request_id": request,
+                "requested_by": by or "",
+                "outcome": "rejected_or_absent",
+                "status": "absent",
+                "at": now(),
+                "result": receipt,
+            }
+            if conflict:
+                hist_entry["external_conflict"] = conflict
+            doc["history"].append(hist_entry)
             self.save(
                 db,
                 doc,
@@ -946,15 +1041,20 @@ class Store(RecordStore):
                 {
                     "stage": step,
                     "request": request,
+                    "request_id": request,
+                    "requested_by": by or "",
+                    **times,
+                    "outcome": "rejected_or_absent",
                     "status": "absent",
                     "confirmation_mode": mode,
                     "result": receipt,
                     "cleared": [],
+                    **({"external_conflict": conflict} if conflict else {}),
                     **({"by": by} if by else {}),
                 },
             )
             return self.render(doc)
-        value = {"data": receipt, "files": files, "confirmation_mode": mode}
+        value = {"data": receipt, "files": files, "confirmation_mode": mode, **times}
         if result.status == "done":
             value["provenance"] = "system_issued"
         cleared = line.finish(doc, self.labels_for(doc), step, value)
@@ -965,8 +1065,24 @@ class Store(RecordStore):
             doc["confirmed"][step] = approver
         if result.status == "done":
             self.remember_success(db, doc, step, request, value=value)
+        conflict = None
         if result.status == "failed":
-            doc["history"].append({"step": step, "failed": request, "value": value})
+            conflict = policy.extract_external_conflict(receipt)
+            hist_entry = {
+                "step": step,
+                "failed": request,
+                **times,
+                "request_id": request,
+                "requested_by": by or "",
+                "outcome": "rejected_or_absent",
+                "status": "failed",
+                "at": now(),
+                "value": value,
+                "result": receipt,
+            }
+            if conflict:
+                hist_entry["external_conflict"] = conflict
+            doc["history"].append(hist_entry)
             line.redo(doc, self.labels_for(doc), step)
         self.save(
             db,
@@ -975,10 +1091,15 @@ class Store(RecordStore):
             {
                 "stage": step,
                 "request": request,
+                "request_id": request,
+                "requested_by": approver or "",
+                **times,
                 "status": result.status,
                 "confirmation_mode": mode,
                 "result": receipt,
                 "cleared": cleared,
+                **({"outcome": "rejected_or_absent"} if result.status == "failed" else {}),
+                **({"external_conflict": conflict} if conflict else {}),
                 **({"by": approver} if approver else {}),
             },
         )

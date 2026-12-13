@@ -10,6 +10,7 @@ from pulla import blobs
 from pulla.persist import postgres_enabled
 from pulla.work import archive
 from pulla.work.errors import Missing
+from pulla.work.outcome import archive_label, details
 
 TEXT_SUFFIXES = {
     ".txt",
@@ -87,11 +88,16 @@ def result_summary(steps):
                 fields.append(str(note))
         else:
             collect(receipt, root=True)
-            summary = f"已执行「{step['label']}」"
+            summary = (f"已执行「{step['label']}」" if step.get("provenance") == "system_issued"
+                       else f"「{step['label']}」已留档，外部执行来源不明")
         if fields:
             summary += "：" + _mask_secrets(" · ".join(" ".join(f.split()) for f in fields))[:150]
-        if any(s["kind"] == "capture" and s.get("provenance") != "self_reported"
-               and s.get("evidence", {}).get("verified") is True for s in done[index + 1:]):
+        request = receipt.get("request")
+        if request and step.get("provenance") in {"system_issued", "manual_verified"} and any(
+            s["kind"] == "capture" and s.get("provenance") == "system_issued"
+            and s.get("evidence", {}).get("verified") is True
+            and s["evidence"].get("verified_request") == request for s in done[index + 1:]
+        ):
             summary += "（已读回核验）"
         return summary
     return next((" ".join(str(s["evidence"].get("summary") or "").split())[:200]
@@ -494,6 +500,7 @@ class Ledger:
         item = {
             "kind": store.kind, "tags": tags, "order_id": oid, "owner": owner, "role": "owner" if owner == actor else "enterprise",
             "domain": row["domain"], "status": row["status"], "version": row["version"], "intent": row["intent"],
+            "outcome": view["outcome"],
             "updated": row["updated"], "revision": row["revision"], "subject": view["subject"], "title": view["title"],
             "opening_values": {k: v for k, v in doc.get("scope", {}).items() if k not in {"route", "goal"}},
             "result_summary": result_summary(view["steps"]), "confirmed_by": confirmation[0] if confirmation else None,
@@ -545,6 +552,9 @@ class Ledger:
             target_rev = int(revision) if historical else current_rev
             target = archive.document_at(db, doc, target_rev) if historical else doc
             view = store.render(target)
+            if historical:
+                from pulla.work.view import annotate_history
+                annotate_history(view, doc)
             role = "owner" if owner == actor else "enterprise"
             origin = doc.get("origin") or {}
             saved_dialogue = archive.read_dialogue(db, order_id)
@@ -588,6 +598,7 @@ class Ledger:
                         "title",
                         "steps",
                         "closed_steps",
+                        "outcome",
                         "unresolved_receipts",
                         "status",
                         "goal_met",
@@ -650,7 +661,12 @@ class Ledger:
             raise Missing("该原件未列入归档交付单")
         store = self.work.store(kind)
         with store.tx(False) as db:
-            return archive.read_text_page(db, order_id, sha, offset=offset, limit=limit, filename=filename)
+            page = archive.read_text_page(db, order_id, sha, offset=offset, limit=limit, filename=filename)
+        from pulla.work.view import evidence_metadata
+        page.update(revision=share["revision"], current_revision=share["current_revision"],
+                    sources=[{"id": step["id"], **evidence_metadata(step),
+                              **({"later_status": step["later_status"]} if step.get("later_status") else {})}])
+        return page
 
     def friction(self, kind, version):
         store = self.work.store(kind)
@@ -719,20 +735,44 @@ class Ledger:
 
 
 _STATUS_CN = {
-    "goal_met": "已交付 · 已归档",
     "pending": "等待外部回执",
     "in_progress": "办理中",
     "open": "办理中",
 }
+
+
 def markdown(share, *, events=None):
     """Export the delivery summary and original file names."""
+    outcome = share.get("outcome")
+    if share.get("status") == "goal_met":
+        heading = archive_label(outcome)
+    else:
+        heading = _STATUS_CN.get(share.get("status"), "办理中")
+        if extra := details(outcome):
+            heading += " · " + extra
     lines = [f"# {share.get('subject') or share.get('intent') or share.get('title') or '工单成果'}", "",
-             f"{_STATUS_CN.get(share.get('status'), '办理中')} · r{share.get('revision') or 1}", ""]
+             f"{heading} · r{share.get('revision') or 1}", ""]
     if share.get("historical"):
         lines.extend([f"历史修订 r{share.get('revision')}", ""])
+    for removed in share.get("closed_steps") or []:
+        lines.append(f"- 已移出「{removed['label']}」")
+    for receipt in share.get("unresolved_receipts") or []:
+        state = {"unresolved": "待核对，勿重发", "done": "已执行", "absent": "未执行", "failed": "失败"}.get(
+            receipt.get("status"), "状态未知")
+        ver = receipt.get("verification") if isinstance(receipt.get("verification"), dict) else {}
+        if receipt.get("provenance") == "manual_verified" or ver.get("source") == "manual_verification":
+            v_by = ver.get("verified_by") or receipt.get("verified_by") or "人工办理人"
+            v_at = ver.get("verified_at") or receipt.get("verified_at") or ""
+            v_note = ver.get("note") or receipt.get("note") or ""
+            meta = f"核实人：{v_by}" + (f"，时间：{v_at}" if v_at else "") + (f"，依据：{v_note}" if v_note else "")
+            lines.append(f"- 移出前发出的请求 {receipt.get('request', '')} · {state} · 人工核实（{meta}；无外部接口终态回执）")
+        else:
+            lines.append(f"- 移出前发出的请求 {receipt.get('request', '')} · {state}")
+    if share.get("closed_steps") or share.get("unresolved_receipts"):
+        lines.append("")
     for step in share.get("steps") or []:
         lines.extend([f"## {step.get('label') or step.get('id')}", ""])
-        if step.get("kind") == "sub_order":
+        if step.get("kind") == "sub_order" and (step.get("sub_order") or {}).get("order_id"):
             sub = step.get("sub_order") or (step.get("evidence") or {}).get("sub_order") or {}
             mode = f"手动挂载 r{sub.get('revision')}" if sub.get("mode") == "attached" else "自动派生"
             lines.extend([f"子工单：{sub.get('subject', '')} · {mode}", ""])
@@ -740,6 +780,30 @@ def markdown(share, *, events=None):
                 lines.extend(["> 提示：子工单包含自述替代步骤", ""])
         if step.get("is_fallback"):
             lines.extend(["> 来源：自述替代提交（非外部系统签发）", ""])
+        evidence = [f"{label}：{step[key]}" for key, label in (
+            ("recorded_revision", "原件登记修订"), ("recorded_at", "原件登记时间"),
+            ("snapshot_version", "快照版本"), ("captured_at", "取得快照"),
+            ("sent_at", "请求发出"), ("executed_at", "外部写入"), ("reconciled_at", "回查"),
+        ) if step.get(key) is not None]
+        if evidence:
+            lines.extend([" · ".join(evidence), ""])
+        ver = step.get("verification") if isinstance(step.get("verification"), dict) else {}
+        ev = step.get("evidence") or {}
+        if step.get("provenance") == "manual_verified" or ver.get("source") == "manual_verification":
+            v_by = ver.get("verified_by") or ev.get("verified_by") or step.get("confirmed_by") or "人工办理人"
+            v_at = ver.get("verified_at") or ev.get("verified_at") or ""
+            v_note = ver.get("note") or ev.get("note") or ""
+            block = ["> 人工核实登记（未收到外部接口终态回执）", f"> - 核实人：{v_by}"]
+            if v_at:
+                block.append(f"> - 核实时间：{v_at}")
+            if v_note:
+                block.append(f"> - 核实依据：{v_note}")
+            lines.extend([*block, ""])
+        elif ver.get("source") == "external_api" and ver.get("request_id"):
+            ref_part = f"，外部单号：{ver['external_ref']}" if ver.get("external_ref") else ""
+            lines.extend([f"> 外部接口回执（请求号：{ver['request_id']}{ref_part}）", ""])
+        if step.get("confirmation_mode") == "full_auto":
+            lines.extend([f"> {step.get('confirmed_by') or '办理人'} 授权全自动执行", ""])
         summary = (step.get("evidence") or {}).get("summary")
         if summary:
             lines.extend([str(summary), ""])

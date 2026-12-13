@@ -1,4 +1,6 @@
 import { CardHost, cardMsg as L, isCardEn, type Data, type Result } from "./host";
+import { outcomeNotes } from "../src/utils/orderOutcome";
+import type { OrderOutcome, OutcomeFlag } from "../src/types/work";
 import "./card.css";
 
 document.documentElement.lang = isCardEn() ? "en" : "zh-CN";
@@ -248,11 +250,22 @@ function confirmCard() {
     }));
   }
 }
+function showOutcome(parent: Element, outcome?: OrderOutcome) {
+  const labels: Record<OutcomeFlag, string> = {
+    unresolved: L("外部回执未决", "External receipt unresolved"),
+    early_close: L("提前结束", "Closed early"),
+    no_original: L("无交付原件", "No original files delivered"),
+    fallback: L("含自述替代", "Includes self-reported evidence"),
+    skipped: L("含跳过步骤", "Includes skipped steps"),
+  };
+  for (const note of outcomeNotes(outcome, key => labels[key], text => L("子单 · ", "Sub-order · ") + text))
+    el("p", parent, note);
+}
 function order() {
   const sep = L("、", ", ");
   if (data.items) {
     if (!data.items.length) el("p", main, L("没有找到可见的归档工单。", "No visible archived work orders found."));
-    for (const row of data.items)
+    for (const row of data.items) {
       action(
         main,
         row.subject || row.intent || row.order_id,
@@ -261,15 +274,30 @@ function order() {
         false,
         false,
       );
+      showOutcome(main, row.outcome);
+    }
     return;
   }
   el("h1", main, data.subject || data.intent || L("工单进度", "Work Order Progress"));
   for (const parent of data.parent_chain || [])
     action(main, L("返回：", "Return to: ") + parent.subject, "get_order", () => ({ kind: parent.kind, order_id: parent.order_id }), false, false);
   if (data.parent_lit)
-    action(main, L("子单已完成，继续父单：", "Sub-order complete. Continue: ") + data.parent_lit.subject,
+    action(main, L("子单已归档，继续父单：", "Sub-order archived. Continue: ") + data.parent_lit.subject,
       "get_order", () => ({ kind: data.parent_lit.kind, order_id: data.parent_lit.order_id }), false, false);
-  el("p", main, data.goal_met ? L("已归档", "Archived") : data.next || L("正在办理", "In Progress"));
+  el("p", main, data.goal_met ? L("已归档", "Archived")
+    : data.frozen ? L("等待核对外部回执", "Awaiting receipt reconciliation") : data.next || L("正在办理", "In Progress"));
+  showOutcome(main, data.outcome);
+  if (data.closed_steps?.length)
+    el("p", main, L("已移出本次办理范围 · ", "Removed from this order · ") +
+      data.closed_steps.map((s: Data) => s.label).join(sep));
+  for (const r of data.unresolved_receipts || []) {
+    const states: Record<string, string> = {
+      unresolved: L("结果待核对，请勿重发", "Awaiting reconciliation. Do not resend."),
+      done: L("已执行", "Applied"), absent: L("未执行", "Not applied"), failed: L("执行失败", "Failed"),
+    };
+    const manual = r.provenance === "manual_verified" ? L(" · 人工核实", " · Manually reconciled") : "";
+    el("p", main, r.request + " · " + (states[r.status] || L("结果未知", "Unknown")) + manual);
+  }
   if (data.last_cascade)
     el("p", main, L("连带重置 · ", "Cascade reset · ") + data.last_cascade.cleared_labels.join(sep));
   if (data.can_approve !== false) confirmCard();
@@ -288,25 +316,32 @@ function order() {
       row,
       s.waiting_confirm ? L("待本人确认", "Pending Confirm") : states[s.state] || s.state,
     ).className = "state";
+    if (s.is_fallback) el("p", row, L("自述替代", "Self-reported evidence"));
+    if (s.provenance === "manual_verified") el("p", row, L("人工核对", "Manually reconciled"));
+    if (s.confirmation_mode === "full_auto") el("p", row, L("全自动执行", "Full Auto"));
     if (s.sub_order) {
       const child = s.sub_order;
       el("p", row, L("子工单 · ", "Sub-order · ") + (child.subject || child.sub_title || child.sub_kind));
       if (child.mode) el("small", row, child.mode === "attached"
         ? L("归档快照 r", "Archive snapshot r") + child.revision : L("自动派生", "Derived order"));
-      if (child.has_fallback) el("p", row, L("含自述替代", "Includes self-reported evidence"));
+      if (child.outcome) showOutcome(row, child.outcome);
+      else {
+        if (child.truncated) el("p", row, L("提前结束", "Closed early"));
+        if (child.has_fallback) el("p", row, L("含自述替代", "Includes self-reported evidence"));
+      }
       if (child.frozen) el("p", row, L("子单等待外部回执，请先核对。", "Sub-order awaits an external receipt. Reconcile it first."));
       if (child.order_id && child.can_access !== false)
         action(row, L("查看子单", "View sub-order"), "get_order", () => ({ kind: child.sub_kind, order_id: child.order_id,
-          ...(child.mode === "attached" ? { revision: child.revision } : {}) }), false, false);
+          ...((child.mode === "attached" || data.historical) && child.revision ? { revision: child.revision } : {}) }), false, false);
       else if (child.can_access === false)
-        el("p", row, L("无权查阅子单详情；本单归档原件仍可查阅。", "Sub-order details are not accessible; copied originals remain available."));
+        el("p", row, L("无权查阅子单详情。", "Sub-order details are not accessible."));
     }
     if (s.expected_files?.length)
       el("p", row, L("必交 · ", "Required · ") + s.expected_files.join(sep));
     for (const f of s.files ?? [])
       action(
         row,
-        L("查看 ", "View ") + f.filename,
+        (f.generated_summary ? L("查看系统摘要 ", "View generated summary ") : L("查看 ", "View ")) + f.filename,
         "get_order",
         () => ({ ...orderRef(), filename: f.filename, sha256: f.sha256 }),
         false,

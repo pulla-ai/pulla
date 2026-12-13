@@ -1,0 +1,63 @@
+{
+  "format": "pulla-connector/v1",
+  "connector": {
+    "slug": "settlement-lab",
+    "name": "海岳商贸 · 结算演练",
+    "description": "仅供隔离实验网使用。测试和正式办理都指向虚拟 ERP。",
+    "allowed_hosts": ["erp-test.lab.test", "erp-run.lab.test"],
+    "base_url_test": "http://erp-test.lab.test:8080/v1",
+    "base_url_prod": "http://erp-run.lab.test:8080/v1",
+    "allow_insecure_http": true,
+    "skip_tls_verify": false,
+    "credential_slot": "settlement-lab",
+    "credential_fields": ["app_key"],
+    "personal_credential_fields": ["staff_token"],
+    "common_source": ""
+  },
+  "capabilities": [
+    {
+      "name": "statement",
+      "title": "读取供应商对账单",
+      "kind": "capture",
+      "driver": "http_declarative",
+      "default_output_file": "statement.json",
+      "param_schema": [
+        {"name": "statement_id", "label": "对账单号", "type": "string", "required": true}
+      ],
+      "spec": {
+        "method": "GET",
+        "endpoint": "statements/${statement_id}",
+        "headers": {"X-Lab-App": "${cred.app_key}", "X-Lab-Staff": "${cred.staff_token}"},
+        "timeout_seconds": 10
+      }
+    },
+    {
+      "name": "claim",
+      "title": "登记退货补差申请",
+      "kind": "action",
+      "driver": "http_declarative",
+      "default_output_file": "claim-receipt.json",
+      "param_schema": [
+        {"name": "statement_id", "label": "对账单号", "type": "string", "required": true},
+        {"name": "return_id", "label": "退货单号", "type": "string", "required": true},
+        {"name": "amount_fen", "label": "补差金额（人民币分）", "type": "integer", "required": true},
+        {"name": "expected_version", "label": "对账单版本", "type": "integer", "required": true}
+      ],
+      "spec": {
+        "method": "POST",
+        "endpoint": "claims",
+        "headers": {"X-Lab-App": "${cred.app_key}", "X-Lab-Staff": "${cred.staff_token}"},
+        "body_template": {
+          "statement_id": "${statement_id}",
+          "return_id": "${return_id}",
+          "amount_fen": "${amount_fen}",
+          "expected_version": "${expected_version}"
+        },
+        "sync_receipt": false,
+        "test": {"reconcile": "receipts/${request}"},
+        "prod": {"reconcile": "receipts/${request}"},
+        "timeout_seconds": 10
+      }
+    }
+  ]
+}

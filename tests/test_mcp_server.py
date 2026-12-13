@@ -604,7 +604,9 @@ def test_physical_files_single_dispatch_reconciliation_and_archive(site, delayed
         and len(s.effect.receipts) == 1
     )
     peer = s.create("peer")["token"]
-    assert s.tool(peer, "search_archive", ref)["goal_met"]
+    archive = s.tool(peer, "search_archive", ref)
+    assert archive["goal_met"] and archive["outcome"]["original_count"] > 0
+    assert s.tool(peer, "search_archive", {"q": "交付"})["items"][0]["outcome"] == archive["outcome"]
     s.accounts.save_policy(
         BODY["kind"],
         {"access_mode": "scoped", "allowed_actors": ["staff"], "allowed_groups": []},

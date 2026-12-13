@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import EvidenceTime from "./EvidenceTime.vue";
 import { computed } from "vue";
 import { t } from "../../i18n";
 import { actionPreviewRows, type Order } from "../../workApi";
@@ -30,6 +31,7 @@ const snapshot = computed(() => {
   <div class="compare">
     <section v-if="preview.current_snapshot != null">
       <strong>{{ t("work.compare.beforeTitle") }}</strong>
+      <EvidenceTime :item="preview.snapshot_metadata || {}" snapshot />
       <p v-if="!snapshot.length" class="hint">{{ t("work.compare.beforeEmptyHint") }}</p>
       <dl v-else>
         <template v-for="r in snapshot" :key="r.label">

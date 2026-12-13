@@ -1,7 +1,9 @@
 import { request } from "./api";
 import type { Parameter } from "./connectors";
-import type { ParentChainNode, SubOrderStepState } from "./types/work";
+import type { ParentChainNode, SubOrderStepState, OrderOutcome } from "./types/work";
+import type { StepActionParams } from "./utils/manualProposal";
 export type { ParentChainNode, SubOrderStepState } from "./types/work";
+export type { BoundPreviewItem, StepActionParams } from "./utils/manualProposal";
 import { t, type MessageKey } from "./i18n";
 
 const domainKeys: Record<string, MessageKey> = {
@@ -108,6 +110,7 @@ export interface OrderBrief {
   owner?: string;
 }
 export interface WorkCard {
+  visibility?: "enterprise_archive" | "private";
   opening_fields?: Field[];
   ready?: boolean;
   missing_fields?: { name: string; label: string }[];
@@ -142,17 +145,57 @@ export interface WorkCard {
   description?: string;
 }
 export interface Artifact {
+  generated_summary?: boolean;
   filename: string;
   sha256: string;
   type?: string;
 }
-export interface Lamp {
+export interface StepVerification {
+  source: "external_api" | "manual_verification";
+  has_api_receipt: boolean;
+  request_id?: string;
+  external_ref?: string | null;
+  verified_by?: string;
+  verified_at?: string;
+  note?: string;
+  statement?: string;
+}
+export interface ExternalConflictInfo {
+  external_id?: string | null;
+  operator?: string | null;
+  summary?: string;
+  http_status?: number | string;
+  conflict_reason?: string;
+}
+export interface EvidenceTimeFields {
+  recorded_at?: string;
+  recorded_revision?: number;
+  captured_at?: string;
+  snapshot_version?: string | number | null;
+  sent_at?: string;
+  executed_at?: string;
+  reconciled_at?: string;
+  later_status?: "pending" | "replaced" | "removed";
+}
+export interface LastUnappliedAction extends EvidenceTimeFields {
+  request_id: string;
+  requested_by?: string;
+  status: "absent" | "failed" | string;
+  applied_by_self: false;
+  rejection_reason?: string | null;
+  external_conflict?: ExternalConflictInfo | null;
+  statement: string;
+}
+export interface Lamp extends EvidenceTimeFields {
   id: string;
   label: string;
   description: string;
   state: string;
   kind: string;
   provenance?: "system_issued" | "manual_verified" | "self_reported" | "sub_order" | null;
+  verification?: StepVerification | null;
+  last_unapplied_action?: LastUnappliedAction | null;
+  action_params?: StepActionParams | null;
   sub_order?: SubOrderStepState;
   is_fallback?: boolean;
   optional: boolean;
@@ -171,6 +214,7 @@ export interface Lamp {
   method?: { skill: string; hint: string };
 }
 export interface Order {
+  outcome?: OrderOutcome;
   parent_chain?: ParentChainNode[];
   popped_from_sub_order?: { subject: string; parent_subject: string; step_label: string };
   result_summary?: string;
@@ -195,7 +239,7 @@ export interface Order {
   template_version: number;
   goal_met: boolean;
   next: string;
-  frozen?: { step: string; request?: string; sent_at?: string; by?: string; confirmation_mode?: "manual" | "full_auto"; message: string };
+  frozen?: EvidenceTimeFields & { step: string; request?: string; by?: string; confirmation_mode?: "manual" | "full_auto"; message: string };
   last_cascade?: {
     revision: number;
     prev_revision: number;
@@ -206,12 +250,18 @@ export interface Order {
     action: string;
     reason?: string;
   } | null;
-  unresolved_receipts?: { step: string; request: string; sent_at?: string; status: string; files?: Artifact[]; resolved_at?: string }[];
+  unresolved_receipts?: (EvidenceTimeFields & {
+    step: string; request: string; sent_at?: string;
+    status: "unresolved" | "done" | "failed" | "absent";
+    provenance?: string; files?: Artifact[]; resolved_at?: string;
+    verified_by?: string; verified_at?: string; note?: string;
+    verification?: StepVerification | null;
+  })[];
   steps: Lamp[];
   closed_steps: Lamp[];
   not_reached_steps: Lamp[];
   recommended_skills?: string[];
-  preview?: { step: string; token: string; prepared: Record<string, unknown> & { parameters?: Parameter[]; editable?: string[] }; target?: { system: string; identifier: string }; current_snapshot?: Record<string,unknown> | null; prior_executions?: PriorExecutions | null };
+  preview?: { step: string; token: string; prepared: Record<string, unknown> & { parameters?: Parameter[]; editable?: string[] }; target?: { system: string; identifier: string }; snapshot_metadata?: EvidenceTimeFields; current_snapshot?: Record<string,unknown> | null; prior_executions?: PriorExecutions | null };
   history_count?: number;
 }
 export interface LedgerLamp {
@@ -230,6 +280,7 @@ export interface SearchMatch {
   snippet: string;
 }
 export interface LedgerRow {
+  outcome?: OrderOutcome;
   tags?: string[]; opening_values?: Record<string,unknown>;
   kind: string;
   title?: string;
@@ -299,8 +350,11 @@ export const del = <T>(path: string) => request<T>(path, { method: "DELETE" });
 
 export const orderPath = (kind: string, oid: string) =>
   "/api/work/" + encodeURIComponent(kind) + "/" + encodeURIComponent(oid);
-export const sharePath = (kind: string, oid: string) =>
-  "/api/ledger/" + encodeURIComponent(kind) + "/" + encodeURIComponent(oid) + "/share";
+const ledgerRoot = (kind: string, oid: string) =>
+  "/api/ledger/" + encodeURIComponent(kind) + "/" + encodeURIComponent(oid);
+export const sharePath = (kind: string, oid: string) => ledgerRoot(kind, oid) + "/share";
+export const notifyColleague = (order: Order, recipient: string) =>
+  post<{ sent: boolean }>(ledgerRoot(order.kind, order.order_id) + "/handoff", { recipient, revision: order.revision });
 const subOrderPath = (order: Pick<Order, "kind" | "order_id">, step: string) =>
   orderPath(order.kind, order.order_id) + "/steps/" + encodeURIComponent(step);
 export const spawnSubOrder = (order: Order, step: string, scope: Record<string, unknown>, session_id?: string) =>

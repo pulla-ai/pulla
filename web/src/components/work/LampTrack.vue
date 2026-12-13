@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import EvidenceTime from "./EvidenceTime.vue";
 import { downloadFile } from "../../api";
 import { computed, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
@@ -26,6 +27,15 @@ import ArtifactPreview from "./ArtifactPreview.vue";
 import WorkSubject from "./WorkSubject.vue";
 import PriorExecutionNotice from "./PriorExecutionNotice.vue";
 import SubOrderCard from "./SubOrderCard.vue";
+import OutcomeNotes from "./OutcomeNotes.vue";
+import StepVerificationCard from "./StepVerificationCard.vue";
+import { delivered } from "../../utils/orderOutcome";
+import {
+  buildManualProposalPayload,
+  hasStructuredProposalSchema,
+  initManualProposalDraft,
+  retainManualProposalDrafts,
+} from "../../utils/manualProposal";
 
 const props = defineProps<{
   order: Order;
@@ -51,6 +61,7 @@ const editableFields = computed(() => {
 });
 const editStatus = ref("");
 const manualOpen = ref<Record<string, boolean>>({});
+const manualProposal = ref<Record<string, Record<string, any>>>({});
 const rejectOpen = ref<Record<string, boolean>>({});
 const relightOpen = ref<Record<string, boolean>>({});
 const relightReason = ref("");
@@ -93,7 +104,7 @@ const archivedFileNames = computed(() => {
   const names: string[] = [];
   for (const s of displayOrder.value.steps || []) {
     for (const f of s.files || []) {
-      if (f.filename && !names.includes(f.filename)) names.push(f.filename);
+      if (!f.generated_summary && f.filename && !names.includes(f.filename)) names.push(f.filename);
     }
   }
   return names;
@@ -150,6 +161,11 @@ watch(
     editComment.value = "";
     editStatus.value = "";
     manualOpen.value = {};
+    manualProposal.value = retainManualProposalDrafts(
+      manualProposal.value,
+      props.order.steps || [],
+      oldId === newId,
+    );
     rejectOpen.value = {};
     relightOpen.value = {};
     resolveOpen.value = {};
@@ -313,6 +329,10 @@ async function perform(
       resolveNote.value = "";
       resolveTargetReq.value = "";
       goalMenuOpen.value = false;
+      if (op === "prepare" || op === "submit" || op === "capture") {
+        delete manualProposal.value[s.id];
+        manualOpen.value[s.id] = false;
+      }
       const clearedFromServer = Array.isArray(res?.cleared)
         ? (res.cleared as string[]).map((id) => stepLabelMap.value[id] || id)
         : [];
@@ -495,14 +515,23 @@ function closeFrom(s: Lamp) {
   void perform("close", s);
 }
 
-function proposal() {
-  let data: Record<string, unknown>;
-  try {
-    data = JSON.parse(summary.value);
-  } catch {
-    data = { comment: summary.value };
+function ensureManualProposal(s: Lamp): Record<string, any> {
+  if (!manualProposal.value[s.id]) {
+    manualProposal.value[s.id] = initManualProposalDraft(s);
   }
-  return { proposal: data };
+  return manualProposal.value[s.id];
+}
+
+function toggleManualPreview(s: Lamp) {
+  const next = !manualOpen.value[s.id];
+  manualOpen.value[s.id] = next;
+  if (next && hasStructuredProposalSchema(s)) {
+    manualProposal.value[s.id] = initManualProposalDraft(s, manualProposal.value[s.id]);
+  }
+}
+
+function proposalFor(s: Lamp) {
+  return buildManualProposalPayload(s, manualProposal.value[s.id], summary.value);
 }
 
 async function focusParent(kind: string, oid: string) {
@@ -539,11 +568,12 @@ async function focusParent(kind: string, oid: string) {
     <div
       v-else
       class="run-banner"
-      :class="{ frozen: displayOrder.frozen, done: displayOrder.goal_met && !displayOrder.frozen }"
+      :class="{ frozen: displayOrder.frozen, done: displayOrder.goal_met && delivered(displayOrder.outcome) }"
       role="status"
     >
       <strong>
-        {{ displayOrder.frozen ? t("work.track.bannerFrozen") : displayOrder.goal_met ? t("work.track.bannerDone") : t("work.track.bannerActive") }}
+        {{ displayOrder.frozen ? t("work.track.bannerFrozen") : displayOrder.goal_met
+          ? t(delivered(displayOrder.outcome) ? "work.track.bannerDone" : "work.outcome.archived") : t("work.track.bannerActive") }}
       </strong>
       <span>
         <template v-if="displayOrder.frozen">{{ displayOrder.frozen.message }}</template>
@@ -563,6 +593,7 @@ async function focusParent(kind: string, oid: string) {
       </button>
     </div>
 
+    <OutcomeNotes :outcome="displayOrder.outcome" />
     <div v-if="goalMenuOpen && !trial && !readOnly" class="goal-adjust-bar">
       <p class="muted" style="margin: 0 0 6px; font-size: 12px">
         {{ t("work.track.goalAdjustDesc") }}
@@ -591,7 +622,7 @@ async function focusParent(kind: string, oid: string) {
       </div>
     </div>
 
-    <div v-for="u in (displayOrder.unresolved_receipts || []).filter(u => u.files?.length)" :key="u.request" class="unresolved-strip"><strong>{{ t("work.track.reconciledReceipt", { step: stepLabelMap[u.step] || u.step }) }}</strong><ArtifactPreview v-for="f in u.files" :key="f.sha256" :file="f" :root="root" /></div>
+    <div v-for="u in (displayOrder.unresolved_receipts || []).filter(u => u.files?.length)" :key="u.request" class="unresolved-strip"><strong>{{ t("work.track.reconciledReceipt", { step: stepLabelMap[u.step] || u.step }) }}</strong><EvidenceTime :item="u" /><ArtifactPreview v-for="f in u.files" :key="f.sha256" :file="f" :root="root" /></div>
     <div v-if="!trial && !isHistorical && unresolvedReceipts.length" class="unresolved-strip" role="alert">
       <strong>{{ t("work.track.unresolvedHeading", { count: unresolvedReceipts.length }) }}</strong>
       <div v-for="u in unresolvedReceipts" :key="u.request" class="unresolved-row">
@@ -747,13 +778,15 @@ async function focusParent(kind: string, oid: string) {
                   class="pod-detail"
                   @click.stop
                 >
-                  <!-- Historical read-only view -->
+                  <EvidenceTime v-if="displayOrder.frozen?.step === s.id" :item="displayOrder.frozen" />
+                  <EvidenceTime :item="s" />
                   <div v-if="s.kind === 'sub_order'">
                     <SubOrderCard :order="displayOrder" :step="s" :sid="sid" :readonly="readOnly" :trial="!!trial" @changed="emit('changed', undefined, $event)" @redo="relightOpen[s.id] = true; relightReason = ''" />
                     <button v-if="!readOnly && s.state === 'todo' && s.optional && !displayOrder.frozen && !s.sub_order?.frozen" class="btn ghost compact" :disabled="busy" @click="perform('skip', s, { reason: t('work.track.skipBySelf') })">{{ t('work.track.skipStep') }}</button>
                     <ArtifactPreview v-for="f in s.files" :key="f.sha256 + f.filename" :root="root" :file="f" :revision="displayOrder.revision" />
                   </div>
                   <div v-else-if="readOnly" class="done-detail">
+                    <StepVerificationCard :verification="s.verification" />
                     <div v-if="s.receipt_summary || s.evidence?.summary" class="fact-md">
                       <MarkdownText :source="String(s.receipt_summary || s.evidence.summary)" />
                     </div>
@@ -933,8 +966,33 @@ async function focusParent(kind: string, oid: string) {
 
                     <template v-if="s.kind === 'capture'">
                       <p>{{ t("work.track.captureDesc") }}</p>
+                      <div v-if="s.action_params?.bound_preview?.length" class="bound-preview-box">
+                        <div class="bound-preview-title">{{ t("work.track.boundParamsTitle") }}</div>
+                        <dl class="bound-kv">
+                          <template v-for="b in s.action_params.bound_preview" :key="b.name">
+                            <dt>{{ b.label }}</dt>
+                            <dd>{{ b.value }}<span v-if="b.unit" class="param-unit-inline"> {{ b.unit }}</span></dd>
+                          </template>
+                        </dl>
+                      </div>
+                      <div v-if="s.action_params?.proposal_schema?.length" class="manual-box" style="margin-top: 8px">
+                        <div class="bound-preview-title">{{ t("work.track.captureParamsTitle") }}</div>
+                        <label v-for="f in s.action_params.proposal_schema" :key="f.name" class="field">
+                          <span class="field-label-row">
+                            <span>{{ f.label }}</span>
+                            <span v-if="f.unit" class="field-unit-tag">{{ f.unit }}</span>
+                            <span v-if="f.required" class="field-req-tag">{{ t("work.track.requiredMark") }}</span>
+                          </span>
+                          <small v-if="f.description" class="muted">{{ f.description }}</small>
+                          <ParameterInput v-model="ensureManualProposal(s)[f.name]" :field="f" />
+                        </label>
+                      </div>
                       <div class="trial-btns">
-                        <button class="btn warm sm" :disabled="busy" @click="perform('capture', s)">
+                        <button
+                          class="btn warm sm"
+                          :disabled="busy"
+                          @click="perform('capture', s, s.action_params?.proposal_schema?.length ? proposalFor(s) : {})"
+                        >
                           {{ t("work.track.captureNow") }}
                         </button>
                         <button
@@ -949,12 +1007,40 @@ async function focusParent(kind: string, oid: string) {
                     </template>
 
                     <template v-else-if="s.kind === 'action'">
+                      <div v-if="s.last_unapplied_action" class="unapplied-action-card" role="note">
+                        <EvidenceTime :item="s.last_unapplied_action" />
+                        <div class="unapplied-head">
+                          <strong>{{ t("work.track.unappliedTitle") }}</strong>
+                        </div>
+                        <div class="unapplied-row">
+                          {{ t("work.track.unappliedSelfRow", { requestId: s.last_unapplied_action.request_id, status: s.last_unapplied_action.status }) }}
+                        </div>
+                        <div v-if="s.last_unapplied_action.rejection_reason" class="unapplied-summary">
+                          {{ s.last_unapplied_action.rejection_reason }}
+                        </div>
+                        <div v-if="s.last_unapplied_action.external_conflict" class="unapplied-row">
+                          <strong>{{ t("work.track.unappliedExternalRow") }}</strong>
+                          <template v-if="s.last_unapplied_action.external_conflict.external_id">
+                            {{ t("work.track.unappliedExternalId", { id: s.last_unapplied_action.external_conflict.external_id }) }}
+                          </template>
+                          <template v-if="s.last_unapplied_action.external_conflict.operator">
+                            · {{ t("work.track.unappliedExternalOperator", { operator: s.last_unapplied_action.external_conflict.operator }) }}
+                          </template>
+                          <template v-else>
+                            · {{ t("work.track.unappliedOwnerUnknown") }}
+                          </template>
+                          <span v-if="s.last_unapplied_action.external_conflict.summary && s.last_unapplied_action.external_conflict.summary !== s.last_unapplied_action.rejection_reason" class="unapplied-summary">
+                            （{{ s.last_unapplied_action.external_conflict.summary }}）
+                          </span>
+                        </div>
+                        <p class="unapplied-foot">{{ t("work.track.unappliedNoAutoRetry") }}</p>
+                      </div>
                       <p>{{ t("work.track.actionDesc") }}</p>
                       <div class="trial-btns">
                         <button
                           class="btn sm"
                           type="button"
-                          @click="manualOpen[s.id] = !manualOpen[s.id]"
+                          @click="toggleManualPreview(s)"
                         >
                           {{ manualOpen[s.id] ? t("work.track.hideManualProposal") : t("work.track.manualPreview") }}
                         </button>
@@ -968,7 +1054,32 @@ async function focusParent(kind: string, oid: string) {
                         </button>
                       </div>
                       <div v-if="manualOpen[s.id]" class="manual-box">
-                        <label class="field">
+                        <div v-if="s.action_params?.bound_preview?.length" class="bound-preview-box">
+                          <div class="bound-preview-title">{{ t("work.track.boundParamsTitle") }}</div>
+                          <dl class="bound-kv">
+                            <template v-for="b in s.action_params.bound_preview" :key="b.name">
+                              <dt>{{ b.label }}</dt>
+                              <dd>{{ b.value }}<span v-if="b.unit" class="param-unit-inline"> {{ b.unit }}</span></dd>
+                            </template>
+                          </dl>
+                        </div>
+                        <template v-if="hasStructuredProposalSchema(s)">
+                          <template v-if="s.action_params?.proposal_schema?.length">
+                            <label v-for="f in s.action_params.proposal_schema" :key="f.name" class="field">
+                              <span class="field-label-row">
+                                <span>{{ f.label }}</span>
+                                <span v-if="f.unit" class="field-unit-tag">{{ f.unit }}</span>
+                                <span v-if="f.required" class="field-req-tag">{{ t("work.track.requiredMark") }}</span>
+                              </span>
+                              <small v-if="f.description" class="muted">{{ f.description }}</small>
+                              <ParameterInput v-model="ensureManualProposal(s)[f.name]" :field="f" />
+                            </label>
+                          </template>
+                          <p v-else class="muted" style="margin: 0; font-size: 12px">
+                            {{ t("work.track.allParamsBoundHint") }}
+                          </p>
+                        </template>
+                        <label v-else class="field">
                           {{ t("work.track.proposalLabel") }}
                           <textarea
                             v-model="summary"
@@ -976,7 +1087,7 @@ async function focusParent(kind: string, oid: string) {
                             :placeholder="t('work.track.proposalPlaceholder')"
                           />
                         </label>
-                        <button class="btn warm sm" :disabled="busy" @click="perform('prepare', s, proposal())">
+                        <button class="btn warm sm" :disabled="busy" @click="perform('prepare', s, proposalFor(s))">
                           {{ t("work.track.generatePreview") }}
                         </button>
                       </div>
@@ -1034,6 +1145,7 @@ async function focusParent(kind: string, oid: string) {
 
                   <!-- Done / Skipped / Grey expanded evidence -->
                   <div v-else-if="selected === s.id" class="done-detail">
+                    <StepVerificationCard :verification="s.verification" />
                     <div v-if="s.receipt_summary || s.evidence?.summary" class="fact-md">
                       <MarkdownText :source="String(s.receipt_summary || s.evidence.summary)" />
                     </div>
@@ -1135,6 +1247,8 @@ async function focusParent(kind: string, oid: string) {
         <p v-if="selectedLamp.confirmed_by && !selectedLamp.is_fallback" class="pod-provenance" :class="{ auto: selectedLamp.confirmation_mode === 'full_auto' }">
           <span v-if="selectedLamp.confirmation_mode === 'full_auto'" aria-hidden="true">⚡ </span>{{ t(selectedLamp.confirmation_mode === "full_auto" ? "ledger.stepBadge.autoBy" : "ledger.stepBadge.confirmedBy", { by: selectedLamp.confirmed_by }) }}
         </p>
+        <EvidenceTime :item="selectedLamp" />
+        <StepVerificationCard :verification="selectedLamp.verification" />
         <div v-if="selectedLamp.receipt_summary || selectedLamp.evidence?.summary" class="fact-md">
           <MarkdownText :source="String(selectedLamp.receipt_summary || selectedLamp.evidence.summary)" />
         </div>
@@ -1586,5 +1700,82 @@ async function focusParent(kind: string, oid: string) {
   background: #fbf1df;
   border-color: #efd6aa;
   color: #8a4b12;
+}
+.bound-preview-box {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  font-size: 12px;
+}
+.bound-preview-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 5px;
+}
+.bound-kv {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 3px 10px;
+  margin: 0;
+}
+.bound-kv dt {
+  color: var(--muted);
+  white-space: nowrap;
+}
+.bound-kv dd {
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.param-unit-inline {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.field-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.field-unit-tag {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+}
+.field-req-tag {
+  color: var(--brand);
+  font-size: 11px;
+  font-weight: 500;
+}
+.unapplied-action-card {
+  margin: 0 0 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: #fdf4e4;
+  border: 1px solid #e7c894;
+  color: #5c340b;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.unapplied-head {
+  margin-bottom: 4px;
+}
+.unapplied-row {
+  margin: 2px 0;
+  overflow-wrap: anywhere;
+}
+.unapplied-summary {
+  opacity: 0.85;
+}
+.unapplied-foot {
+  margin: 5px 0 0;
+  font-size: 11.5px;
+  opacity: 0.82;
 }
 </style>

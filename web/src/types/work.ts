@@ -1,6 +1,12 @@
 /** Mirrors the dict returned by pulla.work.view.view. */
 
-export type StepState = "grey" | "todo" | "done" | "closed";
+export type StepState = "grey" | "todo" | "done" | "closed" | "skipped";
+export type OutcomeFlag = "unresolved" | "early_close" | "no_original" | "fallback" | "skipped";
+export interface OrderOutcome {
+  original_count: number;
+  flags: OutcomeFlag[];
+  child_flags: OutcomeFlag[];
+}
 export type SlotKind = "delivery" | "capture" | "action" | "sub_order";
 
 export interface ParentChainNode {
@@ -12,6 +18,7 @@ export interface ParentChainNode {
 }
 
 export interface SubOrderStepState {
+  outcome?: OrderOutcome;
   sub_kind: string;
   sub_title?: string;
   kind?: string;
@@ -19,7 +26,7 @@ export interface SubOrderStepState {
   subject?: string;
   mode?: "derived" | "attached";
   status?: string;
-  progress?: { done: number; total: number };
+  progress?: { done: number; skipped?: number; total: number };
   current_step_label?: string;
   frozen?: boolean;
   truncated?: boolean;
@@ -59,6 +66,7 @@ export interface FrozenAction {
 }
 
 export interface WorkView {
+  outcome?: OrderOutcome;
   parent_chain?: ParentChainNode[];
   order_id: string;
   intent: string;

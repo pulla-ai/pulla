@@ -309,8 +309,11 @@ def validate(spec, *, pending_base=False):
     for param_name, rule in bindings.items():
         if not isinstance(param_name, str) or not SLOT_NAME.fullmatch(param_name) or param_name == "request":
             raise ValueError(f"input_bindings 参数名无效：{param_name}")
-        if not isinstance(rule, dict) or rule.get("from") not in BINDING_SOURCES:
-            raise ValueError(f"参数 {param_name} 的来源类型无效（支持：{', '.join(sorted(BINDING_SOURCES))}）")
+        if not isinstance(rule, dict) or not isinstance(rule.get("from"), str) or rule["from"] not in BINDING_SOURCES:
+            allowed = BINDING_SOURCES - {"slot_data"} if "param_schema" in spec else BINDING_SOURCES
+            raise ValueError(f"参数 {param_name} 的来源类型无效（支持：{', '.join(sorted(allowed))}）")
+        if rule["from"] in {"scope", "proposal"} and "key" in rule and not isinstance(rule["key"], str):
+            raise ValueError(f"参数 {param_name} 的来源字段 key 应为字符串")
         if rule["from"] in {"slot_data", "slot_files"}:
             slot_id = str(rule.get("slot") or "").strip()
             if not SLOT_NAME.fullmatch(slot_id):
@@ -320,7 +323,9 @@ def validate(spec, *, pending_base=False):
         bindings = {k: dict(rule) for k, rule in bindings.items()}
         spec["input_bindings"] = bindings
         for name, rule in bindings.items():
-            if name not in fields or rule["from"] == "slot_data":
+            if rule["from"] == "slot_data":
+                raise ValueError(f"类型化参数 {name} 不支持 slot_data，请按字段类型选择来源")
+            if name not in fields:
                 raise ValueError(f"请为已声明的参数选择入参来源：{name}")
             if rule["from"] == "slot_files" and fields[name]["type"] not in {"file", "string"}:
                 raise ValueError(f"{name} 只有文件或文本入参可以绑定前序文件")

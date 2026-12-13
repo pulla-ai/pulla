@@ -2,7 +2,7 @@
 import { streamTurn } from "../api";
 import {relativeName, droppedFiles} from "../droppedFiles";
 import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { api, modelApi, request, type AskQuestion, type ChatSessionDetail, type ChatTurn, type InteractionField, type WorkSummary, type WorkspaceFile, summarizeArgs, toolTitle, type ToolStep } from "../api";
+import { api, modelApi, request, type AskQuestion, type ChatSessionDetail, type ChatTurn, type InteractionField, type PendingExternalState, type TurnInterruptSummary, type TurnProgress, type WorkSummary, type WorkspaceFile, summarizeArgs, toolTitle, type ToolStep } from "../api";
 import { designSession, post, type CatalogueItem } from "../workApi";
 import OpeningCard from "./work/OpeningCard.vue";
 import CredentialSlotCard from "./work/CredentialSlotCard.vue";
@@ -36,6 +36,66 @@ const emit = defineEmits<{
   launchTemplate: [template: CatalogueItem];
 }>();
 const detail = ref<ChatSessionDetail | null>(null);
+const liveProgress = ref<TurnProgress | null>(null);
+const interruptSummary = ref<TurnInterruptSummary | null>(null);
+const progressExpanded = ref(false);
+const turnStartedMs = ref(0);
+const elapsedNow = ref(Date.now());
+let elapsedTimer: ReturnType<typeof setInterval> | undefined;
+
+function startElapsedTicker(iso?: string) {
+  const parsed = iso ? Date.parse(iso) : NaN;
+  turnStartedMs.value = Number.isFinite(parsed) ? parsed : Date.now();
+  elapsedNow.value = Date.now();
+  if (elapsedTimer) clearInterval(elapsedTimer);
+  elapsedTimer = setInterval(() => {
+    elapsedNow.value = Date.now();
+  }, 1000);
+}
+
+function stopElapsedTicker() {
+  if (elapsedTimer) {
+    clearInterval(elapsedTimer);
+    elapsedTimer = undefined;
+  }
+}
+
+const elapsedLabel = computed(() => {
+  if (!turnStartedMs.value) return "00:00";
+  const sec = Math.max(0, Math.floor((elapsedNow.value - turnStartedMs.value) / 1000));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const mm = String(m).padStart(2, "0");
+  const ss = String(s).padStart(2, "0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+});
+
+function externalStateBadge(pendingExt?: PendingExternalState | null, hasWork = false): { cls: string; text: string } | null {
+  if (pendingExt?.state === "sent_pending_reconcile") {
+    const step = pendingExt.step_label || pendingExt.step || t("chat.externalAction");
+    const reqPart = pendingExt.request_id ? ` · ${pendingExt.request_id.slice(0, 8)}` : "";
+    return { cls: "pending", text: t("chat.progress.extPending", { step: step + reqPart }) };
+  }
+  if (pendingExt?.state === "preview_not_sent") {
+    const step = pendingExt.step_label || pendingExt.step || t("chat.externalAction");
+    return { cls: "preview", text: t("chat.progress.extPreview", { step }) };
+  }
+  if (hasWork) {
+    return { cls: "safe", text: t("chat.progress.extNone") };
+  }
+  return null;
+}
+
+const activeExternalBadge = computed(() =>
+  externalStateBadge(liveProgress.value?.pending_external, Boolean(detail.value?.work)),
+);
+
+const interruptExternalBadge = computed(() =>
+  interruptSummary.value
+    ? externalStateBadge(interruptSummary.value.pending_external, Boolean(detail.value?.work) || interruptSummary.value.external_state === "none")
+    : null,
+);
 const pendingWorkStep = computed(() => (detail.value?.work as import("../workApi").Order | undefined)?.steps?.find(s => s.waiting_confirm) ||
   ((detail.value?.work as import("../workApi").Order | undefined)?.preview ? { label: t("chat.externalAction") } : undefined));
 const text = ref("");
@@ -257,6 +317,7 @@ type PermissionCard = {
   expires_at?: string;
 };
 const permissions = ref<PermissionCard[]>([]);
+const workQuestionResult = ref("");
 const questionDrafts = ref<Record<string, Record<string, string | string[]>>>({});
 const questionOthers = ref<Record<string, Record<string, string>>>({});
 const formDrafts = ref<Record<string, Record<string, string | number | boolean>>>({});
@@ -392,11 +453,19 @@ async function load() {
     if (detail.value.active_turn_id) {
       turnId.value = detail.value.active_turn_id;
       busy.value = true;
+      interruptSummary.value = null;
+      if (detail.value.turn_progress) {
+        liveProgress.value = { ...detail.value.turn_progress };
+        startElapsedTicker(detail.value.turn_progress.started_at);
+      }
       await pump(props.sessionId, detail.value.active_turn_id, detail.value.pending_permissions || []);
     } else {
       busy.value = false;
       status.value = "";
+      liveProgress.value = null;
+      stopElapsedTicker();
       failed.value = savedFailure(detail.value.messages.at(-1));
+      interruptSummary.value = detail.value.last_interrupt_summary || null;
     }
   } catch (item) {
     if (generation !== pumpGen.value || sid !== props.sessionId) return;
@@ -535,6 +604,7 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
   liveTools.value = [];
   liveTasks.value = [];
   queuedSupplements.value = [];
+  workQuestionResult.value = "";
   permissions.value = pending;
   for (const card of permissions.value) {
     if (isFormCard(card)) ensureFormDraft(card);
@@ -542,6 +612,14 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
   turnId.value = id;
   stopping.value = false;
   status.value = t("chat.statusReplying");
+  interruptSummary.value = null;
+  progressExpanded.value = false;
+  if (!liveProgress.value) {
+    liveProgress.value = detail.value?.turn_progress
+      ? { ...detail.value.turn_progress }
+      : { action: t("chat.statusReplying"), started_at: new Date().toISOString(), produced_files: [], pending_external: null };
+  }
+  startElapsedTicker(liveProgress.value.started_at);
   const mine = () => pumpGen.value === gen;
   try {
     const deadline = Date.now() + 65 * 60 * 1000;
@@ -596,6 +674,23 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
             ratio: ctxTokens != null && limit ? Math.min(1, ctxTokens / limit) : prev.ratio ?? null,
           };
         }
+        if (event.type === "progress") {
+          liveProgress.value = {
+            action: String(data.action || status.value || t("chat.statusReplying")),
+            retry_reason: typeof data.retry_reason === "string" && data.retry_reason ? data.retry_reason : null,
+            retry_count: typeof data.retry_count === "number" ? data.retry_count : 0,
+            started_at: typeof data.started_at === "string" ? data.started_at : liveProgress.value?.started_at,
+            produced_files: Array.isArray(data.produced_files) ? data.produced_files.map(String) : [],
+            pending_external: (data.pending_external as PendingExternalState | null) ?? null,
+          };
+          if (typeof data.started_at === "string" && data.started_at) {
+            const parsed = Date.parse(data.started_at);
+            if (Number.isFinite(parsed)) turnStartedMs.value = parsed;
+          }
+        }
+        if ((event.type === "stopped" || event.type === "error") && data.interrupt_summary && typeof data.interrupt_summary === "object") {
+          interruptSummary.value = data.interrupt_summary as TurnInterruptSummary;
+        }
         if (event.type === "compact") status.value = t("chat.phaseCompacting");
         if (event.type === "status") status.value = phaseLabel(String(data.phase || ""));
         if (event.type === "tool" && data.name) status.value = t("chat.toolStatusRunning", { label: toolLabel(String(data.name)) });
@@ -603,6 +698,14 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
         if (event.type === "tool" && data.phase === "start" && isBrowserTool(data)) {
           sawBrowser.value = true;
           emit("browser");
+        }
+        if (event.type === "work_question_closed" && data.request_id) {
+          const rid = String(data.request_id);
+          permissions.value = permissions.value.filter(card => card.request_id !== rid);
+          delete questionDrafts.value[rid];
+          delete questionOthers.value[rid];
+          delete formDrafts.value[rid];
+          workQuestionResult.value = String(data.text || "");
         }
         if (event.type === "permission" && data.request_id) {
           if (!permissions.value.some((card) => card.request_id === data.request_id)) {
@@ -718,6 +821,7 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
     if (mine()) {
       status.value = "";
       stopping.value = false;
+      stopElapsedTicker();
       permissions.value = [];
       turnId.value = "";
       busy.value = false;
@@ -730,6 +834,12 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
           titleDraft.value = latest.title;
           emit("updated", latest);
           if (latest.active_turn_id === id && finalStatus === "running") return;
+          liveProgress.value = null;
+          if (finalStatus === "done") {
+            interruptSummary.value = null;
+          } else if (latest.last_interrupt_summary) {
+            interruptSummary.value = latest.last_interrupt_summary;
+          }
           const last = latest.messages.at(-1);
           if (failed.value?.code === "stream" && last?.role === "assistant") {
             failed.value = savedFailure(last);
@@ -1802,6 +1912,10 @@ watch(
     streamText.value = "";
     permissions.value = [];
     liveTools.value = [];
+    liveProgress.value = null;
+    interruptSummary.value = null;
+    progressExpanded.value = false;
+    stopElapsedTicker();
     if (!promoted) {
       pendingFiles.value = [];
       uploadedDraftPaths.value = [];
@@ -1830,6 +1944,7 @@ onMounted(() => {
 onUnmounted(() => {
   modeGeneration++;
   clearInterval(modeRefreshTimer);
+  stopElapsedTicker();
   window.removeEventListener("focus", refreshMode);
   window.removeEventListener("storage", executionStorage);
   leaveTurn();
@@ -2077,7 +2192,53 @@ onUnmounted(() => {
           <button v-if="sup.state === 'queued'" class="link-btn" @click="cancelSupplement(sup.input_id)">{{ t("chat.cancelChip") }}</button>
         </span>
       </div>
-      <p v-if="status" class="muted" role="status">{{ permissions.length ? t("chat.waitingConfirmStatus") : status }}</p>
+      <div v-if="busy || status" class="turn-progress-card" role="status">
+        <div class="tp-row">
+          <span class="tp-dot" aria-hidden="true" />
+          <span class="tp-action">{{ permissions.length ? t("chat.waitingConfirmStatus") : (liveProgress?.action || status) }}</span>
+          <span class="tp-elapsed">{{ elapsedLabel }}</span>
+          <span v-if="liveProgress?.retry_reason" class="tp-pill retry">{{ liveProgress.retry_reason }}</span>
+          <button
+            v-if="(liveProgress?.produced_files?.length || 0) > 3"
+            type="button"
+            class="link-btn tp-toggle"
+            @click="progressExpanded = !progressExpanded"
+          >
+            {{ progressExpanded ? t("chat.progress.hideDetails") : t("chat.progress.showDetails") }}
+          </button>
+        </div>
+        <div v-if="activeExternalBadge || liveProgress?.produced_files?.length" class="tp-meta">
+          <span v-if="activeExternalBadge" class="tp-pill" :class="'ext-' + activeExternalBadge.cls">{{ activeExternalBadge.text }}</span>
+          <template v-if="liveProgress?.produced_files?.length">
+            <span class="tp-files-label">{{ t("chat.progress.producedFiles") }}:</span>
+            <span
+              v-for="fn in (progressExpanded ? liveProgress.produced_files : liveProgress.produced_files.slice(0, 3))"
+              :key="fn"
+              class="tp-file-chip"
+            >{{ fn }}</span>
+            <span v-if="!progressExpanded && liveProgress.produced_files.length > 3" class="tp-more">
+              +{{ liveProgress.produced_files.length - 3 }}
+            </span>
+          </template>
+        </div>
+      </div>
+      <div v-else-if="interruptSummary" class="turn-progress-card interrupted" role="status">
+        <div class="tp-row">
+          <strong class="tp-action">
+            {{ interruptSummary.status === "stopped" ? t("chat.progress.stoppedTitle") : t("chat.progress.interruptedTitle") }}
+          </strong>
+          <span v-if="interruptSummary.last_action" class="tp-sub">{{ t("chat.progress.lastAction", { action: interruptSummary.last_action }) }}</span>
+          <button type="button" class="link-btn tp-toggle" :aria-label="t('chat.progress.dismiss')" @click="interruptSummary = null">✕</button>
+        </div>
+        <div v-if="interruptExternalBadge || interruptSummary.produced_files?.length" class="tp-meta">
+          <span v-if="interruptExternalBadge" class="tp-pill" :class="'ext-' + interruptExternalBadge.cls">{{ interruptExternalBadge.text }}</span>
+          <template v-if="interruptSummary.produced_files?.length">
+            <span class="tp-files-label">{{ t("chat.progress.producedFiles") }}:</span>
+            <span v-for="fn in interruptSummary.produced_files" :key="fn" class="tp-file-chip">{{ fn }}</span>
+          </template>
+        </div>
+      </div>
+      <p v-if="busy && workQuestionResult" role="status" class="muted system-note">{{ workQuestionResult }}</p>
       <div v-for="card in permissions" :key="card.request_id" class="permission-card" role="alertdialog" :aria-label="isQuestionCard(card) ? t('chat.questionCardAria') : isFormCard(card) ? (card.title || t('chat.formCardAria')) : t('chat.confirmToolAria', { tool: toolTitle(card.tool) })">
         <template v-if="isQuestionCard(card)">
           <div class="permission-head">
@@ -2349,7 +2510,7 @@ onUnmounted(() => {
         </header>
         <div class="modal-body">
           <p style="margin: 0 0 14px; font-size: 13.5px; line-height: 1.55">
-            {{ t("chat.deleteChatModalBody", { title: detail?.title || t("chat.thisSession") }) }}
+            {{ t("chat.deleteSessionConfirmMsg", { title: detail?.title || t("chat.thisSession") }) }}
           </p>
         </div>
         <footer class="modal-foot">
@@ -2361,3 +2522,107 @@ onUnmounted(() => {
     </template>
   </section>
 </template>
+
+<style scoped>
+.turn-progress-card {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #faf7f2;
+  border: 1px solid #e7e1d6;
+  font-size: 12.5px;
+  color: #3b3630;
+}
+.turn-progress-card.interrupted {
+  background: #fcf8f1;
+  border-color: #e4d4bd;
+}
+.tp-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tp-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #8a4b12;
+  flex-shrink: 0;
+  animation: tp-pulse 1.5s ease-in-out infinite;
+}
+@keyframes tp-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+.tp-action {
+  font-weight: 500;
+  color: #1e1b18;
+}
+.tp-sub {
+  color: #6e685f;
+  font-size: 12px;
+}
+.tp-elapsed {
+  font: 11.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #6e685f;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #efeae0;
+}
+.tp-toggle {
+  margin-left: auto;
+  font-size: 11.5px;
+}
+.tp-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid #efeae0;
+  font-size: 11.5px;
+}
+.tp-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.tp-pill.retry {
+  background: #fbf1df;
+  color: #8a4b12;
+}
+.tp-pill.ext-safe {
+  background: #e6f3eb;
+  color: #256c42;
+}
+.tp-pill.ext-preview {
+  background: #fbf1df;
+  color: #8a4b12;
+}
+.tp-pill.ext-pending {
+  background: #e8f2f7;
+  color: #2d5f7c;
+}
+.tp-files-label {
+  color: #6e685f;
+}
+.tp-file-chip {
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: #ffffff;
+  border: 1px solid #e7e1d6;
+  color: #3b3630;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tp-more {
+  color: #6e685f;
+}
+</style>

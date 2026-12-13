@@ -91,6 +91,16 @@ class RecordStore(DatabaseStore):
             raise ValueError("本单没有该 SHA-256 的附件，请先存入实际文件")
         return blobs.path_for(db, sha).read_bytes() if hasattr(db, "raw") else row[0]
 
+    def changed_since(self, actor, order_id, revision):
+        # Poll the event index, not large work documents or archived attachments.
+        with self.tx(False) as db:
+            row = db.execute(
+                """SELECT e.revision FROM event e JOIN work w ON w.id=e.work_id
+                   WHERE w.owner=? AND w.id=? ORDER BY e.revision DESC LIMIT 1""",
+                (actor, order_id),
+            ).fetchone()
+            return not row or row[0] > revision
+
     def events(self, db, order_id, before=None, limit=50, step=None):
         sql = "SELECT body FROM event WHERE work_id=?"
         args = [order_id]

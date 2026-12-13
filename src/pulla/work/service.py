@@ -223,6 +223,7 @@ class WorkService(SubOrders):
             "intent": intent,
             "goal": scope.get("goal") or (choices[0]["value"] if choices else None),
             "route_type": variant, "version": pack.version, "title": pack.title,
+            "visibility": pack.visibility,
             "opening_fields": list(pack.opening_fields),
             "routes": {item.id: list(item.steps) for item in available},
             "route_labels": {item.id: item.label for item in available},

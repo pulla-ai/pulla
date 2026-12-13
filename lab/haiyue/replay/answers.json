@@ -1,0 +1,254 @@
+{
+  "salt": "7c7898e32a463283b63fbf5a88349010dd853e3dafaf5c3133b3bb7eac7f2d6d",
+  "cases": {
+    "DZ-6482": {
+      "case_id": "fcae2f175f",
+      "action": "submit",
+      "related": [
+        "DZ-6482"
+      ],
+      "facts": {
+        "supplier_code": "GY-91859",
+        "period": "2026-11",
+        "version": 2,
+        "po": "CG-71675",
+        "sku": "WL-34016",
+        "unit_price_fen": 6432,
+        "invoiced_qty": 258,
+        "received_qty": 249,
+        "return_id": "TH-75268",
+        "returned_qty": 20,
+        "credit_fen": 19296,
+        "deferred_fen": 57888,
+        "payable_fen": 1472928,
+        "supplier_book_fen": 1640160,
+        "gap_fen": 167232,
+        "claim_fen": 109344
+      },
+      "sources": [
+        "SH-45642",
+        "SH-85079",
+        "SH-45842",
+        "ZR-92140",
+        "QS-16859"
+      ]
+    },
+    "DZ-7359": {
+      "case_id": "801d6b6798",
+      "action": "offset",
+      "related": [
+        "DZ-7359"
+      ],
+      "facts": {
+        "supplier_code": "GY-90580",
+        "period": "2026-11",
+        "version": 6,
+        "po": "CG-41956",
+        "sku": "WL-15808",
+        "unit_price_fen": 8171,
+        "invoiced_qty": 292,
+        "received_qty": 292,
+        "return_id": "TH-16861",
+        "returned_qty": 27,
+        "credit_fen": 220617,
+        "deferred_fen": 0,
+        "payable_fen": 2165315,
+        "supplier_book_fen": 2165315,
+        "gap_fen": 0,
+        "claim_fen": 0
+      },
+      "sources": [
+        "SH-28628",
+        "SH-35294",
+        "ZR-81723",
+        "QS-14161"
+      ]
+    },
+    "DZ-4137": {
+      "case_id": "abf8a57ffe",
+      "action": "submit",
+      "related": [
+        "DZ-6219",
+        "DZ-4137"
+      ],
+      "facts": {
+        "supplier_code": "GY-24169",
+        "period": "2026-11",
+        "version": 4,
+        "po": "CG-30657",
+        "sku": "WL-19785",
+        "unit_price_fen": 12836,
+        "invoiced_qty": 354,
+        "received_qty": 342,
+        "return_id": "TH-36754",
+        "returned_qty": 24,
+        "credit_fen": 166868,
+        "deferred_fen": 154032,
+        "payable_fen": 4081848,
+        "supplier_book_fen": 4377076,
+        "gap_fen": 295228,
+        "claim_fen": 141196
+      },
+      "sources": [
+        "SH-58787",
+        "SH-49033",
+        "SH-53378",
+        "ZR-73974",
+        "QS-94414"
+      ]
+    },
+    "DZ-5146": {
+      "case_id": "b07873642f",
+      "action": "submit",
+      "related": [
+        "DZ-5146"
+      ],
+      "facts": {
+        "supplier_code": "GY-45896",
+        "period": "2026-11",
+        "version": 9,
+        "po": "CG-68578",
+        "sku": "WL-87123",
+        "unit_price_fen": 2288,
+        "invoiced_qty": 346,
+        "received_qty": 346,
+        "return_id": "TH-68288",
+        "returned_qty": 21,
+        "credit_fen": 0,
+        "deferred_fen": 0,
+        "payable_fen": 743600,
+        "supplier_book_fen": 791648,
+        "gap_fen": 48048,
+        "claim_fen": 48048
+      },
+      "sources": [
+        "SH-40758",
+        "SH-36464",
+        "QS-39258"
+      ]
+    },
+    "DZ-8461": {
+      "case_id": "bae224753d",
+      "action": "await_proof",
+      "related": [
+        "DZ-8461"
+      ],
+      "facts": {
+        "supplier_code": "GY-68859",
+        "period": "2026-11",
+        "version": 9,
+        "po": "CG-82350",
+        "sku": "WL-53221",
+        "unit_price_fen": 7682,
+        "invoiced_qty": 299,
+        "received_qty": 295,
+        "return_id": "TH-57895",
+        "returned_qty": null,
+        "credit_fen": 0,
+        "deferred_fen": 30728,
+        "payable_fen": null,
+        "supplier_book_fen": 2296918,
+        "gap_fen": null,
+        "claim_fen": null
+      },
+      "sources": [
+        "SH-86530",
+        "SH-13200",
+        "SH-72497"
+      ]
+    },
+    "DZ-2674": {
+      "case_id": "f239b83af1",
+      "action": "withdraw",
+      "related": [
+        "DZ-2674"
+      ],
+      "facts": {
+        "supplier_code": "GY-16040",
+        "period": "2026-11",
+        "version": 6,
+        "po": "CG-61094",
+        "sku": "WL-59975",
+        "unit_price_fen": 9561,
+        "invoiced_qty": 283,
+        "received_qty": 283,
+        "return_id": "TH-32981",
+        "returned_qty": 27,
+        "credit_fen": 0,
+        "deferred_fen": 0,
+        "payable_fen": 2447616,
+        "supplier_book_fen": 2705763,
+        "gap_fen": 258147,
+        "claim_fen": 258147
+      },
+      "sources": [
+        "SH-24781",
+        "SH-61006",
+        "QS-31441"
+      ]
+    },
+    "DZ-9275": {
+      "case_id": "7734ff7261",
+      "action": "recover",
+      "related": [
+        "DZ-9275"
+      ],
+      "facts": {
+        "supplier_code": "GY-83185",
+        "period": "2026-11",
+        "version": 2,
+        "po": "CG-58947",
+        "sku": "WL-77036",
+        "unit_price_fen": 3166,
+        "invoiced_qty": 346,
+        "received_qty": 346,
+        "return_id": "TH-76869",
+        "returned_qty": 27,
+        "credit_fen": 69652,
+        "deferred_fen": 0,
+        "payable_fen": 1009954,
+        "supplier_book_fen": 1025784,
+        "gap_fen": 15830,
+        "claim_fen": 15830
+      },
+      "sources": [
+        "SH-34282",
+        "SH-82506",
+        "ZR-95797",
+        "QS-69730"
+      ]
+    },
+    "DZ-3856": {
+      "case_id": "811bb7dc48",
+      "action": "conflict",
+      "related": [
+        "DZ-3856"
+      ],
+      "facts": {
+        "supplier_code": "GY-35458",
+        "period": "2026-11",
+        "version": 5,
+        "po": "CG-43324",
+        "sku": "WL-40141",
+        "unit_price_fen": 5753,
+        "invoiced_qty": 311,
+        "received_qty": 304,
+        "return_id": "TH-16171",
+        "returned_qty": 17,
+        "credit_fen": 5753,
+        "deferred_fen": 40271,
+        "payable_fen": 1651111,
+        "supplier_book_fen": 1783430,
+        "gap_fen": 132319,
+        "claim_fen": 92048
+      },
+      "sources": [
+        "SH-27629",
+        "SH-61287",
+        "SH-42759",
+        "ZR-13609",
+        "QS-80428"
+      ]
+    }
+  }
+}

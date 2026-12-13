@@ -104,8 +104,6 @@ def test_tool_policy_and_directories(tmp_path):
         for command in ("env", "sudo true"):
             result = tool(mode, "Bash", {"command": command}, session_allows={session_allow_key("Bash", {"command": command})})
             assert result.action == "deny" or (result.action == "confirm" and result.explicit_confirm)
-    # Non-full-auto modes keep strict outside-directory read boundaries.
-    for mode in ("strict", "default", "permissive"):
         for command in ("ls ../another", "cat shared/elsewhere"):
             result = tool(mode, "Bash", {"command": command}, session_allows={session_allow_key("Bash", {"command": command})})
             assert result.action == "deny" or (result.action == "confirm" and result.explicit_confirm)
@@ -127,16 +125,12 @@ def test_tool_policy_and_directories(tmp_path):
     ordinary = """python3 -c 'from pathlib import Path; Path("report.md").write_text("ready")'"""
     assert tool("full_auto", "Bash", {"command": ordinary}).action == "allow"
 
-    # Local (non-Docker) full_auto: ALL reads outside the session workspace are allowed,
-    # while non-full-auto modes keep outside reads blocked, and ALL modes (including full_auto)
-    # strictly deny writes outside the session workspace.
+    # Full auto authorizes routine work in this session, never a blanket file grant.
     outside_file = tmp_path / "reference.txt"
     outside_file.write_text("ref", encoding="utf-8")
-    assert tool("full_auto", "Read", {"file_path": str(outside_file)}).action == "allow"
-    assert tool("full_auto", "Read", {"file_path": "shared/reference.txt"}).action == "allow"
-    for mode in ("strict", "default", "permissive"):
-        assert tool(mode, "Read", {"file_path": str(outside_file)}).action == "deny"
     for mode in ("strict", "default", "permissive", "full_auto"):
+        assert tool(mode, "Read", {"file_path": str(outside_file)}).action == "deny"
+        assert tool(mode, "Read", {"file_path": "shared/reference.txt"}).action == "deny"
         assert tool(mode, "Write", {"file_path": str(outside_file)}).action == "deny"
         assert tool(mode, "Edit", {"file_path": str(outside_file)}).action == "deny"
 
@@ -145,20 +139,26 @@ def test_tool_policy_and_directories(tmp_path):
         "python3 tools/reconcile.py",
         "ls -la | wc -l",
         "cat uploads/*.csv",
-        """which uv pip3 python3; ls /usr/bin/python3 2>/dev/null; /usr/bin/python3 -c "import docx" 2>&1 | head -2; uv --version 2>&1""",
-        """which -a python3 python uv pip3 textutil cupsfilter 2>/dev/null; echo "---"; /usr/bin/python3 -c "import sys;print(sys.version)" 2>&1""",
-        """ls /System/Library/Fonts/Supplemental/ 2>/dev/null | grep -iE "song|hei|pingfang" ; /Users/example/project/.venv/bin/python3 -m pip --version""",
         'python3 -m pip install --quiet --target "$PWD/.pulla/libs" python-docx 2>&1 | tail -5',
-        f"cat {outside_file}",
-        f"cp {outside_file} ./uploads/",
-        "ls ../another",
-        "cat shared/elsewhere",
-        """python3 -c 'print(open("/etc/hosts").read())'""",
         """python3 -c 'a = 1; set([1, 2]); env = "prod"; ss = "ok"; print("check env", ss)'""",
         "set -euo pipefail && export PYTHONPATH=.pulla/libs && chmod +x tools/build.sh && python3 tools/reconcile.py",
         "python3 - << 'EOF'\n# don't fail on apostrophes\nprint('it is ready')\nEOF",
     ):
         assert tool("full_auto", "Bash", {"command": normal_cmd}).action == "allow", normal_cmd
+
+    for command in (
+        """which uv pip3 python3; ls /usr/bin/python3 2>/dev/null; /usr/bin/python3 -c "import docx" 2>&1 | head -2; uv --version 2>&1""",
+        """which -a python3 python uv pip3 textutil cupsfilter 2>/dev/null; echo "---"; /usr/bin/python3 -c "import sys;print(sys.version)" 2>&1""",
+        """ls /System/Library/Fonts/Supplemental/ 2>/dev/null | grep -iE "song|hei|pingfang" ; /Users/example/project/.venv/bin/python3 -m pip --version""",
+        f"cat {outside_file}",
+        f"cp {outside_file} ./uploads/",
+        "ls ../another",
+        "cat shared/elsewhere",
+        """python3 -c 'print(open("/etc/hosts").read())'""",
+    ):
+        args = {"command": command}
+        result = tool("full_auto", "Bash", args, session_allows={session_allow_key("Bash", args)})
+        assert result.action == "deny" or (result.action == "confirm" and result.explicit_confirm), command
 
     # Even in full_auto, writing/deleting outside the session workspace is strictly denied (POSIX + Windows).
     for outside_write_cmd in (

@@ -36,6 +36,8 @@ def test_action_snapshot_uses_the_source_of_the_write():
 
     explicit = replace(pack, slots=(*slots[:2], replace(slots[2], compare_step="read_b")))
     assert current_snapshot(explicit, doc, "write_a") == {"from": "read_b"}
+    doc["slots"]["read_b"]["provenance"] = "self_reported"
+    assert current_snapshot(explicit, doc, "write_a") is None
     doc["line"].remove("read_a")
     assert current_snapshot(pack, doc, "write_a") is None
     doc["skipped"]["read_b"] = "no receipt"
@@ -92,6 +94,9 @@ def test_long_order_tool_keeps_recent_receipts_and_early_originals(tmp_path, bac
     board = app.state.harness.sessions.workbench
     tools = {t.name: t.handler for t in _work_tools(work, "member", pack.kind, oid, board=board)}
     args = {"kind": pack.kind, "order_id": oid}
+    with pytest.raises(ValueError, match="读取") as error:
+        tools["ReadWorkFile"]({"order_id": "unrelated"})
+    assert "写入" not in str(error.value)
     for n, slot in enumerate(pack.slots, 1):
         result = tools["PutWorkSlot"]({
             "slot": slot.id, "data": {"summary": slot.id + " receipt details " * 44},

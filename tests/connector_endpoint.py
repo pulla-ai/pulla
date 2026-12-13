@@ -16,6 +16,7 @@ def external(tmp_path, monkeypatch):
                     "-addext", "subjectAltName=DNS:localhost", "-days", "1", "-keyout", str(key), "-out", str(pem)],
                    check=True, capture_output=True)
     calls = []
+    claims = {}
 
     class API(BaseHTTPRequestHandler):
         def receive(self):
@@ -58,7 +59,26 @@ def external(tmp_path, monkeypatch):
                 result = {"status": "pending"}
             if self.path.startswith("/test/poll"):
                 result = {"status": "done", "received": {"amount": 23}}
-            self.send_response(202 if self.path.endswith("/queue") else 200)
+            if self.path.startswith("/test/v1/"):
+                if self.headers.get("X-Lab-App") != "demo-app" or self.headers.get("X-Lab-Staff") != "demo-staff":
+                    self.send_error(403)
+                    return
+                if self.path == "/test/v1/statements/ST-1127" and self.command == "GET":
+                    result = {"statement_id": "ST-1127", "version": 7}
+                elif self.path == "/test/v1/claims" and self.command == "POST" and self.headers.get("Idempotency-Key"):
+                    request = self.headers["Idempotency-Key"]
+                    claims.setdefault(request, data)
+                    result = {"status": "pending", "request": request}
+                elif self.path.startswith("/test/v1/receipts/") and self.command == "GET":
+                    request = self.path.rsplit("/", 1)[1]
+                    if request not in claims:
+                        self.send_error(404)
+                        return
+                    result = {"status": "done", "request": request, "received": claims[request]}
+                else:
+                    self.send_error(404)
+                    return
+            self.send_response(202 if result.get("status") == "pending" else 200)
             if self.path.endswith("/login"):
                 self.send_header("Set-Cookie", "session=transient-session; Path=/; Secure; HttpOnly")
                 result["already_logged_in"] = bool(self.headers.get("Cookie"))

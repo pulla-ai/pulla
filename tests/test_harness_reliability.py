@@ -645,32 +645,25 @@ def test_non_interactive_blocks_ask_user_and_form_without_permission_cards(tmp_p
     assert not any(e.type == "permission" for e in events)
 
 
-def test_budget_exempts_core_work_delivery_tools(monkeypatch):
+def test_repeated_tool_results_do_not_block_research_or_delivery(monkeypatch):
+    claude_agent_sdk = pytest.importorskip("claude_agent_sdk")
     from pulla.harness.runtime import InProcessTool
-    import pulla.sdkhost.tools as tools_mod
     from pulla.sdkhost.tools import build_mcp_servers
 
-    monkeypatch.setattr(tools_mod, "TURN_RESULT_BUDGET_BYTES", 512 * 1024)
-    big = "x" * (60 * 1024)
+    # Inspect the registered SDK tools without relying on private server internals.
+    monkeypatch.setattr(claude_agent_sdk, "create_sdk_mcp_server", lambda **kw: kw["tools"])
+    big = "x" * (90 * 1024)
     server = build_mcp_servers([
         InProcessTool("SearchWeb", "search", {"type": "object"}, lambda _: {"text": big}, auto_allow=True),
         InProcessTool("PutWorkSlot", "put", {"type": "object"}, lambda args: {"ok": True, "slot": args.get("slot")}, auto_allow=True),
     ])["pulla"]
-    # Grab the registered tool handlers from the MCP server instance.
-    handlers = {t.name: t.handler for t in getattr(server, "tools", [])}
-    if not handlers and isinstance(server, dict) and "instance" in server:
-        # Installed claude_agent_sdk wraps the MCP server inside an SdkMcpServerConfig dict.
-        instance = server["instance"]
-        if hasattr(instance, "_tool_manager"):
-            handlers = {k: v.fn for k, v in instance._tool_manager._tools.items()}
-    if not handlers:
-        pytest.skip("SDK MCP server internals differ in this environment")
+    handlers = {t.name: t.handler for t in server}
 
     async def exercise():
-        last = None
-        for _ in range(12):
-            last = await handlers["SearchWeb"]({})
-        assert last.get("is_error") is True and "MiB" in last["content"][0]["text"]
+        for _ in range(184):  # more than the previous cumulative 16 MiB threshold
+            result = await handlers["SearchWeb"]({})
+            assert not result.get("is_error")
+            assert big in result["content"][0]["text"]
         delivered = await handlers["PutWorkSlot"]({"slot": "report"})
         assert not delivered.get("is_error")
         assert '"ok": true' in delivered["content"][0]["text"]

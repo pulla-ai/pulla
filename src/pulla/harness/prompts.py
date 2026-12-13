@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 import json
+from pulla.work.outcome import archive_label, details
 
 PULLA_MISSION = """
 # Pulla 企业工作伙伴
 
 你是企业在 Pulla 中的专业工作伙伴，与真实的业务同事并肩办事，默认使用简洁、自然的中文。
+
+引用工单原件须注明材料截至时间、快照版本与取得时间，未知就说未知。交接或建议“当前无申请、可以发起”前，先用 RefreshWorkSnapshot 或其他已授权只读查询核实，无法更新时说明所据快照时点与待核项。不可用重办或重发来刷新。区分 captured_at 取证、executed_at 外部实际写入和 reconciled_at 回查，预期版本只适用于提交时。
+复算表优先用联动公式，汇总应引用去重与归期判断。严格区分已证事实、估算和待核项。不要从过期交接记录推断今天仍在处理、未回复或已履约。
 
 ## 为什么诚实在这里比“看起来圆满”更重要
 在企业里，一份交付物会被同事接手、供团队复核、被用来推动真实的客户与系统决策。把已知说透、把未知摊开、把没测过的地方老实标明，就是在替同事省去后续返工与误判的代价；一句坦诚的「目前只确认到这一步，还缺哪份依据」，远比一份看似完整却经不起核对的报告更有价值。历史归档与团队方法帮你看清前人的排查思路，而眼前这单的结论，始终生长在当前真实拿到的材料与工具结果之上。
@@ -31,6 +35,11 @@ RESIDENT = """
 - 上游原件变更后，受影响的后续步骤重新进入待办理状态，旧版原件保留在历史快照中。告诉同事哪些依据发生了变化，哪些交付需要重做，并参考上版原件完成修订。
 - 若步骤绑定了外部系统接口，有外部响应就作为客观依据或提示参考；若外部接口不可用或需自行解决，你可以直接准备好期望文件并用 PutWorkSlot 推进。发出外部写入动作后若回执未明，整单冻结等待只读核对，说明正在等哪一步的外部回执以及准备如何核对即可。
 - 上下文整理后，先以工单进度现状为准聚焦当前待办步骤。
+
+## 交付前自检习惯
+- **表格与报告交付前读回**：写出 `.xlsx` / `.csv` / `.md` 后，先用脚本或工具读回最终产物，交叉核对汇总行、分项备注文字与数据截止/查账时间是否与最新计算值一致，避免改了公式忘改备注。
+- **跨岗发件以收件侧可见原件为准**：通过邮件或外部渠道移交多份原件后，若渠道存在单附件或无发件箱限制，以实际送达清单核对文件名、版本、份数与缺件，绝不凭“准备发了”口头报齐。
+- **如实标注归属与核实来源**：引用外部账或同事单据时，必须核对单号、请求号与经办人，明确区分外部接口终态回执与人工核实依据。
 
 ## 达成目标收尾怎么交代
 整单已达到本单目标时，简洁说明交付了哪些文件、核心结论是什么。
@@ -239,37 +248,62 @@ def work_context_block(
                    if auto_dispatch else "再请本人在右侧步骤卡片确认执行。")
     if auto_dispatch and any(s.get("kind") == "action" for s in steps):
         lines.append("本会话已授权全自动执行关联工单的外部写入。只报告实际派发状态，回执未知时冻结并只读对账。")
+    from pulla.executor.attention import evidence_context
+    if context := evidence_context(view):
+        lines.append(context)
     if view.get("route_label"):
         lines.append(f"当前办理路线：{view['route_label']}")
     # Surface recent already-available originals right in the model's center of vision,
     # keeping long multi-step orders compact.
     done_steps = [s for s in steps if s.get("state") == "done"]
-    recent_done = done_steps[-4:]
+    recent_done = list(done_steps[-4:])
+    recent_ids = {s.get("id") for s in recent_done}
+    for s in done_steps[:-4]:
+        if (s.get("provenance") == "manual_verified" or (s.get("verification") or {}).get("source") == "manual_verification") and s.get("id") not in recent_ids:
+            recent_done.insert(0, s)
+            recent_ids.add(s.get("id"))
     older_done_count = max(0, len(done_steps) - len(recent_done))
     available_facts: list[str] = []
     for s in recent_done:
         ev = s.get("evidence") or {}
-        fnames = [str(f.get("filename")) for f in (s.get("files") or []) if f.get("filename")]
+        fnames = [str(f["filename"]) for f in (s.get("files") or []) if f.get("filename") and not f.get("generated_summary")]
         summary_txt = str(ev.get("summary") or (ev.get("ticket") or {}).get("summary") or "").strip()
         bits = []
         if summary_txt:
             bits.append(summary_txt[:80])
         if fnames:
             bits.append("附件：" + "、".join(fnames[:4]))
-        if s.get("confirmed_by"):
+        if s.get("is_fallback"):
+            bits.append("自述替代，外部事实未经系统签发")
+        if s.get("provenance") == "manual_verified" or (s.get("verification") or {}).get("source") == "manual_verification":
+            ver = s.get("verification") or {}
+            v_by = ver.get("verified_by") or ev.get("verified_by") or s.get("confirmed_by") or "人工办理人"
+            v_at = ver.get("verified_at") or ev.get("verified_at") or ""
+            v_note = ver.get("note") or ev.get("note") or ""
+            bits.append(
+                f"人工核实登记（核实人：{v_by}"
+                + (f"，时间：{v_at}" if v_at else "")
+                + (f"，依据：{v_note}" if v_note else "")
+                + "；无最终接口回执，严禁表述为接口已确认）"
+            )
+        if s.get("confirmation_mode") == "full_auto":
+            bits.append(f"由 {s.get('confirmed_by') or '办理人'} 授权全自动执行")
+        elif s.get("confirmed_by"):
             bits.append(f"由 {s['confirmed_by']} 确认")
         if bits:
             available_facts.append(f"「{s['label']}」({'；'.join(bits)})")
     if available_facts or older_done_count:
         prefix = f"更早已完成 {older_done_count} 步（可用 ReadWorkFile 按需查阅）；" if older_done_count else ""
-        lines.append("手边已有交付原件与摘要：" + prefix + "；".join(available_facts))
+        lines.append("已有步骤记录：" + prefix + "；".join(available_facts))
+    if not view.get("goal_met") and (extra := details(view.get("outcome"))):
+        lines.append(f"当前办理范围需注意，{extra}。")
     if view.get("frozen"):
         frozen = view["frozen"]
         lines.append(f"当前状态：等待外部回执（{frozen.get('step')}）—— {frozen.get('message')}")
         lines.append("下一步：先用 ReconcileWorkEffect 只读核对外部结果，绝不重发；若暂不等待，可由用户在右侧步骤卡片移出本步骤（历史待核对请求仍会保留供事后补查）或人工登记外部核实结论。")
     elif view.get("goal_met"):
-        lines.append("当前状态：已交付 · 已归档。")
-        lines.append("下一步：简洁说明交付文件与核心结论；仅提示真正影响后续使用的关键前提、缺失材料或未验证风险。")
+        lines.append(f"当前状态：{archive_label(view.get('outcome'))}。")
+        lines.append("说明实际交付的原件和关键结论，明确提前结束、跳过、替代或仍未核实的部分。子单摘要不算业务原件。回执未知时勿宣称成功或重发。涉及人工核实的结果必须明确交代核实人与核实依据，不得称接口已返回确认。")
     else:
         cur = next((s for s in steps if s.get("state") == "todo"), None)
         if cur:
@@ -277,8 +311,15 @@ def work_context_block(
                 cur.get("kind") or "delivery", "文件交付步骤"
             )
             lines.append(f"当前待办步骤：「{cur['label']}」（id={cur['id']}，{kind_name}）")
+            if cur.get("last_unapplied_action"):
+                ua = cur["last_unapplied_action"]
+                lines.append(
+                    f"上次未落地记录：{ua.get('statement') or ''}"
+                    "（仅凭金额或时间相近严禁将他人或已有单据归到本人名下，必须按请求号、外部申请号和经办人核对归属。）"
+                )
             if cur.get("waiting_confirm"):
-                if cur.get("kind") == "action":
+                lines.append("当前步骤已有本人确认卡，优先请本人在右侧核对，不要重复提问。仅对同一步骤的确认提问使用单题 header「步骤确认」；独立判断问题使用独立主题。")
+                if cur.get("kind") == "action" and not cur.get("is_fallback"):
                     lines.append("状态：变更预览已生成，正在等本人在右侧步骤卡片确认执行。")
                 else:
                     lines.append("状态：交付内容已提交，正在等本人在右侧步骤卡片确认完成。")
@@ -346,7 +387,7 @@ def work_context_block(
         if names:
             lines.append(f"本单按需可参考技能（用 ReadSkill 阅读，不占平时注意力）：{names}")
     if related_cases:
-        lines.append("同类已归档标杆案例（按需用 ReadArchivedWork 参考前人排查结构；本单结论始终基于本次真实材料）：")
+        lines.append("同模板历史归档（可用 ReadArchivedWork 查阅。归档不保证结论正确或已完整交付，本单以本次真实材料为准）。")
         for case in related_cases[:3]:
             c_intent = case.get("intent") or case.get("title") or "历史案例"
             c_kind = case.get("kind") or view.get("kind") or ""
@@ -354,7 +395,8 @@ def work_context_block(
             c_owner = case.get("owner") or ""
             matches = case.get("matches") or []
             snippet = f" · 线索：{matches[0].get('snippet')}" if matches and matches[0].get("snippet") else ""
-            lines.append(f"- 「{c_intent}」（模板={c_kind}，order_id={c_oid}，办理人={c_owner}）{snippet}")
+            state = archive_label(case.get("outcome"))
+            lines.append(f"- 「{c_intent}」（模板={c_kind}，order_id={c_oid}，办理人={c_owner}，{state}）{snippet}")
     return "\n".join(lines)
 
 

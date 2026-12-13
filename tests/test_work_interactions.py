@@ -2,7 +2,7 @@
 1. Atomic whole-board template tool (ApplyLampBoard) compiles complete board in 1 call without draft_no collisions.
 2. Shedding claude_code coding priors by default + scoped Bash session_allows (blocking curl/lsof/localhost/env).
 3. Unique approval holder (owner blocked while reviewer holds approval; withdrawing reviewer restores owner right).
-4. Explicit dialogue-sharing opt-in (default 403 honest message vs opt-in 200 sanitized dialogue).
+4. Source dialogue follows order visibility and survives chat deletion.
 5. Authoritative export header + immutable evidence notice + explicit +08:00 timezone timestamps.
 """
 
@@ -284,9 +284,40 @@ def test_scoped_bash_session_allows_and_sensitive_probe_blocking(tmp_path):
         assert d_probe.explicit_confirm is True, f"expected explicit_confirm=True for: {cmd}"
 
 
+def test_delete_preserves_only_the_origin_and_retries_a_failed_snapshot(tmp_path, monkeypatch):
+    app, _, alice, _ = _setup(tmp_path)
+    sessions = app.state.harness.sessions
+    source = _ok(alice.post("/api/sessions", json={}))["id"]
+    root, order = _open(alice, source, intent="核对退款", ticket_id="INC-435")
+    oid = order["order_id"]
+    sessions.store.append("alice", source, "user", {"text": "开单资料"})
+    other = _ok(alice.post("/api/sessions", json={}))["id"]
+    sessions.store.append("alice", other, "user", {"text": "其他对话"})
+    sessions.store.set_work("alice", other, oid, "issue_triage")
+    _ok(alice.delete(f"/api/sessions/{other}"))
+    assert sessions.work.read_dialogue_snapshot("issue_triage", oid) is None
+    save = sessions.work.save_dialogue_snapshot
+
+    def partial_failure(*args):
+        save(*args)
+        raise OSError("storage unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sessions.work, "save_dialogue_snapshot", partial_failure)
+        assert alice.delete(f"/api/sessions/{source}").status_code == 409
+    sessions.store.append("alice", source, "assistant", {"text": "补充结论"})
+    path = f"/api/ledger/issue_triage/{oid}/dialogue"
+    live = _ok(alice.get(path))
+    assert not live["archived"] and [m["text"] for m in live["items"]] == ["开单资料", "补充结论"]
+    _ok(alice.delete(f"/api/sessions/{source}"))
+    saved = _ok(alice.get(path))
+    assert saved["archived"] and saved["items"] == live["items"]
+
+
 def test_honest_archive_dialogue_visibility_and_authoritative_export(tmp_path):
     app, admin, alice, chen = _setup(tmp_path)
     sid = _ok(alice.post("/api/sessions", json={}))["id"]
+    app.state.harness.sessions.store.append("alice", sid, "user", {"text": "开单前的问题"})
     root, view = _open(alice, sid, intent="核心账务退款核验", ticket_id="INC-401")
     oid = view["order_id"]
 
@@ -323,8 +354,11 @@ def test_honest_archive_dialogue_visibility_and_authoritative_export(tmp_path):
     # Completed enterprise_archive order + dialogue are honestly visible to colleagues (no anti-thief switch).
     chen_share = _ok(chen.get(f"/api/ledger/issue_triage/{oid}/share"))
     assert chen_share["has_dialogue"] is True
+    app.state.harness.sessions.store.append("alice", sid, "assistant", {"text": "归档后补充"})
     dl_ok = _ok(chen.get(f"/api/ledger/issue_triage/{oid}/dialogue"))
-    assert len(dl_ok["items"]) >= 2
+    assert not dl_ok["archived"]
+    assert dl_ok["items"][0]["text"] == "开单前的问题"
+    assert dl_ok["items"][-1]["text"] == "归档后补充"
 
     # A single clean export contains delivery summaries and filenames only.
     report = chen.get(f"{root}/export")

@@ -135,6 +135,12 @@ CHAT_TOOL_SPECS = (
             "type": "object",
             "properties": {
                 "title": {"type": "string", "description": "表单标题"},
+                "work_target": {
+                    "type": "object",
+                    "description": "仅表单专属于当前工单待办时提供，从 ReadWork 复制工单 ID、步骤 ID 和修订号。步骤推进后表单失效。",
+                    "properties": {"order_id": {"type": "string"}, "step": {"type": "string"}, "revision": {"type": "integer"}},
+                    "required": ["order_id", "step", "revision"],
+                },
                 "description": {"type": "string", "description": "可选说明"},
                 "confirm_label": {"type": "string", "description": "提交按钮文案，默认「提交」"},
                 "cancel_label": {"type": "string", "description": "取消按钮文案，默认「取消」"},
