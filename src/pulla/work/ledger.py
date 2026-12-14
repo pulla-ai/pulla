@@ -551,6 +551,11 @@ class Ledger:
             historical = revision is not None and int(revision) != current_rev
             target_rev = int(revision) if historical else current_rev
             target = archive.document_at(db, doc, target_rev) if historical else doc
+            last_confirmation = db.execute(
+                "SELECT json_extract(body,'$.at') FROM event WHERE work_id=? AND revision<=? "
+                "AND json_extract(body,'$.action')='user_confirmed' ORDER BY revision DESC LIMIT 1",
+                (order_id, target_rev),
+            ).fetchone()
             view = store.render(target)
             if historical:
                 from pulla.work.view import annotate_history
@@ -583,6 +588,7 @@ class Ledger:
                 "can_approve": writable,
                 "current_revision": current_rev,
                 "result_summary": result_summary(view["steps"]),
+                "last_confirmed_at": last_confirmation[0] if last_confirmation else None,
                 "historical": historical,
                 "has_dialogue": has_dialogue,
                 "preview": preview,

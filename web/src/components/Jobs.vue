@@ -10,6 +10,7 @@ import {
   type JobRun,
 } from "../api";
 import ConfirmButton from "./ConfirmButton.vue";
+import { sessionBusiness, sessionLabel } from "../utils/sessionLabel";
 import { t } from "../i18n";
 
 const jobs = ref<JobInfo[]>([]);
@@ -73,7 +74,8 @@ const sessionChoices = computed(() => {
     .filter((item) => !item.archived)
     .filter((item) => {
       if (!needle) return true;
-      return (item.title || "").toLowerCase().includes(needle) || formatTime(item.updated_at).includes(needle);
+      return [item.title, item.work_brief?.subject, item.work_brief?.intent, item.work_id, formatTime(item.updated_at)]
+        .some(value => value?.toLowerCase().includes(needle));
     })
     .slice(0, 20);
 });
@@ -109,6 +111,8 @@ watch(
 );
 
 function resetForm() {
+  sessionQuery.value = "";
+  showChoices.value = false;
   editingId.value = "";
   formError.value = "";
   scheduleError.value = "";
@@ -147,8 +151,8 @@ function parseIntoForm(job: JobInfo) {
   };
   if (job.session_id) {
     const found = sessions.value.find((item) => item.id === job.session_id);
-    next.session_title = found?.title || t("jobs.selectedSessionFallback");
-    sessionQuery.value = next.session_title;
+    next.session_title = found ? sessionLabel(found) : t("jobs.selectedSessionFallback");
+    sessionQuery.value = found?.title || "";
   }
   const everyHour = /^every\s+1h$/i.test(text) || text === "0 * * * *";
   const daily = text.match(/^(\d+)\s+(\d+)\s+\*\s+\*\s+\*$/);
@@ -191,7 +195,7 @@ function openEdit(job: JobInfo) {
 
 function pickSession(item: ChatSessionSummary) {
   form.value.session_id = item.id;
-  form.value.session_title = item.title;
+  form.value.session_title = sessionLabel(item);
   sessionQuery.value = item.title;
   showChoices.value = false;
   sessionError.value = "";
@@ -410,9 +414,11 @@ onMounted(load);
             <input
               v-model="sessionQuery"
               type="search"
+              :aria-label="t('jobs.pickSessionLabel')"
               :placeholder="t('jobs.pickSessionPlaceholder')"
-              @focus="showChoices = true"
-              @input="showChoices = true"
+              @focus="showChoices = true; ($event.target as HTMLInputElement).select()"
+              @keydown.esc.stop.prevent="showChoices = false"
+              @input="showChoices = true; form.session_id = ''; form.session_title = ''"
             />
             <p v-if="form.session_title" class="muted">{{ t("jobs.selectedSession", { title: form.session_title }) }}</p>
             <p v-if="sessionError" class="field-error">{{ sessionError }}</p>
@@ -421,6 +427,7 @@ onMounted(load);
               <li v-for="item in sessionChoices" :key="item.id">
                 <button type="button" @click="pickSession(item)">
                   <strong>{{ item.title }}</strong>
+                  <div v-if="item.work_brief">{{ sessionBusiness(item) }}</div>
                   <div class="muted">{{ formatTime(item.updated_at) }}</div>
                 </button>
               </li>

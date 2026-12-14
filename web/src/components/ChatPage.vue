@@ -80,7 +80,7 @@ provide("pulla-rename", {
 <template>
   <div class="chat-page" :class="{ 'sidebar-collapsed': collapsed }">
     <Teleport v-if="narrowScreen" to="#mobile-chat-actions">
-      <button class="btn menu-btn" type="button" aria-controls="chat-session-list" :aria-expanded="!collapsed" @click="toggle">{{ t("chat.sessionList") }}</button>
+      <button class="btn ghost menu-btn" type="button" aria-controls="chat-session-list" :aria-expanded="!collapsed" @click="toggle">{{ t("chat.sessionList") }}</button>
     </Teleport>
     <button v-if="narrowScreen && !collapsed" class="session-list-backdrop" type="button" :aria-label="t('chat.collapseSessions')" @click="toggle"></button>
     <SessionList

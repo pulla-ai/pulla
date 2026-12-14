@@ -254,6 +254,22 @@ def test_clean_executive_delivery_export_and_catalogue_lamps(tmp_path):
     assert len(triage["lamps"]) >= 2
     assert all("label" in l and "kind" in l for l in triage["lamps"])
 
+    # Preview every published route without opening a conversation or exposing handler definitions.
+    sessions = _ok(alice.get("/api/sessions"))
+    preview = _ok(alice.get("/api/work/templates/issue_triage/preview"))
+    assert _ok(alice.get("/api/sessions")) == sessions
+    pack = app.state.work.pack("issue_triage")
+    assert len(preview["routes"]) == len(pack.routes)
+    for route in preview["routes"]:
+        declaration = pack.route(route["id"])
+        assert [s["id"] for s in route["steps"]] == list(declaration.steps)
+        for step in route["steps"]:
+            slot = pack.slot(step["id"])
+            assert preview["descriptions"][slot.id] == slot.description
+            assert step["confirm"] == (slot.id in declaration.confirm)
+            assert step["expected_files"] == list(slot.expected_files)
+            assert "handler" not in step and "tool" not in step
+
     # 2. Complete an order with an attachment and inspect both report & audit Markdown exports.
     sid = _session(alice)
     root, v = _open(alice, sid, intent="导出报告版与审计版验证", goal="report", ticket_id="INC-401")

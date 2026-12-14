@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { missingFiles } from "../../utils/fileContract";
 import EvidenceTime from "./EvidenceTime.vue";
 import { downloadFile } from "../../api";
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { api, formatTime, request } from "../../api";
 import { t } from "../../i18n";
@@ -51,6 +52,21 @@ const selected = ref("");
 const summary = ref("");
 const reason = ref("");
 const files = ref<File[]>([]);
+const deliveryError = ref("");
+const outstanding = computed(() => missingFiles(current.value?.expected_files, files.value));
+
+function revealDelivery() {
+  nextTick(() => canvas.value?.querySelector(".delivery-submit")?.scrollIntoView({ block: "nearest" }));
+}
+function addFiles(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const byName = new Map(files.value.map(f => [f.name, f]));
+  for (const file of Array.from(input.files || [])) byName.set(file.name, file);
+  files.value = [...byName.values()];
+  input.value = "";
+  deliveryError.value = "";
+  revealDelivery();
+}
 const editActionOpen = ref(false);
 const editPreviewToken = ref("");
 const editComment = ref("");
@@ -70,6 +86,7 @@ const resolveOutcome = ref<"confirmed_done" | "confirmed_not_applied">("confirme
 const resolveNote = ref("");
 const resolveTargetReq = ref("");
 const goalMenuOpen = ref(false);
+const canvas = ref<HTMLElement>();
 const cascade = ref(-1);
 const history = ref<Record<string, any>[] | null>(null);
 const historyStep = ref("");
@@ -97,6 +114,13 @@ const activeCascade = computed(() => {
 const isHistorical = computed(() => Boolean(snapshot.value));
 const readOnly = computed(() => isHistorical.value || (displayOrder.value.can_write === false && displayOrder.value.can_approve === false));
 const current = computed(() => displayOrder.value.steps.find((s) => s.state === "todo"));
+const activeLamp = computed(() => displayOrder.value.steps.find(s => ["waiting", "pending"].includes(lampState(s))) || current.value);
+function jumpToCurrent() {
+  const pod = canvas.value?.querySelector<HTMLElement>(".lamp-pod.is-current");
+  if (!pod) return;
+  pod.scrollIntoView({ block: "start" });
+  pod.querySelector<HTMLButtonElement>(".pod-title")?.focus({ preventScroll: true });
+}
 const root = computed(() => orderPath(props.order.kind, props.order.order_id));
 const selectedLamp = computed(() => displayOrder.value.steps.find((s) => s.id === selected.value));
 const litCount = computed(() => displayOrder.value.steps.filter((s) => s.state === "done").length);
@@ -121,7 +145,7 @@ const stepLabelMap = computed(() => {
 });
 
 watch(
-  () => [props.order.order_id, props.order.revision],
+  [() => props.order.order_id, () => props.order.revision],
   ([newId, newRev], prev) => {
     const [oldId, oldRev] = prev || [undefined, undefined];
     const prevSteps = oldId === newId ? lastSeenStates.value : {};
@@ -157,6 +181,7 @@ watch(
     reason.value = "";
     relightReason.value = "";
     files.value = [];
+    deliveryError.value = "";
     editActionOpen.value = false;
     editComment.value = "";
     editStatus.value = "";
@@ -295,6 +320,8 @@ async function perform(
         ...payload,
       };
       if (op === "deliver") {
+        deliveryError.value = "";
+        if (!files.value.length || outstanding.value.length) return;
         const attached: Artifact[] = [];
         for (const file of files.value) {
           const res = await request<{ sha256: string }>(root.value + "/artifacts", {
@@ -351,6 +378,10 @@ async function perform(
   } catch (e) {
     const status = (e as { status?: number }).status;
     const msg = e instanceof Error ? e.message : t("work.operationFailed");
+    if (op === "deliver" && !props.trial && status !== 409) {
+      deliveryError.value = msg;
+      return;
+    }
     if (status === 409) {
       notice.value = t("work.track.conflictNotice", { msg });
     } else {
@@ -545,6 +576,7 @@ async function focusParent(kind: string, oid: string) {
 
 <template>
   <section class="run-stage" :class="{ wide: expanded }">
+    <div class="run-summary">
     <nav v-if="displayOrder.parent_chain?.length" class="sub-breadcrumb" :aria-label="t('work.sub.path')">
       <template v-for="parent in displayOrder.parent_chain" :key="parent.order_id">
         <button v-if="sid && !isHistorical" type="button" class="link-btn" :disabled="busy" @click="focusParent(parent.kind, parent.order_id)">{{ parent.subject }}</button>
@@ -552,7 +584,7 @@ async function focusParent(kind: string, oid: string) {
       </template>
       <span aria-current="page">{{ displayOrder.subject || displayOrder.intent }}</span>
     </nav>
-    <WorkSubject v-if="!trial" class="run-subject" :order="displayOrder" :editable="!isHistorical && displayOrder.can_write !== false"
+    <WorkSubject v-if="!trial" class="run-subject" :key="displayOrder.order_id" compact :order="displayOrder" :editable="!isHistorical && displayOrder.can_write !== false"
       @renamed="emit('result', $event); emit('changed')" />
     <div v-if="isHistorical" class="run-banner historical" role="status">
       <strong>{{ t("work.track.historicalTitle", { rev: displayOrder.revision }) }}</strong>
@@ -575,18 +607,22 @@ async function focusParent(kind: string, oid: string) {
         {{ displayOrder.frozen ? t("work.track.bannerFrozen") : displayOrder.goal_met
           ? t(delivered(displayOrder.outcome) ? "work.track.bannerDone" : "work.outcome.archived") : t("work.track.bannerActive") }}
       </strong>
-      <span>
-        <template v-if="displayOrder.frozen">{{ displayOrder.frozen.message }}</template>
-        <template v-else-if="displayOrder.goal_met">
-          {{ t("work.track.archivedTitle", { title: displayOrder.subject || displayOrder.intent }) }}<template v-if="archivedFileNames.length">{{ t("work.track.archivedFiles", { files: archivedFileNames.slice(0, 4).join(t("work.listSep")) }) }}{{ archivedFileNames.length > 4 ? t("work.track.archivedFilesMore", { count: archivedFileNames.length }) : "" }}</template>
-        </template>
-        <template v-else>{{ displayOrder.next || t("work.track.defaultNext") }}</template>
-      </span>
+      <span v-if="displayOrder.frozen">{{ displayOrder.frozen.message }}</span>
+      <details v-else-if="displayOrder.goal_met && archivedFileNames.length" class="run-archive" :key="displayOrder.order_id">
+        <summary>{{ t("work.track.archivedOriginalsLabel") }}</summary>
+        {{ archivedFileNames.join(t("work.listSep")) }}
+      </details>
+      <button v-else-if="!displayOrder.goal_met && activeLamp" class="jump-current" type="button"
+        :title="t('work.track.jumpCurrent')" @click="jumpToCurrent">
+        <span>{{ activeLamp.label }}</span><span aria-hidden="true">↓</span>
+      </button>
+      <span v-else-if="!displayOrder.goal_met">{{ displayOrder.next || t("work.track.defaultNext") }}</span>
       <button
         v-if="!trial && !isHistorical && !displayOrder.frozen && displayOrder.can_write !== false && (displayOrder.steps.length > 1 || displayOrder.closed_steps?.length || displayOrder.not_reached_steps?.length)"
         type="button"
         class="btn ghost compact"
         style="margin-left: auto; flex-shrink: 0"
+        :aria-expanded="goalMenuOpen"
         @click="goalMenuOpen = !goalMenuOpen"
       >
         {{ goalMenuOpen ? t("work.track.hideGoalAdjust") : t("work.track.adjustGoal") }}
@@ -709,8 +745,10 @@ async function focusParent(kind: string, oid: string) {
       </div>
     </div>
 
+    </div>
+
     <div class="run-body" :class="{ 'split-wide': expanded && selectedLamp }">
-      <div class="lamp-canvas mode-trial run-canvas">
+      <div ref="canvas" class="lamp-canvas mode-trial run-canvas">
         <div class="lamp-column">
           <template v-for="(s, i) in displayOrder.steps" :key="s.id">
             <div
@@ -731,6 +769,8 @@ async function focusParent(kind: string, oid: string) {
                 {
                   'sealed-pod': ['capture', 'action'].includes(s.kind),
                   selected: selected === s.id,
+                  'is-current': activeLamp?.id === s.id,
+                  compacted: !trial && selected !== s.id && ['done', 'skipped'].includes(lampState(s)),
                   cascading: cascade >= 0 && i > cascade,
                 },
               ]"
@@ -745,11 +785,17 @@ async function focusParent(kind: string, oid: string) {
 
               <div class="pod-main">
                 <div class="pod-top">
-                  <strong class="pod-title">{{ s.label }}</strong>
+                  <button type="button" class="pod-title" :aria-pressed="selected === s.id"
+                    @click.stop="selected = selected === s.id ? '' : s.id">{{ s.label }}</button>
                   <span class="pod-state-label">{{ stateLabels[lampState(s)] }}</span>
                 </div>
 
-                <p class="pod-desc">{{ s.skip_reason || s.missing || s.description }}</p>
+                <details v-if="!trial && !s.skip_reason && s.description?.length > 90 && (!s.missing || s.missing === s.description)"
+                  :key="displayOrder.order_id + s.id" class="pod-desc instructions" @click.stop>
+                  <summary>{{ t("work.track.instructions") }}</summary>
+                  {{ s.description }}
+                </details>
+                <p v-else class="pod-desc">{{ s.skip_reason || s.missing || s.description }}</p>
 
                 <p v-if="s.kind !== 'delivery' && s.is_fallback" class="pod-provenance source-tag fallback">
                   {{ t("work.track.provenanceFallback") }}
@@ -1094,12 +1140,12 @@ async function focusParent(kind: string, oid: string) {
                     </template>
 
                     <template v-else>
-                      <p>{{ t("work.track.deliveryDesc") }}</p>
+                      <p v-if="!manualOpen[s.id]">{{ t("work.track.deliveryDesc") }}</p>
                       <div class="trial-btns">
                         <button
                           class="btn sm"
                           type="button"
-                          @click="manualOpen[s.id] = !manualOpen[s.id]"
+                          @click="manualOpen[s.id] = !manualOpen[s.id]; if (manualOpen[s.id]) revealDelivery()"
                         >
                           {{ manualOpen[s.id] ? t("work.track.hideManualDelivery") : t("work.track.manualDelivery") }}
                         </button>
@@ -1119,22 +1165,28 @@ async function focusParent(kind: string, oid: string) {
                       <div v-if="manualOpen[s.id]" class="manual-box">
                         <label class="field">
                           {{ t("work.track.deliverySummaryLabel") }}
-                          <textarea v-model="summary" rows="3" :placeholder="t('work.track.deliverySummaryPlaceholder')" />
+                          <textarea v-model="summary" :disabled="busy" rows="3" @input="deliveryError = ''" :placeholder="t('work.track.deliverySummaryPlaceholder')" />
                         </label>
-                        <label v-if="!trial" class="field">
-                          {{ t("work.track.archivedOriginalsLabel") }}
-                          <input
-                            type="file"
-                            multiple
-                            @change="files = Array.from(($event.target as HTMLInputElement).files || [])"
-                          />
+                        <label v-if="!trial" class="btn sm delivery-picker">
+                          {{ t("work.track.addFile") }}
+                          <input type="file" multiple :disabled="busy" @change="addFiles" />
                         </label>
-                        <small v-if="s.expected_files?.length" class="muted">
+                        <div v-if="!trial" class="delivery-files">
+                          <div v-for="(file, index) in files" :key="file.name">
+                            <span>{{ file.name }}</span>
+                            <button type="button" class="btn ghost compact" :disabled="busy"
+                              @click="files.splice(index, 1); deliveryError = ''">{{ t("work.track.removeFile") }}</button>
+                          </div>
+                          <small role="status" v-if="outstanding.length">{{ t("work.track.needFiles", { files: outstanding.join(t("work.listSep")) }) }}</small>
+                          <small v-else-if="files.length">{{ t("work.track.filesReady") }}</small>
+                          <p v-if="deliveryError" class="error" role="alert">{{ deliveryError }}</p>
+                        </div>
+                        <small v-else-if="s.expected_files?.length" class="muted">
                           {{ t("work.track.expectedFiles", { files: s.expected_files.join(t("work.listSep")) }) }}
                         </small>
                         <button
-                          class="btn primary sm"
-                          :disabled="busy || (!summary.trim() && !files.length)"
+                          class="btn primary sm delivery-submit"
+                          :disabled="busy || (trial ? !summary.trim() : !files.length || !!outstanding.length)"
                           @click="perform('deliver', s, { data: summary ? { summary } : {} })"
                         >
                           {{ t("work.track.submitDelivery") }}
@@ -1374,9 +1426,15 @@ async function focusParent(kind: string, oid: string) {
 <style scoped>
 .sub-breadcrumb { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; padding: 12px 16px; font-size: 12px; overflow-wrap: anywhere; border-bottom: 1px solid var(--line); background: var(--card); }
 .sub-breadcrumb > * { max-width: 100%; }
+.run-summary {
+  flex: 0 0 auto;
+  max-height: 46%;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  background: var(--card);
+}
 .run-subject {
-  flex-shrink: 0;
-  padding: 12px 16px;
+  padding: 4px 16px 9px;
   border-bottom: 1px solid var(--line);
   background: var(--card);
 }
@@ -1416,12 +1474,30 @@ async function focusParent(kind: string, oid: string) {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 16px;
-  background: linear-gradient(90deg, #f9ecda, #f5ead9);
+  padding: 5px 12px 5px 16px;
+  min-height: 38px;
+  background: #fbf3e7;
   border-bottom: 1px solid #e6cfa9;
   font-size: 12.5px;
   color: #6e3b0e;
 }
+.jump-current {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  border: 0;
+  padding: 4px 0;
+  color: inherit;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+.jump-current span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jump-current:hover span:first-child { text-decoration: underline; }
+.run-archive, .instructions { min-width: 0; overflow-wrap: anywhere; }
+.instructions summary { font-size: 12px; padding-block: 2px; }
+.instructions[open] summary { margin-bottom: 6px; }
 .run-banner strong {
   flex-shrink: 0;
 }
@@ -1484,6 +1560,7 @@ async function focusParent(kind: string, oid: string) {
   text-decoration: underline;
 }
 .run-alert {
+  max-height: 15dvh; overflow: auto; overflow-wrap: anywhere;
   margin: 8px 14px 0;
 }
 .run-body {
@@ -1497,8 +1574,15 @@ async function focusParent(kind: string, oid: string) {
   grid-template-columns: minmax(280px, 48%) minmax(0, 1fr);
 }
 .run-canvas {
-  padding: 20px 16px 28px;
+  padding: 12px 14px 24px;
 }
+.run-canvas .connector { height: 16px; }
+.run-canvas .pod-title { font-size: 14px; overflow-wrap: anywhere; }
+.pod-state-label { flex-shrink: 0; }
+.lamp-pod.compacted { align-items: center; padding-block: 10px; }
+.compacted .pod-desc, .compacted .pod-badges:not(:has(.badge.soft)) { display: none; }
+.run-canvas .lamp-pod { scroll-margin-top: 12px; }
+.compacted .pod-title::after { content: ""; flex-shrink: 0; width: 5px; height: 5px; border: solid var(--muted); border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
 .run-inspector {
   overflow-y: auto;
   padding: 18px 20px;
@@ -1522,7 +1606,25 @@ async function focusParent(kind: string, oid: string) {
   font-weight: 500;
   color: var(--ink) !important;
 }
+.delivery-picker { position: relative; overflow: hidden; justify-self: start; }
+.delivery-picker input { position: absolute; inset: 0; cursor: pointer; width: 100%; height: 100%; opacity: 0; }
+.delivery-picker:focus-within { outline: 2px solid var(--brand); }
+.delivery-submit { scroll-margin-bottom: 16px; }
+.run-canvas { container-type: inline-size; }
+@container (max-width: 420px) {
+  .run-canvas .lamp-pod { grid-template-columns: 28px minmax(0, 1fr); gap: 9px; padding: 12px; }
+  .run-canvas .bulb { width: 26px; height: 26px; }
+  .run-canvas .pod-detail { margin-inline-start: -37px; overflow-wrap: anywhere; }
+  .run-canvas .trial-btns button { max-width: 100%; white-space: normal; }
+  .run-canvas .manual-box .field { margin: 0; gap: 4px; }
+}
+.delivery-files { min-width: 0; overflow-wrap: anywhere; }
+.delivery-files > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
+.delivery-files button { flex: none; }
+.delivery-files small { color: #82430e; }
+.manual-box > *, .manual-box input { min-width: 0; max-width: 100%; }
 .manual-box {
+  grid-template-columns: minmax(0, 1fr);
   margin-top: 10px;
   padding-top: 10px;
   border-top: 1px dashed var(--line-strong);
@@ -1635,6 +1737,7 @@ async function focusParent(kind: string, oid: string) {
 .run-foot-left,
 .run-foot-actions {
   display: flex;
+  min-width: 0; flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }

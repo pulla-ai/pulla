@@ -303,7 +303,7 @@ export const studioEn = {
   "studio.board.advancedSummary": "Advanced Config (JSON)",
   "studio.board.advancedJsonLabel": "Route Selection & Starter Skills JSON",
   "studio.board.applyAdvancedBtn": "Apply Advanced Config",
-  "studio.board.openingPreviewHint": "Live preview of the opening card members see when triggering or manually creating a work order (no publish needed).",
+  "studio.board.openingPreviewHint": "Try the current draft to verify routes and required files. Preview does not create an order.",
   "studio.board.openingPreviewTrigger": "Trigger context: {text}",
   "studio.board.openingPreviewTriggerEmpty": "Not set yet (add a short description in Settings so the assistant recognizes when to suggest this template)",
   "studio.board.openingPreviewIntentLabel": "Order Goal",

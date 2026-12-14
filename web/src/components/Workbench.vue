@@ -226,7 +226,9 @@ async function onOpeningCancel(msg?: string) {
   if (launchKind.value) {
     try {
       await pane.value?.cancelDraftOpening();
-      await router.push("/ledger");
+      const back = history.state?.back;
+      if (typeof back === "string" && router.resolve(back).path === "/ledger") router.back();
+      else await router.replace("/ledger");
     } catch (e) { error.value = e instanceof Error ? e.message : t("work.operationFailed"); }
     return;
   }
@@ -359,7 +361,7 @@ onUnmounted(() => {
       :class="{ expanded: wide }"
       :style="panelWidth ? { '--work-panel-width': panelWidth + 'px' } : undefined"
     >
-      <header class="wb-head">
+      <header class="wb-head" :class="{ 'wb-running': active === 'work' && work?.steps }">
         <div class="wb-top">
           <div v-if="workSeen && browserSeen" class="segmented">
             <button
@@ -381,45 +383,37 @@ onUnmounted(() => {
               {{ t("work.workbench.tabBrowser") }}
             </button>
           </div>
-          <span v-else class="wb-kicker">{{ active === "browser" ? t("work.workbench.tabBrowser") : t("work.workbench.tabWork") }}</span>
+          <span v-else-if="active !== 'work' || !work?.steps" class="wb-kicker">{{ active === "browser" ? t("work.workbench.tabBrowser") : t("work.workbench.tabWork") }}</span>
+          <details v-if="active === 'work' && work?.steps" :key="work.order_id" class="wb-info">
+            <summary :title="work.title" :aria-label="t('work.track.details') + ' · ' + work.title">
+              <span>{{ work.title }}</span>
+              <small v-if="work.related_cases?.length">{{ t("work.workbench.caseCount", { count: work.related_cases.length }) }}</small>
+            </summary>
+            <div class="wb-extra">
+              <strong>{{ work.title }}</strong>
+              <p class="muted"><template v-if="work.template_version">v{{ work.template_version }} · </template>{{ work.order_id }}</p>
+              <p v-if="work.subject && work.subject !== work.intent">{{ work.subject }}</p>
+              <p>{{ t("work.subject.openingIntent", { intent: work.intent }) }}</p>
+              <p v-if="work.related_cases?.length">{{ t("work.workbench.relatedCases", { count: work.related_cases.length }) }}</p>
+              <ul v-if="work?.related_cases?.length" class="wb-related-list">
+                <li v-for="rc in work.related_cases" :key="rc.order_id">
+                  <RouterLink :to="{ path: '/ledger', query: { kind: rc.kind, order: rc.order_id } }">
+                    <strong>{{ rc.intent }}</strong>
+                    <span class="muted"> · {{ rc.owner }}</span>
+                  </RouterLink>
+                </li>
+              </ul>
+              <p v-if="work?.recommended_skills?.length" class="muted" style="margin: 6px 0 0; font-size: 11.5px">
+                {{ t("work.workbench.recommendedMethods", { skills: work.recommended_skills.join(t("work.listSep")) }) }}
+              </p>
+            </div>
+          </details>
           <div class="wb-controls">
             <button class="btn ghost compact" type="button" @click="resize">{{ wide ? t("work.workbench.standard") : t("work.workbench.expand") }}</button>
             <button class="btn ghost icon-btn" type="button" :aria-label="t('work.workbench.closeAria')" @click="show('')">✕</button>
           </div>
         </div>
-        <div v-if="active === 'work'" class="wb-title-block">
-          <h2>{{ work?.title || t("work.workbench.defaultTitle") }}</h2>
-          <p v-if="work" class="muted">
-            {{ work.subject || work.intent }} · v{{ work.template_version }} · {{ work.order_id?.slice(0, 8) }}
-          </p>
-        </div>
-
-        <!-- Auto-surfaced Related Archived Cases & Methods (Hands-free Flywheel) -->
-        <details
-          v-if="active === 'work' && (work?.related_cases?.length || work?.recommended_skills?.length)"
-          class="wb-related-strip"
-        >
-          <summary>
-            <template v-if="work?.related_cases?.length">
-              {{ t("work.workbench.relatedCases", { count: work.related_cases.length }) }}
-            </template>
-            <template v-if="work?.recommended_skills?.length">
-              <template v-if="work?.related_cases?.length"> · </template>
-              {{ t("work.workbench.relatedMethods", { count: work.recommended_skills.length }) }}
-            </template>
-          </summary>
-          <ul v-if="work?.related_cases?.length" class="wb-related-list">
-            <li v-for="rc in work.related_cases" :key="rc.order_id">
-              <RouterLink :to="{ path: '/ledger', query: { kind: rc.kind, order: rc.order_id } }">
-                <strong>{{ rc.intent }}</strong>
-                <span class="muted"> · {{ rc.owner }}</span>
-              </RouterLink>
-            </li>
-          </ul>
-          <p v-if="work?.recommended_skills?.length" class="muted" style="margin: 6px 0 0; font-size: 11.5px">
-            {{ t("work.workbench.recommendedMethods", { skills: work.recommended_skills.join(t("work.listSep")) }) }}
-          </p>
-        </details>
+        <h2 v-if="active === 'work' && !work?.steps" class="wb-opening-title">{{ work?.title || t("work.workbench.defaultTitle") }}</h2>
       </header>
 
       <BrowserPane embedded v-if="active === 'browser'" :status="session?.browser" @close="show('')" />
@@ -519,15 +513,21 @@ onUnmounted(() => {
   align-items: center;
   gap: 4px;
 }
-.wb-title-block h2 {
-  margin: 8px 0 0;
-  font-size: 17px;
-  font-weight: 650;
-}
-.wb-title-block p {
-  margin: 3px 0 0;
-  font-size: 12px;
-}
+.wb-opening-title { margin: 8px 0 0; font-size: 17px; }
+.wb-running { padding: 6px 12px 0 16px; border: 0; max-height: 32%; overflow-y: auto; }
+.wb-running .wb-top { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; align-items: start; }
+.wb-running .segmented { grid-column: 1; grid-row: 1; justify-self: start; max-width: 100%; }
+.wb-running .wb-controls { grid-column: 2; grid-row: 1; }
+.wb-info { grid-column: 1 / -1; min-width: 0; }
+.wb-info:first-child { grid-row: 1; grid-column: 1; }
+.wb-info:first-child[open] { grid-column: 1 / -1; }
+.wb-info:first-child[open] summary { padding-right: 108px; }
+.wb-info summary { display: flex; gap: 4px; align-items: center; min-height: 32px; color: var(--muted); font-size: 12px; }
+.wb-info summary::before { flex-shrink: 0; }
+.wb-info summary span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.wb-info summary small { color: var(--brand); white-space: nowrap; font-size: 11px; }
+.wb-extra { font-size: 12px; padding: 10px 12px; background: var(--surface-soft, #faf7f2); border-radius: 8px; overflow-wrap: anywhere; }
+.wb-extra p { margin: 4px 0 0; }
 .wb-collab-pills {
   display: flex;
   flex-wrap: wrap;
@@ -574,19 +574,6 @@ onUnmounted(() => {
   background: #edf6ee;
   color: #246134;
   font-size: 12px;
-}
-.wb-related-strip {
-  margin-top: 8px;
-  padding: 6px 10px;
-  border-radius: 10px;
-  background: #fbf7f0;
-  border: 1px dashed #e3d2b8;
-  font-size: 12px;
-}
-.wb-related-strip summary {
-  cursor: pointer;
-  color: #8a4b12;
-  font-weight: 500;
 }
 .wb-related-list {
   list-style: none;

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, onMounted, onUnmounted, ref, watch } from "vue";
 import { api, formatTime, type ChatSessionSummary } from "../api";
+import { sessionBusiness } from "../utils/sessionLabel";
 import { t } from "../i18n";
 
 const props = withDefaults(
@@ -39,16 +40,18 @@ function previewOf(item: ChatSessionSummary) {
   return parts.join(" · ");
 }
 
+let requestId = 0;
 async function load() {
+  const id = ++requestId;
   loading.value = true;
   error.value = "";
   try {
     const sessionRes = await api.listSessions(query.value.trim(), "");
-    items.value = sessionRes.sessions;
+    if (id === requestId) items.value = sessionRes.sessions;
   } catch (item) {
-    error.value = item instanceof Error ? item.message : t("chat.loadFailed");
+    if (id === requestId) error.value = item instanceof Error ? item.message : t("chat.loadFailed");
   } finally {
-    loading.value = false;
+    if (id === requestId) loading.value = false;
   }
 }
 
@@ -187,7 +190,8 @@ defineExpose({ load });
           <template v-else>
             <button class="session-item" type="button" @click="emit('open', item.id)">
               <strong><span v-if="item.pinned" class="pin-mark" :title="t('chat.pinnedTitle')">{{ t("chat.pinnedBadge") }}</span>{{ item.title }}</strong>
-              <span class="muted session-meta">{{ previewOf(item) }}</span>
+              <span v-if="item.work_brief" class="session-business" :title="sessionBusiness(item)">{{ sessionBusiness(item) }}</span>
+              <span v-if="item.match || !item.work_brief" class="muted session-meta">{{ previewOf(item) }}</span>
             </button>
             <div class="session-menu">
               <button class="session-menu-btn" type="button" :aria-label="t('chat.moreActionsFor', { title: item.title })" :aria-expanded="menuId === item.id" @click.stop="toggleMenu(item.id)">⋯</button>
@@ -216,7 +220,8 @@ defineExpose({ load });
           <li v-for="item in archived" :key="item.id" :class="{ active: item.id === activeId }">
             <button class="session-item" type="button" @click="emit('open', item.id)">
               <strong>{{ item.title }}</strong>
-              <span class="muted session-meta">{{ previewOf(item) }}</span>
+              <span v-if="item.work_brief" class="session-business" :title="sessionBusiness(item)">{{ sessionBusiness(item) }}</span>
+              <span v-if="item.match || !item.work_brief" class="muted session-meta">{{ previewOf(item) }}</span>
             </button>
             <div class="session-menu">
               <button class="session-menu-btn" type="button" :aria-label="t('chat.moreActionsFor', { title: item.title })" :aria-expanded="menuId === item.id" @click.stop="toggleMenu(item.id)">⋯</button>
@@ -246,3 +251,10 @@ defineExpose({ load });
     </div>
   </section>
 </template>
+
+<style scoped>
+.session-item .session-business {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  white-space: normal; overflow-wrap: anywhere; color: var(--muted); margin-top: 3px; font-size: 12px; line-height: 1.45;
+}
+</style>

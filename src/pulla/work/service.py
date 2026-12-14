@@ -76,6 +76,30 @@ class WorkService(SubOrders):
             pass
         return sorted(known)
 
+    def session_briefs(self, actor, bindings):
+        """Fetch only owned, indexed orders, batched by work store."""
+        ids_by_kind = {}
+        for kind, oid in bindings:
+            if kind and oid:
+                ids_by_kind.setdefault(kind, set()).add(oid)
+        briefs = {}
+        for kind, ids in ids_by_kind.items():
+            try:
+                store = self.store(kind)
+            except Missing:
+                continue
+            keys = list(ids)
+            with store.tx(False) as db:
+                for offset in range(0, len(keys), 500):
+                    batch = keys[offset:offset + 500]
+                    marks = ",".join("?" for _ in batch)
+                    for row in db.execute(
+                        "SELECT id,subject,intent,status FROM work_ledger_index "
+                        f"WHERE owner=? AND id IN ({marks})", [actor, *batch],
+                    ):
+                        briefs[kind, row["id"]] = dict(row)
+        return briefs
+
     def list_for(self, actor: str, kind: str | None = None, limit: int = 50) -> list[dict]:
         items = []
         kinds = [kind] if kind else self.kinds()
@@ -107,37 +131,53 @@ class WorkService(SubOrders):
                 return policy["tags"]
         return list(defaults)
 
+    @staticmethod
+    def _preview_route(pack):
+        routes = pack.routes or ()
+        return next((r for r in routes if r.id in {"standard", "default"}), None) or max(
+            routes, key=lambda r: len(r.steps), default=None
+        )
+
+    def _route_lamps(self, pack, route):
+        slots = {s.id: s for s in pack.slots}
+        lamps = []
+        for sid in route.steps:
+            spec = slots.get(sid)
+            if not spec:
+                continue
+            lamp = dict(id=sid, label=spec.label, kind=spec.kind, confirm=sid in route.confirm,
+                        optional=bool(spec.optional), stoppable=bool(spec.stoppable),
+                        expected_files=list(spec.expected_files))
+            if spec.kind == "sub_order":
+                lamp["sub_kind"] = spec.sub_kind
+                lamp["sub_title"] = self.store(spec.sub_kind).pack.title if spec.sub_kind in self.kinds() else spec.sub_kind
+            lamps.append(lamp)
+        return lamps
+
+    def template_preview(self, actor, kind):
+        """Published business steps only. No drafts, handler settings or opening side effects."""
+        self.access.require_template_use(actor, kind)
+        pack = self.pack(kind)
+        chosen = self._preview_route(pack)
+        return {
+            "version": pack.version,
+            "default_route": chosen.id if chosen else None,
+            "descriptions": pack.descriptions(),
+            "routes": [
+                {"id": route.id, "label": pack.route_labels.get(route.id) or route.label,
+                 "steps": self._route_lamps(pack, route)}
+                for route in pack.routes
+            ],
+        }
+
     def catalogue(self, connector_labels=None, *, actor=None, verified_tools=None):
         items = []
         for p in self.registry:
             if actor is not None and not self.access.can_access_template(actor, p.kind):
                 continue
             routes = list(p.routes or ())
-            chosen = next((r for r in routes if r.id in {"standard", "default"}), None)
-            if chosen is None and routes:
-                chosen = max(routes, key=lambda r: len(r.steps))
-            confirm_set = set(chosen.confirm) if chosen else set()
-            slot_map = {s.id: s for s in p.slots}
-            lamps = []
-            if chosen:
-                for sid in chosen.steps:
-                    spec = slot_map.get(sid)
-                    if not spec:
-                        continue
-                    lamps.append(
-                        {
-                            "id": spec.id,
-                            "label": spec.label,
-                            "kind": spec.kind,
-                            "confirm": spec.id in confirm_set,
-                            "optional": bool(spec.optional),
-                            "stoppable": bool(spec.stoppable),
-                            "expected_files": list(spec.expected_files),
-                            **({"sub_kind": spec.sub_kind,
-                                "sub_title": self.store(spec.sub_kind).pack.title if spec.sub_kind in self.kinds() else spec.sub_kind}
-                               if spec.kind == "sub_order" else {}),
-                        }
-                    )
+            chosen = self._preview_route(p)
+            lamps = self._route_lamps(p, chosen) if chosen else []
             systems = []
             refs = set()
             for slot in p.slots:
@@ -199,7 +239,11 @@ class WorkService(SubOrders):
         return self.pack(kind).template()
 
     def preview_opening(self, kind: str, intent: str, scope: dict):
-        pack = self.pack(kind)
+        return self.preview_pack(self.pack(kind), intent, scope)
+
+    @staticmethod
+    def preview_pack(pack: BusinessPack, intent: str, scope: dict):
+        kind = pack.kind
         available = pack.routes_for(scope)
         try:
             variant = pack.variant(scope)

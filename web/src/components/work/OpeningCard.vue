@@ -6,6 +6,7 @@ import { t } from "../../i18n";
 import { post, routeLabel, type CatalogueItem, type WorkCard, type OpeningInput } from "../../workApi";
 
 const props = defineProps<{
+  draftPreview?: {template: CatalogueItem; url: string; revision: number};
   sid: string; card?: WorkCard | null; initialKind?: string; launch?: boolean; parentId?: string;
   parentKind?: string; ensureSession?: () => Promise<string>;
 }>();
@@ -80,7 +81,7 @@ function restore(card?: WorkCard | null) {
 watch(() => props.card, restore, { immediate: true });
 onMounted(async () => {
   try {
-    items.value = (await request<{ templates: CatalogueItem[] }>("/api/work/templates")).templates;
+    items.value = props.draftPreview ? [props.draftPreview.template] : (await request<{ templates: CatalogueItem[] }>("/api/work/templates")).templates;
     kind.value ||= props.initialKind || items.value[0]?.kind || "";
     if (kind.value && !chosen.value) error.value = t("work.opening.unavailable");
   } catch (e) { error.value = e instanceof Error ? e.message : t("work.operationFailed"); }
@@ -104,7 +105,10 @@ watch([kind, scope], () => {
   timer = setTimeout(async () => {
     if (!kind.value) { optionsLoading.value = false; return; }
     try {
-      const info = await post<WorkCard>("/api/work/open/options", { ...input(), session_id: props.sid || undefined });
+      const draft = props.draftPreview;
+      const info = await post<WorkCard>(draft?.url || "/api/work/open/options", {
+        ...input(), session_id: props.sid || undefined, draft_no: draft?.revision,
+      });
       if (generation === optionRequest) { preview.value = info; error.value = ""; }
     } catch (e) {
       if (generation === optionRequest) { preview.value = null; error.value = e instanceof Error ? e.message : t("work.operationFailed"); }
@@ -121,7 +125,7 @@ async function saveEdits() {
 defineExpose({saveEdits});
 
 async function act(action: "open" | "cancel") {
-  if (busy.value || (action === "open" && !ready.value)) return;
+  if (props.draftPreview || busy.value || (action === "open" && !ready.value)) return;
   busy.value = true;
   error.value = "";
   try {
@@ -143,7 +147,7 @@ async function act(action: "open" | "cancel") {
 </script>
 
 <template>
-  <form class="opening-panel" @submit.prevent="act('open')">
+  <form class="opening-panel" :class="{ simulation: draftPreview }" @submit.prevent="act('open')">
     <div class="opening-scroll">
     <header class="opening-head">
       <div>
@@ -215,19 +219,10 @@ async function act(action: "open" | "cancel") {
         </label>
       </div>
 
-      <div class="mini-rail-box design-rail-box" style="margin-top: 10px">
-        <div class="mini-rail">
-          <template v-for="(stepId, idx) in preview.steps" :key="stepId">
-            <span v-if="idx > 0" class="mini-wire" />
-            <div class="mini-node design-node kind-delivery" :title="preview.labels?.[stepId] || stepId">
-              <span class="mini-bead">{{ idx + 1 }}</span>
-              <span class="mini-label">{{ preview.labels?.[stepId] || stepId }}</span>
-            </div>
-          </template>
-        </div>
-      </div>
+      <p v-if="!preview.steps?.length" class="muted">{{ t("studio.board.openingPreviewNoSteps") }}</p>
       <ul class="opening-deliverables">
-        <li v-for="stepId in preview.steps" :key="stepId">
+        <li v-for="(stepId, idx) in preview.steps" :key="stepId">
+          <b>{{ idx + 1 }}</b>
           <strong>{{ preview.labels?.[stepId] || stepId }}</strong>
           <span>{{ preview.expected_files?.[stepId]?.join(t("work.listSep")) }}</span>
         </li>
@@ -240,7 +235,7 @@ async function act(action: "open" | "cancel") {
     <p v-if="error" class="error" role="alert">{{ error }}</p>
 
     </div>
-    <div class="opening-foot">
+    <div v-if="!draftPreview" class="opening-foot">
       <small v-if="missing.length" class="opening-missing">{{ t("work.opening.stillMissing", { labels: missing.map(f => f.label).join(t("work.listSep")) }) }}</small>
       <button class="btn ghost" type="button" @click="act('cancel')">
         {{ launch ? t("work.opening.cancelEphemeral") : card?.type === "opening" ? t("work.opening.cancelInChat") : t("work.cancel") }}
@@ -254,8 +249,14 @@ async function act(action: "open" | "cancel") {
 
 <style scoped>
 .opening-deliverables { list-style: none; padding: 0; margin: 12px 0 0; }
-.opening-deliverables li { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 6px 0; font-size: 13px; }
+.opening-deliverables li { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 3px 9px; padding: 8px 0; font-size: 13px; overflow-wrap: anywhere; }
+.opening-deliverables li + li { border-top: 1px solid var(--line); }
+.opening-deliverables b { grid-row: span 2; border-radius: 50%; background: var(--card, white); border: 1px solid var(--line); height: 22px; text-align: center; line-height: 20px; font-size: 12px; }
 .opening-deliverables span { color: var(--muted); }
+.opening-panel.simulation { height: auto; flex: none; }
+.simulation .opening-scroll { overflow: visible; }
+.opening-fields-grid .check-row { grid-column: 1 / -1; }
+.opening-foot .opening-missing { max-height: 3.2em; overflow: auto; }
 .opening-disclosure { margin: 10px 0 0; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12.5px; line-height: 1.65; }
 .opening-panel {
   background: #fff;

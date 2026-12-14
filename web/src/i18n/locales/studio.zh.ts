@@ -301,7 +301,7 @@ export const studioZh = {
   "studio.board.advancedSummary": "高级配置（源码）",
   "studio.board.advancedJsonLabel": "选路规则与推荐技能 JSON",
   "studio.board.applyAdvancedBtn": "应用高级配置",
-  "studio.board.openingPreviewHint": "这是成员在日常对话触发或手动开单时看到的真实开单确认卡效果（所见即所得，无需发布即可核对）。",
+  "studio.board.openingPreviewHint": "使用当前草稿试填开单信息，核对路线和必交文件。预览不会创建工单。",
   "studio.board.openingPreviewTrigger": "触发语境：{text}",
   "studio.board.openingPreviewTriggerEmpty": "尚未填写触发语境（建议去「模板设置」补一句，让助手自然识别）",
   "studio.board.openingPreviewIntentLabel": "本单意图",

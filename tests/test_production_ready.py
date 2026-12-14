@@ -72,6 +72,15 @@ def test_template_scope_excludes_catalogue_open_archive_files_and_revoked_mutati
     get_catalog = lambda client: {x["kind"]: x for x in ok(client.get("/api/work/templates"))["templates"]}
     assert get_catalog(finance)[kind]["tags"] == ["财务", "结算"]
     assert kind not in get_catalog(support)
+    preview_url = f"/api/work/templates/{kind}/preview"
+    assert support.get(preview_url).status_code == 403
+    preview = ok(finance.get(preview_url))
+    assert preview["default_route"] == "standard"
+    assert len(preview["routes"]) == len(app.state.work.pack(kind).routes)
+    standard = next(r for r in preview["routes"] if r["id"] == "standard")
+    assert standard["steps"] == get_catalog(finance)[kind]["lamps"]
+    assert standard["steps"][0]["confirm"] and preview["descriptions"]["delivery"]
+    assert "handler" not in standard["steps"][0]
     board = app.state.harness.sessions.workbench
     assert kind not in format_catalogue(app.state.work.catalogue(actor="support"))
     sid = ok(support.post("/api/sessions", json={}))["id"]
@@ -233,3 +242,44 @@ def test_receipt_summary_uses_values_from_current_write():
         ]
     )
     assert "NEW" in summary and "NEW-ID" in summary and "OLD" not in summary
+
+
+def test_draft_opening_matches_employee_conditions_and_session_identity(team):
+    _, clients = team
+    admin, staff, peer = (clients[k] for k in ("root", "finance", "support"))
+    base = "/api/templates/" + ok(admin.post("/api/templates", json={}))["id"]
+    body = {
+        "kind": "close_review", "title": "月结试算",
+        "opening_fields": [{"name": "close", "label": "正式关账", "type": "boolean", "default": True}],
+        "slots": [
+            {"id": step, "label": step, "description": step, "kind": "delivery", "expected_files": [step + ".md"]}
+            for step in ("report", "final")
+        ],
+        "routes": [
+            {"id": "full", "steps": ["report", "final"], "available_when": {"truthy": "close"}},
+            {"id": "draft", "steps": ["report"], "available_when": {"falsy": "close"}},
+        ],
+        "goals": {"full": "正式关账", "draft": "仅试算"},
+    }
+    draft = ok(admin.put(base + "/draft", json={"draft": body}))["draft"]
+    url = base + "/opening-options"
+    assert staff.post(url, json={"draft_no": draft["draft_no"]}).status_code == 403
+    assert admin.post(url, json={"draft_no": draft["draft_no"] - 1}).status_code == 409
+    previews = []
+    for scope in ({}, {"close": False}):
+        previews.append(ok(admin.post(url, json={"scope": scope, "draft_no": draft["draft_no"]})))
+    assert [p["steps"] for p in previews] == [["report", "final"], ["report"]]
+    assert not ok(admin.get("/api/works"))["works"]
+    ok(admin.post(base + "/publish", json={"confirmed": True}))
+    for scope, preview in zip(({}, {"close": False}), previews):
+        args = {"kind": body["kind"], "intent": "汀桥 DZ-4683", "scope": scope}
+        actual = ok(staff.post("/api/work/open/options", json=args))
+        for key in ("routes", "route_type", "goal", "steps", "expected_files", "scope"):
+            assert preview[key] == actual[key]
+    sid = ok(staff.post("/api/sessions", json={"title": "办理月结"}))["id"]
+    card = ok(staff.post("/api/work/open/preview", json={**args, "session_id": sid}))
+    order = ok(staff.post("/api/work/open", json={"session_id": sid, "card_id": card["id"]}))
+    matches = ok(staff.get("/api/sessions", params={"q": "DZ-4683"}))["sessions"]
+    assert [m["id"] for m in matches] == [sid]
+    assert matches[0]["work_brief"]["id"] == order["order_id"]
+    assert not ok(peer.get("/api/sessions", params={"q": "汀桥"}))["sessions"]

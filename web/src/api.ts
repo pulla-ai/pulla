@@ -665,6 +665,7 @@ export type MessageResult = {
 };
 
 export type ChatSessionSummary = {
+  work_brief?: { id: string; subject: string; intent: string; status: string };
   id: string;
   kind: string;
   title: string;

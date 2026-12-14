@@ -5,7 +5,8 @@ import { useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from "vue-router";
 import { api, request } from "../../api";
 import { droppedFiles, relativeName } from "../../droppedFiles";
 import { t } from "../../i18n";
-import { domainText, post, type Order, type CatalogueItem } from "../../workApi";
+import OpeningCard from "./OpeningCard.vue";
+import { post, type Order, type CatalogueItem } from "../../workApi";
 import TemplateAccess from "../TemplateAccess.vue";
 import LampCanvas from "./LampCanvas.vue";
 import LampTrack from "./LampTrack.vue";
@@ -96,9 +97,7 @@ function auditLabel(name: string) {
   return [...steps.map((s: Config) => s.label), capabilityName(steps[0])].filter(Boolean).join(" · ") || t("studio.board.capExternal");
 }
 
-const previewRouteId = ref("");
-const previewGoal = ref("");
-const previewScope = ref<Record<string, any>>({});
+const previewDraft = ref<{ template: CatalogueItem; url: string; revision: number }>();
 const meta = ref("");
 const environment = ref("test");
 const slotName = ref("");
@@ -383,29 +382,16 @@ function applyArchetype(name: "review" | "closed_loop") {
   }
 }
 
-function openOpeningPreview() {
-  const firstRoute = draft.value.routes?.[0]?.id || "";
-  previewRouteId.value = route.value?.id || firstRoute;
-  previewGoal.value = previewRouteId.value;
-  previewScope.value = {};
+async function openOpeningPreview() {
+  if (!(await save())) return;
+  const { body, draft_no } = detail.value.draft;
+  previewDraft.value = {
+    template: { ...body, opening_fields: body.opening_fields || [] },
+    revision: draft_no,
+    url: base + "/opening-options",
+  };
   drawer.value = "opening_preview";
 }
-
-const previewRouteObj = computed(
-  () => draft.value.routes?.find((r: Config) => r.id === previewRouteId.value) || draft.value.routes?.[0],
-);
-const previewSteps = computed<Config[]>(() => {
-  const steps: string[] = previewRouteObj.value?.steps || [];
-  const cut = previewGoal.value && previewGoal.value !== previewRouteObj.value?.id ? steps.indexOf(previewGoal.value) : -1;
-  const activeIds = cut >= 0 ? steps.slice(0, cut + 1) : steps;
-  return activeIds.map((id) => draft.value.slots.find((s: Config) => s.id === id)).filter(Boolean);
-});
-const previewStoppableChoices = computed<Config[]>(() => {
-  const steps: string[] = previewRouteObj.value?.steps || [];
-  return steps
-    .map((id) => draft.value.slots.find((s: Config) => s.id === id))
-    .filter((s: Config) => s && s.stoppable);
-});
 
 function fixIssue(issue: Config) {
   if (issue.connector_id && detail.value.manage_connectors) {
@@ -1141,69 +1127,9 @@ const switchOptions = computed<Record<string, string>>(() => ({
             </details>
           </template>
 
-          <!-- 2b. Live Opening Card Preview Modal -->
-          <template v-if="drawer === 'opening_preview'">
-            <p class="hint" style="margin: 0">
-              {{ t("studio.board.openingPreviewHint") }}
-            </p>
-            <div class="meta-section">
-              <div class="meta-section-head">
-                <strong>{{ !draft.title || draft.title === "\u672a\u547d\u540d\u6a21\u677f" ? t("studio.common.untitledWorkOrderTemplate") : draft.title }}</strong>
-                <span class="tag">{{ domainText(draft.domain) }}</span>
-              </div>
-              <p class="muted" style="margin: 4px 0 8px; font-size: 12.5px">
-                {{ t("studio.board.openingPreviewTrigger", { text: draft.trigger_hint || t("studio.board.openingPreviewTriggerEmpty") }) }}
-              </p>
-              <label class="field">
-                {{ t("studio.board.openingPreviewIntentLabel") }}
-                <input disabled :value="t('studio.board.openingPreviewIntentExample', { title: draft.title || t('studio.board.openingPreviewThisTemplate') })" />
-              </label>
-              <div class="opening-fields-grid"><template v-for="f in draft.opening_fields" :key="f.name">
-                <label v-if="['boolean', 'switch', 'bool'].includes(f.type)" class="check-row" style="margin-top: 6px">
-                  <input v-model="previewScope[f.name]" type="checkbox" />
-                  <span>{{ f.label || f.name }}<em v-if="f.required" style="color: var(--danger)"> *</em></span>
-                </label>
-                <label v-else class="field" style="margin-top: 6px">
-                  <span>{{ f.label || f.name }}<em v-if="f.required" class="required-mark"> *</em></span>
-                  <select v-if="f.options?.length" v-model="previewScope[f.name]">
-                    <option v-for="o in f.options" :key="o" :value="o">{{ o }}</option>
-                  </select>
-                  <input v-else v-model="previewScope[f.name]" :placeholder="t('studio.board.openingPreviewInputPlaceholder', { field: f.label || f.name })" />
-                </label>
-              </template></div>
-              <div class="form-grid-2" style="margin-top: 10px">
-                <label class="field">
-                  {{ t("studio.board.openingPreviewRouteLabel") }}
-                  <select
-                    v-model="previewRouteId"
-                    @change="previewGoal = previewRouteId"
-                  >
-                    <option v-for="r in draft.routes" :key="r.id" :value="r.id">{{ r.label === "\u9ed8\u8ba4\u8def\u7ebf" ? t("studio.common.defaultRoute") : (r.label || r.id) }}</option>
-                  </select>
-                </label>
-                <label class="field">
-                  {{ t("studio.board.openingPreviewGoalLabel") }}
-                  <select v-model="previewGoal">
-                    <option :value="previewRouteObj?.id">{{ t("studio.board.openingPreviewFullRoute") }}</option>
-                    <option v-for="s in previewStoppableChoices" :key="s.id" :value="s.id">
-                      {{ t("studio.board.openingPreviewStopAt", { step: s.label }) }}
-                    </option>
-                  </select>
-                </label>
-              </div>
-              <div class="mini-rail-box design-rail-box" style="margin-top: 10px">
-                <div v-if="previewSteps.length" class="mini-rail">
-                  <template v-for="(step, idx) in previewSteps" :key="step.id">
-                    <span v-if="idx > 0" class="mini-wire" />
-                    <div class="mini-node design-node" :class="'kind-' + (step.kind || 'delivery')">
-                      <span class="mini-bead">{{ idx + 1 }}</span>
-                      <span class="mini-label">{{ step.label || step.id }}</span>
-                    </div>
-                  </template>
-                </div>
-                <span v-else class="muted" style="font-size: 12px">{{ t("studio.board.openingPreviewNoSteps") }}</span>
-              </div>
-            </div>
+          <template v-if="drawer === 'opening_preview' && previewDraft">
+            <p class="hint">{{ t("studio.board.openingPreviewHint") }}</p>
+            <OpeningCard sid="" :draft-preview="previewDraft" launch />
           </template>
 
           <!-- 3. Materials Modal -->

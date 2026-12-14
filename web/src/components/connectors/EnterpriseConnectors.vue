@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import { useRoute } from "vue-router";
+import { onBeforeRouteLeave, useRoute } from "vue-router";
 import RequestPreview from "./RequestPreview.vue";
 import { request } from "../../api";
 import { post } from "../../workApi";
@@ -108,8 +108,17 @@ function open(which: string) {
   formError.value = "";
   drawer.value = which;
 }
+let savedForm = "";
+function mayDiscard() {
+  if (drawer.value !== "system") return true;
+  const changed = savedForm !== JSON.stringify(form.value) ||
+    Object.values(secret.value).some(values => Object.values(values).some(Boolean));
+  return !changed || window.confirm(t("work.discardConnector"));
+}
+onBeforeRouteLeave(() => mayDiscard());
+
 function close() {
-  if (!busy.value) {
+  if (!busy.value && mayDiscard()) {
     drawer.value = "";
     secret.value = { test: {}, prod: {} };
   }
@@ -195,6 +204,7 @@ function config(item?: System) {
       }
     : blanks();
   secret.value = { test: {}, prod: {} };
+  savedForm = JSON.stringify(form.value);
   open("system");
 }
 

@@ -236,6 +236,7 @@ export interface Order {
   continues?: OrderBrief;
   continued_by?: OrderBrief[];
   related_cases?: RelatedCase[];
+  last_confirmed_at?: string | null;
   template_version: number;
   goal_met: boolean;
   next: string;

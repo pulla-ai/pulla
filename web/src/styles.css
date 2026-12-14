@@ -475,7 +475,11 @@ button.nav.active {
   }
   .topbar .btn.menu-btn { color: inherit; border-color: rgba(255,255,255,0.25); }
   .topbar .btn.menu-btn:hover:not(:disabled) { color: inherit; background: rgba(255,255,255,0.1); }
-  .topbar-mark { letter-spacing: 0.12em; }
+  .topbar-mark { letter-spacing: 0.12em; white-space: nowrap; }
+  @media (max-width: 360px) { .topbar-mark { display: none; } }
+  .topbar-account { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .topbar .menu-btn { flex-shrink: 0; }
+  @media (max-width: 410px) { .topbar:has(#mobile-chat-actions button) .topbar-mark { display: none; } }
   .rail {
     position: fixed; top: 0; bottom: 0; left: 0; z-index: 40;
     width: min(260px, 80vw); transform: translateX(-100%); transition: transform 0.18s ease;
@@ -718,11 +722,11 @@ button.nav.active {
 .field.invalid input, .field.invalid select, input.invalid, select.invalid { border-color: #b42318; }
 .preview-line { margin-top: 8px; color: #5c564c; }
 .job-runs { margin-top: 8px; font-size: 13px; }
-.session-picker { position: relative; }
+.session-picker { min-width: 0; overflow-wrap: anywhere; }
 .session-picker .choices {
-  position: absolute;
-  z-index: 5;
-  left: 0; right: 0;
+  position: static;
+  overflow-wrap: anywhere;
+  min-width: 0;
   background: #fff;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -1267,7 +1271,7 @@ body:has(.login-page) { overflow: auto; height: auto; }
 
 /* page rhythm: same section spacing everywhere */
 .page { padding: 28px 32px 48px; }
-.page > * + *, .page-stack > * + *, .settings-tab > * + * { margin-top: var(--space-5, 24px); }
+.page > * + :where(:not(.modal-mask)), .page-stack > * + :where(:not(.modal-mask)), .settings-tab > * + :where(:not(.modal-mask)) { margin-top: var(--space-5, 24px); }
 .page-stack { display: block; }
 .settings-tab > .card-block + .card-block { margin-top: var(--space-4, 16px); }
 .page .card-block + .card-block { margin-top: var(--space-4, 16px); }

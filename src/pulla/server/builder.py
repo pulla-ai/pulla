@@ -224,6 +224,21 @@ def builder_routes(board):
             result = await run_in_threadpool(operate, templates, actor, tid, args.get("operation"), args)
         return JSONResponse(result)
 
+    def draft_options(actor, tid, data):
+        with templates.store.tx(False) as db:
+            templates.store.get(db, tid)
+            draft = templates.store.current_draft(db, tid)
+        if data.get("draft_no") != draft["draft_no"]:
+            raise Conflict("模板草稿已更新，请重新打开预览")
+        body = draft["body"]
+        pack = load_pack(body, handlers=templates.forge.registry(body, "test"), require_handlers=False)
+        return board.opening_card(pack, data.get("intent"), data.get("scope"))
+
+    async def opening_options(request):
+        actor = templates.require_designer(app._actor(request))
+        data = await request.json()
+        return JSONResponse(await run_in_threadpool(draft_options, actor, request.path_params["tid"], data))
+
     async def trial(request):
         actor = templates.require_designer(app._actor(request))
         data = await request.json()
@@ -443,6 +458,7 @@ def builder_routes(board):
         ("/api/templates/{tid}/friction", check, "GET"),
         ("/api/templates/{tid}/handlers/{name}/test", check, "POST"),
         ("/api/templates/{tid}/board", check, "POST"),
+        ("/api/templates/{tid}/opening-options", opening_options, "POST"),
         ("/api/templates/{tid}/trial", trial, "POST"),
         ("/api/templates/{tid}/import", materials, "POST"),
         ("/api/work/credentials/{env}/{name}", credentials, "GET"),

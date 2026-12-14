@@ -112,6 +112,15 @@ class Workbench:
             raise ValueError("请选择工单模板")
         self.app.access.require_template_use(actor, kind)
         pack = self.work.pack(kind)
+        parent = None
+        if continues:
+            parent = self.work._lookup_brief(actor, str(continues).strip(), kind=continues_kind or None,
+                                             allow_enterprise=True, is_admin=self.app.access.is_admin(actor))
+            if not parent:
+                raise Missing("找不到要承接的原工单或无权查看")
+        return self.opening_card(pack, intent, scope, allow_partial=allow_partial, parent=parent)
+
+    def opening_card(self, pack, intent, scope, *, allow_partial=True, parent=None):
         intent = str(intent or "").strip()
         draft_scope = self._scope(scope)
         scope = {f["name"]: f["default"] for f in pack.opening_fields if "default" in f}
@@ -121,13 +130,7 @@ class Workbench:
                        if f.get("required") and scope.get(f["name"]) in (None, ""))
         if missing and not allow_partial:
             raise ValueError("请填写" + "、".join(f["label"] for f in missing))
-        parent = None
-        if continues:
-            parent = self.work._lookup_brief(actor, str(continues).strip(), kind=continues_kind or None,
-                                             allow_enterprise=True, is_admin=self.app.access.is_admin(actor))
-            if not parent:
-                raise Missing("找不到要承接的原工单或无权查看")
-        preview = self.work.preview_opening(kind, intent, scope)
+        preview = self.work.preview_pack(pack, intent, scope)
         route = preview["route_type"]
         goal = scope.get("goal") or route
         steps = []
@@ -514,6 +517,9 @@ def work_routes(board):
             groups.setdefault(item["domain"], []).append(item["kind"])
         return JSONResponse({"templates": items, "groups": groups})
 
+    async def template_preview(request):
+        return JSONResponse(work.template_preview(app._actor(request), request.path_params["kind"]))
+
     async def continuation(request):
         actor = app._actor(request)
         body = await request.json()
@@ -776,6 +782,7 @@ def work_routes(board):
     root = "/api/work/{kind}/{order_id}"
     routes = [
         Route("/api/work/templates", app._catch(catalogue)),
+        Route("/api/work/templates/{kind}/preview", app._catch(template_preview)),
         Route("/api/sessions/{session_id}/focus-work", app._catch(focus_work), methods=["POST"]),
         Route(root + "/steps/{step}/attachable-sub-orders", app._catch(order)),
     ]

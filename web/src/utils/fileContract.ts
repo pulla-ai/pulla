@@ -11,3 +11,16 @@ export function validFiles(values: string[] | undefined) {
     return !!core.replaceAll('.', '') && !/[\\/\*?\[\]]/.test(core) && !/[\\/]/.test(v);
   });
 }
+
+// Keep these checks aligned with work/file_contract.py. The server validates again.
+export function missingFiles(expected: string[] = [], files: {name: string}[]) {
+  const names = files.map(file => file.name.toLowerCase());
+  return expected.filter(pattern => {
+    const p = pattern.trim().toLowerCase();
+    if (p.startsWith(".") || p.startsWith("*.")) {
+      return !names.some(name => name.endsWith(p.startsWith("*") ? p.slice(1) : p));
+    }
+    if (p.includes(".") && !p.endsWith(".")) return !names.includes(p);
+    return !names.some(name => name === p || name.replace(/\.[^.]+$/, "") === p);
+  });
+}

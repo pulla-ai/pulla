@@ -372,7 +372,29 @@ class SessionService:
         return self.get(actor, created["id"])
 
     def list(self, actor: str, query: str = "", source: str | None = None) -> list[dict]:
-        return self.store.list(actor, query, source=source)
+        items = self.store.list(actor, query, source=source)
+        if self.work is None or source == "chat":
+            return items
+        # A business number can be present only in the bound order, never in chat.
+        candidates = self.store.list(actor, source="work") if query and source != "job" else items
+        bindings = {(s.get("work_kind"), s["work_id"]) for s in candidates if s.get("work_id")}
+        if not bindings:
+            return items
+        briefs = self.work.session_briefs(actor, bindings)
+        if query:
+            seen = {s["id"] for s in items}
+            for s in candidates:
+                brief = briefs.get((s.get("work_kind"), s.get("work_id")))
+                if s["id"] not in seen and brief and any(
+                    query.casefold() in str(brief[k] or "").casefold() for k in ("subject", "intent", "id")
+                ):
+                    items.append(s)
+            items.sort(key=lambda s: (s["pinned"], s["updated_at"]), reverse=True)
+        for item in items:
+            brief = briefs.get((item.get("work_kind"), item.get("work_id")))
+            if brief:
+                item["work_brief"] = brief
+        return items
 
     def builder_session(self, actor: str, template_id: str) -> str:
         """Both template entry points reuse one private studio conversation."""
