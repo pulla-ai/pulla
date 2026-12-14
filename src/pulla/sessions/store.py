@@ -29,8 +29,26 @@ def add_intended_template(db):
         db.execute("ALTER TABLE chat_execution_policy ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
 
 
+def add_work_inbox(db):
+    for field in ("work_queue", "work_suggestion"):
+        if field not in table_columns(db, "chat_session"):
+            db.execute(f"ALTER TABLE chat_session ADD COLUMN {field} TEXT")
+    db.execute("""CREATE TABLE IF NOT EXISTS work_relay (
+        session_id TEXT NOT NULL, actor TEXT NOT NULL, relay_id TEXT NOT NULL,
+        kind TEXT NOT NULL, order_id TEXT NOT NULL, revision INTEGER NOT NULL,
+        instruction TEXT NOT NULL, turn_id TEXT, created_at TEXT NOT NULL,
+        PRIMARY KEY(session_id, actor, relay_id))""")
+
+
+def add_turn_timings(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS turn_timing (
+        turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, at TEXT NOT NULL,
+        manual_relay_retry INTEGER NOT NULL DEFAULT 0, measurements TEXT)""")
+    db.execute("CREATE INDEX IF NOT EXISTS turn_timing_recency ON turn_timing(at)")
+
+
 class SessionStore(SqliteStore):
-    schema_upgrades = (add_connector_studio, add_execution_settings, add_intended_template)
+    schema_upgrades = (add_connector_studio, add_execution_settings, add_intended_template, add_work_inbox, add_turn_timings)
 
     def __init__(self, path, *, connector_guard=None):
         self.execution = ExecutionSettings(self)
@@ -301,6 +319,8 @@ class SessionStore(SqliteStore):
             item["tags"] = load(item.get("tags"), [])
             item["usage"] = load(item.get("usage"), None)
             item["model_preset"] = item.get("model_preset") or None
+            item.pop("work_queue", None)
+            item.pop("work_suggestion", None)
             item["work_card"] = load(item.get("work_card"), None)
             item["last_freeze"] = load(item.get("last_freeze"), None)
             items.append(item)
@@ -351,6 +371,8 @@ class SessionStore(SqliteStore):
             ).fetchall()
         item["work_card"] = load(item.get("work_card"), None)
         item["last_freeze"] = load(item.get("last_freeze"), None)
+        item["work_queue"] = load(item.get("work_queue"), [])
+        item["work_suggestion"] = load(item.get("work_suggestion"), None)
         item["messages"] = [
             {"seq": m["seq"], "role": m["role"], "body": load(m["body"], {}), "created_at": m["created_at"]}
             for m in messages
@@ -390,6 +412,8 @@ class SessionStore(SqliteStore):
                     AND NOT EXISTS(SELECT 1 FROM session_upload WHERE session_id=s.id)""", (session_id, actor)).fetchone()
                 if not eligible:
                     raise Conflict("会话已有内容，已保留")
+            db.execute("DELETE FROM turn_timing WHERE session_id=?", (session_id,))
+            db.execute("DELETE FROM work_relay WHERE session_id=? AND actor=?", (session_id, actor))
             db.execute("DELETE FROM session_upload WHERE session_id=?", (session_id,))
             db.execute("DELETE FROM chat_message WHERE session_id = ?", (session_id,))
             cur = db.execute(
@@ -489,13 +513,25 @@ class SessionStore(SqliteStore):
                 (now(), session_id, actor),
             )
 
-    def record_tool_metrics(self, actor, session_id, turn_id, trace):
+    def recent_timings(self):
+        with self.tx(False) as db:
+            return [{"turn_id": row["turn_id"], "session_id": row["session_id"], "at": row["at"],
+                     "manual_relay_retry": bool(row["manual_relay_retry"]), **load(row["measurements"], {})}
+                    for row in db.execute("SELECT * FROM turn_timing WHERE measurements IS NOT NULL ORDER BY at DESC LIMIT 200")]
+
+    def record_tool_metrics(self, actor, session_id, turn_id, trace, *, timing=None):
         with self.tx() as db:
             db.execute("CREATE TABLE IF NOT EXISTS tool_metric (turn_id TEXT, seq INTEGER, actor TEXT, session_id TEXT, tool TEXT, ms INTEGER, ok INTEGER, at TEXT, PRIMARY KEY(turn_id,seq))")
             for i, item in enumerate(trace):
                 db.execute("INSERT INTO tool_metric VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING", (turn_id,i,actor,session_id,str(item.get("name") or "unknown"),max(0,int(item.get("duration_ms") or 0)),int(bool(item.get("ok", False))),now()))
             from datetime import UTC, datetime, timedelta
-            db.execute("DELETE FROM tool_metric WHERE at < ?", ((datetime.now(UTC) - timedelta(days=30)).isoformat(),))
+            since = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+            db.execute("DELETE FROM tool_metric WHERE at < ?", (since,))
+            db.execute("DELETE FROM turn_timing WHERE at < ?", (since,))
+            if timing:
+                db.execute("""INSERT INTO turn_timing(turn_id,session_id,at,measurements) VALUES (?,?,?,?)
+                              ON CONFLICT(turn_id) DO UPDATE SET measurements=excluded.measurements""",
+                           (turn_id, session_id, now(), json.dumps(timing)))
 
     def tool_metrics(self):
         self.record_tool_metrics("", "", "", [])
@@ -506,6 +542,13 @@ class SessionStore(SqliteStore):
         result = {"text": "服务已重启，本轮已中断。请核对文件与工单结果后继续。", "error_code": "interrupted", "status": "error"}
         with self.tx() as db:
             rows = [dict(r) for r in db.execute("SELECT id, actor, session_id FROM chat_turn WHERE status='running'")]
+            # Interrupted proposals are safe to review again. Revision checks and
+            # handoff uniqueness take precedence if the effect already succeeded.
+            for row in db.execute("SELECT id,work_suggestion FROM chat_session WHERE work_suggestion IS NOT NULL").fetchall():
+                suggestion = load(row["work_suggestion"], {})
+                if suggestion.pop("processing", None):
+                    db.execute("UPDATE chat_session SET work_suggestion=? WHERE id=? AND work_suggestion=?",
+                               (json.dumps(suggestion, ensure_ascii=False), row["id"], row["work_suggestion"]))
             db.execute("UPDATE chat_turn SET status='error', updated_at=?, result=? WHERE status='running'",
                        (now(), json.dumps(result, ensure_ascii=False)))
             for row in rows:
@@ -516,9 +559,42 @@ class SessionStore(SqliteStore):
             self.notify_events(row["id"])
         return rows
 
-    def record_turn(self, actor: str, session_id: str, turn_id: str, status: str = "running", *, user_text: str | None = None) -> dict:
+    def prepare_relay(self, actor, sid, view, op, instruction):
+        if not (sid and instruction and isinstance(instruction, str) and instruction.strip()):
+            return None
+        oid, kind, rev = view["order_id"], view["kind"], view["revision"]
+        key = f"{oid}:{rev}:{op}"
+        with self.tx() as db:
+            db.execute("""INSERT INTO work_relay(session_id,actor,relay_id,kind,order_id,revision,instruction,created_at)
+                          VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                       (sid, actor, key, kind, oid, rev, instruction.strip(), now()))
+        return key
+
+    def work_relay(self, actor, sid, *, key=None, oid=None):
+        clause, value = ("r.relay_id=?", key) if key else ("r.order_id=?", oid)
+        with self.tx(False) as db:
+            row = db.execute(f"""SELECT r.*,t.status FROM work_relay r LEFT JOIN chat_turn t
+                       ON t.id=r.turn_id AND t.actor=r.actor AND t.session_id=r.session_id
+                       WHERE r.actor=? AND r.session_id=? AND {clause}
+                       ORDER BY r.created_at DESC LIMIT 1""", (actor, sid, value)).fetchone()
+        if row:
+            return {**dict(row), "status": row["status"] or ("unknown" if row["turn_id"] else "pending")}
+
+    def record_turn(self, actor: str, session_id: str, turn_id: str, status: str = "running", *, user_text: str | None = None, relay=None) -> dict:
         stamp = now()
         with self.tx() as db:
+            if relay:
+                if relay.get("manual_retry"):
+                    db.execute("""INSERT INTO turn_timing(turn_id,session_id,at,manual_relay_retry)
+                                  VALUES (?,?,?,1)""", (turn_id, session_id, stamp))
+                # Claim and create the turn together. A lost response must never schedule it twice.
+                claimed = db.execute("""UPDATE work_relay SET turn_id=? WHERE actor=? AND session_id=? AND relay_id=?
+                    AND COALESCE(turn_id,'')=? AND EXISTS (SELECT 1 FROM chat_session WHERE actor=? AND id=?
+                        AND work_kind=? AND work_id=? AND COALESCE(json_extract(work_card,'$.type'),'') != 'opening')""",
+                    (turn_id, actor, session_id, relay["relay_id"], relay["turn_id"] or "",
+                     actor, session_id, relay["kind"], relay["order_id"]))
+                if not claimed.rowcount:
+                    raise Conflict("接续状态已变化，请刷新")
             if db.execute("SELECT 1 FROM chat_turn WHERE actor=? AND session_id=? AND status='running'", (actor, session_id)).fetchone():
                 raise Conflict("这个会话仍在执行，请先停止或等待结束")
             db.execute(

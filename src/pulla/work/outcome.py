@@ -8,6 +8,7 @@ LABELS = {
     "early_close": "提前结束",
     "no_original": "无交付原件",
     "fallback": "含自述替代",
+    "provisional": "含暂用待补原件",
     "skipped": "含跳过步骤",
 }
 
@@ -25,6 +26,8 @@ def summarize(steps, closed, receipts, *, ended):
             flags.add("skipped")
         if step["state"] != line.DONE:
             continue
+        if step["kind"] == "delivery" and (step.get("evidence") or {}).get("provisional") is True:
+            flags.add("provisional")
         if step["is_fallback"]:
             flags.add("fallback")
         if step["kind"] != "sub_order":
@@ -68,3 +71,31 @@ def archive_label(outcome):
     if extra := details(outcome):
         return "已归档 · " + extra
     return "已交付 · 已归档" if outcome and outcome["original_count"] else "已归档"
+
+
+def skill_completion(view):
+    """0 unfinished, 1 eligible completed order, 2 completed but excluded from ranking."""
+    if not view.get("goal_met"):
+        return 0
+    outcome = view.get("outcome") or {}
+    flags = set(outcome.get("flags", [])) | set(outcome.get("child_flags", []))
+    if not outcome.get("original_count") or flags & {"fallback", "no_original", "provisional", "unresolved"}:
+        return 2
+    return 1
+
+
+def actual_endpoint(steps, closed, receipts, history):
+    last = next((s for s in reversed(steps) if s["state"] == "done"), None)
+    if not last or not closed:
+        return ""
+    text = f"已交「{last['label']}」" if last["kind"] == "delivery" else f"办至「{last['label']}」"
+    actions = {s["id"] for s in closed if s["kind"] == "action"}
+    if any(r.get("status") == "unresolved" for r in receipts):
+        return text + " · 外部回执未决"
+    if actions:
+        # Moving steps off the line never retracts historical external effects.
+        if any(r.get("step") in actions for r in receipts) or any(
+                h.get("step") in actions and (h.get("value") or h.get("result") or h.get("closed")) for h in history):
+            return text + " · 已移出写回，请核对历史回执"
+        return text + " · 本单未执行后续写回"
+    return text

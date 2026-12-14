@@ -449,6 +449,10 @@ class HarnessApp:
         text = payload.get("text") or payload.get("message") or ""
         actor = self._actor(request)
         session_id = request.path_params["session_id"]
+        if payload.get("relay_id"):
+            return _ok(await run_in_threadpool(self.sessions.start_relay, actor, session_id,
+                                               payload["relay_id"], payload.get("retry_turn_id"),
+                                               payload.get("manual_retry") is True), 202)
         async_mode = bool(payload.get("async")) or request.query_params.get("async") == "1"
         if async_mode:
             return _ok(await run_in_threadpool(self.sessions.start_turn, actor, session_id, text,

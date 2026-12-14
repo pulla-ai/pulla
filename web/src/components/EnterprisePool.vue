@@ -280,7 +280,8 @@ onMounted(load);
                 <span>{{ item.current_version ? `v${item.current_version}` : t("skill.unpublished") }}</span>
                 <template v-if="item.usage_count">
                   <span class="dot-sep">·</span>
-                  <span>{{ item.unique_actors ? t("skill.usageWithActors", { count: item.usage_count, actors: item.unique_actors }) : t("skill.usageCount", { count: item.usage_count }) }}</span>
+                  <span v-if="item.completed_orders">{{ t("skill.completedCount", { count: item.completed_orders }) }}</span>
+                  <span v-else>{{ item.unique_actors ? t("skill.usageWithActors", { count: item.usage_count, actors: item.unique_actors }) : t("skill.usageCount", { count: item.usage_count }) }}</span>
                 </template>
               </div>
             </div>

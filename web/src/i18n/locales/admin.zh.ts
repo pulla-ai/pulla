@@ -341,6 +341,7 @@ export const adminZh = {
   "skill.emptyEnterpriseTitle": "还没有企业技能",
   "skill.emptyEnterpriseHint": "点击右上角「+ 发布技能」发布第一个不可变版本。",
   "skill.unpublished": "未发布",
+  "skill.completedCount": "曾在 {count} 张已完成工单中使用",
   "skill.usageCount": "已用 {count} 次",
   "skill.usageWithActors": "已用 {count} 次（{actors} 人）",
   "skill.mandatoryTag": "基础强推",

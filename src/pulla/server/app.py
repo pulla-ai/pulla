@@ -112,6 +112,7 @@ def create_app(
     from pulla.server.builder import builder_routes
     board = Workbench(harness, templates)
     harness.sessions.workbench = board
+    harness.skills.store.reconcile_usage(work)
 
     def _actor(request: Request) -> str:
         from pulla.auth import request_actor
@@ -431,7 +432,8 @@ def create_app(
 
     async def tool_metrics(request):
         _admin(request)
-        return JSONResponse({"tools": await run_in_threadpool(harness.sessions.store.tool_metrics)})
+        return JSONResponse({"tools": await run_in_threadpool(harness.sessions.store.tool_metrics),
+                             "turns": await run_in_threadpool(harness.sessions.store.recent_timings)})
 
     routes.insert(0, Route("/healthz", healthz))
     routes.insert(0, Route("/readyz", readyz))

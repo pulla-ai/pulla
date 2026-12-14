@@ -10,7 +10,7 @@ from __future__ import annotations
 from pulla.executor.attention import focus
 from pulla.executor.protocol import Delivery, Rejection
 from pulla.executor.surface import EngineSurface
-from pulla.work.errors import Conflict, Missing, OpeningConfirmationRequired
+from pulla.work.errors import Conflict, Missing
 
 # Tools an executor may call. Core write/verify tools are on the work order, not here.
 TOOL_SPECS = {
@@ -19,14 +19,14 @@ TOOL_SPECS = {
     "WorkTemplate": "看这个模块的办理线：每条线有哪些步骤、按什么顺序、每一步要交什么。",
     "OpenWork": "申请开一张工单。由本人在开单卡上确认终点后才真正开出。",
     "ReadWork": "读这张工单现在办到哪一步、还缺什么、下一步可以做什么。可传 revision 读取只读历史快照。上下文压缩后应先读它。",
-    "PutWorkSlot": "把文件交到当前待办节点，满足其必交文件声明。data 仅可选填一句 summary，正文与明细必须写在文件里。外部接口不可用或需自行解决/替代时也可直接提交文件推进。",
+    "PutWorkSlot": "把文件交到当前待办节点，满足其必交文件声明。可以主动声明 provisional=true 并写 provisional_note 待补说明。data 仅可选填一句 summary，正文与明细必须写在文件里。外部接口不可用或需自行解决/替代时也可直接提交文件推进。",
     "SkipWorkStep": "提议跳过当前可选步骤，填写 step 和 reason，由本人确认。",
     "PrepareWorkAction": "按当前节点的 proposal_schema 提供参数，生成变更预览。按当前会话授权返回待确认预览或外部执行回执，回执未知时只读对账。",
     "RefreshWorkSnapshot": "只读复查已完成的系统读取步骤，step 为原 capture 步骤 ID。用于提出登记建议或交接前核实现状，不替换原件、不改预览。",
     "CaptureWorkSlot": "调用当前节点绑定的外部接口读取数据并归档；如外部接口不可用或超时，可将其作为提示由你自行解决或改用 PutWorkSlot 提交文件。",
     "ConfirmWorkEvidence": "请本人在确认卡上认可当前待确认的内容。",
     "RedoWorkStep": "要求某一步重新办理。回执未知时先对账，下游已有真实写入时不能回退上游。",
-    "CloseWorkStep": "把这一步和它后面的步骤从本单移出。用户说办到这里就行时用。",
+    "CloseWorkStep": "对话中仅向本人提议移出这一步及以后步骤，须本人确认。step 是第一个不再办理的步骤。",
     "RestoreWorkStep": "把被移出的步骤接回线上。",
     "ReconcileWorkEffect": "一个对外动作发出后没有回执时，只读查远端实际状态，不会重发。",
     "PutWorkArtifact": "归档原始文件并返回 SHA-256，再用 PutWorkSlot 引用。",
@@ -49,6 +49,8 @@ def agent_work_view(view):
             return row
         from pulla.work.view import evidence_metadata
         item = {k: row[k] for k in ("id", "label", "state")}
+        if row.get("kind") == "delivery" and (row.get("evidence") or {}).get("provisional") is True:
+            item["provisional_note"] = str(row["evidence"].get("provisional_note") or "")
         if row.get("later_status"):
             item["later_status"] = row["later_status"]
         if row.get("kind") in {"action", "capture"}:
@@ -133,7 +135,9 @@ class HarnessAdapter:
                 Delivery(
                     order_id=order_id,
                     slot=arguments["slot"],
-                    data=arguments.get("data") or {},
+                    data={**(arguments.get("data") or {}),
+                          **({"provisional": True, "provisional_note": arguments.get("provisional_note")}
+                             if arguments.get("provisional") is True else {})},
                     files=arguments.get("files") or [],
                     uploads=arguments.get("uploads") or {},
                     kind=kind,

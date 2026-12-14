@@ -1,13 +1,14 @@
 <script setup lang="ts">
+import { describeFiles } from "../../utils/fileContract";
 import { domainText } from "../../workApi";
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
-import { request } from "../../api";
+import { api, request } from "../../api";
 import { t } from "../../i18n";
 import { post, routeLabel, type CatalogueItem, type WorkCard, type OpeningInput } from "../../workApi";
 
 const props = defineProps<{
   draftPreview?: {template: CatalogueItem; url: string; revision: number};
-  sid: string; card?: WorkCard | null; initialKind?: string; launch?: boolean; parentId?: string;
+  sid: string; batch?: boolean; card?: WorkCard | null; initialKind?: string; launch?: boolean; parentId?: string;
   parentKind?: string; ensureSession?: () => Promise<string>;
 }>();
 const emit = defineEmits<{
@@ -21,6 +22,12 @@ const preview = ref<WorkCard | null>(null);
 const error = ref("");
 const optionsLoading = ref(false);
 const busy = ref(false);
+// The second card can arrive after the first has mounted during a streamed reply.
+const chosenMode = ref<boolean>();
+const useAssistant = computed({
+  get: () => chosenMode.value ?? !props.batch,
+  set: (value: boolean) => { chosenMode.value = value; },
+});
 const highlights = ref<string[]>([]);
 const edited = new Set<string>();
 let optionRequest = 0;
@@ -130,16 +137,27 @@ async function act(action: "open" | "cancel") {
   error.value = "";
   try {
     if (action === "cancel") {
-      if (props.sid) await post("/api/work/open/cancel", { session_id: props.sid });
+      if (props.sid && lastCard) await post("/api/work/open/cancel", { session_id: props.sid, card_id: lastCard });
       emit("cancel"); return;
     }
     const sid = props.sid || await props.ensureSession?.();
     if (!sid) throw new Error(t("chat.createSessionFailed"));
-    const card = await post<WorkCard>("/api/work/open/preview", { ...input(), session_id: sid,
-      ...(props.sid && lastCard ? {expected_card_id: lastCard} : {}) });
-    lastCard = card.id;
-    await post("/api/work/open", { session_id: sid, card_id: card.id });
-    emit("changed", t("work.opening.relayOpened"), sid);
+    const existing = props.sid ? lastCard : (await api.getSession(sid)).work_card?.id;
+    if (!existing || edited.size || !props.sid) {
+      const card = await post<WorkCard>("/api/work/open/preview", { ...input(), session_id: sid, expected_card_id: existing || "" });
+      lastCard = card.id;
+      edited.clear();
+    }
+    const opened = await post<{relay_id?: string}>("/api/work/open", {
+      session_id: sid, card_id: lastCard, relay: useAssistant.value ? t("work.opening.relayOpened") : undefined,
+    });
+    if (opened.relay_id) {
+      // The server stores the instruction before we start. The session displays a
+      // retry action if this request fails, even after navigation or reload.
+      try { await api.startRelay(sid, opened.relay_id); }
+      catch { error.value = t("work.relayUnknown"); }
+    }
+    emit("changed", undefined, sid);
   } catch (e) {
     error.value = e instanceof Error ? e.message : t("work.operationFailed");
   } finally { busy.value = false; }
@@ -159,12 +177,15 @@ async function act(action: "open" | "cancel") {
       </div>
     </header>
 
+    <p v-if="card?.workspace_files?.length" class="muted" style="overflow-wrap:anywhere">
+      {{ t("work.associated", { files: card.workspace_files.join(t("work.listSep")) }) }}
+    </p>
     <div class="opening-fields">
       <label class="field">
         {{ t("work.opening.templateLabel") }}
         <select
           v-model="kind"
-          :disabled="launch" @change="changeTemplate"
+          :disabled="launch || !!card?.id" @change="changeTemplate"
         >
           <optgroup v-for="domain in domains" :key="domain" :label="domainText(domain)">
             <option v-for="tpl in items.filter((item) => item.domain === domain)" :key="tpl.kind" :value="tpl.kind">
@@ -224,7 +245,7 @@ async function act(action: "open" | "cancel") {
         <li v-for="(stepId, idx) in preview.steps" :key="stepId">
           <b>{{ idx + 1 }}</b>
           <strong>{{ preview.labels?.[stepId] || stepId }}</strong>
-          <span>{{ preview.expected_files?.[stepId]?.join(t("work.listSep")) }}</span>
+          <span>{{ describeFiles(preview.expected_files?.[stepId] || [], t("work.filesOr"), t("work.listSep")) }}</span>
         </li>
       </ul>
       <p class="muted opening-disclosure">
@@ -236,9 +257,13 @@ async function act(action: "open" | "cancel") {
 
     </div>
     <div v-if="!draftPreview" class="opening-foot">
+      <div class="assist-toggle">
+        <label><input type="radio" name="after-open" v-model="useAssistant" :value="true" />{{ t("work.autoContinue") }}</label>
+        <label><input type="radio" name="after-open" v-model="useAssistant" :value="false" />{{ t("work.manualContinue") }}</label>
+      </div>
       <small v-if="missing.length" class="opening-missing">{{ t("work.opening.stillMissing", { labels: missing.map(f => f.label).join(t("work.listSep")) }) }}</small>
       <button class="btn ghost" type="button" @click="act('cancel')">
-        {{ launch ? t("work.opening.cancelEphemeral") : card?.type === "opening" ? t("work.opening.cancelInChat") : t("work.cancel") }}
+        {{ batch ? t("work.dismissOne") : launch ? t("work.opening.cancelEphemeral") : card?.type === "opening" ? t("work.opening.cancelInChat") : t("work.cancel") }}
       </button>
       <button class="btn primary" type="submit" :disabled="busy || !ready">
         {{ busy ? t("work.opening.opening") : t("work.opening.confirmOpen") }}
@@ -248,6 +273,11 @@ async function act(action: "open" | "cancel") {
 </template>
 
 <style scoped>
+.assist-toggle { display:flex; flex-wrap:wrap; gap:4px 14px; flex:1 0 100%; font-size:12px; }
+.assist-toggle label { display:flex; gap:5px; align-items:center; cursor:pointer; padding-block:3px; }
+.assist-toggle input { margin:0; accent-color:var(--ink); }
+.opening-foot { flex-wrap:wrap; }
+
 .opening-deliverables { list-style: none; padding: 0; margin: 12px 0 0; }
 .opening-deliverables li { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 3px 9px; padding: 8px 0; font-size: 13px; overflow-wrap: anywhere; }
 .opening-deliverables li + li { border-top: 1px solid var(--line); }
@@ -287,7 +317,7 @@ async function act(action: "open" | "cancel") {
 @media (prefers-reduced-motion: reduce) { .opening-filled input, .opening-filled select { animation: none; } }
 .opening-panel > *, .opening-fields, .opening-panel .field { min-width: 0; }
 .opening-panel input, .opening-panel select { width: 100%; min-width: 0; box-sizing: border-box; }
-.opening-panel input[type="checkbox"] { width: auto; }
+.opening-panel input:is([type="checkbox"], [type="radio"]) { width: auto; }
 .opening-panel .form-grid-2 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
 .opening-deliverables span { overflow-wrap: anywhere; }
 .opening-head h3 {

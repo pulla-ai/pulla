@@ -12,6 +12,7 @@ const notes = computed(() => outcomeNotes(
 
 <template>
   <div v-if="notes.length" class="outcome-notes">
+    <strong v-if="outcome?.endpoint">{{ outcome.endpoint }}</strong>
     <span v-for="note in notes" :key="note" class="tag">{{ note }}</span>
   </div>
 </template>

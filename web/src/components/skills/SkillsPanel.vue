@@ -200,7 +200,8 @@ onMounted(load);
                 </template>
                 <template v-if="item.usage_count">
                   <span class="dot-sep">·</span>
-                  <span>{{ t("skill.usageCount", { count: item.usage_count }) }}</span>
+                  <span v-if="item.completed_orders">{{ t("skill.completedCount", { count: item.completed_orders }) }}</span>
+                  <span v-else>{{ t("skill.usageCount", { count: item.usage_count }) }}</span>
                 </template>
               </div>
             </div>
@@ -285,7 +286,8 @@ onMounted(load);
                 <span>{{ item.name }}</span>
                 <template v-if="item.usage_count">
                   <span class="dot-sep">·</span>
-                  <span>{{ t("skill.usageCount", { count: item.usage_count }) }}</span>
+                  <span v-if="item.completed_orders">{{ t("skill.completedCount", { count: item.completed_orders }) }}</span>
+                  <span v-else>{{ t("skill.usageCount", { count: item.usage_count }) }}</span>
                 </template>
               </div>
             </div>

@@ -422,6 +422,10 @@ class SessionService:
 
     def get(self, actor: str, session_id: str) -> dict:
         item = self.store.get(actor, session_id)
+        if getattr(self, "workbench", None):
+            item["work_queue"] = self.workbench.queue_summary(item.get("work_queue") or [])
+            if item.get("work_suggestion"):
+                item["work_suggestion"] = self.workbench.suggestion_status(actor, item)
         item.update(self.store.execution.session(actor, session_id))
         item["usage"] = load_usage(item.get("usage")) or None
         if item["usage"] and not item["usage"].get("context_source") and item["usage"].get("context_tokens"):
@@ -443,12 +447,15 @@ class SessionService:
         item["browser"] = self.browser.status()
         item["sdk_available"] = sdk_available()
         item["runtime"] = item.get("runtime") or "docker"
-        work_id = item.get("work_id")
+        work_id = item.get("work_id") if (item.get("work_card") or {}).get("type") != "opening" else None
         work_kind = item.get("work_kind")
         item["work"] = None
         if work_id and work_kind and self.work is not None:
             try:
                 item["work"] = self.work.read(actor, work_kind, work_id)
+                relay = self.store.work_relay(actor, session_id, oid=work_id)
+                if relay and relay["revision"] == item["work"]["revision"]:
+                    item["work_relay"] = relay
                 if getattr(self, "workbench", None):
                     recs = self.skills.work_skills(actor, item["work"], workspace=workspace)
                     names = [s["name"] for s in recs]
@@ -801,6 +808,19 @@ class SessionService:
     def start_turn(self, actor: str, session_id: str, text: str, *, include_session=True) -> dict:
         return self.run_turn(actor, session_id, text, wait=False, include_session=include_session)
 
+    def start_relay(self, actor, sid, relay_id, retry_turn_id=None, manual_retry=False):
+        pending = self.store.work_relay(actor, sid, key=relay_id)
+        if not pending:
+            raise Missing("没有这条接续请求")
+        pending["manual_retry"] = manual_retry
+        if pending["turn_id"] and not (pending["status"] in {"error", "cancelled", "interrupted", "stopped", "paused"}
+                                      and retry_turn_id == pending["turn_id"]):
+            return {"turn_id": pending["turn_id"], "status": pending["status"], "session_id": sid}
+        view = self.work.read(actor, pending["kind"], pending["order_id"])
+        if pending["revision"] != view["revision"]:
+            raise Conflict("工单已经更新，不再接续旧请求")
+        return self.run_turn(actor, sid, pending["instruction"], wait=False, include_session=False, relay=pending)
+
     def start_new(self, actor: str, text: str, *, title: str = "", wait: bool = False) -> dict:
         created = self.create(actor, title=title)
         return self.run_turn(actor, created["id"], text, wait=wait)
@@ -814,6 +834,7 @@ class SessionService:
         wait: bool = True,
         include_session: bool = True,
         non_interactive: bool = False,
+        relay=None,
     ) -> dict:
         text = (text or "").strip()
         if not text:
@@ -823,7 +844,7 @@ class SessionService:
         with self._lock:
             if self._running.get(session_id):
                 raise Conflict("这个会话仍在执行，请先停止或等待结束")
-            self.store.record_turn(actor, session_id, turn_id, user_text=text)
+            self.store.record_turn(actor, session_id, turn_id, user_text=text, relay=relay)
             gen = self._session_generations.get(session_id, 0) + 1
             self._session_generations[session_id] = gen
             self._turn_generations[turn_id] = gen
@@ -925,6 +946,8 @@ class SessionService:
         frozen = None
         result = {}
         turn_started_iso = stamp_now()
+        from pulla.sessions.timing import TurnTiming
+        timing = TurnTiming()
         turn_started_wall = time.time()
         progress_state: dict = {
             "action": _readable_action_for_phase("preparing"),
@@ -950,7 +973,10 @@ class SessionService:
             self._ensure_sdk_roots()
             workspace = Workspace(item["workspace"])
             self.skills.materialize(actor, workspace)
-            bound = self.work.read(actor, item["work_kind"], item["work_id"]) if self.work and item.get("work_id") else {}
+            # While reviewing another draft, do not give this turn the previous
+            # order's writable tools, even though cancel can return to that order.
+            drafting = (item.get("work_card") or {}).get("type") == "opening"
+            bound = self.work.read(actor, item["work_kind"], item["work_id"]) if self.work and item.get("work_id") and not drafting else {}
             progress_state["pending_external"] = _pending_external_snapshot(bound)
             progress_state["action"] = _readable_action_for_phase("tools")
             with self._lock:
@@ -960,7 +986,7 @@ class SessionService:
             events.emit("progress", dict(progress_state))
             try:
                 frozen = {"services": [], "tools": []} if item.get("source") == "connector_studio" else run_blocking(lambda: self.mcp.freeze(actor, work_tools=bound.get("readonly_tools", ()), readonly_only=True)
-                                      if bound or item.get("builder_id") else self.mcp.freeze(actor),
+                                      if bound or drafting or item.get("builder_id") else self.mcp.freeze(actor),
                                       timeout=MCP_PREPARE_SECONDS, discard=self.mcp.close_freeze)
             except TimeoutError:
                 scope.check()
@@ -979,7 +1005,7 @@ class SessionService:
                 "runtime": runtime.name,
             }
             work = None
-            if item.get("work_id") and item.get("work_kind"):
+            if not drafting and item.get("work_id") and item.get("work_kind"):
                 work = {"order_id": item["work_id"], "kind": item["work_kind"]}
             request = chat_request(
                 session_id=session_id,
@@ -1011,6 +1037,7 @@ class SessionService:
                 turn_id=turn_id,
                 intended_kind=item.get("intended_template_kind"),
                 opening_card=item.get("work_card"),
+                opening_queue=item.get("work_queue"),
             )
 
             request.turn_id = turn_id
@@ -1063,6 +1090,7 @@ class SessionService:
                     from pulla.executor.attention import focus
                     attention = focus(self.work.read(actor, work["kind"], work["order_id"]))
                     self.store.append(actor, session_id, "system", {"kind":"compact_work", "text":"上下文已整理，已自动对齐当前待办步骤。" + attention})
+                timing.observe(event)
                 payload = event.public()
                 if event.type == "permission" and payload["data"].get("kind") == "question":
                     data = payload["data"]
@@ -1119,6 +1147,7 @@ class SessionService:
                         except Exception:
                             pass
 
+            @timing.waiting()
             def wait_for_answer(event, link=None):
                 from time import monotonic
                 deadline = monotonic() + PERMISSION_TIMEOUT
@@ -1246,6 +1275,7 @@ class SessionService:
                     )
 
             controller = TurnController(emit=emit, decide=decide, ask=ask, interact=interact, should_stop=should_stop)
+            timing.prepared_ms = timing.elapsed()
             result = runtime.run(request, controller)
         except Exception as exc:
             if scope.cancelled.is_set() or scope.stopped():
@@ -1275,6 +1305,11 @@ class SessionService:
 
         was_stopped = self._running.get(session_id) != turn_id or turn_id in self._stops
         if was_stopped:
+            try:
+                self.store.record_tool_metrics(actor, session_id, turn_id, result.get("tool_trace") or [],
+                                               timing=timing.snapshot(result, "stopped"))
+            except Exception:
+                LOGGER.info("stop metrics not recorded", exc_info=True)
             return {"status": "stopped", "text": "", "tool_trace": []}
         if suspended.is_set() and not was_stopped:
             result.update(status="paused", text=PENDING_CONFIRMATION, error_code="confirmation_pending")
@@ -1311,7 +1346,8 @@ class SessionService:
                 break
         try:
             self.store.maybe_autotitle(actor, session_id, user_text, result.get("text") or "")
-            self.store.record_tool_metrics(actor, session_id, turn_id, result.get("tool_trace") or [])
+            self.store.record_tool_metrics(actor, session_id, turn_id, result.get("tool_trace") or [],
+                                           timing=timing.snapshot(result, status))
         except Exception:
             LOGGER.warning("turn metadata not recorded session=%s turn=%s", session_id, turn_id, exc_info=True)
         if result.get("usage"):
@@ -1588,11 +1624,20 @@ class SessionService:
         for uid, sender, kind, oid, revision, stamp in self.store.handoffs(actor):
             # No title, content, dialogue or access grant travels with the link.
             nid = f"handoff:{uid}"
+            endpoint = ""
+            if getattr(self, "workbench", None):
+                try:
+                    outcome = self.workbench.ledger.archived_outcome(actor, kind, oid, revision)
+                    endpoint = outcome.get("endpoint", "")
+                    if "provisional" in outcome["flags"] + outcome["child_flags"]:
+                        endpoint = (endpoint + " · " if endpoint else "") + "含暂用待补原件"
+                except (Missing, PermissionError):
+                    pass
             items.append({
                 "id": nid, "kind": "archive_handoff", "session_id": None,
                 "work_kind": kind, "work_id": oid, "revision": revision,
                 "title": f"{sender} 请你承接归档原件",
-                "body": f"在台账查看修订 #{revision}，按需继续办理",
+                "body": (endpoint + " · " if endpoint else "") + f"在台账查看修订 #{revision}，按需继续办理",
                 "created_at": stamp, "read": nid in read_ids, "urgent": False,
             })
         items.sort(key=lambda item: (item["urgent"], item["created_at"]), reverse=True)

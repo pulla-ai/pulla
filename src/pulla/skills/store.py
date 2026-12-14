@@ -183,6 +183,29 @@ class SkillStore(SqliteStore):
                 (actor, session_id or "", skill_name, source or "", version, 1 if ok else 0, stamp, order_id, work_kind, int(order_completed)),
             )
 
+    def reconcile_usage(self, work):
+        """Older usage rows only recorded goal_met. Recheck those orders once."""
+        from pulla.work.outcome import skill_completion
+        marker = "pulla.skills.outcome"
+        with self.tx(False) as db:
+            if db.execute("SELECT 1 FROM schema_migrations WHERE module=? AND version=1", (marker,)).fetchone():
+                return
+            orders = db.execute("""SELECT DISTINCT actor,work_kind,order_id FROM skill_usage
+                                   WHERE order_completed=1 AND source='enterprise' AND order_id IS NOT NULL""").fetchall()
+        updates = []
+        for actor, kind, oid in orders:
+            try:
+                completed = skill_completion(work.store(kind).read_view(actor, oid))
+            except (Missing, PermissionError, ValueError):
+                completed = 0
+            if completed != 1:
+                updates.append((completed, kind, oid))
+        with self.tx() as db:
+            for params in updates:
+                db.execute("""UPDATE skill_usage SET order_completed=?
+                              WHERE work_kind=? AND order_id=? AND order_completed=1""", params)
+            db.execute("INSERT INTO schema_migrations VALUES(?,1,?) ON CONFLICT DO NOTHING", (marker, now()))
+
     def set_order_completed(self, kind, oid, completed):
         with self.tx() as db:
             db.execute("UPDATE skill_usage SET order_completed=? WHERE work_kind=? AND order_id=? AND order_completed != ?",

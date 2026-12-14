@@ -2,7 +2,19 @@
 from pathlib import PurePosixPath
 
 
+def alternatives(pattern):
+    return tuple(part.strip() for part in pattern.split("|"))
+
+
+def describe_files(patterns):
+    return "、".join(" 或 ".join(alternatives(p)) for p in patterns)
+
+
 def valid_declaration(value):
+    return isinstance(value, str) and all(_valid_part(p) for p in alternatives(value))
+
+
+def _valid_part(value):
     if not isinstance(value, str):
         return False
     value = value.strip()
@@ -20,9 +32,8 @@ def require_files(values, label):
 
 def missing_files(expected, files):
     names = [PurePosixPath(str(f.get("filename") or "")).name.lower() for f in files]
-    missing = []
-    for pattern in expected:
-        pat = pattern.strip().lower()
+    def matches(part):
+        pat = part.lower()
         if pat.startswith("*.") or pat.startswith("."):
             suffix = pat[1:] if pat.startswith("*") else pat
             match = any(name.endswith(suffix) for name in names)
@@ -30,12 +41,28 @@ def missing_files(expected, files):
             match = pat in names
         else:
             match = any(name == pat or PurePosixPath(name).stem == pat for name in names)
-        if not match:
-            missing.append(pattern)
-    return missing
+        return match
+
+    return [p for p in expected if not any(matches(part) for part in alternatives(p))]
+
+
+def sample_names(expected, slot):
+    """A rehearsal needs one alternative per clause, never a file for every option."""
+    candidates = dict.fromkeys(output_filename(p, slot) for clause in expected for p in alternatives(clause))
+    covers = {name: set(expected) - set(missing_files(expected, [{"filename": name}])) for name in candidates}
+    remaining = set(expected)
+    samples = []
+    while remaining:
+        best = max(covers, key=lambda name: len(covers[name] & remaining))
+        if not covers[best] & remaining:
+            raise ValueError("无法为必交文件生成预演样本")
+        samples.append(best)
+        remaining -= covers[best]
+    return samples
 
 
 def output_filename(pattern, slot):
+    pattern = alternatives(pattern)[0]
     if pattern.startswith("*."):
         return slot + pattern[1:]
     if pattern.startswith("."):

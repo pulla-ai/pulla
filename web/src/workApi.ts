@@ -110,6 +110,7 @@ export interface OrderBrief {
   owner?: string;
 }
 export interface WorkCard {
+  workspace_files?: string[];
   visibility?: "enterprise_archive" | "private";
   opening_fields?: Field[];
   ready?: boolean;

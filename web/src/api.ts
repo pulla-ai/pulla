@@ -328,6 +328,9 @@ export const api = {
   renameSession: (id: string, title: string) =>
     request<ChatSessionDetail>(`/api/sessions/${id}`, { method: "PATCH", body: JSON.stringify({ title }) }),
   deleteSession: (id: string, ifEmpty = false) => request<{ ok: boolean; id: string }>(`/api/sessions/${id}${ifEmpty ? "?if_empty=1" : ""}`, { method: "DELETE" }),
+  startRelay: (id: string, relay_id: string, retry_turn_id?: string | null, manual_retry = false) =>
+    request<{ turn_id: string; status: string }>(`/api/sessions/${id}/messages?ack=1`,
+      { method: "POST", body: JSON.stringify({ relay_id, retry_turn_id, manual_retry }) }),
   sendChat: (id: string, text: string, asyncMode = false) =>
     request<ChatMessageResult & { turn_id?: string; status?: string; session_id?: string }>(
       `/api/sessions/${id}/messages${asyncMode ? "?ack=1" : ""}`,
@@ -793,6 +796,12 @@ export type ChatSessionDetail = ChatSessionSummary & Partial<SessionPermission> 
   builder_sandbox?: boolean;
   intended_template_kind?: string;
   work_card?: import("./workApi").WorkCard;
+  work_queue?: {id: string; kind: string; title: string; intent: string; order_id?: string; ready?: boolean}[];
+  work_suggestion?: {
+    id: string; action: "finish" | "handoff"; order_id: string; subject: string; label?: string;
+    recipient?: string; reason?: string; removed?: string[]; result?: "dismissed" | "sent" | "finished" | "stale" | "unavailable"; revision: number; current_revision?: number;
+  };
+  work_relay?: {relay_id: string; revision: number; instruction: string; status: string; turn_id?: string | null};
   browser_used?: number | boolean;
   runtime?: string;
   sdk_available?: boolean;
@@ -861,6 +870,7 @@ export type ChatMessageResult = {
 };
 
 export type AccountSkill = {
+  completed_orders?: number;
   name: string;
   title: string;
   description: string;

@@ -7,6 +7,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 from pulla.work import line
+from pulla.work.file_contract import alternatives, sample_names
 from pulla.work.declaration import load_pack
 from pulla.work.errors import Conflict, Missing
 from pulla.work.hashing import fingerprint, pack
@@ -65,7 +66,7 @@ class Forge:
 
     @staticmethod
     def output_spec(body, name, spec):
-        files = [f for slot in body.get("slots", []) if slot.get("handler") == name
+        files = [alternatives(f)[0] for slot in body.get("slots", []) if slot.get("handler") == name
                  for f in (slot.get("expected_files") or []) if isinstance(f, str)]
         if not files:
             return spec
@@ -260,7 +261,8 @@ class Forge:
                     prod_issues.append({"code":"prod_address","connector_id":system["id"],"message":system["name"] + " 尚未配置生产地址"})
                 if seal:
                     body["forged_handlers"][slot["handler"]] = latest
-                expected_json = any(f.lower().endswith(".json") for f in slot.get("expected_files", []) if isinstance(f, str))
+                expected_json = any(all(p.lower().endswith(".json") for p in alternatives(group))
+                                    for group in slot.get("expected_files", []) if isinstance(group, str))
                 checked_json = tool["default_output_file"].lower().endswith(".json")
                 if self.verified_connector(tool) and (not expected_json or checked_json):
                     verified.add(slot["handler"])
@@ -331,18 +333,8 @@ class Forge:
                     if line.current(doc) != step:
                         raise ValueError("路线中的步骤无法按声明顺序办理")
                     spec_slot = pack_obj.slot(step)
-                    synth_files = []
-                    for pat in spec_slot.expected_files:
-                        clean = str(pat or "").strip()
-                        if not clean:
-                            continue
-                        if clean.startswith("*."):
-                            fname = "sample" + clean[1:]
-                        elif clean.startswith("."):
-                            fname = "sample" + clean
-                        else:
-                            fname = clean.replace("*", "sample").replace("?", "x")
-                        synth_files.append({"filename": fname, "sha256": "0" * 64})
+                    synth_files = [{"filename": name, "sha256": "0" * 64}
+                                   for name in sample_names(spec_slot.expected_files, step)]
                     value = {"data": {"test": True}, "files": synth_files}
                     if step in doc["actions"]:
                         line.begin(doc, labels, step, "contract-check")

@@ -172,6 +172,7 @@ class SkillService:
             mandatory["file_count"] = len(self._file_index(actor, mandatory))
             stat = usage.get(mandatory["name"])
             mandatory["usage_count"] = stat["loads"] if stat else 0
+            mandatory["completed_orders"] = stat["completed_orders"] if stat else 0
             mandatory["last_used_at"] = stat["last_used_at"] if stat else None
             items.append(mandatory)
             seen.add(mandatory["name"])
@@ -181,6 +182,8 @@ class SkillService:
             item = self._resolve(actor, record)
             item["file_count"] = len(self._file_index(actor, item))
             stat = usage.get(item["name"])
+            if item.get("source") == "enterprise":
+                item["completed_orders"] = stat["completed_orders"] if stat else 0
             item["usage_count"] = stat["loads"] if stat else 0
             item["last_used_at"] = stat["last_used_at"] if stat else None
             items.append(item)

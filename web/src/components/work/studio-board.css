@@ -381,5 +381,7 @@
 }
 
 .skill-choice input { width: 100%; }
-.file-declaration-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) auto; align-items: end; gap: 6px; }
+.file-group { display: grid; gap: 6px; padding-block: 8px; border-bottom: 1px solid var(--line); }
+.file-group > button { justify-self: start; }
+.file-declaration-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 6px; }
 .file-declaration-row .field { margin: 0; }

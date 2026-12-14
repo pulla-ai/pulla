@@ -9,6 +9,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from pulla.templates.board import operate
+from pulla.work.file_contract import sample_names
 from pulla.templates.rehearsal import rehearsal_pack, sub_order_samples
 from pulla.work.declaration import load_pack
 from pulla.work.errors import Conflict
@@ -94,7 +95,7 @@ def run_trial(board, actor, tid, data):
             svc.put(actor, child["kind"], child["order_id"], "sample", uploads={
                 "sub_order_preview.txt": "仅模拟子单归档与父单联动；未运行真实子模板，也未执行外部操作。".encode()})
         elif op == "deliver":
-            uploads = {name: "工单模板预演示例".encode() for name in pack.slot(step).expected_files} if visual else {}
+            uploads = {name: "工单模板预演示例".encode() for name in sample_names(pack.slot(step).expected_files, step)} if visual else {}
             svc.put(actor, pack.kind, oid, step, data=data.get("data"), uploads=uploads)
         elif op == "capture" and visual:
             svc.capture(actor, pack.kind, oid, step, data.get("proposal"))

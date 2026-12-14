@@ -19,8 +19,8 @@ from pulla.work import archive, connector_files, line, preview, view as policy
 from pulla.work.outcome import archive_label
 from pulla.work.errors import Conflict, OpeningConfirmationRequired
 from pulla.work.hashing import fingerprint, pack
-from pulla.work.file_contract import require_files, missing_files as _missing_expected_files
-from pulla.work.pack import ActionResult, BusinessPack, content
+from pulla.work.file_contract import describe_files, require_files, missing_files as _missing_expected_files
+from pulla.work.pack import ActionResult, BusinessPack
 from pulla.work.records import RecordStore, deletion_receipt, now
 
 MAX_ARTIFACT = 64 * 1024**2
@@ -337,6 +337,8 @@ class Store(RecordStore):
 
     def put(self, actor, order_id, slot, data=None, files=None, uploads=None):
         files = list(files or [])
+        provisional = (data or {}).get("provisional") is True
+        note = str((data or {}).get("provisional_note") or "").strip()
         data = {key: str(value) for key, value in (data or {}).items() if key in {"summary", "source", "submitted_by"} and value}
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
@@ -369,7 +371,7 @@ class Store(RecordStore):
             missing_files = _missing_expected_files(spec.expected_files, stored)
             if missing_files:
                 received_names = [PurePosixPath(str(f.get("filename") or "")).name for f in stored if f.get("filename")]
-                msg = f"还没放：{'、'.join(missing_files)}"
+                msg = f"还没放：{describe_files(missing_files)}"
                 if received_names:
                     msg += f"（当前收到：{'、'.join(received_names)}）"
                 raise ValueError(msg)
@@ -379,6 +381,10 @@ class Store(RecordStore):
                 )
             if pack_obj.normalize:
                 data = pack_obj.normalize(doc, slot, data, stored, read, lambda value: save(pack(value).encode()))
+            if provisional:
+                if spec.kind != "delivery" or not note:
+                    raise ValueError("仅普通文件交付可标为暂用，请填写待补说明")
+                data = {**data, "provisional": True, "provisional_note": note}
             value = dict(data=data, files=stored, provenance="self_reported")
             old = doc["slots"].get(slot)
             if old and all(old.get(k) == v for k, v in value.items()):

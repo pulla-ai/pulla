@@ -8,7 +8,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 import re
 from urllib.parse import unquote, urlsplit
 
-from pulla.work.file_contract import missing_files, output_filename
+from pulla.work.file_contract import alternatives, describe_files, missing_files, output_filename
 
 MAX_FILE_BYTES = 16 * 1024**2
 MAX_FILES = 20
@@ -93,10 +93,15 @@ def slim_receipt(data, files):
 
 def json_names(expected, files, step):
     missing = missing_files(expected, files)
-    names = [output_filename(p, step) for p in missing if not files or p.lower().endswith(".json")]
+    names = []
+    for pattern in missing:
+        choices = alternatives(pattern)
+        selected = next((p for p in choices if p.lower().endswith(".json")), None)
+        if selected or not files:
+            names.append(output_filename(selected or choices[0], step))
     unmatched = missing_files(expected, [*files, *({"filename": n} for n in names)])
     if unmatched:
-        raise ValueError("连接器缺少节点约定的原件：" + "、".join(unmatched))
+        raise ValueError("连接器缺少节点约定的原件：" + describe_files(unmatched))
     return list(dict.fromkeys(names))
 
 
@@ -104,7 +109,7 @@ def download_name(declarations, step, content_type, index=1):
     content_type = content_type.partition(";")[0].strip().lower()
     ext = mimetypes.guess_extension(content_type) or ".bin"
     choices = []
-    for pattern in declarations:
+    for pattern in (part for group in declarations for part in alternatives(group)):
         if pattern.lower().endswith(".json"):
             continue
         name = output_filename(pattern, step) if "." in pattern else pattern + ext
@@ -123,8 +128,8 @@ def resolve_download_name(header_name, declarations, step, content_type):
         except ValueError:
             clean = None
         if clean:
-            non_json = [p for p in declarations if not p.lower().endswith(".json")]
-            if not non_json or not missing_files(non_json, [{"filename": clean}]):
+            non_json = [p for group in declarations for p in alternatives(group) if not p.lower().endswith(".json")]
+            if not non_json or any(not missing_files([p], [{"filename": clean}]) for p in non_json):
                 return clean
     return download_name(declarations, step, content_type)
 

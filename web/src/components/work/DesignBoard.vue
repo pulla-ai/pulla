@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { fileParts, validFiles } from "../../utils/fileContract";
+import { validFiles } from "../../utils/fileContract";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from "vue-router";
 import { api, request } from "../../api";
@@ -483,13 +483,17 @@ function remove() {
   drawer.value = "";
 }
 
-function setFilePart(index: number, key: 'name' | 'suffix', value: string) {
+function setDeclaration(index: number, value: string) {
   const values = [...(lamp.value.expected_files || [])];
-  const parts = fileParts(values[index] || '');
-  parts[key] = value.trim();
-  const suffix = parts.suffix ? '.' + parts.suffix.replace(/^\*?\./, '') : '';
-  values[index] = parts.name ? parts.name + suffix : suffix ? '*' + suffix : '';
+  values[index] = value;
   lamp.value.expected_files = values;
+}
+function editFileOption(index: number, option: number, value?: string) {
+  const choices = (lamp.value.expected_files?.[index] || "").split("|");
+  if (value === undefined) choices.splice(option, 1);
+  else choices[option] = value;
+  if (choices.length) setDeclaration(index, choices.join("|"));
+  else lamp.value.expected_files = lamp.value.expected_files.filter((_: string, i: number) => i !== index);
 }
 const fileDeclarationsReady = computed(() => !!draft.value.slots?.length && draft.value.slots.every((s: Config) => s.kind === "sub_order" || validFiles(s.expected_files)));
 
@@ -923,10 +927,18 @@ const switchOptions = computed<Record<string, string>>(() => ({
             <section v-if="lamp.kind !== 'sub_order'" class="required-files" :class="{ invalid: !validFiles(lamp.expected_files) }">
               <strong>{{ t("studio.board.requiredFilesTitle") }} <span class="required-mark">*</span></strong>
               <p class="hint">{{ t("studio.board.requiredFilesHint") }}</p>
-              <div v-for="(pattern, index) in (lamp.expected_files?.length ? lamp.expected_files : [''])" :key="index" class="file-declaration-row">
-                <label class="field">{{ t("studio.board.fileNameLabel") }}<input :value="fileParts(pattern).name" :placeholder="t('studio.board.fileNamePlaceholder')" @input="setFilePart(Number(index), 'name', ($event.target as HTMLInputElement).value)" /></label>
-                <label class="field">{{ t("studio.board.fileSuffixLabel") }}<input :value="fileParts(pattern).suffix" :placeholder="t('studio.board.fileSuffixPlaceholder')" @input="setFilePart(Number(index), 'suffix', ($event.target as HTMLInputElement).value)" /></label>
-                <button v-if="lamp.expected_files?.length > 1 || pattern" type="button" class="btn ghost compact" :aria-label="t('studio.board.removeFileAria')" @click="lamp.expected_files = (lamp.expected_files || []).filter((_: string, i: number) => i !== Number(index))">×</button>
+              <div v-for="(pattern, index) in (lamp.expected_files?.length ? lamp.expected_files : [''])" :key="index" class="file-group">
+                <div v-for="(value, option) in String(pattern).split('|')" :key="option" class="file-declaration-row">
+                  <label class="field">
+                    {{ option ? t("studio.board.orPattern") : t("studio.board.filePattern", { n: Number(index) + 1 }) }}
+                    <input :value="value" :placeholder="option ? '*.csv' : '*.xlsx'"
+                      @input="editFileOption(Number(index), option, ($event.target as HTMLInputElement).value)" />
+                  </label>
+                  <button v-if="lamp.expected_files?.length > 1 || pattern" type="button" class="btn ghost compact"
+                    :aria-label="t('studio.board.removeFileAria')" @click="editFileOption(Number(index), option)">×</button>
+                </div>
+                <button type="button" class="btn ghost compact" :disabled="!validFiles([String(pattern)])"
+                  @click="setDeclaration(Number(index), pattern + '|')">{{ t("studio.board.addOption") }}</button>
               </div>
               <button class="btn ghost compact" @click="lamp.expected_files = [...(lamp.expected_files?.length ? lamp.expected_files : ['']), '']">{{ t("studio.board.addFileBtn") }}</button>
               <p v-if="!validFiles(lamp.expected_files)" class="error">{{ t("studio.board.invalidFilesError") }}</p>

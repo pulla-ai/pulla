@@ -13,6 +13,7 @@ from pulla.browser.runtime import BROWSER_TOOLS, BrowserNotReady, UnavailableBro
 from pulla.harness.session import Session, SessionProfile, ToolDenied
 from pulla.mcp.client import McpError
 from pulla.sessions.workspace import Workspace, WorkspaceError
+from pulla.work.outcome import skill_completion
 from pulla.work.errors import Conflict, Missing
 
 CHAT_PROMPT = """
@@ -281,7 +282,7 @@ class ChatHandler:
                     binding = getattr(self, "work_binding", None) or {}
                     self.skills.record_usage(
                         self.actor,
-                        order_id=binding.get("order_id"), work_kind=binding.get("kind"), order_completed=bool(binding.get("goal_met")),
+                        order_id=binding.get("order_id"), work_kind=binding.get("kind"), order_completed=skill_completion(binding),
                         name=item["name"],
                         session_id=self.session_id,
                         source=str(item.get("source") or ""),

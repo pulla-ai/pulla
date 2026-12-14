@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 from pulla.harness.runtime import (
-    ConversationRuntime,
     ModelCredential,
     PermissionDecision,
     TurnController,
@@ -53,6 +52,7 @@ _READONLY_TOOLS = frozenset({
     "ReadWorkspaceFile",
     "ReadWork",
     "ListWorkTemplates",
+    "ListAvailableActions",
     "SearchWorkLedger",
     "ReadArchivedWork",
     "ListSkills",
@@ -237,7 +237,6 @@ class SdkRuntime:
         sdk_session_id = request.sdk_session_id
         roots = self._workspace_roots(request)
         session_allows = request.session_allows
-        pending: dict[str, asyncio.Future] = {}
         host_ws_str = str(request.workspace.resolve()) if request.workspace else ""
         host_data_str = str(request.data_root.resolve()) if request.data_root else ""
 
@@ -762,6 +761,9 @@ class SdkRuntime:
             "sdk_session_id": None if reset_sdk else (sdk_session_id if not failed else request.sdk_session_id),
             "reset_sdk_session": reset_sdk,
             "usage": stream_state.get("usage"),
+            "model_api_ms": stream_state.get("model_api_ms"),
+            "model_stream_ms": stream_state.get("model_stream_ms"),
+            "model_requests": len(stream_state.get("_req_usage") or {}) or None,
             "compacted": stream_state.get("compacted"),
             "tasks": list(native.tasks.values()),
             "error_code": failure_code if failed else None,
@@ -917,7 +919,7 @@ def _summarize_tool_output(name: str, value, *, ok: bool = True) -> str:
             return "模板体检通过，可预演发布" if not issues else f"模板体检发现 {len(issues)} 项待补"
         if short == "ListWorkTemplates":
             tpls = parsed.get("templates") or []
-            return f"共 {len(tpls)} 类已发布工单模板"
+            return f"本页 {len(tpls)} 类，共 {parsed.get('total', len(tpls))} 类已发布工单模板"
         if short == "ListEnterpriseConnectors":
             if "connectors" in parsed:
                 items = parsed.get("connectors") or []
@@ -1018,6 +1020,12 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
     # StreamEvent / partial text
     if typ in {"StreamEvent", "PartialAssistantMessage"} or typ == "stream_event":
         event = getattr(message, "event", None) or (message.get("event") if isinstance(message, dict) else None)
+        if isinstance(event, dict):
+            if event.get("type") == "message_start":
+                state["_stream_start"] = time.monotonic()
+            elif event.get("type") == "message_stop" and "_stream_start" in state:
+                ms = round((time.monotonic() - state.pop("_stream_start")) * 1000)
+                state["model_stream_ms"] = state.get("model_stream_ms", 0) + ms
         thinking = _delta_thinking(event)
         if thinking:
             if not state.get("in_thinking"):
@@ -1167,6 +1175,9 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
         return
     if typ in {"ResultMessage", "result"}:
         state["result_received"] = True
+        elapsed = message.get("duration_api_ms") if isinstance(message, dict) else getattr(message, "duration_api_ms", None)
+        if isinstance(elapsed, (int, float)) and elapsed >= 0:
+            state["model_api_ms"] = int(elapsed)
         usage = getattr(message, "usage", None) or (message.get("usage") if isinstance(message, dict) else None)
         model_usage = (
             getattr(message, "model_usage", None)

@@ -2,6 +2,14 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.2.7] - 2026-12-14
+
+### Highlights
+
+- **Template Preview, Work Inbox & Action Proposals**: Added `TemplatePreview.vue`, work inbox tests (`tests/test_work_inbox.py`), and `src/pulla/server/work_actions.py` (`options`, `available`, `propose`) to bind `finish` and `handoff` proposals to specific order revisions with explicit human HTTP confirmation; added personal active-order search (`scope=mine`), stale/cancelled opening-card rejection (`409`), and isolated retry recovery after return-step continuation failures (`docs/PULLA_EXPERIENCE_VALIDATION.md`).
+- **File Contract Alternatives & Outcome Endpoints**: Extended `src/pulla/work/file_contract.py` (`alternatives`, `describe_files`, `sample_names`, `output_filename`, `require_capture_data`) and `web/src/utils/fileContract.ts` for single-choice filename alternatives (`|`) and capture payload validation; added `skill_completion` and `actual_endpoint` in `src/pulla/work/outcome.py` so early-closed orders report exact endpoints without unverified writeback claims and exclude unresolved, fallback, or zero-original orders from skill completion counts.
+- **Turn Timing Breakdown, Workbench & Validation Reports**: Added `TurnTiming` (`src/pulla/sessions/timing.py`) to measure preparation, first feedback, model stream, tool execution, and wait durations without capturing user content; updated `workbench.py`, `SessionPane.vue`, `Workbench.vue`, `LampTrack.vue`, `LedgerPage.vue`, `OpeningCard.vue`, and MCP App bundles (`web/mcp-apps/card.ts`), and added `docs/PULLA_EXPERIENCE_VALIDATION.md` and `docs/SHENGCHANG_PILOT_REPORT.md`.
+
 ## [0.2.6] - 2026-12-13
 
 ### Highlights

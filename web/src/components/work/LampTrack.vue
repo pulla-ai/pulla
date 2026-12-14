@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { missingFiles } from "../../utils/fileContract";
+import { missingFiles, describeFiles } from "../../utils/fileContract";
 import EvidenceTime from "./EvidenceTime.vue";
 import { downloadFile } from "../../api";
 import { computed, nextTick, ref, watch } from "vue";
@@ -43,6 +43,8 @@ const props = defineProps<{
   card?: WorkCard | null;
   sid?: string;
   expanded?: boolean;
+  running?: boolean;
+  waitingForUser?: boolean;
   trial?: string;
 }>();
 const emit = defineEmits<{ changed: [relay?: string, focused?: Order]; result: [value: Order]; deleted: [] }>();
@@ -50,6 +52,8 @@ const emit = defineEmits<{ changed: [relay?: string, focused?: Order]; result: [
 const snapshot = ref<Order | null>(null);
 const selected = ref("");
 const summary = ref("");
+const provisional = ref(false);
+const provisionalNote = ref("");
 const reason = ref("");
 const files = ref<File[]>([]);
 const deliveryError = ref("");
@@ -107,7 +111,7 @@ const activeCascade = computed(() => {
   return {
     prevRev: lc.prev_revision,
     label: lc.step_label || lc.step,
-    cleared: lc.cleared_labels?.length ? lc.cleared_labels : lc.cleared,
+    cleared: lc.cleared.flatMap((id, index) => id === lc.step ? [] : [lc.cleared_labels?.[index] || id]),
     rev: lc.revision,
   };
 });
@@ -178,6 +182,8 @@ watch(
     snapshot.value = null;
     selected.value = current.value?.id || props.order.steps.at(-1)?.id || "";
     summary.value = "";
+    provisional.value = false;
+    provisionalNote.value = "";
     reason.value = "";
     relightReason.value = "";
     files.value = [];
@@ -249,7 +255,7 @@ function relayTextFor(op: string, s: Lamp, body: Record<string, unknown>): strin
   if (op === "redo") {
     const target = s.kind === "action" ? t("work.track.relayTargetPreview") : t("work.track.relayTargetFiles");
     return r
-      ? t("work.track.relayRedoWithReason", { label: s.label, reason: r, target })
+      ? t("work.track.relayRedoWithReason", { label: s.label, reason: r })
       : t("work.track.relayRedo", { label: s.label, target });
   }
   if (op === "reconcile") return t("work.track.relayReconcile", { label: s.label });
@@ -341,6 +347,7 @@ async function perform(
           : ["prepare", "reconcile", "submit", "resolve-pending"].includes(op)
             ? "/actions/" + s.id + "/" + op
             : "/steps/" + s.id + "/" + op;
+      if (!opts?.silent && props.sid) body.relay = relayTextFor(op, s, body);
       const res = await post<Record<string, any>>(root.value + path, body);
       if (op === "reconcile") {
         const checked = res.unresolved_receipts?.find((u: {request:string}) => u.request === payload.request_id);
@@ -361,7 +368,7 @@ async function perform(
         manualOpen.value[s.id] = false;
       }
       const clearedFromServer = Array.isArray(res?.cleared)
-        ? (res.cleared as string[]).map((id) => stepLabelMap.value[id] || id)
+        ? (res.cleared as string[]).filter(id => id !== s.id).map((id) => stepLabelMap.value[id] || id)
         : [];
       const finalCleared = clearedFromServer.length ? clearedFromServer : clearedBefore;
       if (op === "redo" || (op === "deliver" && finalCleared.length)) {
@@ -373,7 +380,7 @@ async function perform(
       const suppressRelay =
         Boolean(opts?.silent) ||
         (reachedGoal && ["confirm", "submit", "skip", "close", "reconcile", "resolve-pending"].includes(op));
-      emit("changed", suppressRelay ? undefined : relayTextFor(op, s, body), res as Order);
+      emit("changed", suppressRelay || !res.relay_id ? undefined : relayTextFor(op, s, body), res as Order);
     }
   } catch (e) {
     const status = (e as { status?: number }).status;
@@ -605,7 +612,9 @@ async function focusParent(kind: string, oid: string) {
     >
       <strong>
         {{ displayOrder.frozen ? t("work.track.bannerFrozen") : displayOrder.goal_met
-          ? t(delivered(displayOrder.outcome) ? "work.track.bannerDone" : "work.outcome.archived") : t("work.track.bannerActive") }}
+          ? t(delivered(displayOrder.outcome) ? "work.track.bannerDone" : "work.outcome.archived") : waitingForUser || (activeLamp && lampState(activeLamp) === "waiting")
+          ? t("work.needsDecision") : running ? t("work.working") : activeLamp?.kind === "delivery"
+          ? t("work.needsFiles") : t("work.needsInput") }}
       </strong>
       <span v-if="displayOrder.frozen">{{ displayOrder.frozen.message }}</span>
       <details v-else-if="displayOrder.goal_met && archivedFileNames.length" class="run-archive" :key="displayOrder.order_id">
@@ -833,6 +842,7 @@ async function focusParent(kind: string, oid: string) {
                   </div>
                   <div v-else-if="readOnly" class="done-detail">
                     <StepVerificationCard :verification="s.verification" />
+                    <p v-if="s.evidence?.provisional" class="provisional-text">{{ t("work.provisional") }} · {{ s.evidence.provisional_note }}</p>
                     <div v-if="s.receipt_summary || s.evidence?.summary" class="fact-md">
                       <MarkdownText :source="String(s.receipt_summary || s.evidence.summary)" />
                     </div>
@@ -949,7 +959,8 @@ async function focusParent(kind: string, oid: string) {
                     </template>
                     <template v-else>
                       <p class="gate-lead">{{ t("work.track.gateDeliveryLead") }}</p>
-                      <div v-if="s.receipt_summary || s.evidence?.summary" class="fact-md">
+                      <p v-if="s.evidence?.provisional" class="provisional-text">{{ t("work.provisional") }} · {{ s.evidence.provisional_note }}</p>
+                    <div v-if="s.receipt_summary || s.evidence?.summary" class="fact-md">
                         <MarkdownText :source="String(s.receipt_summary || s.evidence.summary)" />
                       </div>
                       <ArtifactPreview v-for="f in s.files" :key="f.sha256 + f.filename" :root="root" :file="f" :initially-open="s.kind === 'capture' && selected === s.id && !expanded" />
@@ -1163,6 +1174,10 @@ async function focusParent(kind: string, oid: string) {
                         </button>
                       </div>
                       <div v-if="manualOpen[s.id]" class="manual-box">
+                        <template v-if="s.kind === 'delivery' && !trial">
+                          <label class="provisional-check"><input type="checkbox" v-model="provisional" />{{ t("work.provisional") }}</label>
+                          <input v-if="provisional" v-model="provisionalNote" class="provisional-note" :placeholder="t('work.provisionalNote')" />
+                        </template>
                         <label class="field">
                           {{ t("work.track.deliverySummaryLabel") }}
                           <textarea v-model="summary" :disabled="busy" rows="3" @input="deliveryError = ''" :placeholder="t('work.track.deliverySummaryPlaceholder')" />
@@ -1177,17 +1192,17 @@ async function focusParent(kind: string, oid: string) {
                             <button type="button" class="btn ghost compact" :disabled="busy"
                               @click="files.splice(index, 1); deliveryError = ''">{{ t("work.track.removeFile") }}</button>
                           </div>
-                          <small role="status" v-if="outstanding.length">{{ t("work.track.needFiles", { files: outstanding.join(t("work.listSep")) }) }}</small>
+                          <small role="status" v-if="outstanding.length">{{ t("work.track.needFiles", { files: describeFiles(outstanding, t("work.filesOr"), t("work.listSep")) }) }}</small>
                           <small v-else-if="files.length">{{ t("work.track.filesReady") }}</small>
                           <p v-if="deliveryError" class="error" role="alert">{{ deliveryError }}</p>
                         </div>
                         <small v-else-if="s.expected_files?.length" class="muted">
-                          {{ t("work.track.expectedFiles", { files: s.expected_files.join(t("work.listSep")) }) }}
+                          {{ t("work.track.expectedFiles", { files: describeFiles(s.expected_files, t("work.filesOr"), t("work.listSep")) }) }}
                         </small>
                         <button
                           class="btn primary sm delivery-submit"
-                          :disabled="busy || (trial ? !summary.trim() : !files.length || !!outstanding.length)"
-                          @click="perform('deliver', s, { data: summary ? { summary } : {} })"
+                          :disabled="busy || (trial ? !summary.trim() : !files.length || !!outstanding.length || (provisional && !provisionalNote.trim()))"
+                          @click="perform('deliver', s, { data: { summary, ...(provisional ? { provisional: true, provisional_note: provisionalNote.trim() } : {}) } })"
                         >
                           {{ t("work.track.submitDelivery") }}
                         </button>
@@ -1198,6 +1213,7 @@ async function focusParent(kind: string, oid: string) {
                   <!-- Done / Skipped / Grey expanded evidence -->
                   <div v-else-if="selected === s.id" class="done-detail">
                     <StepVerificationCard :verification="s.verification" />
+                    <p v-if="s.evidence?.provisional" class="provisional-text">{{ t("work.provisional") }} · {{ s.evidence.provisional_note }}</p>
                     <div v-if="s.receipt_summary || s.evidence?.summary" class="fact-md">
                       <MarkdownText :source="String(s.receipt_summary || s.evidence.summary)" />
                     </div>
@@ -1881,4 +1897,11 @@ async function focusParent(kind: string, oid: string) {
   font-size: 11.5px;
   opacity: 0.82;
 }
+</style>
+
+<style scoped>
+.provisional-check { display:flex; align-items:center; gap:6px; margin:8px 0; }
+.provisional-check input { width:auto; margin:0; }
+.provisional-note { width:100%; margin-bottom:8px; }
+.provisional-text { overflow-wrap:anywhere; color:var(--accent); }
 </style>

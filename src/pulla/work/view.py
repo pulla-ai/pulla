@@ -4,7 +4,7 @@ import json
 import re
 
 from pulla.work import line
-from pulla.work.outcome import summarize
+from pulla.work.outcome import actual_endpoint, summarize
 from pulla.work.pack import BusinessPack
 from pulla.work.parameters import proposal_fields
 
@@ -538,8 +538,15 @@ def view(doc, pack: BusinessPack):
                 "action": raw_cascade.get("action") or "slot_changed",
                 "reason": raw_cascade.get("reason") or "",
             }
+            if last_cascade["action"] == "redo" and last_cascade["revision"] == doc["revision"]:
+                old = next((h for h in reversed(doc["history"]) if h.get("step") == src_step), {})
+                prior = old.get("value") or {}
+                last_cascade["previous_files"] = [f["filename"] for f in prior.get("files", []) if f.get("filename")]
     ended = not pending and current is None
     receipts = [_enrich_unresolved_receipt(u) for u in (doc.get("unresolved_receipts") or []) if isinstance(u, dict)]
+    outcome = summarize(rows, closed, receipts, ended=ended)
+    if ended and (endpoint := actual_endpoint(rows, closed, receipts, doc["history"])):
+        outcome["endpoint"] = endpoint
     return {
         k: doc[k] for k in ("order_id", "intent", "revision", "goal", "kind", "scope")
     } | {
@@ -553,7 +560,7 @@ def view(doc, pack: BusinessPack):
         "not_reached_steps": not_reached,
         "next": frozen["message"] if frozen else next((s["missing"] for s in rows if s["id"] == current), None),
         "goal_met": ended,
-        "outcome": summarize(rows, closed, receipts, ended=ended),
+        "outcome": outcome,
         "actions": actions,
         "frozen": frozen,
         "last_cascade": last_cascade,

@@ -8,6 +8,7 @@ order, cannot execute a sealed capability, and cannot publish a template.
 from __future__ import annotations
 
 from pulla.harness.adapter import TOOL_SPECS
+from pulla.harness.prompts import DELIVERY_REQUIREMENTS
 from pulla.harness.session import Session, SessionProfile, ToolDenied
 from pulla.templates.schema import draft_focus, normalize_draft
 from pulla.templates.service import TemplateService
@@ -52,7 +53,7 @@ TEMPLATE_ASSISTANT = """
 
 ## 压缩之后
 上下文被压缩后，先 ReadTemplateDraft 或 ReadTemplateFocus。还缺什么，就把注意力拉回到那一项。不要凭记忆继续编槽位。
-""".strip()
+""".strip() + "\n\n" + DELIVERY_REQUIREMENTS
 
 
 TEMPLATE_TOOLS = frozenset(

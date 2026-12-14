@@ -264,16 +264,42 @@ async function importedMaterials(){
   else await api.sendChat(props.sessionId,instruction,true);
   await syncWork();
 }
-async function relayWork(instruction: string) {
-  if (!props.sessionId || !instruction.trim()) return;
-  await syncWork();
-  if (detail.value?.model?.configured === false) return;
+const actionBusy = ref(false);
+const relayUnknown = ref(false);
+async function relayWork(instruction: string, relayId?: string, retryTurn?: string | null, manualRetry = false) {
+  const sid = props.sessionId;
+  if (!sid || !instruction.trim() || actionBusy.value) return;
+  actionBusy.value = true;
+  relayUnknown.value = false;
   try {
-    if (busy.value && turnId.value) await api.supplementTurn(props.sessionId, turnId.value, instruction);
-    else await api.sendChat(props.sessionId, instruction, true);
-    await syncWork();
-  } catch {
-    /* Keep lamp state refreshed even if auto-relay cannot start a model turn. */
+    if (relayId) await api.startRelay(sid, relayId, retryTurn, manualRetry);
+    else if (busy.value && turnId.value) await api.supplementTurn(sid, turnId.value, instruction);
+    else await api.sendChat(sid, instruction, true);
+  } catch (err) {
+    if (sid === props.sessionId) {
+      if (relayId) relayUnknown.value = true;
+      else error.value = err instanceof Error ? err.message : t("work.operationFailed");
+    }
+  } finally {
+    actionBusy.value = false;
+    if (sid === props.sessionId) {
+      try { await syncWork(); relayUnknown.value = false; }
+      catch { relayUnknown.value = true; }
+    }
+  }
+}
+const workRelay = computed(() => detail.value?.work_relay);
+const suggestion = computed(() => detail.value?.work_suggestion);
+async function resolveSuggestion(confirm: boolean) {
+  const sid = props.sessionId;
+  if (!suggestion.value || actionBusy.value) return;
+  actionBusy.value = true;
+  try {
+    await post("/api/sessions/" + sid + "/work-suggestion", { id: suggestion.value.id, confirm });
+  } catch (e) { error.value = e instanceof Error ? e.message : t("work.operationFailed"); }
+  finally {
+    actionBusy.value = false;
+    if (sid === props.sessionId) await syncWork();
   }
 }
 function closeFiles() {
@@ -289,7 +315,14 @@ function toggleFiles() {
     void refreshFiles();
   }
 }
-defineExpose({syncWork,mention,uploadPending,importedMaterials,relayWork,closeFiles,ensureDraftSession,cancelDraftOpening});
+function focusWorkResponse(kind: "suggestion" | "relay") {
+  nextTick(() => {
+    const panel = scroller.value?.querySelector<HTMLElement>(`[data-work-response="${kind}"]`);
+    panel?.scrollIntoView({ block: "center" });
+    panel?.focus({ preventScroll: true });
+  });
+}
+defineExpose({focusWorkResponse,syncWork,mention,uploadPending,importedMaterials,relayWork,closeFiles,ensureDraftSession,cancelDraftOpening});
 const error = ref("");
 const busy = ref(false);
 const status = ref("");
@@ -428,6 +461,7 @@ function savedFailure(last?: ChatTurn) {
 }
 
 async function load() {
+  relayUnknown.value = false;
   error.value = "";
   missing.value = false;
   if (!props.sessionId) {
@@ -642,7 +676,7 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
           emit("updated", detail.value);
         }
         if (event.type === "work_card" && data.card && detail.value && detail.value.id === sessionId) {
-          detail.value = { ...detail.value, work_card: data.card as import("../workApi").WorkCard };
+          detail.value = { ...detail.value, work_card: data.card as import("../workApi").WorkCard, work_queue: (data.queue as ChatSessionDetail["work_queue"]) ?? detail.value.work_queue };
           emit("updated", detail.value);
         }
         if (event.type === "context" && detail.value && typeof data.context_tokens === "number") {
@@ -2111,6 +2145,34 @@ onUnmounted(() => {
           <button v-if="item.role === 'assistant' && item.seq === lastAssistantSeq && !busy" type="button" class="link-btn" @click="retry">{{ t("chat.regenerate") }}</button>
         </div>
       </div>
+      <div v-if="relayUnknown" role="alert" class="work-response">
+        {{ t("work.relayUnknown") }}
+        <button class="btn compact" @click="syncWork().then(() => relayUnknown = false)">{{ t("work.checkStatus") }}</button>
+      </div>
+      <div v-else-if="workRelay && !['done','running'].includes(workRelay.status)" class="work-response" role="status" tabindex="-1" data-work-response="relay">
+        <strong>{{ t(workRelay.relay_id.endsWith(":redo") ? "work.redone" : "work.operationSaved", { revision: workRelay.revision }) }}</strong>
+        <span>{{ t(workRelay.status === "pending" ? "work.relayPending" : workRelay.status === "unknown" ? "work.relayUnknown" : "work.relayStopped") }}</span>
+        <details><summary>{{ t("work.relayInstruction") }}</summary>{{ workRelay.instruction }}</details>
+        <button v-if="workRelay.status !== 'unknown'" class="btn compact" type="button" :disabled="actionBusy || busy"
+          @click="relayWork(workRelay.instruction, workRelay.relay_id, workRelay.turn_id, true)">{{ t("work.retryRelay") }}</button>
+      </div>
+      <div v-if="suggestion" class="work-response" tabindex="-1" data-work-response="suggestion" :key="suggestion.id">
+        <strong>{{ suggestion.subject }} · #{{ suggestion.revision }}</strong>
+        <p v-if="suggestion.result" role="status">
+          {{ t(`work.suggestion.${suggestion.result}` as const) }}<span v-if="suggestion.current_revision"> · #{{ suggestion.current_revision }}</span>
+        </p>
+        <template v-else>
+          <p>{{ suggestion.action === "finish" ? t("work.suggestFinish", { step: suggestion.label ?? "", removed: suggestion.removed?.join(t("work.listSep")) ?? "" })
+            : t("work.suggestShare", { recipient: suggestion.recipient ?? "" }) }}</p>
+          <small v-if="suggestion.reason">{{ suggestion.reason }}</small>
+          <div class="suggestion-buttons">
+            <button class="btn primary" :disabled="busy || actionBusy" @click="resolveSuggestion(true)">
+              {{ t(suggestion.action === "finish" ? "work.acceptFinish" : "work.acceptShare") }}
+            </button>
+            <button class="btn ghost" :disabled="actionBusy" @click="resolveSuggestion(false)">{{ t("work.cancel") }}</button>
+          </div>
+        </template>
+      </div>
       <OpeningCard
         v-if="!openingInPanel && detail?.work_card?.type==='opening'"
         :sid="sessionId"
@@ -2625,4 +2687,12 @@ onUnmounted(() => {
 .tp-more {
   color: #6e685f;
 }
+</style>
+
+<style scoped>
+.work-response { display:grid; gap:9px; margin:12px 0; background:var(--paper); border:1px solid var(--line);
+  border-radius:14px; padding:14px; overflow-wrap:anywhere; font-size:14px; }
+.work-response p { margin:0; }
+.work-response button { justify-self:start; }
+.suggestion-buttons { display:flex; flex-wrap:wrap; gap:8px; }
 </style>

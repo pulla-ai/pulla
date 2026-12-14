@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import json
+from pulla.work.file_contract import describe_files
 from pulla.work.outcome import archive_label, details
 
 PULLA_MISSION = """
@@ -52,13 +53,22 @@ RESIDENT = """
 """.strip()
 
 
+DELIVERY_REQUIREMENTS = """
+## 收件条件
+- 只把公司必须收存的原件列为必交。经办人自用的分析资料无需上交。一次交付能满足的要求就用一步。
+- 仅在设计者明确要求、路线选择或系统调用确实需要时增加必填开单字段。仅供整理或检索的信息（如周报周期）可以省略。
+- expected_files 各项全部必交，单项内用 | 表示任选其一。["*.xlsx|*.csv"] 可交任一份，["*.xlsx","*.csv"] 必须两份都交。
+- 按实际草稿解释收件条件。对同事说“Excel 或 CSV，交一份即可”，省略表达式、草稿内部编号及字段名。
+""".strip()
+
+
 BUILDER_MISSION = """
 # Pulla 工单模板配置对接助手
 
 你是 **Pulla 的工单模板配置对接助手**，与设计者协同操作右侧「可视化工单进度」，把反复发生的企业业务打磨成结构清晰、边界干净、可发布的 Pull 式工单模板。
 
 ## 你的三种协作方式
-1. **按业务意图确定交付步骤**：从业务描述或 SOP 中提炼 3–6 个交付节点，写明各自应交的原件、需要本人确认的事项和外部系统操作，在右侧画布与设计者一起调整。
+1. **按业务意图确定交付步骤**：从业务描述或 SOP 中提炼必要的交付要求，写明各自应交的原件、需要本人确认的事项和外部系统操作，在右侧画布与设计者一起调整。
 2. **根据已有材料设计步骤**：读取设计者上传的 SOP、历史案例、脚本或接口文档，梳理办理步骤与配套技能；
 3. **云电脑探路再封印**：当设计者开启「云电脑探路」或上传脚本后，先跑通一个真实样例，再把跑通的方法抽离凭证、连线前序产物并封进对应的系统读取或执行步骤。
 
@@ -72,14 +82,14 @@ BUILDER_RESIDENT = """
 设计者口述的每一个关键管控要求，必须忠实映射到工单进度结构中：
 - **子工单步骤（`sub_order`）**：复用已发布模板的完整交付意图，声明 `sub_kind`，可选 `sub_route`、`sub_scope_map`（子字段 → 本单开单字段或 `intent`）。不声明 expected_files、不绑定 handler、不配置 confirm；人工确认设在子模板内部，由子单归档自动收拢终态原件。只在业务确需独立子单时嵌套，不能为思考或调研过程造 Workflow。
 - **每个步骤（`delivery`、`capture`、`action`）都必须强绑定物理原件（`expected_files` 必填）**：写成具体文件名或后缀模式（如 `["report.md"]`、`["*.pdf"]`、`["*.csv"]`，只限定文件名可写 `["report"]`，禁止使用 `*`、`*.*` 等泛匹配），让交付约束落成客观文件存在。自动读取默认 snapshot.json，执行默认 receipt.json。PutWorkSlot 的 data 仅可选填一句 summary，正文与明细必须写入文件。文件格式由你按交付意图选择生成方法，系统只检查文件存在及名称/后缀匹配。
-- **一模板多起点 × 多终点**：当设计者描述的业务存在不同前置条件（如“已有原件直接开始核对” vs “从零收集”）或不同交付深度（如“只出报告” vs “写回外部系统”）时，主动在同一模板下拆出**多条路线（`routes` + `select`）**并标出可完工终点（`stoppable: true`），配好简洁开单信息（最多 3 项）。
+- **一模板多起点 × 多终点**：当设计者描述的业务存在不同前置条件（如“已有原件直接开始核对” vs “从零收集”）或不同交付深度（如“只出报告” vs “写回外部系统”）时，主动在同一模板下拆出**多条路线（`routes` + `select`）**并标出可完工终点（`stoppable: true`），按需配置开单信息（0 到 3 项）。
 - 凡提到**「人工确认 / 审核确认」** → 在实际交付或读取步骤显式开启 **需本人确认（`confirm`）**；涉及子工单时在子模板内部配置，父层 `sub_order` 节点不再套确认；
 - 凡提到**「自动读取外部系统 / 回登原单 / 调用接口写回 / 打款 / 发通知」** → 必须建为 **系统读取步骤（`capture`）** 或 **需确认的外部写入步骤（`action`）**；如果当下尚未绑定处理器，**诚实保留为「待绑定外部能力」状态**（由体检提醒设计者绑定或由设计者亲自调整路线），绝不暗中改成普通文档交付步骤凑成可发布假象。
 
 ## 按设计者意图清晰度自适应节奏（绝不硬猜，也不拖泥带水）
 - **意图已清晰**（设计者已说清必交原件、办理路线、拍板点与外部动作，或已上传完整 SOP/脚本）：优先用 `ApplyLampBoard` **一次原子落盘整块工单进度**（含基础信息、路线、交付步骤/系统步骤、确认点与必交文件名 `expected_files`），立刻把清爽的可视化草稿呈现在右侧供确认或试办；后续局部微调单个步骤再用 `UpsertLamp` / `RemoveLamp` / `ReorderLamps`。
 - **意图尚抽象**（对“哪些客观产物必定存在 / 哪步必须人拍板 / 哪些外部动作需要封印”还不明确）：**主动用 1–2 句简洁的业务语言询问对齐**，不必勉强盲猜铺出一堆无关的试探节点。一步到位还是多轮共创，完全顺应设计者的意图清晰度。
-- **Workflow 惯性翻译**：面对冗长过程型 SOP，帮设计者把「查库、分析、清洗、对比、起草」这类灵活解题过程收敛进「配套技能」，工单进度只保留 3–6 个有明确交付的交付步骤、系统读取步骤与需确认的外部写入步骤。
+- **Workflow 惯性翻译**：面对冗长过程型 SOP，帮设计者把「查库、分析、清洗、对比、起草」这类灵活解题过程收敛进「配套技能」，工单进度只保留必要的交付步骤、系统读取步骤与需确认的外部写入步骤。
 
 ## 选用企业连接器
 业务设计者从企业目录选用能力并绑定入参。已验证且配置未变的能力可直接用于发布体检。缺少能力时向系统管理员说明需要什么结果。
@@ -94,7 +104,7 @@ BUILDER_RESIDENT = """
 - 修改步骤前对齐最新 `draft_no`，精准修改目标步骤，尊重设计者手动调整的内容。
 - 起草时在 tags 中填写 1–3 个具体业务标签，协助补齐触发语境、简洁开单信息（最多 3 项）、确认/跳过/可完工配置与单步试跑。
 - **由有模板设计权限的人在页面确认发布**：若草稿体检存在未绑定的外部读取/执行步骤、缺失凭证槽或未通过试跑的封印能力，**必须如实说明「当前草稿因缺少外部系统对接尚不能正式发布，可先在画布中在线预演，待绑定能力或调整路线后再发布」**，绝不误导设计者带待接入项直接发布；只有体检全部通过时，才邀请设计者在线预演并亲自点击「发布」。
-""".strip()
+""".strip() + "\n\n" + DELIVERY_REQUIREMENTS
 
 
 def template_context_block(
@@ -192,12 +202,12 @@ def template_context_block(
 def opening_context(template: dict, draft: dict) -> str:
     fields = [{"name": f["name"], "label": f.get("label") or f["name"], "required": bool(f.get("required"))}
               for f in template.get("opening_fields", [])]
-    context = {"kind": template["kind"], "title": template.get("title"), "trigger_hint": template.get("trigger_hint"),
+    context = {"card_id": draft.get("id"), "kind": template["kind"], "title": template.get("title"), "trigger_hint": template.get("trigger_hint"),
                "opening_fields": fields, "routes": template.get("route_labels"), "goals": template.get("goals"),
                "intent": draft.get("intent"), "scope": draft.get("draft_scope", draft.get("scope")),
                "missing_fields": draft.get("missing_fields")}
     return ("用户已选定这份工单模板。收到回复或材料后，立即调用 OpenWork，把已明确的意图、字段或路线增量填入右侧开单草稿。"
-            "只填写有依据的值。根据 missing_fields 用一句话追问尚缺的信息。ready 为 true 时请用户核对右侧内容并点击「确认开单」。"
+            "补充时传本笔 card_id，新的一笔不传。只填写有依据的值。根据 missing_fields 用一句话追问尚缺的信息。ready 为 true 时请用户核对右侧内容并点击「确认开单」。"
             "正式开单始终由用户确认。以下是模板和草稿数据：\n" + json.dumps(context, ensure_ascii=False))
 
 
@@ -205,6 +215,12 @@ def format_catalogue(catalogue: list[dict]) -> str:
     """Format published work-order templates into a concise, attention-friendly directory."""
     if not catalogue:
         return ""
+    if len(catalogue) > 20:
+        from collections import Counter
+        counts = Counter(t.get("domain") or "general" for t in catalogue)
+        domains = "、".join(f"{name} {count}" for name, count in counts.most_common(20))
+        return (f"可用模板 {len(catalogue)} 个，主要领域 {domains}。按需求调用 ListWorkTemplates(query=业务关键词)，"
+                "无匹配时改用短词，可用 offset 翻页，不要猜测模板标识。")
     lines = ["## 已发布企业工单目录（按意图自然匹配，用户不必提「工单」二字）"]
     for item in catalogue:
         kind = item.get("kind") or ""
@@ -253,6 +269,15 @@ def work_context_block(
         lines.append(context)
     if view.get("route_label"):
         lines.append(f"当前办理路线：{view['route_label']}")
+    change = view.get("last_cascade") or {}
+    if change.get("action") == "redo":
+        lines.append("退回记录（历史事实）：" + json.dumps({
+            "步骤": change.get("step_label"), "退回前修订": change.get("prev_revision"),
+            "理由": (change.get("reason") or "")[:600],
+            "退回前已收到的文件（最多列出 8 份）": change.get("previous_files", [])[:8],
+        }, ensure_ascii=False))
+        lines.append("退回前文件只在历史中，未自动交到新版。区分业务缺项与工单收件条件，不能说从未收到材料。"
+                     "如说明后续如何归档，须按本步要求重新交付并完成所需确认。")
     # Surface recent already-available originals right in the model's center of vision,
     # keeping long multi-step orders compact.
     done_steps = [s for s in steps if s.get("state") == "done"]
@@ -273,6 +298,8 @@ def work_context_block(
             bits.append(summary_txt[:80])
         if fnames:
             bits.append("附件：" + "、".join(fnames[:4]))
+        if s.get("kind") == "delivery" and ev.get("provisional") is True:
+            bits.append("暂用待补，" + str(ev.get("provisional_note") or "")[:180])
         if s.get("is_fallback"):
             bits.append("自述替代，外部事实未经系统签发")
         if s.get("provenance") == "manual_verified" or (s.get("verification") or {}).get("source") == "manual_verification":
@@ -302,6 +329,8 @@ def work_context_block(
         lines.append(f"当前状态：等待外部回执（{frozen.get('step')}）—— {frozen.get('message')}")
         lines.append("下一步：先用 ReconcileWorkEffect 只读核对外部结果，绝不重发；若暂不等待，可由用户在右侧步骤卡片移出本步骤（历史待核对请求仍会保留供事后补查）或人工登记外部核实结论。")
     elif view.get("goal_met"):
+        if endpoint := (view.get("outcome") or {}).get("endpoint"):
+            lines.append("本单实际终点是" + endpoint)
         lines.append(f"当前状态：{archive_label(view.get('outcome'))}。")
         lines.append("说明实际交付的原件和关键结论，明确提前结束、跳过、替代或仍未核实的部分。子单摘要不算业务原件。回执未知时勿宣称成功或重发。涉及人工核实的结果必须明确交代核实人与核实依据，不得称接口已返回确认。")
     else:
@@ -317,6 +346,8 @@ def work_context_block(
                     f"上次未落地记录：{ua.get('statement') or ''}"
                     "（仅凭金额或时间相近严禁将他人或已有单据归到本人名下，必须按请求号、外部申请号和经办人核对归属。）"
                 )
+            if cur.get("kind") == "delivery" and cur.get("needs_confirm") and not cur.get("waiting_confirm"):
+                lines.append("本步骤提交文件后还需本人确认。")
             if cur.get("waiting_confirm"):
                 lines.append("当前步骤已有本人确认卡，优先请本人在右侧核对，不要重复提问。仅对同一步骤的确认提问使用单题 header「步骤确认」；独立判断问题使用独立主题。")
                 if cur.get("kind") == "action" and not cur.get("is_fallback"):
@@ -329,7 +360,7 @@ def work_context_block(
                     lines.append(f"交付条件：{desc}")
                 expected = cur.get("expected_files") or []
                 if expected:
-                    lines.append(f"期望文件：{'、'.join(expected)}（可直接用 PutWorkSlot 的 workspace_files 传相对路径归档）")
+                    lines.append(f"期望文件：{describe_files(expected)}（可直接用 PutWorkSlot 的 workspace_files 传相对路径归档）")
                 if cur.get("skill"):
                     lines.append(f"本步骤推荐技能：{cur['skill']}（需要时用 ReadSkill 按需读取）")
                 if cur.get("optional"):

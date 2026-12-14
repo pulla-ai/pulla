@@ -5,6 +5,7 @@ order or look at the rejection. This helper turns a view into a short reminder
 that names the missing fact. It does not score quality and it does not add a gate.
 """
 
+from pulla.work.file_contract import describe_files
 from pulla.work.outcome import archive_label, details
 
 
@@ -109,7 +110,7 @@ def _focus(view: dict) -> str:
         if current.get("waiting_confirm"):
             extra.append("正在等本人在步骤卡片上确认")
         if current.get("expected_files"):
-            extra.append("期望文件：" + "、".join(current["expected_files"]))
+            extra.append("期望文件：" + describe_files(current["expected_files"]))
         if current.get("skill"):
             extra.append(f"本步骤推荐技能：{current['skill']}（需要时用 ReadSkill 读取）")
         if current.get("optional"):

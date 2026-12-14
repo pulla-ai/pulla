@@ -8,7 +8,7 @@ from uuid import uuid4
 from pulla.browser.runtime import BROWSER_TOOLS, UnavailableBrowser
 from pulla.executor.surface import EngineSurface
 from pulla.harness.adapter import after_compaction, agent_work_view, TOOL_SPECS, HarnessAdapter
-from pulla.harness.chat import CHAT_NOTICE, CHAT_PROMPT, CHAT_TOOL_SPECS, ChatHandler, chat_profile
+from pulla.harness.chat import CHAT_NOTICE, CHAT_TOOL_SPECS, ChatHandler, chat_profile
 from pulla.harness.prompts import (
     BUILDER_MISSION,
     BUILDER_RESIDENT,
@@ -227,6 +227,7 @@ def chat_request(
     turn_id: str = "",
     intended_kind: str | None = None,
     opening_card: dict | None = None,
+    opening_queue: list[dict] | None = None,
     sandbox_ok: bool = True,
     tool_policy: dict | None = None,
     command_allows: list | None = None,
@@ -515,6 +516,13 @@ def chat_request(
                     "直接调用 ProposeTemplateDesign 展示「前往工单模板设计台」直达卡，"
                     "自动带入当前需求与已上传材料进入模板设计台。"
                 )
+            prompt += ("\n续办、查找尚未提交的单，先用 SearchWorkLedger(scope='mine',query=短关键词)，给出返回的原单链接。"
+                       "目标改变、只要报告不写回时，先 ListAvailableActions，再 ProposeWorkAction(action='finish')。"
+                       "本人归档交接可用 ProposeWorkAction(action='handoff') 等本人确认，不能宣称已发送。"
+                       "两种建议均显示在当前对话回复下方，分别点击「确认提前结束」或「确认发送链接」，切勿引导到工作台执行写回。"
+                       "一批多笔独立开单，逐笔用 workspace_files 关联用户指明的本会话文件，按 ListAvailableActions 返回的清单汇报。"
+                       "回复用业务编号和公司名，省去草稿 ID 和内部字段名。缺少业务材料先说明缺什么，"
+                       "除非用户指明其他位置，否则不要申请翻找其他会话或账号目录。")
             draft = opening_card if (opening_card or {}).get("type") == "opening" else {}
             chosen_kind = intended_kind or draft.get("kind")
             tools.extend(discovery_tools(board, actor, session_id, turn_id=turn_id, intended_kind=intended_kind))
@@ -554,10 +562,23 @@ def chat_request(
             )
         from pulla.executor.attention import focus
 
+        if opening_queue:
+            import json
+            association = next((c for c in opening_queue if c.get("order_id") == order_id), {})
+            prompt += ("\n仅办理当前这笔。开单时关联的本会话文件名（使用前核对文件仍在且内容对应本笔）：" +
+                       json.dumps(association.get("workspace_files") or [], ensure_ascii=False) +
+                       "。未关联不等于没有文件。不得挪用其他笔的材料。")
         ctx_text = work_context_block(work_view, recommended, related_cases=related_cases, auto_dispatch=bool(authorize_dispatch))
         if ctx_text:
             prompt += f"\n\n<work_context>\n{ctx_text}\n</work_context>"
         prompt += "\n" + focus(work_view)
+        change = work_view.get("last_cascade") or {}
+        if (change.get("action") == "redo" and change.get("revision") == work_view.get("revision")
+                and not text.lstrip().startswith("/")):
+            # Keep this return separate from earlier items in the resumed SDK transcript.
+            # The unmodified employee message is already stored in the conversation.
+            text = (f"仅处理当前这笔「{work_view['subject']}」。其他单据的材料和缺项均不适用于本笔。"
+                    "如果只问缺什么，直接回答已知缺项，不自行列新条件、不生成文件。\n\n用户要求：\n" + text)
         tools.extend(
             _work_tools(
                 work_service,
@@ -702,6 +723,8 @@ def _work_tools(
             "revision": {"type": "integer", "description": "可选：指定修订号读取只读历史快照；不传则读取最新状态"},
         },
         "PutWorkSlot": {
+            "provisional": {"type": "boolean", "description": "本次普通交付是否暂用待补"},
+            "provisional_note": {"type": "string", "description": "暂用时说明后续要补什么"},
             "slot": {"type": "string", "description": "要交付的当前待办步骤编号"},
             "data": {"type": "object", "properties": {"summary": {"type": "string", "description": "可选的一句简短摘要"}}, "additionalProperties": False, "description": "仅可填写一句 summary；交付正文、明细和结构化数据必须写入文件"},
             "files": {"type": "array", "items": {"type": "object"}, "description": "已通过 PutWorkArtifact 归档的文件引用列表"},
@@ -803,6 +826,8 @@ def _work_tools(
                     raise ValueError(f"当前焦点在工单 {order_id}，要读取的是 {args['order_id']}。同树才可 SwitchWorkOrder；其他已归档工单请用 ReadArchivedWork(kind, order_id)。")
                 raise ValueError(f"当前焦点在工单 {order_id}，而你要写入工单 {args['order_id']}；请确认目标工单，仅同树可用 SwitchWorkOrder 切换焦点")
             args.update(order_id=order_id, kind=kind)
+            if _name == "CloseWorkStep" and board:
+                return board.card(actor, session_id, "ProposeWorkAction", {**args, "action": "finish"})
             if _name == "OpenSubOrder":
                 result = work_service.spawn_sub_order(actor, kind, order_id, args["step"],
                     intent=args.get("intent"), scope=args.get("scope"), session_id=session_id)

@@ -355,6 +355,9 @@ class Ledger:
         else:
             where.append("i.status='goal_met' AND (i.visibility='enterprise_archive' OR i.owner=? OR ?)")
             params.extend([actor, admin])
+        if scope == "mine" and status == "active":
+            where.append("i.status IN ('in_progress','pending')")
+            status = ""
         for field, value in [("domain", domain), ("status", status)]:
             if value:
                 where.append(f"i.{field}=?")
@@ -500,7 +503,7 @@ class Ledger:
         item = {
             "kind": store.kind, "tags": tags, "order_id": oid, "owner": owner, "role": "owner" if owner == actor else "enterprise",
             "domain": row["domain"], "status": row["status"], "version": row["version"], "intent": row["intent"],
-            "outcome": view["outcome"],
+            "outcome": view["outcome"], "next": view.get("next"),
             "updated": row["updated"], "revision": row["revision"], "subject": view["subject"], "title": view["title"],
             "opening_values": {k: v for k, v in doc.get("scope", {}).items() if k not in {"route", "goal"}},
             "result_summary": result_summary(view["steps"]), "confirmed_by": confirmation[0] if confirmation else None,
@@ -540,6 +543,15 @@ class Ledger:
         if not allowed:
             raise Missing("没有可见的归档交付单")
         return owner
+
+    def archived_outcome(self, actor, kind, order_id, revision):
+        """Read the referenced outcome without fetching the dialogue or action preview."""
+        store = self.work.store(kind)
+        with store.tx(False) as db:
+            owner = self._visible_owner(db, actor, kind, order_id)
+            doc = store.load(db, owner, order_id)
+            target = archive.document_at(db, doc, revision) if revision != doc["revision"] else doc
+            return store.render(target)["outcome"]
 
     def archived(self, actor, kind, order_id, revision=None, *, allow_in_progress: bool = False):
         store = self.work.store(kind)
@@ -750,7 +762,7 @@ _STATUS_CN = {
 def markdown(share, *, events=None):
     """Export the delivery summary and original file names."""
     outcome = share.get("outcome")
-    if share.get("status") == "goal_met":
+    if share.get("status") == "goal_met" or share.get("goal_met"):
         heading = archive_label(outcome)
     else:
         heading = _STATUS_CN.get(share.get("status"), "办理中")
@@ -758,6 +770,8 @@ def markdown(share, *, events=None):
             heading += " · " + extra
     lines = [f"# {share.get('subject') or share.get('intent') or share.get('title') or '工单成果'}", "",
              f"{heading} · r{share.get('revision') or 1}", ""]
+    if (outcome or {}).get("endpoint"):
+        lines.insert(2, outcome["endpoint"])
     if share.get("historical"):
         lines.extend([f"历史修订 r{share.get('revision')}", ""])
     for removed in share.get("closed_steps") or []:
@@ -810,6 +824,8 @@ def markdown(share, *, events=None):
             lines.extend([f"> 外部接口回执（请求号：{ver['request_id']}{ref_part}）", ""])
         if step.get("confirmation_mode") == "full_auto":
             lines.extend([f"> {step.get('confirmed_by') or '办理人'} 授权全自动执行", ""])
+        if step.get("kind") == "delivery" and (step.get("evidence") or {}).get("provisional") is True:
+            lines.append("暂用待补 · " + str(step["evidence"].get("provisional_note") or ""))
         summary = (step.get("evidence") or {}).get("summary")
         if summary:
             lines.extend([str(summary), ""])

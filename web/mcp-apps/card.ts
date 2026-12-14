@@ -251,7 +251,9 @@ function confirmCard() {
   }
 }
 function showOutcome(parent: Element, outcome?: OrderOutcome) {
+  if (outcome?.endpoint) el("p", parent, outcome.endpoint);
   const labels: Record<OutcomeFlag, string> = {
+    provisional: L("含暂用待补原件", "Includes provisional files"),
     unresolved: L("外部回执未决", "External receipt unresolved"),
     early_close: L("提前结束", "Closed early"),
     no_original: L("无交付原件", "No original files delivered"),

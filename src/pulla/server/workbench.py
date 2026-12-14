@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,8 +11,12 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
+from pulla.persist import postgres_enabled
+from pulla.work.outcome import skill_completion
 from pulla.work.errors import Conflict, Missing
-from pulla.work.ledger import Ledger, markdown
+from pulla.work.ledger import Ledger, markdown, parse_search_tokens
+from pulla.server import work_actions
+from pulla.sessions.workspace import Workspace
 from pulla.work.store import MAX_ARTIFACT
 from pulla.skills.distill import draft_from_order
 
@@ -30,7 +35,13 @@ class Workbench:
             raise Conflict("仅工单本人可以发起归档交接")
         if body.get("revision") != share["revision"]:
             raise Conflict("工单已更新，请刷新后核对要交接的修订")
-        recipient = str(body.get("recipient") or "").strip()
+        recipient = self.handoff_recipient(actor, kind, oid, share, str(body.get("recipient") or "").strip())
+        sent = self.sessions.store.send_handoff(actor, recipient, kind, oid, share["revision"])
+        return {"sent": sent, "revision": share["revision"]}
+
+    def handoff_recipient(self, actor, kind, oid, share, recipient):
+        if share["owner"] != actor:
+            raise Conflict("仅工单本人可以发起归档交接")
         if not recipient or recipient == actor:
             raise ValueError("请填写其他同事的账号")
         # A notification only links to a revision already visible to its recipient.
@@ -40,65 +51,146 @@ class Workbench:
             self.ledger.archived(recipient, kind, oid, revision=share["revision"])
         except Missing:
             raise Missing("同事账号不存在或无权查看该归档") from None
-        sent = self.sessions.store.send_handoff(actor, recipient, kind, oid, share["revision"])
-        return {"sent": sent, "revision": share["revision"]}
+        return recipient
+
+    @staticmethod
+    def _inbox(db, actor, sid, *, lock=True):
+        row = db.execute("SELECT * FROM chat_session WHERE actor=? AND id=?" +
+                         (" FOR UPDATE" if lock and postgres_enabled() else ""), (actor, sid)).fetchone()
+        if not row:
+            raise Missing("没有这个会话")
+        card = json.loads(row["work_card"] or "{}")
+        queue = json.loads(row["work_queue"] or "[]")
+        if not queue and card.get("type") == "opening" and card.get("id"):
+            queue.append(card)
+        return row, card, queue
+
+    @staticmethod
+    def _save_inbox(db, actor, sid, queue, card):
+        db.execute("""UPDATE chat_session SET work_queue=?,work_card=?,intended_template_kind=?
+                      WHERE actor=? AND id=?""",
+                   (json.dumps(queue, ensure_ascii=False), json.dumps(card, ensure_ascii=False) if card else None,
+                    card["kind"] if card and card.get("type") == "opening" else "", actor, sid))
+
+    @staticmethod
+    def queue_summary(queue):
+        return [{k: c[k] for k in ("id", "kind", "title", "intent", "ready", "order_id", "missing_fields", "workspace_files")
+                 if k in c} for c in queue]
 
     def preview(self, actor, sid, kind, intent, scope, *, continues=None, continues_kind=None,
-                allow_partial=False, merge_partial=True, turn_id=None, intended_kind=None, expected_card_id=None):
+                allow_partial=False, merge_partial=True, turn_id=None, intended_kind=None, expected_card_id=None,
+                workspace_files=None):
         store = self.sessions.store
         store.require_session(actor, sid)
-        requested = self._scope(scope)
-        for _ in range(4):
-            with store.tx(False) as db:
-                row = db.execute("SELECT work_card,intended_template_kind,work_id FROM chat_session WHERE actor=? AND id=?",
-                                 (actor, sid)).fetchone()
-            if not row:
-                raise Missing("没有这个会话")
-            prior = json.loads(row["work_card"] or "{}")
-            if intended_kind and (row["work_id"] or row["intended_template_kind"] != intended_kind):
+        values = self._scope(scope)
+        with store.tx(False) as db:
+            row, current, queue = self._inbox(db, actor, sid, lock=False)
+            if intended_kind and not row["work_id"] and row["intended_template_kind"] != intended_kind:
                 raise Conflict("本次开单已结束或模板已切换")
-            if expected_card_id is not None and (prior.get("id") or "") != expected_card_id:
-                raise Conflict("开单信息已更新，请核对最新内容")
-            chosen = kind or row["intended_template_kind"] or prior.get("kind")
+            chosen = kind or intended_kind or current.get("kind") or row["intended_template_kind"]
             if intended_kind and intended_kind != chosen:
                 raise Conflict("请更新用户已选定的模板")
-            values, purpose = requested, intent
-            parent_id, parent_kind = continues, continues_kind
-            if prior.get("type") == "opening" and prior.get("kind") == chosen:
+            if expected_card_id == "" and current.get("type") == "opening" and current.get("id"):
+                raise Conflict("开单信息已更新，请核对最新内容")
+            # A field-only reply to the sole incomplete form is unambiguous.
+            # New business intents never borrow the previous row's fields.
+            if (expected_card_id is None and len(queue) == 1 and current.get("type") == "opening"
+                    and current.get("kind") == chosen and not current.get("ready")
+                    and ((not kind and not intent) or (not current.get("session_id") and not current.get("intent")))):
+                expected_card_id = current["id"]
+            if (not current.get("id") and current.get("type") == "opening" and not continues
+                    and current.get("kind") == chosen and not expected_card_id):
+                parent = current.get("continues") or {}
+                continues, continues_kind = parent.get("order_id"), parent.get("kind")
+            if expected_card_id:
+                prior = next((c for c in queue if c["id"] == expected_card_id and not c.get("order_id")), None)
+                if not prior or prior["kind"] != chosen:
+                    raise Conflict("开单信息已更新，请核对最新内容")
                 parent = prior.get("continues") or {}
                 if not continues:
-                    parent_id, parent_kind = parent.get("order_id"), parent.get("kind")
+                    continues, continues_kind = parent.get("order_id"), parent.get("kind")
                 if allow_partial and merge_partial:
-                    purpose = str(intent or "").strip() or prior.get("intent")
+                    intent = str(intent or "").strip() or prior.get("intent")
                     previous = dict(prior.get("draft_scope", prior.get("scope") or {}))
-                    if "route" in requested and requested["route"] != previous.get("route"):
+                    if "route" in values and values["route"] != previous.get("route"):
                         previous.pop("goal", None)
+                    requested = values
                     values = {**previous, **requested}
                     if "route" not in requested and previous.get("route") and requested:
-                        applicable = self.work.pack(chosen).routes_for(values)
-                        if previous["route"] not in {route.id for route in applicable}:
+                        if previous["route"] not in {r.id for r in self.work.pack(chosen).routes_for(values)}:
                             values.pop("route", None)
                             if "goal" not in requested:
                                 values.pop("goal", None)
-            card = self.opening_details(actor, chosen, purpose, values, continues=parent_id, continues_kind=parent_kind,
-                                        allow_partial=allow_partial)
-            card["session_id"] = sid
-            with store.tx() as db:
-                if turn_id and not db.execute("SELECT 1 FROM chat_turn WHERE id=? AND actor=? AND session_id=? AND status='running'",
-                                              (turn_id, actor, sid)).fetchone():
-                    raise Conflict("本轮对话已结束")
-                changed = db.execute("""UPDATE chat_session SET work_card=?, intended_template_kind=? WHERE actor=? AND id=?
-                                        AND COALESCE(work_card,'')=? AND intended_template_kind=? AND COALESCE(work_id,'')=?""",
-                                     (json.dumps(card, ensure_ascii=False), chosen, actor, sid, row["work_card"] or "",
-                                      row["intended_template_kind"], row["work_id"] or "")).rowcount
-                if not changed:
-                    continue
-                if turn_id:
-                    store.record_event(db, turn_id, "work_card", {"card": card})
+        card = self.opening_details(actor, chosen, intent, values, continues=continues,
+                                    continues_kind=continues_kind, allow_partial=allow_partial)
+        if workspace_files is None and expected_card_id:
+            workspace_files = prior.get("workspace_files")
+        if workspace_files is not None:
+            if not isinstance(workspace_files, list) or not all(isinstance(f, str) for f in workspace_files):
+                raise ValueError("关联材料请用本会话的文件路径列表")
+            workspace = Workspace(row["workspace"])
+            paths = []
+            for rel in dict.fromkeys(workspace_files):
+                path = workspace.resolve(rel)
+                if workspace.in_shared(path) or not path.is_file() or Path(rel).is_absolute() or ".." in Path(rel).parts:
+                    raise ValueError(f"请核对本笔材料，需使用本会话内已有的文件相对路径：{rel}")
+                paths.append(path.relative_to(workspace.root).as_posix())
+            card["workspace_files"] = paths
+        card["session_id"] = sid
+        with store.tx() as db:
+            latest, current, queue = self._inbox(db, actor, sid)
+            if (latest["work_id"] != row["work_id"] or
+                    (intended_kind and latest["intended_template_kind"] != intended_kind) or
+                    (expected_card_id and prior not in queue) or
+                    (expected_card_id == "" and current.get("type") == "opening" and current.get("id"))):
+                raise Conflict("开单信息已更新，请核对最新内容")
+            if turn_id and not db.execute("SELECT 1 FROM chat_turn WHERE id=? AND actor=? AND session_id=? AND status='running'",
+                                          (turn_id, actor, sid)).fetchone():
+                raise Conflict("本轮对话已结束")
+            if expected_card_id:
+                queue[queue.index(prior)] = card
+            else:
+                queue.append(card)
+            # Keep the first pending form visible while the assistant prepares the rest.
+            shown = next((c for c in queue if c["id"] == current.get("id") and not c.get("order_id")), card)
+            self._save_inbox(db, actor, sid, queue, shown)
+            summary = self.queue_summary(queue)
             if turn_id:
-                store.notify_events(turn_id)
-            return card
-        raise Conflict("开单草稿正在更新，请稍后重试")
+                store.record_event(db, turn_id, "work_card", {"card": shown, "queue": summary})
+        if turn_id:
+            store.notify_events(turn_id)
+        return {**card, "queue": summary, "selected_card_id": shown["id"]}
+
+    def suggestion_status(self, actor, session):
+        return work_actions.suggestion_status(self, actor, session)
+
+    def select_opening(self, actor, sid, card_id, *, cancel=False):
+        with self.sessions.store.tx() as db:
+            row, current, queue = self._inbox(db, actor, sid)
+            target = next((c for c in queue if c["id"] == card_id), None)
+            if not target:
+                raise Conflict("开单卡已改变，请刷新")
+            if not cancel:
+                self._check_idle(db, sid)
+            if target.get("order_id"):
+                if cancel:
+                    raise Conflict("工单已开办")
+                self.work.read(actor, target["kind"], target["order_id"])
+                db.execute("UPDATE chat_session SET work_kind=?,work_id=?,last_open_card=? WHERE id=? AND actor=?",
+                           (target["kind"], target["order_id"], card_id, sid, actor))
+                target = None
+            elif cancel:
+                index = queue.index(target)
+                queue.pop(index)
+                target = (current if current.get("id") != card_id else
+                          next((c for c in queue[index:] + queue[:index] if not c.get("order_id")), None))
+            self._save_inbox(db, actor, sid, queue, target)
+        return {"ok": True, "queue": self.queue_summary(queue)}
+
+    @staticmethod
+    def _check_idle(db, sid):
+        if db.execute("SELECT 1 FROM chat_turn WHERE session_id=? AND status='running'", (sid,)).fetchone():
+            raise Conflict("助手仍在处理当前任务，请等待结束后再切换工单")
 
     @staticmethod
     def _scope(raw):
@@ -148,20 +240,22 @@ class Workbench:
                 "note": "card_id 用于确认开单草稿，并非正式工单号。本人确认后才会生成 order_id。",
                 **({"continues": parent} if parent else {})}
 
-    def open(self, actor, sid, card_id):
+    def open(self, actor, sid, card_id, *, relay=None):
         self.sessions.store.require_session(actor, sid)
         if not card_id:
             raise ValueError("缺少开单卡标识")
         with self.sessions.store.tx() as db:
-            item = db.execute("SELECT * FROM chat_session WHERE actor=? AND id=?", (actor, sid)).fetchone()
-            if not item:
-                raise Missing("没有这个会话")
-            if item["last_open_card"] == card_id and item["work_id"]:
+            item, _, queue = self._inbox(db, actor, sid)
+            card = next((c for c in queue if c["id"] == card_id), None)
+            created = False
+            if card and card.get("order_id"):
+                kind, oid = card["kind"], card["order_id"]
+            elif item["last_open_card"] == card_id and item["work_id"]:
                 kind, oid = item["work_kind"], item["work_id"]
             else:
-                card = json.loads(item["work_card"] or "{}")
-                if card.get("id") != card_id or card.get("type") != "opening":
+                if not card or card.get("type") != "opening":
                     raise Conflict("开单卡已改变，请重新预览")
+                self._check_idle(db, sid)
                 kind = card["kind"]
                 if self.work.pack(kind).version != card["version"]:
                     raise Conflict("模板已更新，请重新预览")
@@ -188,18 +282,34 @@ class Workbench:
                     origin=origin,
                 )
                 oid = view["order_id"]
+                created = True
+                queue[queue.index(card)] = {**{k: card[k] for k in ("id", "intent", "title", "kind")},
+                                            "order_id": oid, "workspace_files": card.get("workspace_files") or []}
+                self._save_inbox(db, actor, sid, queue, None)
                 db.execute(
                     "UPDATE chat_session SET work_kind=?,work_id=?,work_card=NULL,last_open_card=?,builder_id=NULL,intended_template_kind='' "
                     "WHERE actor=? AND id=?",
                     (kind, oid, card_id, actor, sid),
                 )
-        return self.refresh(actor, kind, oid)
+        result = self.refresh(actor, kind, oid)
+        if created and not result.get("goal_met") and relay:
+            result["relay_id"] = self.sessions.store.prepare_relay(actor, sid, result, "open", relay)
+        return result
 
     def delete_order(self, actor, kind, oid):
         receipt = self.work.delete(actor, kind, oid)
         with self.sessions.store.tx() as db:
+            rows = db.execute("SELECT id FROM chat_session WHERE actor=? AND work_queue LIKE ?",
+                              (actor, "%" + oid + "%")).fetchall()
+            for row in rows:
+                sid = row["id"]
+                _, current, queue = self._inbox(db, actor, sid)
+                keep = [c for c in queue if (c.get("kind"), c.get("order_id")) != (kind, oid)]
+                if len(keep) != len(queue):
+                    self._save_inbox(db, actor, sid, keep, current or next((c for c in keep if not c.get("order_id")), None))
+            db.execute("DELETE FROM work_relay WHERE actor=? AND kind=? AND order_id=?", (actor, kind, oid))
             db.execute(
-                "UPDATE chat_session SET work_id=NULL, work_kind=NULL, work_card=NULL "
+                "UPDATE chat_session SET work_id=NULL, work_kind=NULL, last_open_card=NULL "
                 "WHERE actor=? AND work_kind=? AND work_id=?",
                 (actor, kind, oid),
             )
@@ -269,7 +379,14 @@ class Workbench:
     def related_cases(self, actor: str, kind: str, order_id: str, intent: str = "", limit: int = 3) -> list[dict]:
         picked: list[dict] = []
         seen: set[str] = {str(order_id)}
-        queries = [intent.strip(), ""] if (intent or "").strip() else [""]
+        if not (intent or "").strip():
+            return []
+        # Short keyword matches are useful in Chinese even with no word separators.
+        terms = re.findall(r"(?=([一-龥]{2}))", intent)
+        extra = [v for v in dict.fromkeys(terms) if v not in {"本周", "请帮", "帮我", "一份", "生成", "处理", "核对", "工单"}]
+        queries = [intent.strip()]
+        if extra:
+            queries.append(" ".join(extra[:10]))
         for q in queries:
             if len(picked) >= limit:
                 break
@@ -277,8 +394,14 @@ class Workbench:
                 res = self.ledger.search(actor, scope="enterprise", kind=kind, q=q, limit=limit + 3)
             except Exception:
                 continue
+            words, numbers = parse_search_tokens(q)
             for item in res.get("items") or []:
                 oid = str(item.get("order_id") or "")
+                # The search index also includes template names and static step labels.
+                # Only surface hits in the actual case or its original evidence.
+                title = (item.get("intent") or "").casefold()
+                if not item.get("matches") and not any(v.casefold() in title for v in words + numbers):
+                    continue
                 if not oid or oid in seen:
                     continue
                 seen.add(oid)
@@ -316,7 +439,7 @@ class Workbench:
 
     def refresh(self, actor, kind, oid, *, session_id=None):
         view = self.work.advance_captures(actor, kind, oid)
-        self.app.skills.store.set_order_completed(kind, oid, view["goal_met"])
+        self.app.skills.store.set_order_completed(kind, oid, skill_completion(view))
         if view["goal_met"] and view.get("parent_chain"):
             target = None
             for node in reversed(view["parent_chain"]):
@@ -324,7 +447,7 @@ class Workbench:
                 if not any(s["id"] == node["step"] and s["state"] == "done" for s in parent["steps"]):
                     break
                 target = {**node, "next": parent["next"]}
-                self.app.skills.store.set_order_completed(node["kind"], node["order_id"], parent["goal_met"])
+                self.app.skills.store.set_order_completed(node["kind"], node["order_id"], skill_completion(parent))
                 if not parent["goal_met"]:
                     break
             if target:
@@ -418,6 +541,10 @@ class Workbench:
         }
 
     def card(self, actor, sid, name, args, *, turn_id=None, intended_kind=None):
+        if name == "ListAvailableActions":
+            return work_actions.available(self, actor, sid)
+        if name == "ProposeWorkAction":
+            return work_actions.propose(self, actor, sid, args)
         if name == "ProposeTemplateDesign":
             self.templates.require_designer(actor)
             title = str(args.get("title") or "新建工单模板").strip()[:60] or "新建工单模板"
@@ -444,14 +571,39 @@ class Workbench:
             scope.update(self._scope({k: args[k] for k in ("route", "goal") if args.get(k)}))
             card = self.preview(actor, sid, args.get("kind"), args.get("intent"), scope, continues=args.get("continues"),
                                 continues_kind=args.get("continues_kind"), allow_partial=True, turn_id=turn_id,
-                                intended_kind=intended_kind)
+                                intended_kind=intended_kind, expected_card_id=args.get("card_id"),
+                                workspace_files=args.get("workspace_files"))
             labels = "、".join(f["label"] for f in card["missing_fields"])
-            return {**card, "hint": f"已回填右侧表单，还缺少{labels}。请用一句话询问后继续更新。" if labels else
-                    "右侧开单信息已填齐，请引导用户核对并点击「确认开单」。"}
+            count = sum(not c.get("order_id") for c in card["queue"])
+            return {**card, "hint": f"当前共 {count} 张待开办草稿。"
+                    + (f"本笔还缺少{labels}，补充时传本笔 card_id。" if labels else
+                       "本笔待本人确认开单，尚未交付。不同笔请分别从清单选择。")}
         if name == "ListWorkTemplates":
-            return {"templates": self.templates.catalogue(actor)}
+            items = self.templates.catalogue(actor)
+            terms = str(args.get("query") or "").casefold().split()
+            if terms:
+                items = [item for item in items if all(term in " ".join(
+                    str(item.get(k) or "") for k in ("kind", "domain", "tags", "trigger_hint", "title")
+                ).casefold() for term in terms)]
+            offset = max(0, int(args.get("offset") or 0))
+            return {"templates": items[offset:offset+20], "total": len(items), "more": len(items) > offset+20}
         if name == "SearchWorkLedger":
             q = str(args.get("query", "") or "").strip()
+            if args.get("scope") == "mine":
+                result = self.search_ledger(actor, scope="mine", q=q, kind=args.get("kind"), domain=args.get("domain"),
+                                            status="active", limit=15, offset=max(0, int(args.get("offset") or 0)))
+                summaries = []
+                for row in result["items"]:
+                    entry = {k: row[k] for k in ("kind", "order_id", "title", "subject", "status", "revision", "next")}
+                    lamp = next((s for s in row["lamps"] if s["state"] in {"todo", "pending"}), {})
+                    entry["step"] = lamp.get("label")
+                    entry["waiting_confirm"] = lamp.get("waiting_confirm", False)
+                    entry["url"] = (f"/chat/{row['origin_session_id']}?workOrder={row['order_id']}&workKind={row['kind']}"
+                                    if row.get("origin_session_alive") else
+                                    f"/ledger?tab=mine&kind={row['kind']}&order={row['order_id']}&in_progress=1")
+                    summaries.append(entry)
+                return {**result, "items": summaries, "scope": "mine",
+                        "guidance": "仅本人在办摘要。用 Markdown 链接给出原单入口，不要扫描会话目录或切换焦点。"}
             res = self.ledger.search(
                 actor, q=q, kind=args.get("kind"), domain=args.get("domain")
             )
@@ -531,6 +683,8 @@ def work_routes(board):
             raise Missing("找不到要承接的原工单或无权查看")
         app.access.require_template_use(actor, parent["kind"])
         work.pack(parent["kind"])
+        # The continuation screen is an unsubmitted prefill, not a numbered
+        # draft. It only joins the queue on the first explicit preview.
         card = {"type": "opening", "kind": parent["kind"], "scope": {}, "continues": parent,
                 "intent": f"承接「{parent.get('subject') or parent['intent']}」继续办理"}
         board.sessions.store.set_work_card(actor, sid, card)
@@ -558,14 +712,19 @@ def work_routes(board):
                     allow_partial=request.url.path.endswith("/draft"), merge_partial=False,
                 )
             )
+        if request.url.path.endswith("/select"):
+            return JSONResponse(board.select_opening(actor, sid, body.get("card_id")))
         if request.url.path.endswith("/cancel"):
+            card = app.sessions.store.get(actor, sid).get("work_card") or {}
+            if "revision" not in body and (body.get("card_id") or (card.get("type") == "opening" and card.get("id"))):
+                return JSONResponse(board.select_opening(actor, sid, body.get("card_id") or card["id"], cancel=True))
             if "revision" in body:
                 card = app.sessions.store.get(actor, sid).get("work_card") or {}
                 if card.get("type") != "skip" or card.get("revision") != body["revision"]:
                     raise Conflict("跳过提议已过期")
             app.sessions.store.set_work_card(actor, sid, None, cancel_opening=True)
             return JSONResponse({"ok": True})
-        return JSONResponse(await run_in_threadpool(board.open, actor, sid, body.get("card_id")))
+        return JSONResponse(await run_in_threadpool(board.open, actor, sid, body.get("card_id"), relay=body.get("relay")))
 
     async def order(request):
         actor = app._actor(request)
@@ -672,12 +831,14 @@ def work_routes(board):
         elif op == "skip":
             work.skip(actor, kind, oid, step, body.get("reason"), body.get("revision"))
         elif op == "redo":
-            redone = work.redo(actor, kind, oid, step, body.get("reason"))
-            board.app.skills.store.set_order_completed(kind, oid, bool(redone.get("goal_met")))
+            redone = work.redo(actor, kind, oid, step, body.get("reason"), revision=body.get("revision"))
+            board.app.skills.store.set_order_completed(kind, oid, skill_completion(redone))
+            if body.get("relay"):
+                redone["relay_id"] = app.sessions.store.prepare_relay(actor, body.get("session_id"), redone, op, body["relay"])
             return JSONResponse(redone)
         elif op in {"close", "restore"}:
             method = {"close": work.close_step, "restore": work.restore_step}[op]
-            method(actor, kind, oid, step, body.get("reason"))
+            method(actor, kind, oid, step, body.get("reason"), **({"revision": body.get("revision")} if op == "close" else {}))
         elif op == "capture":
             await run_in_threadpool(work.capture, actor, kind, oid, step, body.get("proposal"))
         elif op == "prepare":
@@ -712,12 +873,19 @@ def work_routes(board):
             return JSONResponse(await run_in_threadpool(board.distill, actor, kind, oid))
         elif op != "capture":
             raise Missing("未知工单操作")
-        return JSONResponse(await run_in_threadpool(board.refresh, actor, kind, oid, session_id=body.get("session_id")))
+        result = await run_in_threadpool(board.refresh, actor, kind, oid, session_id=body.get("session_id"))
+        if not result.get("goal_met") and body.get("relay"):
+            result["relay_id"] = app.sessions.store.prepare_relay(actor, body.get("session_id"), result, op, body["relay"])
+        return JSONResponse(result)
 
     async def focus_work(request):
         body = await request.json()
         return JSONResponse(await run_in_threadpool(board.focus_session_order, app._actor(request),
             request.path_params["session_id"], body["kind"], body["order_id"]))
+
+    async def suggestion(request):
+        return JSONResponse(await run_in_threadpool(work_actions.resolve, board, app._actor(request),
+                                                    request.path_params["session_id"], await request.json()))
 
     async def handoff(request):
         return JSONResponse(await run_in_threadpool(
@@ -783,11 +951,12 @@ def work_routes(board):
     routes = [
         Route("/api/work/templates", app._catch(catalogue)),
         Route("/api/work/templates/{kind}/preview", app._catch(template_preview)),
+        Route("/api/sessions/{session_id}/work-suggestion", app._catch(suggestion), methods=["POST"]),
         Route("/api/sessions/{session_id}/focus-work", app._catch(focus_work), methods=["POST"]),
         Route(root + "/steps/{step}/attachable-sub-orders", app._catch(order)),
     ]
     routes.append(Route("/api/work/open/continue", app._catch(continuation), methods=["POST"]))
-    for path in ("open/options", "open/preview", "open/draft", "open/cancel", "open"):
+    for path in ("open/options", "open/preview", "open/draft", "open/cancel", "open/select", "open"):
         routes.append(Route("/api/work/" + path, app._catch(opening), methods=["POST"]))
     routes.append(Route(root, app._catch(order), methods=["GET", "PATCH", "DELETE"]))
     for suffix in ("/history", "/dialogue", "/export", "/artifacts/{sha}/text", "/artifacts/{sha}"):

@@ -4,10 +4,16 @@ from pulla.harness.runtime import InProcessTool
 from pulla.templates.board import operate
 
 DISCOVERY = {
-    "ListWorkTemplates": ("查看已发布模板目录", {}),
+    "ListWorkTemplates": ("按业务关键词、标签、领域或 kind 查可用模板，每页20条", {"query": "string", "offset": "integer"}),
+    "ListAvailableActions": ("查询当前工单可操作步骤及本对话的开办清单，目标变化或遇到阻塞时先调用", {}),
+    "ProposeWorkAction": ("仅提议，必须等本人点击。只需当前成果时用 finish + after_step；给已有查看权限的同事发送本人归档链接用 handoff + recipient 账号、kind 和 order_id。",
+                          {"action": "string", "reason": "string", "after_step": "string", "recipient": "string",
+                           "kind": "string", "order_id": "string", "revision": "integer"}),
     "OpenWork": (
-        "将已经明确的开单意图和字段增量填入右侧草稿。kind 必须填 ListWorkTemplates 返回的 kind 标识（不是中文标题）；route 与 goal 均为可选标识 ID，留空即默认完整路线，切勿填自然语言。信息不全也可随时调用，根据 missing_fields 追问，ready 后请本人确认开单。",
+        "每笔新业务独立排队开单，补充旧草稿必须带该笔最新 card_id。用返回的 queue 核对有效草稿和已开单编号，未确认开单不能称已提交。kind 必须填 ListWorkTemplates 返回的 kind 标识（不是中文标题）；route 与 goal 均为可选标识 ID，留空即默认完整路线，切勿填自然语言。信息不全也可随时调用，根据 missing_fields 追问，ready 后请本人确认开单。",
         {
+            "card_id": "string",
+            "workspace_files": {"type": "array", "description": "本笔关联的本会话文件相对路径，须有明确对应依据，不会自动归档"},
             "kind": {"type": "string", "description": "模板标识 kind（来自 ListWorkTemplates 的 kind 字段，如 general，不是中文标题）"},
             "intent": {"type": "string", "description": "本次办理的中文业务意图描述"},
             "scope": {"type": "object", "description": "开单表单字段对象（按模板 opening_fields 的 name 填写）"},
@@ -18,8 +24,8 @@ DISCOVERY = {
         },
     ),
     "SearchWorkLedger": (
-        "按关键词和可选域检索当前账号可见的完工交付物，返回命中线索片段",
-        {"query": "string", "domain": "string", "kind": "string"},
+        "找未交、在办、续办原单必须传 scope=mine 查本人在办摘要和直达链接。scope=enterprise（默认）只查可见的归档。",
+        {"query": "string", "domain": "string", "kind": "string", "scope": "string", "offset": "integer"},
     ),
     "ReadArchivedWork": (
         "用 SearchWorkLedger 同一条结果的 kind 和 order_id 读取归档（可传 revision 看历史修订）；可用 copy_sha256 复制原件至 imports/",
@@ -36,11 +42,11 @@ BUILDER = {
     "ReadLampBoard": ("读取最新草稿、draft_no、材料地址与体检结果", {}),
     "ReadBoardMaterial": ("按 SHA 读取导入的原始材料", {"sha256": "string"}),
     "ApplyLampBoard": (
-        '原子级一次性声明或更新整块工单模板草稿（首次设计或整体重构首选）。board 含 title,kind,domain,trigger_hint,opening_fields,slots(每个步骤含id,label,description,kind,optional,stoppable,expected_files(delivery/capture/action 必填；sub_order 不填，文件名/后缀列表如["report"]、["*.pdf"]或["report.md"]，不使用泛匹配*),handler,skill,sub_kind(已发布子模板),sub_route,sub_scope_map(子字段到本单字段或intent的映射)),routes(每条含id,label,steps,confirm),goals',
+        '原子级一次性声明或更新整块工单模板草稿（首次设计或整体重构首选）。board 含 title,kind,domain,trigger_hint,opening_fields,slots(每个步骤含id,label,description,kind,optional,stoppable,expected_files(delivery/capture/action 必填；sub_order 不填，列表每项必交，同一项内用 | 任选其一，如["*.xlsx|*.csv","说明.md"]，不使用泛匹配*),handler,skill,sub_kind(已发布子模板),sub_route,sub_scope_map(子字段到本单字段或intent的映射)),routes(每条含id,label,steps,confirm),goals',
         {"board": "object"},
     ),
     "UpsertLamp": (
-        '在选定路线新增或局部微调单个步骤。lamp 含 id,label,description,kind,optional,stoppable,expected_files(delivery/capture/action 必填；sub_order 不填，文件名/后缀列表如["report"]、["*.pdf"]或["report.md"]，不使用泛匹配*),handler,skill,sub_kind,sub_route,sub_scope_map',
+        '在选定路线新增或局部微调单个步骤。lamp 含 id,label,description,kind,optional,stoppable,expected_files(delivery/capture/action 必填；sub_order 不填，列表每项必交，同一项内用 | 任选其一，如["*.xlsx|*.csv","说明.md"]，不使用泛匹配*),handler,skill,sub_kind,sub_route,sub_scope_map',
         {"lamp": "object", "route": "string", "source": "string", "confirm": "boolean"},
     ),
     "ReorderLamps": ("调整指定路线的步骤顺序", {"route": "string", "steps": "array"}),

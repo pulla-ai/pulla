@@ -343,6 +343,7 @@ export const adminEn = {
   "skill.emptyEnterpriseTitle": "No enterprise skills yet",
   "skill.emptyEnterpriseHint": "Click \"+ Publish Skill\" above to publish the first immutable version.",
   "skill.unpublished": "Unpublished",
+  "skill.completedCount": "Used in {count} completed orders",
   "skill.usageCount": "Used {count}x",
   "skill.usageWithActors": "Used {count}x ({actors} users)",
   "skill.mandatoryTag": "Mandatory",

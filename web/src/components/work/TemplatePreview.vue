@@ -84,7 +84,7 @@ onMounted(load);
               <p v-if="preview.descriptions[step.id]">{{ preview.descriptions[step.id] }}</p>
               <div v-if="step.expected_files?.length" class="files">
                 <span>{{ t("ledger.previewFiles") }}</span>
-                <code v-for="file in step.expected_files" :key="file">{{ file }}</code>
+                <code v-for="file in step.expected_files" :key="file">{{ file.split("|").join(t("work.filesOr")) }}</code>
               </div>
             </div>
           </li>

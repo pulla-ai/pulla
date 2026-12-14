@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { api, type ChatSessionDetail, type WorkSummary } from "../api";
 import { t } from "../i18n";
-import { designSession, openingLocation, type CatalogueItem, type OpeningInput, type Order } from "../workApi";
+import { post, designSession, openingLocation, type CatalogueItem, type OpeningInput, type Order } from "../workApi";
 import BrowserPane from "./BrowserPane.vue";
 import SessionPane from "./SessionPane.vue";
 import LampTrack from "./work/LampTrack.vue";
@@ -61,7 +61,51 @@ function showFocusNotice(order?: Order) {
   focusNoticeTimer = setTimeout(() => { focusNotice.value = ""; }, 6000);
 }
 
-const work = computed(() => session.value?.work as Order | undefined);
+const viewingDraft = computed(() => session.value?.work_card?.type === "opening");
+const work = computed(() => viewingDraft.value ? undefined : session.value?.work as Order | undefined);
+const queue = computed(() => session.value?.work_queue || []);
+const selectedId = computed(() => viewingDraft.value ? session.value?.work_card?.id :
+  queue.value.find(c => c.order_id === session.value?.work_id)?.id);
+const nextDraft = computed(() => {
+  const current = queue.value.findIndex(c => c.id === selectedId.value);
+  return queue.value.slice(current + 1).find(c => !c.order_id)
+    ?? queue.value.slice(0, Math.max(current, 0)).find(c => !c.order_id);
+});
+const pendingSuggestion = computed(() => {
+  const card = session.value?.work_suggestion;
+  return card && !card.result && card.order_id === work.value?.order_id ? card : undefined;
+});
+const pendingRelay = computed(() => {
+  const relay = session.value?.work_relay;
+  return !!relay && !["done", "running"].includes(relay.status);
+});
+function showResponse() {
+  show("");
+  pane.value?.focusWorkResponse(pendingSuggestion.value ? "suggestion" : "relay");
+}
+const selecting = ref(false);
+async function selectEntry(id: string) {
+  if (!id || id === selectedId.value || selecting.value) return;
+  const sid = props.sessionId;
+  selecting.value = true;
+  error.value = "";
+  try {
+    await saveOpeningEdits();
+    await post("/api/work/open/select", { session_id: sid, card_id: id });
+    if (sid === props.sessionId) { await sync(); show("work"); }
+  } catch (e) { error.value = e instanceof Error ? e.message : t("work.operationFailed"); }
+  finally { selecting.value = false; }
+}
+function resumeLinkedOrder() {
+  const target = route.query.workOrder;
+  if (!target || session.value?.id !== props.sessionId) return;
+  const entry = queue.value.find(c => c.order_id === target);
+  if (entry) void selectEntry(entry.id);
+  if (session.value?.work_id === target || entry) show("work");
+  else void router.replace({ path: "/ledger", query: { tab: "mine", order: target, kind: route.query.workKind, in_progress: "1" } });
+  if (session.value?.work_id === target || entry) void router.replace({path: route.path});
+}
+watch(() => route.query.workOrder, resumeLinkedOrder);
 const attention = computed(() => Boolean(work.value?.frozen || work.value?.steps?.some((s) => s.waiting_confirm)));
 
 function state() {
@@ -196,6 +240,7 @@ function updated(detail: ChatSessionDetail) {
   }
   const old = session.value;
   session.value = detail;
+  if (!old && route.query.workOrder) resumeLinkedOrder();
   showFocusNotice(detail.work as Order | undefined);
   const bound = detail.work_id || detail.builder_id;
   if (
@@ -218,7 +263,7 @@ async function sync() {
 
 async function onWorkChanged(relay?: string, focused?: Order) {
   showFocusNotice(focused);
-  if (relay) await pane.value?.relayWork(relay);
+  if (relay) await pane.value?.relayWork(relay, (focused as (Order & {relay_id?:string}) | undefined)?.relay_id);
   else await sync();
 }
 
@@ -419,10 +464,28 @@ onUnmounted(() => {
       <BrowserPane embedded v-if="active === 'browser'" :status="session?.browser" @close="show('')" />
 
       <div v-else class="wb-body" :class="{ 'wb-run-body': Boolean(work?.steps), 'wb-opening-body': !work?.steps && (opening || session?.work_card?.type === 'opening') }">
+        <div class="work-queue" v-if="queue.length > 1 || (queue.length && !selectedId)">
+          <select :value="selectedId || ''" :disabled="selecting || !!session?.active_turn_id"
+            :aria-label="t('work.batch')" @change="selectEntry(($event.target as HTMLSelectElement).value)">
+            <option disabled value="">{{ t("work.batch") }}</option>
+            <option v-for="(entry, index) in queue" :value="entry.id" :key="entry.id">
+              {{ index + 1 }}/{{ queue.length }} · {{ t(entry.order_id ? "work.started" : entry.ready ? "work.queued" : "work.incomplete") }} · {{ entry.intent || entry.title }}
+            </option>
+          </select>
+          <button v-if="nextDraft" class="btn compact" type="button"
+            :disabled="selecting || !!session?.active_turn_id" @click="selectEntry(nextDraft.id)">
+            {{ t("work.nextDraft") }}
+          </button>
+        </div>
+        <button v-if="work?.steps && (pendingSuggestion || pendingRelay)" class="work-in-chat" type="button" @click="showResponse">
+          {{ pendingSuggestion ? t(pendingSuggestion.action === "finish" ? "work.reviewFinish" : "work.reviewHandoff") : t("work.reviewRelay") }} →
+        </button>
         <p v-if="focusNotice && work?.steps" class="notice-bar" role="status">{{ focusNotice }}</p>
         <LampTrack
           v-if="work?.steps"
           :order="work"
+          :key="work.order_id" :running="!!session?.active_turn_id"
+          :waiting-for-user="!!session?.pending_permissions?.length || !!pendingSuggestion"
           :sid="sessionId"
           :expanded="wide"
           :card="session?.work_card"
@@ -433,7 +496,8 @@ onUnmounted(() => {
           v-else-if="opening || session?.work_card?.type === 'opening'"
           :sid="sessionId"
           :card="session?.work_card"
-          :initial-kind="preselectedTemplate" :key="launchKey || sessionId"
+          :batch="queue.length > 1"
+          :initial-kind="preselectedTemplate" :key="session?.work_card?.id || launchKey || sessionId"
           :launch="Boolean(launchKind)" :parent-id="draft?.continues" :parent-kind="draft?.continues_kind"
           ref="form" :ensure-session="ensureFormSession" @draft="setDraft" @metadata="launchMeta = $event"
           @changed="onOpeningChanged"
@@ -591,6 +655,12 @@ onUnmounted(() => {
   color: #8a4b12;
   text-decoration: underline;
 }
+.work-in-chat { flex:none; padding:9px 14px; border:0; border-bottom:1px solid var(--line); text-align:left;
+  background:var(--surface-soft, #faf7f2); color:var(--accent, #874510); font-size:13px; font-weight:600; cursor:pointer; }
+.work-in-chat:hover { text-decoration:underline; }
+.work-queue { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:7px 10px; flex:none;
+  border-bottom:1px solid var(--line); background:var(--surface); }
+.work-queue select { min-width:0; flex:1 1 140px; text-overflow:ellipsis; font-size:13px; }
 .wb-body {
   flex: 1 1 auto;
   min-height: 0;
