@@ -872,7 +872,7 @@ def decide_tool(
     browser_read = short == "Browser" and args.get("action") in {
         "status", "observe", "read", "screenshot", "tabs", "network", "console", "response", "help",
     }
-    read_only = browser_read or (short in _READ_ONLY_TOOLS and not args.get("copy_sha256"))
+    read_only = browser_read or (short in _READ_ONLY_TOOLS and not args.get("copy_sha256") and not args.get("copy_files"))
     task_tool = short in {"Agent", "Task", "TaskOutput", "TaskStop", "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet"}
     if task_tool and not (allow_fs or allow_bash):
         return ToolDecision("deny", "当前会话未开放子任务能力")

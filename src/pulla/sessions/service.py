@@ -25,6 +25,11 @@ LOGGER = logging.getLogger("pulla.sessions")
 USER_ERROR = "这一轮没能完成，模型没有给出回复。可以点「重试」。"
 
 
+class StaleContinuation(Conflict):
+    def __init__(self):
+        super().__init__("工单或当前步骤已变化，助手未启动。请核对最新工单后再继续。")
+
+
 class SessionInputClosed(Conflict):
     """An unaccepted follow-up can be sent as a new turn once the session is idle."""
 
@@ -160,7 +165,8 @@ _TOOL_ACTIONS = {
     "PutWorkArtifact": "归档工单原件",
     "ReadWork": "查看工单状态",
     "ReadWorkHistory": "查阅工单历史",
-    "SearchWorkLedger": "检索归档台账",
+    "SearchWorkLedger": "查找工单",
+    "ImportArchivedFiles": "批量导入归档原件",
     "ReadArchivedWork": "查阅归档原件",
     "OpenWork": "发起开单确认",
     "RequestFileAccess": "申请跨目录文件访问",
@@ -423,7 +429,7 @@ class SessionService:
     def get(self, actor: str, session_id: str) -> dict:
         item = self.store.get(actor, session_id)
         if getattr(self, "workbench", None):
-            item["work_queue"] = self.workbench.queue_summary(item.get("work_queue") or [])
+            item["work_queue"] = self.workbench.queue_summary(item.get("work_queue") or [], actor=actor)
             if item.get("work_suggestion"):
                 item["work_suggestion"] = self.workbench.suggestion_status(actor, item)
         item.update(self.store.execution.session(actor, session_id))
@@ -455,7 +461,12 @@ class SessionService:
                 item["work"] = self.work.read(actor, work_kind, work_id)
                 relay = self.store.work_relay(actor, session_id, oid=work_id)
                 if relay and relay["revision"] == item["work"]["revision"]:
-                    item["work_relay"] = relay
+                    try:
+                        self._check_relay(item, relay, item["work"])
+                    except StaleContinuation:
+                        pass  # A newer preview can invalidate the clicked step without a revision bump.
+                    else:
+                        item["work_relay"] = relay
                 if getattr(self, "workbench", None):
                     recs = self.skills.work_skills(actor, item["work"], workspace=workspace)
                     names = [s["name"] for s in recs]
@@ -795,11 +806,11 @@ class SessionService:
         if self.work is None:
             raise ValueError("工单服务尚未接入")
         view = self.work.read(actor, kind, order_id)
-        self.store.set_work(actor, session_id, order_id, kind)
+        self.store.set_work(actor, session_id, order_id, kind, require_idle=True)
         return self.get(actor, session_id) | {"work": view}
 
     def unbind_work(self, actor: str, session_id: str) -> dict:
-        self.store.set_work(actor, session_id, None, None)
+        self.store.set_work(actor, session_id, None, None, require_idle=True)
         return self.get(actor, session_id)
 
     def turn(self, actor: str, session_id: str, text: str, *, non_interactive: bool = False) -> dict:
@@ -807,6 +818,41 @@ class SessionService:
 
     def start_turn(self, actor: str, session_id: str, text: str, *, include_session=True) -> dict:
         return self.run_turn(actor, session_id, text, wait=False, include_session=include_session)
+
+    @staticmethod
+    def _check_relay(item, relay, view):
+        if (item.get("work_id") != relay["order_id"] or item.get("work_kind") != relay["kind"]
+                or (item.get("work_card") or {}).get("type") == "opening"
+                or view.get("order_id") != relay["order_id"] or view.get("kind") != relay["kind"]
+                or view.get("revision") != relay["revision"] or view.get("can_write") is False):
+            raise StaleContinuation()
+        if relay["relay_id"].startswith("continue:"):
+            # Persist the clicked step in the relay key so retries have the same guard.
+            step = relay["relay_id"].split(":", 2)[2]
+            if (view.get("status") != "in_progress" or view.get("preview")
+                    or not any(s["id"] == step and s["state"] == "todo" and not s.get("waiting_confirm")
+                               for s in view["steps"])):
+                raise StaleContinuation()
+
+    def continue_work(self, actor, sid, target, text):
+        import re
+        if (not isinstance(target, dict) or type(target.get("revision")) is not int
+                or not all(isinstance(target.get(k), str) and target[k] for k in ("kind", "order_id", "step", "request_id"))
+                or not re.fullmatch(r"[a-zA-Z0-9_-]{8,64}", target["request_id"])):
+            raise ValueError("缺少继续办理的工单、步骤或请求标识，请刷新后重试")
+        key = f"continue:{target['request_id']}:{target['step']}"
+        existing = self.store.work_relay(actor, sid, key=key)
+        if existing:
+            if any(existing[k] != target[k] for k in ("kind", "order_id", "revision")):
+                raise StaleContinuation()
+            return {"turn_id": existing["turn_id"], "status": existing["status"], "session_id": sid}
+        item = self.store.work_context(actor, sid)
+        if (item.get("work_kind"), item.get("work_id")) != (target["kind"], target["order_id"]):
+            raise StaleContinuation()
+        relay = {k: target[k] for k in ("kind", "order_id", "revision")}
+        relay.update(relay_id=key, turn_id=None, new_continuation=True)
+        self._check_relay(item, relay, self.work.read(actor, relay["kind"], relay["order_id"]))
+        return self.run_turn(actor, sid, text, wait=False, include_session=False, relay=relay)
 
     def start_relay(self, actor, sid, relay_id, retry_turn_id=None, manual_retry=False):
         pending = self.store.work_relay(actor, sid, key=relay_id)
@@ -817,8 +863,7 @@ class SessionService:
                                       and retry_turn_id == pending["turn_id"]):
             return {"turn_id": pending["turn_id"], "status": pending["status"], "session_id": sid}
         view = self.work.read(actor, pending["kind"], pending["order_id"])
-        if pending["revision"] != view["revision"]:
-            raise Conflict("工单已经更新，不再接续旧请求")
+        self._check_relay(self.store.work_context(actor, sid), pending, view)
         return self.run_turn(actor, sid, pending["instruction"], wait=False, include_session=False, relay=pending)
 
     def start_new(self, actor: str, text: str, *, title: str = "", wait: bool = False) -> dict:
@@ -851,27 +896,41 @@ class SessionService:
             self._running[session_id] = turn_id
             self._pending_supplements[turn_id] = []
         if wait:
-            return self._execute_turn(actor, session_id, turn_id, text, non_interactive=non_interactive)
+            return self._execute_turn(actor, session_id, turn_id, text, non_interactive=non_interactive, relay=relay)
         from contextvars import copy_context
         turn_context = copy_context()
         worker = threading.Thread(
             target=lambda *args, **kwargs: turn_context.run(self._execute_turn, *args, **kwargs),
             args=(actor, session_id, turn_id, text),
-            kwargs={"non_interactive": non_interactive, "include_session": False},
+            kwargs={"non_interactive": non_interactive, "include_session": False, "relay": relay},
             name=f"pulla-turn-{turn_id[:8]}",
             daemon=True,
         )
         try:
+            # Return a stable acknowledgement even when a fast worker retitles the session.
+            started = self.get(actor, session_id) if include_session else None
             worker.start()
-        except RuntimeError:
+        except Exception:
             self._fail_worker(session_id, turn_id)
             raise
         return {
             "turn_id": turn_id,
             "session_id": session_id,
             "status": "running",
-            **({"session": self.get(actor, session_id)} if include_session else {}),
+            **({"session": started} if include_session else {}),
         }
+
+    def report_import_progress(self, session_id, turn_id, processed, total, files, skipped):
+        with self._lock:
+            if self._running.get(session_id) != turn_id or turn_id not in self._turn_events:
+                return
+            events = self._turn_events[turn_id]
+            snapshot = dict(self._turn_progress.get(turn_id) or {})
+            snapshot["action"] = f"已核对 {processed}/{total} 张归档工单，已取得 {files} 份原件"
+            if skipped:
+                snapshot["action"] += f"，{skipped} 张未完整导入"
+            self._turn_progress[turn_id] = snapshot
+        events.emit("progress", snapshot)
 
     def _release_turn(self, session_id, turn_id):
         with self._lock:
@@ -915,13 +974,13 @@ class SessionService:
             self._release_turn(session_id, turn_id)
         return failure
 
-    def _execute_turn(self, actor, session_id, turn_id, text, *, non_interactive=False, include_session=True):
+    def _execute_turn(self, actor, session_id, turn_id, text, *, non_interactive=False, include_session=True, relay=None):
         try:
             with self._lock:
                 if self._running.get(session_id) == turn_id:
                     self.store.append_event(turn_id, "status", {"phase": "preparing"})
             item = self.store.get(actor, session_id)
-            result = self._run_worker(actor, session_id, turn_id, text, item, non_interactive=non_interactive)
+            result = self._run_worker(actor, session_id, turn_id, text, item, non_interactive=non_interactive, relay=relay)
         except Exception:
             LOGGER.exception("turn lifecycle failed session=%s turn=%s", session_id, turn_id)
             result = self._fail_worker(session_id, turn_id)
@@ -938,6 +997,7 @@ class SessionService:
         item: dict,
         *,
         non_interactive: bool = False,
+        relay=None,
     ) -> dict:
         from pulla.sessions.events import TurnEvents
         from pulla.persist import now as stamp_now
@@ -977,6 +1037,8 @@ class SessionService:
             # order's writable tools, even though cancel can return to that order.
             drafting = (item.get("work_card") or {}).get("type") == "opening"
             bound = self.work.read(actor, item["work_kind"], item["work_id"]) if self.work and item.get("work_id") and not drafting else {}
+            if relay:
+                self._check_relay(item, relay, bound)
             progress_state["pending_external"] = _pending_external_snapshot(bound)
             progress_state["action"] = _readable_action_for_phase("tools")
             with self._lock:
@@ -1275,8 +1337,15 @@ class SessionService:
                     )
 
             controller = TurnController(emit=emit, decide=decide, ask=ask, interact=interact, should_stop=should_stop)
+            if relay:
+                # MCP preparation may have taken seconds. Do not dispatch an old revision.
+                self._check_relay(self.store.work_context(actor, session_id), relay,
+                                  self.work.read(actor, relay["kind"], relay["order_id"]))
             timing.prepared_ms = timing.elapsed()
             result = runtime.run(request, controller)
+        except StaleContinuation as exc:
+            result = {"text": str(exc), "status": "error", "error_code": "stale_work", "tool_trace": []}
+            self.store.append_event(turn_id, "error", {"message": str(exc), "code": "stale_work"})
         except Exception as exc:
             if scope.cancelled.is_set() or scope.stopped():
                 return {"status": "stopped", "text": "", "tool_trace": []}

@@ -255,3 +255,362 @@ def test_timing_counts_overlapping_waits_once(monkeypatch):
     assert stats["elapsed_ms"] == 5000 and stats["first_feedback_ms"] == 1000
     assert stats["wait_ms"] == 3000 and stats["waits"] == 2
     assert stats["model_stream_ms"] is None and stats["sdk_reported_api_ms"] is None
+
+
+def test_active_order_continues_guard_and_in_progress_read_guidance(tmp_path, backend):
+    from pulla.work.errors import Conflict
+
+    app, _, alice, _, _ = _setup(tmp_path)
+    sessions = app.state.harness.sessions
+    b = sessions.workbench
+    sid = _session(alice)
+    _, order = _open(alice, sid, "云芽慢读问题排查", ticket_id="INC-671")
+    oid = order["order_id"]
+
+    other = _session(alice)
+    # 1. Default OpenWork(continues=active_order) is blocked with clear "回到原单" guidance
+    with pytest.raises(Conflict, match="仍在办理中.*回到原单.*allow_new_from_active=true"):
+        b.card("alice", other, "OpenWork", {
+            "kind": "issue_triage",
+            "intent": "接着办云芽慢读",
+            "scope": {"ticket_id": "INC-671"},
+            "continues": oid,
+            "continues_kind": "issue_triage",
+        })
+
+    # 2. Explicit allow_new_from_active=True allows opening a separate follow-up order and confirming it
+    card = b.card("alice", other, "OpenWork", {
+        "kind": "issue_triage",
+        "intent": "基于云芽慢读另开新单",
+        "scope": {"ticket_id": "INC-672"},
+        "continues": oid,
+        "continues_kind": "issue_triage",
+        "allow_new_from_active": True,
+    })
+    assert card["allow_new_from_active"] is True
+    fields = {"kind": "issue_triage", "session_id": other, "intent": card["intent"], "scope": card["scope"],
+              "continues": oid, "continues_kind": "issue_triage"}
+    options = _ok(alice.post("/api/work/open/options", json=fields))
+    assert options["ready"] and options["allow_new_from_active"]
+    for path in ("draft", "preview"):
+        card = _ok(alice.post("/api/work/open/" + path, json={**fields, "expected_card_id": card["id"]}))
+        assert card["allow_new_from_active"] and card["continues"]["order_id"] == oid
+    unrelated = {**fields, "session_id": _session(alice), "allow_new_from_active": "false"}
+    denied = alice.post("/api/work/open/options", json=unrelated)
+    assert denied.status_code == 409 and "allow_new_from_active" not in denied.text
+    opened = b.open("alice", other, card["id"])
+    assert opened["order_id"] != oid
+    assert opened["continues"]["order_id"] == oid
+
+    # 3. ReadArchivedWork on own in_progress order gives clear in-progress guidance instead of vague Missing
+    with pytest.raises(Conflict, match=r"仍在办理中尚未归档.*SearchWorkLedger\(scope=\"mine\"\)"):
+        b.card("alice", other, "ReadArchivedWork", {"kind": "issue_triage", "order_id": oid})
+
+    # 4. SearchWorkLedger(scope="mine") emits work_links on active turn and forbids fake URLs
+    sessions.store.record_turn("alice", other, "turn-mine-1", user_text="找一下我的云芽慢读")
+    res = b.card("alice", other, "SearchWorkLedger", {"query": "云芽慢读", "scope": "mine"}, turn_id="turn-mine-1")
+    assert oid in {item["order_id"] for item in res["items"]}
+    assert "不要自行拼接" in res["guidance"] and "回到原单" in res["guidance"]
+    events = sessions.store.get_turn("alice", other, "turn-mine-1", 0)["events"]
+    link_events = [e for e in events if e["type"] == "work_links"]
+    assert link_events and oid in {item["order_id"] for item in link_events[0]["data"]["items"]}
+
+
+def test_read_archived_work_copy_files_one_step_and_access_control(tmp_path, backend):
+    from pathlib import Path
+    from pulla.work.errors import Missing
+
+    app, _, alice, _, bob = _setup(tmp_path)
+    sessions = app.state.harness.sessions
+    b = sessions.workbench
+    sid = _session(alice)
+    _, order = _open(alice, sid, "声场音频归档", ticket_id="INC-801")
+    oid = order["order_id"]
+    app.state.work.put("alice", "issue_triage", oid, "evidence", uploads={"evidence.csv": b"k,v\n1,2\n"})
+    app.state.work.put("alice", "issue_triage", oid, "report", uploads={"report.md": b"# Summary\nOK\n"})
+    # Finish early after report so it becomes goal_met
+    app.state.work.close_step("alice", "issue_triage", oid, "writeback", "无需写回")
+    done = app.state.work.read("alice", "issue_triage", oid)
+    assert done["goal_met"] is True
+
+    # Copy all archived originals in one call into a new session's imports/
+    target_sid = _session(alice)
+    share = b.card("alice", target_sid, "ReadArchivedWork", {
+        "kind": "issue_triage", "order_id": oid, "copy_files": True,
+    })
+    imported = share["imported_files"]
+    names = {item["filename"] for item in imported}
+    assert {"evidence.csv", "report.md"}.issubset(names)
+    ws = sessions.workspace("alice", target_sid)
+    for item in imported:
+        assert item["step"] and item["sha256"] and item["path"].startswith("imports/")
+        assert (Path(ws.root) / item["path"]).is_file()
+
+    # Step filter copies only that step's files
+    step_sid = _session(alice)
+    step_share = b.card("alice", step_sid, "ReadArchivedWork", {
+        "kind": "issue_triage", "order_id": oid, "step": "report", "copy_files": True,
+    })
+    assert [f["filename"] for f in step_share["imported_files"]] == ["report.md"]
+
+    # Unauthorized user cannot read or copy a private order
+    private_decl = {
+        "kind": "private_notes", "title": "私密留档", "domain": "general", "version": 1,
+        "visibility": "private", "trigger_hint": "私密",
+        "slots": [{"id": "doc", "kind": "delivery", "label": "文件", "description": "交文件", "expected_files": ["*.md"]}],
+        "routes": [{"id": "default", "label": "默认", "steps": ["doc"]}],
+    }
+    app.state.work.registry.register(load_pack(private_decl))
+    _, priv = _open(alice, _session(alice), "仅本人可见", "private_notes")
+    app.state.work.put("alice", "private_notes", priv["order_id"], "doc", uploads={"secret.md": b"private"})
+    bob_sid = _session(bob)
+    with pytest.raises(Missing):
+        b.card("bob", bob_sid, "ReadArchivedWork", {
+            "kind": "private_notes", "order_id": priv["order_id"], "copy_files": True,
+        })
+    batch = b.card("bob", bob_sid, "ImportArchivedFiles", {"orders": [
+        {"kind": "private_notes", "order_id": priv["order_id"]},
+        {"kind": "issue_triage", "order_id": oid, "step": "report"},
+    ]})
+    hidden, shared = batch["orders"]
+    assert hidden["status"] == "unavailable" and "secret.md" not in str(batch)
+    assert shared["status"] == "complete" and batch["imported_count"] == 1
+    assert [f["path"].split("-", 1)[-1] for f in sessions.workspace("bob", bob_sid).list("imports")] == ["report.md"]
+
+
+def test_queue_summary_reflects_live_order_stages(tmp_path, backend, monkeypatch):
+    app, _, alice, _, _ = _setup(tmp_path)
+    sessions = app.state.harness.sessions
+    b = sessions.workbench
+    sid = _session(alice)
+
+    # 1. Incomplete draft (missing intent / ticket_id)
+    c_inc = b.card("alice", sid, "OpenWork", {"kind": "issue_triage", "intent": "", "scope": {}})
+    # 2. Ready draft (queued)
+    c_queued = _draft(b, sid, 101)
+    # 3. Opened order needing delivery
+    c_deliv = _draft(b, sid, 102)
+    # 4. Opened order waiting_confirm (action preview prepared)
+    c_wait = _draft(b, sid, 103)
+    # 5. Opened order done (archived)
+    c_done = _draft(b, sid, 104)
+
+    o_deliv = b.open("alice", sid, c_deliv["id"])
+    o_wait = b.open("alice", sid, c_wait["id"])
+    o_done = b.open("alice", sid, c_done["id"])
+
+    # Prepare action preview on o_wait -> waiting_confirm
+    app.state.work.put("alice", "issue_triage", o_wait["order_id"], "evidence", uploads={"evidence.txt": b"e"})
+    app.state.work.put("alice", "issue_triage", o_wait["order_id"], "report", uploads={"report.md": b"r"})
+    app.state.work.prepare_action("alice", "issue_triage", o_wait["order_id"], "writeback", {"comment": "ready"})
+
+    # Finish o_done -> done
+    app.state.work.put("alice", "issue_triage", o_done["order_id"], "evidence", uploads={"evidence.txt": b"e"})
+    app.state.work.put("alice", "issue_triage", o_done["order_id"], "report", uploads={"report.md": b"r"})
+    app.state.work.close_step("alice", "issue_triage", o_done["order_id"], "writeback", "完成")
+
+    # Only the selected order should require a full read.
+    read, full_reads = app.state.work.read, []
+
+    def counted(actor, kind, oid, *args, **kwargs):
+        full_reads.append(oid)
+        return read(actor, kind, oid, *args, **kwargs)
+
+    monkeypatch.setattr(app.state.work, "read", counted)
+    q_by_id = {entry["id"]: entry for entry in sessions.get("alice", sid)["work_queue"]}
+    assert q_by_id[c_inc["id"]]["stage"] == "incomplete"
+    assert q_by_id[c_queued["id"]]["stage"] == "queued"
+    assert q_by_id[c_deliv["id"]]["stage"] == "needs_delivery"
+    assert q_by_id[c_wait["id"]]["stage"] == "waiting_confirm"
+    assert q_by_id[c_done["id"]]["stage"] == "done"
+    assert o_deliv["order_id"] == q_by_id[c_deliv["id"]]["order_id"]
+    assert full_reads == [o_done["order_id"]]
+    hidden = b.queue_summary([q_by_id[c_deliv["id"]]], actor="bob")
+    assert hidden[0]["stage"] == "unknown"
+
+
+def test_continue_button_pins_order_revision_step_and_request(tmp_path, backend, monkeypatch):
+    app, _, alice, _, _ = _setup(tmp_path)
+    sessions = app.state.harness.sessions
+    board = sessions.workbench
+    sid = _session(alice)
+    a, b = [_draft(board, sid, x) for x in (671, 672)]
+    first = board.open("alice", sid, a["id"])
+    second = board.open("alice", sid, b["id"])
+    calls = []
+
+    class Assistant:
+        name = "local"
+
+        def run(self, request, controller):
+            calls.append(request.work["order_id"])
+            return {"text": "已收到", "runtime": "local"}
+
+    monkeypatch.setattr(sessions, "_runtime", lambda _: Assistant())
+    target = {k: first[k] for k in ("order_id", "kind", "revision")}
+    target.update(request_id="click-001", step="evidence")
+
+    def click(**overrides):
+        return alice.post(f"/api/sessions/{sid}/messages?ack=1",
+                          json={"text": "继续办理", "continue_work": {**target, **overrides}})
+
+    assert click().status_code == 409  # Another device selected B.
+    assert sessions.store.get("alice", sid)["work_id"] == second["order_id"]
+    board.select_opening("alice", sid, a["id"])
+    assert click(step="report").status_code == 409
+    assert click(revision=first["revision"] - 1).status_code == 409
+    assert click(request_id="").status_code == 400
+    assert not sessions.store.latest_turn("alice", sid) and not calls
+    started = _ok(click())
+    assert _ok(click())["turn_id"] == started["turn_id"]
+    for _ in range(100):
+        if sessions.store.latest_turn("alice", sid)["status"] != "running":
+            break
+        time.sleep(.03)
+    assert _ok(click())["turn_id"] == started["turn_id"]
+    assert calls == [first["order_id"]]
+    app.state.work.put("alice", first["kind"], first["order_id"], "evidence", uploads={"evidence.csv": b"x"})
+    assert click(request_id="click-002").status_code == 409
+    assert calls == [first["order_id"]]
+
+
+def test_preparing_turn_rechecks_clicked_revision(tmp_path, backend, monkeypatch):
+    app, _, alice, _, _ = _setup(tmp_path)
+    sessions = app.state.harness.sessions
+    sid = _session(alice)
+    _, order = _open(alice, sid, "启动中被更新", ticket_id="INC-712")
+    started, release = threading.Event(), threading.Event()
+    calls = []
+    freeze = sessions.mcp.freeze
+
+    def wait_for_update(*args, **kwargs):
+        started.set()
+        release.wait(timeout=5)
+        return freeze(*args, **kwargs)
+
+    class Assistant:
+        name = "local"
+
+        def run(self, request, controller):
+            calls.append(request)
+            return {"text": "不可执行", "runtime": "local"}
+
+    monkeypatch.setattr(sessions.mcp, "freeze", wait_for_update)
+    monkeypatch.setattr(sessions, "_runtime", lambda _: Assistant())
+    target = {k: order[k] for k in ("order_id", "kind", "revision")}
+    target.update(request_id="click-003", step="evidence")
+    turn = sessions.continue_work("alice", sid, target, "继续办理")
+    try:
+        assert started.wait(timeout=5)
+        from pulla.work.errors import Conflict
+        with pytest.raises(Conflict):
+            sessions.unbind_work("alice", sid)
+        app.state.work.put("alice", order["kind"], order["order_id"], "evidence", uploads={"evidence.csv": b"new"})
+    finally:
+        release.set()
+    for _ in range(150):
+        saved = sessions.store.get_turn("alice", sid, turn["turn_id"])
+        if saved["status"] != "running":
+            break
+        time.sleep(.03)
+    assert not calls and saved["result"]["error_code"] == "stale_work"
+    assert "助手未启动" in saved["result"]["text"]
+    assert sessions.store.get("alice", sid)["messages"][0]["body"]["work_relay_id"].startswith("continue:")
+
+
+def test_search_links_preserve_latest_hits_and_clear_on_empty(tmp_path, backend):
+    app, _, alice, _, _ = _setup(tmp_path)
+    sessions = app.state.harness.sessions
+    b = sessions.workbench
+    sid = _session(alice)
+    orders = [b.open("alice", sid, _draft(b, sid, 500 + i)["id"]) for i in range(12)]
+    other = _session(alice)
+    tid = "search-many"
+    sessions.store.record_turn("alice", other, tid, user_text="找在办单")
+
+    def search(q):
+        return b.card("alice", other, "SearchWorkLedger", {"scope": "mine", "query": q}, turn_id=tid)
+
+    from pulla.sdkhost.runtime import _summarize_tool_output
+    page = search("汀桥")
+    summary = _summarize_tool_output("SearchWorkLedger", page)
+    assert "本人在办工单" in summary and "历史案例" not in summary
+    hits = page["items"]
+    assert len(hits) == len(orders)
+    target = hits[-1]["order_id"]
+    assert [i["order_id"] for i in search(target)["items"]] == [target]
+    events = sessions.store.get_turn("alice", other, tid)["events"]
+    assert len(events[0]["data"]["items"]) == len(orders)
+    newest = events[-1]["data"]["items"]
+    assert len(newest) == len(orders) and newest[0]["order_id"] == target
+    assert not newest[0].get("earlier") and all(i["earlier"] for i in newest[1:])
+    sessions.store.finish_turn(tid, "done", message={"text": "找到了"})
+    assert sessions.get("alice", other)["messages"][-1]["body"]["work_links"] == newest
+    tid = "search-empty"
+    sessions.store.record_turn("alice", other, tid, user_text="换个关键词")
+    search("汀桥")
+    assert "没有匹配" in search("missingU0000009876")["guidance"]
+    sessions.store.finish_turn(tid, "done", message={"text": "无匹配"})
+    assert "work_links" not in sessions.get("alice", other)["messages"][-1]["body"]
+
+
+def test_archive_batch_permissions_edits_budget_and_progress(tmp_path, backend, monkeypatch):
+    from pulla.server import work_imports
+
+    app, _, alice, _, _ = _setup(tmp_path)
+    sessions = app.state.harness.sessions
+    board = sessions.workbench
+    refs = []
+    for i in range(2):
+        _, order = _open(alice, _session(alice), f"归档材料{i}", ticket_id=f"INC-71{i}")
+        ref = {k: order[k] for k in ("kind", "order_id")}
+        args = "alice", ref["kind"], ref["order_id"]
+        app.state.work.put(*args, "evidence", uploads={"evidence.csv": b"sales"})
+        app.state.work.put(*args, "report", uploads={"report.md": f"doc{i}".encode()})
+        app.state.work.close_step(*args, "writeback", "到报告即可")
+        refs.append({**ref, "step": "report", "revision": app.state.work.read(*args)["revision"]})
+    sid = _session(alice)
+    calls, results = [], []
+    archived = board.ledger.archived
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return archived(*args, **kwargs)
+
+    class Assistant:
+        name = "local"
+
+        def run(self, request, controller):
+            tool = next(t for t in request.tools if t.name == "ImportArchivedFiles")
+            assert tool.input_schema["properties"]["orders"]["items"]["required"] == ["kind", "order_id"]
+            results.append(tool.handler({"orders": [refs[0], {"kind": "issue_triage", "order_id": "missing"}, refs[1]]}))
+            return {"text": "已处理", "runtime": "local"}
+
+    monkeypatch.setattr(board.ledger, "archived", counted)
+    monkeypatch.setattr(sessions, "_runtime", lambda _: Assistant())
+    turn = sessions.turn("alice", sid, "取两张单的报告")
+    assert len(calls) == 3
+    result, = results
+    assert result["imported_count"] == 2 and result["incomplete_orders"] == 1
+    assert [x["status"] for x in result["orders"]] == ["complete", "unavailable", "complete"]
+    events = sessions.store.get_turn("alice", sid, turn["turn_id"])["events"]
+    assert any("3/3" in e["data"].get("action", "") for e in events if e["type"] == "progress")
+    file, = result["orders"][0]["imported_files"]
+    ws = sessions.workspace("alice", sid)
+    original = ws.resolve(file["path"])
+    assert original.read_bytes() == b"doc0" and file["filename"] == "report.md"
+    original.write_bytes(b"edit")
+    same = board.card("alice", sid, "ReadArchivedWork", {**refs[0], "copy_files": True})
+    new, = same["imported_files"]
+    assert not new["reused"] and new["path"] != file["path"]
+    assert original.read_bytes() == b"edit" and ws.resolve(new["path"]).read_bytes() == b"doc0"
+    single = board.card("alice", sid, "ReadArchivedWork", {**refs[0], "copy_sha256": file["sha256"]})["imported"]
+    assert single["reused"] and single["path"] == new["path"]
+    assert original.read_bytes() == b"edit"
+    monkeypatch.setattr(work_imports, "MAX_ARTIFACT", 5)
+    limited = board.card("alice", sid, "ImportArchivedFiles", {"orders": refs})
+    assert limited["total_bytes"] == 4 and limited["incomplete_orders"] == 1
+    assert limited["orders"][1]["status"] == "skipped" and limited["orders"][1]["skipped_files"]
+    for invalid in ([], [{}], refs * 11):
+        with pytest.raises(ValueError):
+            board.card("alice", sid, "ImportArchivedFiles", {"orders": invalid})

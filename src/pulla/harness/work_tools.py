@@ -19,17 +19,32 @@ DISCOVERY = {
             "scope": {"type": "object", "description": "开单表单字段对象（按模板 opening_fields 的 name 填写）"},
             "route": {"type": "string", "description": "可选，路线 ID（留空默认第一条路线）"},
             "goal": {"type": "string", "description": "可选，终点路线 ID 或可停靠步骤 ID（留空默认走完整路线；切勿填自然语言）"},
-            "continues": "string",
+            "continues": {"type": "string", "description": "仅用于另开关联新单。续办进行中的原单请用 SearchWorkLedger(scope=mine)"},
             "continues_kind": "string",
+            "allow_new_from_active": {"type": "boolean", "description": "仅当用户明确要求基于本人进行中的原单另开一张新单时传 true（默认 false）"},
         },
     ),
     "SearchWorkLedger": (
         "找未交、在办、续办原单必须传 scope=mine 查本人在办摘要和直达链接。scope=enterprise（默认）只查可见的归档。",
         {"query": "string", "domain": "string", "kind": "string", "scope": "string", "offset": "integer"},
     ),
+    "ImportArchivedFiles": (
+        "把明确选定的多张归档原件复制到本会话 imports/。每批最多20张、合计64 MiB，按返回路径读取，逐张核对未导入项。无需猜测哈希。",
+        {"orders": {"type": "array", "minItems": 1, "maxItems": 20,
+                    "items": {"type": "object", "required": ["kind", "order_id"],
+                              "properties": {"kind": {"type": "string"}, "order_id": {"type": "string"},
+                                             "revision": {"type": "integer"}, "step": {"type": "string"}}}}},
+    ),
     "ReadArchivedWork": (
-        "用 SearchWorkLedger 同一条结果的 kind 和 order_id 读取归档（可传 revision 看历史修订）；可用 copy_sha256 复制原件至 imports/",
-        {"kind": "string", "order_id": "string", "step": "string", "revision": "integer", "copy_sha256": "string"},
+        "用 SearchWorkLedger 同一条结果的 kind 和 order_id 读取一张归档。需要原件时传 copy_files=true，可选 revision 或 step。多张请用 ImportArchivedFiles",
+        {
+            "kind": "string",
+            "order_id": "string",
+            "step": "string",
+            "revision": "integer",
+            "copy_files": {"type": "boolean", "description": "传 true 时单次调用直接将该归档有效线上（或指定 step）的留档原件复制到本会话 imports/，并返回 imported_files"},
+            "copy_sha256": "string",
+        },
     ),
 }
 ADMIN_DISCOVERY = {
@@ -106,6 +121,7 @@ CREDENTIAL_TOOLS = {
 
 REQUIRED_TOOL_ARGS = {
     "ReadArchivedWork": ["kind", "order_id"],
+    "ImportArchivedFiles": ["orders"],
     "UpsertEnterpriseConnector": ["slug"],
     "RegisterConnectorMcpSource": ["name", "transport"],
     "SaveConnectorCapability": ["connector_slug", "name", "kind", "driver", "default_output_file", "spec"],
@@ -120,7 +136,7 @@ def _tool(name, title, fields, call):
         for k, v in fields.items()
     }
     for key, prop in properties.items():
-        if prop["type"] == "array":
+        if prop["type"] == "array" and "items" not in prop:
             prop["items"] = {"type": "object" if key in {"auth_schema", "param_schema"} else "string"}
     schema = {"type": "object", "properties": properties}
     if name in REQUIRED_TOOL_ARGS:
@@ -133,7 +149,7 @@ def discovery_tools(board, actor, sid, *, turn_id=None, intended_kind=None):
     if getattr(board, "app", None) is not None and board.app.access.can_design_templates(actor):
         specs.update(ADMIN_DISCOVERY)
     def invoke(name, args):
-        if name == "OpenWork" and turn_id:
+        if name in {"OpenWork", "SearchWorkLedger", "ImportArchivedFiles"} and turn_id:
             return board.card(actor, sid, name, args, turn_id=turn_id, intended_kind=intended_kind)
         return board.card(actor, sid, name, args)
     return [_tool(name, title, fields, lambda args, n=name: invoke(n, args)) for name, (title, fields) in specs.items()]

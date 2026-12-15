@@ -98,3 +98,26 @@ test("a delayed unauthorized response cannot log out a different account", async
   assert.equal(api.getToken(), "bob-token");
   assert.equal(unauthorized, false);
 });
+
+
+test("continue and related opening send the visible order selection explicitly", async t => {
+  const savedFetch = globalThis.fetch;
+  const savedStorage = globalThis.localStorage;
+  t.after(() => { globalThis.fetch = savedFetch; globalThis.localStorage = savedStorage; });
+  globalThis.localStorage = storage();
+  const { api } = await client();
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, ...JSON.parse(options.body) });
+    return new Response("{}", { status: 200 });
+  };
+  const order = { kind: "triage", order_id: "order-a", revision: 4, subject: "only for display" };
+  await api.continueWork("sid", order, "report", "continue");
+  const { request_id, ...target } = calls[0].continue_work;
+  assert.match(request_id, /^[0-9a-f]{32}$/);
+  assert.deepEqual(target, { kind: "triage", order_id: "order-a", revision: 4, step: "report" });
+  assert.equal(calls[0].url, "/api/sessions/sid/messages?ack=1");
+  await api.createSession("new", true, { kind: "triage", continues: "order-a", allow_new_from_active: true });
+  assert.equal(calls[1].allow_new_from_active, true);
+  assert.equal(calls[1].continues, "order-a");
+});

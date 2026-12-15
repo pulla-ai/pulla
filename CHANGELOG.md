@@ -2,6 +2,14 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.2.8] - 2026-12-15
+
+### Highlights
+
+- **Live Order Links & Concurrency Guards**: Added `WorkLinks.vue` alongside `SessionStore.publish_work_links`, `SessionStore.work_context`, and `SessionStore.set_work(require_idle=True)` (`src/pulla/sessions/store.py`, `src/pulla/sessions/service.py`) so `SearchWorkLedger` surfaces clickable links back to active orders and ledger views during a turn while serializing queue/relay switches (`FOR UPDATE` locking on PostgreSQL).
+- **One-Step Archived Original Import & Snapshot Versioning**: Added `src/pulla/server/work_imports.py` (`read_one`, `_copy`) to support `ReadArchivedWork(copy_files=true)` batch importing archived originals into `imports/` within `MAX_ARTIFACT` bounds and redirecting active-order lookups to `SearchWorkLedger(scope="mine")`; updated `src/pulla/harness/bindings.py`, `src/pulla/harness/work_tools.py`, and `src/pulla/work/view.py` (`snapshot_version`) for nested snapshot version lookup and explicit cross-tree switch guidance.
+- **Documentation & Test Coverage**: Added `docs/POST_WORKFLOW.md` and updated `docs/PHILOSOPHY.md`, `skills/pulla/SKILL.md`, `src/pulla/mcp_server/assets/SKILL.md`, `tests/test_work_inbox.py`, `tests/test_work_provenance.py`, and `web/tests/api.test.mjs`.
+
 ## [0.2.7] - 2026-12-14
 
 ### Highlights

@@ -363,8 +363,16 @@ class HarnessApp:
         template = payload.get("intended_template_kind")
         card = None
         if template:
-            card = self.sessions.workbench.opening_details(actor, template, payload.get("intent"), payload.get("scope"),
-                continues=payload.get("continues"), continues_kind=payload.get("continues_kind"), allow_partial=True)
+            card = self.sessions.workbench.opening_details(
+                actor,
+                template,
+                payload.get("intent"),
+                payload.get("scope"),
+                continues=payload.get("continues"),
+                continues_kind=payload.get("continues_kind"),
+                allow_partial=True,
+                allow_new_from_active=payload.get("allow_new_from_active", True) is True,
+            )
         title = payload.get("title") or (f"办理：{card['title']}" if card else "")
         created = self.sessions.create(actor, title=title, source="work_opening" if card or payload.get("work_opening") is True else "chat", opening_card=card)
         return _ok(created, 201)
@@ -449,6 +457,9 @@ class HarnessApp:
         text = payload.get("text") or payload.get("message") or ""
         actor = self._actor(request)
         session_id = request.path_params["session_id"]
+        if "continue_work" in payload:
+            return _ok(await run_in_threadpool(self.sessions.continue_work, actor, session_id,
+                                               payload["continue_work"], text), 202)
         if payload.get("relay_id"):
             return _ok(await run_in_threadpool(self.sessions.start_relay, actor, session_id,
                                                payload["relay_id"], payload.get("retry_turn_id"),

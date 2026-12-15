@@ -46,7 +46,8 @@ const ready = computed(() => Boolean(chosen.value && preview.value && !missing.v
 const parent = computed(() => props.card?.continues);
 function input(): OpeningInput {
   return {kind: kind.value, intent: intent.value, scope: { ...scope.value },
-    continues: parent.value?.order_id || props.parentId, continues_kind: parent.value?.kind || props.parentKind};
+    continues: parent.value?.order_id || props.parentId, continues_kind: parent.value?.kind || props.parentKind,
+    allow_new_from_active: parent.value ? props.card?.allow_new_from_active === true : !!(props.launch && props.parentId) };
 }
 watch(chosen, item => {
   if (!item) return;
@@ -105,7 +106,7 @@ function changeTemplate() {
   edited.clear(); lastCard = ""; scope.value = {}; preview.value = null;
   emit("draft", input());
 }
-watch([kind, scope], () => {
+watch([kind, scope, () => props.card?.allow_new_from_active, () => parent.value?.order_id], () => {
   const generation = ++optionRequest;
   clearTimeout(timer);
   optionsLoading.value = true;

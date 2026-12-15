@@ -2,7 +2,8 @@
 import { streamTurn } from "../api";
 import {relativeName, droppedFiles} from "../droppedFiles";
 import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { api, modelApi, request, type AskQuestion, type ChatSessionDetail, type ChatTurn, type InteractionField, type PendingExternalState, type TurnInterruptSummary, type TurnProgress, type WorkSummary, type WorkspaceFile, summarizeArgs, toolTitle, type ToolStep } from "../api";
+import WorkLinks from "./work/WorkLinks.vue";
+import { api, modelApi, request, type AskQuestion, type ChatSessionDetail, type ChatTurn, type InteractionField, type PendingExternalState, type TurnInterruptSummary, type TurnProgress, type WorkLinkItem, type WorkSummary, type WorkspaceFile, summarizeArgs, toolTitle, type ToolStep } from "../api";
 import { designSession, post, type CatalogueItem } from "../workApi";
 import OpeningCard from "./work/OpeningCard.vue";
 import CredentialSlotCard from "./work/CredentialSlotCard.vue";
@@ -277,7 +278,7 @@ async function relayWork(instruction: string, relayId?: string, retryTurn?: stri
     else await api.sendChat(sid, instruction, true);
   } catch (err) {
     if (sid === props.sessionId) {
-      if (relayId) relayUnknown.value = true;
+      if (relayId && (err as { status?: number })?.status !== 409) relayUnknown.value = true;
       else error.value = err instanceof Error ? err.message : t("work.operationFailed");
     }
   } finally {
@@ -636,6 +637,7 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
   streamText.value = "";
   failed.value = null;
   liveTools.value = [];
+  liveWorkLinks.value = [];
   liveTasks.value = [];
   queuedSupplements.value = [];
   workQuestionResult.value = "";
@@ -678,6 +680,9 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
         if (event.type === "work_card" && data.card && detail.value && detail.value.id === sessionId) {
           detail.value = { ...detail.value, work_card: data.card as import("../workApi").WorkCard, work_queue: (data.queue as ChatSessionDetail["work_queue"]) ?? detail.value.work_queue };
           emit("updated", detail.value);
+        }
+        if (event.type === "work_links" && Array.isArray(data.items)) {
+          liveWorkLinks.value = data.items as WorkLinkItem[];
         }
         if (event.type === "context" && detail.value && typeof data.context_tokens === "number") {
           const limit = Number(data.context_limit || detail.value.usage?.context_limit || 200000);
@@ -880,6 +885,7 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
           }
           if (last?.role === "assistant") streamText.value = "";
           liveTools.value = [];
+          liveWorkLinks.value = [];
           liveTasks.value = [];
           queuedSupplements.value = [];
         }
@@ -1170,6 +1176,8 @@ async function retry() {
   while (index >= 0 && messages[index].role !== "user") index--;
   if (index < 0) return;
   const original = messages[index];
+  // Work relays may only retry through their revision-bound action, never as ordinary chat.
+  if (original.body?.work_relay_id) return;
   const message = original.body?.text || "";
   failed.value = null;
   error.value = "";
@@ -1395,6 +1403,8 @@ const showJump = ref(false);
 const moreOpen = ref(false);
 const toolsOpen = toolsOpenDefault();
 const liveTools = ref<ToolStep[]>([]);
+const liveWorkLinks = ref<WorkLinkItem[]>([]);
+
 const editingSeq = ref<number | null>(null);
 const copiedSeq = ref<number | null>(null);
 const pendingFiles = ref<File[]>([]);
@@ -1448,6 +1458,10 @@ const lastAssistantTurn = computed(() => {
   return null;
 });
 const lastAssistantSeq = computed(() => lastAssistantTurn.value?.seq ?? null);
+const lastUserRelay = computed(() => {
+  const list = detail.value?.messages || [];
+  for (let i = list.length - 1; i >= 0; i--) if (list[i].role === "user") return list[i].body.work_relay_id;
+});
 const canContinueFailed = computed(() => {
   if (!failed.value) return false;
   if (failed.value.code === "budget") return true;
@@ -1946,6 +1960,7 @@ watch(
     streamText.value = "";
     permissions.value = [];
     liveTools.value = [];
+    liveWorkLinks.value = [];
     liveProgress.value = null;
     interruptSummary.value = null;
     progressExpanded.value = false;
@@ -2139,10 +2154,11 @@ onUnmounted(() => {
         </details>
         <p v-if="item.role === 'system'" class="muted system-note">{{ item.body.text || t("chat.contextCompactedShort") }}</p>
         <MarkdownText v-else-if="displayMessageText(item)" :source="displayMessageText(item)" :highlight="highlight" />
+        <WorkLinks v-if="item.role === 'assistant' && item.body.work_links?.length" :links="item.body.work_links" />
         <div v-if="item.role !== 'system' && displayMessageText(item)" class="message-actions">
           <button type="button" class="link-btn" @click="copyMessage(item)">{{ copiedSeq === item.seq ? t("chat.copied") : t("chat.copy") }}</button>
-          <button v-if="item.role === 'user' && !busy" type="button" class="link-btn" :title="t('chat.editMessageTitle')" @click="editMessage(item)">{{ t("chat.edit") }}</button>
-          <button v-if="item.role === 'assistant' && item.seq === lastAssistantSeq && !busy" type="button" class="link-btn" @click="retry">{{ t("chat.regenerate") }}</button>
+          <button v-if="item.role === 'user' && !item.body.work_relay_id && !busy" type="button" class="link-btn" :title="t('chat.editMessageTitle')" @click="editMessage(item)">{{ t("chat.edit") }}</button>
+          <button v-if="item.role === 'assistant' && item.seq === lastAssistantSeq && !lastUserRelay && !busy" type="button" class="link-btn" @click="retry">{{ t("chat.regenerate") }}</button>
         </div>
       </div>
       <div v-if="relayUnknown" role="alert" class="work-response">
@@ -2150,7 +2166,8 @@ onUnmounted(() => {
         <button class="btn compact" @click="syncWork().then(() => relayUnknown = false)">{{ t("work.checkStatus") }}</button>
       </div>
       <div v-else-if="workRelay && !['done','running'].includes(workRelay.status)" class="work-response" role="status" tabindex="-1" data-work-response="relay">
-        <strong>{{ t(workRelay.relay_id.endsWith(":redo") ? "work.redone" : "work.operationSaved", { revision: workRelay.revision }) }}</strong>
+        <strong v-if="workRelay.relay_id.startsWith('continue:')">{{ t("work.continueRequest", { revision: workRelay.revision }) }}</strong>
+        <strong v-else>{{ t(workRelay.relay_id.endsWith(":redo") ? "work.redone" : "work.operationSaved", { revision: workRelay.revision }) }}</strong>
         <span>{{ t(workRelay.status === "pending" ? "work.relayPending" : workRelay.status === "unknown" ? "work.relayUnknown" : "work.relayStopped") }}</span>
         <details><summary>{{ t("work.relayInstruction") }}</summary>{{ workRelay.instruction }}</details>
         <button v-if="workRelay.status !== 'unknown'" class="btn compact" type="button" :disabled="actionBusy || busy"
@@ -2222,7 +2239,7 @@ onUnmounted(() => {
           </button>
         </div>
       </section>
-      <div v-if="liveTools.length || streamText" class="message assistant">
+      <div v-if="liveTools.length || streamText || liveWorkLinks.length" class="message assistant">
         <details v-if="liveTools.length" class="tool-timeline" open>
           <summary>{{ t("chat.usingToolsCount", { count: liveTools.length }) }}</summary>
           <ol>
@@ -2235,6 +2252,7 @@ onUnmounted(() => {
           </ol>
         </details>
         <MarkdownText v-if="streamText" :source="streamText" />
+        <WorkLinks v-if="liveWorkLinks.length" :links="liveWorkLinks" />
       </div>
       <div v-if="liveTasks.length" class="tool-timeline" style="margin: 8px 0">
         <div class="muted" style="font-size: 12px; margin-bottom: 4px">{{ t("chat.bgTasksCount", { count: liveTasks.length }) }}</div>
@@ -2414,6 +2432,7 @@ onUnmounted(() => {
           <button v-if="failed.code === 'context'" class="btn primary" type="button" :disabled="compacting" @click="compactNow">{{ compacting ? t("chat.compacting") : t("chat.compactContext") }}</button>
           <button v-else-if="failed.code === 'stream'" class="btn primary" type="button" @click="load">{{ t("chat.reconnect") }}</button>
           <button v-else-if="failed.code === 'confirmation_pending'" class="btn" @click="relayWork(t('chat.reconfirmPrompt'))">{{ t("chat.reconfirmBtn") }}</button>
+          <button v-else-if="lastUserRelay || failed.code === 'stale_work'" class="btn" type="button" @click="load">{{ t("work.checkStatus") }}</button>
           <template v-else-if="failed.code === 'budget'">
             <button class="btn primary" type="button" @click="continueTurn">{{ t("chat.continueExec") }}</button>
           </template>

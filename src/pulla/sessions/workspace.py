@@ -9,7 +9,9 @@ library is managed from 「我的文件」.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import tempfile
 import shutil
 from pathlib import Path
 
@@ -176,12 +178,53 @@ class Workspace:
         path.write_bytes(data)
         return {"path": self._rel(path), "size": len(data)}
 
+    def import_original(self, filename: str, data: bytes, sha: str) -> dict:
+        """Publish complete originals exclusively. An edited working copy belongs to the user."""
+        if len(data) > MAX_FILE or hashlib.sha256(data).hexdigest() != sha:
+            raise WorkspaceError("归档原件大小或校验值不符")
+        directory = self.resolve("imports")
+        self._writable(directory)
+        if directory != self.root / "imports":
+            raise WorkspaceError("请使用会话内的 imports 文件夹，不能使用链接")
+        directory.mkdir(exist_ok=True)
+        name = Path(filename).name or sha
+        stem = f"{sha[:12]}-{Path(name).stem}"
+        suffix = Path(name).suffix
+        # Reserve space for numeric suffixes on filesystems with a 255-byte name limit.
+        if len(suffix.encode()) > 100:
+            suffix = ""
+        stem = stem.encode()[:240 - len(suffix.encode())].decode(errors="ignore")
+        temporary = None
+        try:
+            for n in range(1, 10000):
+                path = directory / (stem + (f" ({n})" if n > 1 else "") + suffix)
+                if path.is_symlink():
+                    continue
+                if path.exists():
+                    if path.is_file() and path.stat().st_size == len(data):
+                        with path.open("rb") as source:
+                            if hashlib.file_digest(source, "sha256").hexdigest() == sha:
+                                return {"path": self._rel(path), "size": len(data), "reused": True}
+                    continue
+                if temporary is None:
+                    fd, temporary = tempfile.mkstemp(prefix=".import-", dir=directory)
+                    with os.fdopen(fd, "wb") as out:
+                        out.write(data)
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    continue
+                return {"path": self._rel(path), "size": len(data), "reused": False}
+            raise WorkspaceError("同名文件过多，请整理 imports 文件夹")
+        finally:
+            if temporary:
+                Path(temporary).unlink(missing_ok=True)
+
     def put(self, rel: str, data: bytes) -> dict:
         return self.write(rel, data)
 
     def put_stream(self, rel, stream, size):
         """Composer uploads use the same size limit without buffering in RAM."""
-        import tempfile
         path = self.resolve(rel)
         self._writable(path)
         if size is None or size < 0 or size > MAX_UPLOAD:

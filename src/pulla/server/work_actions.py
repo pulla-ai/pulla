@@ -35,7 +35,7 @@ def available(board, actor, sid):
     view = board.work.read(actor, kind, oid) if oid else None
     queue = session["work_queue"]
     return {"active_order_id": oid, "kind": kind, "revision": view and view["revision"],
-            "actions": options(view), "queue": board.queue_summary(queue),
+            "actions": options(view), "queue": board.queue_summary(queue, actor=actor),
             "guidance": "找本人未完工事项用 SearchWorkLedger(scope=mine)。对本人归档可提议 handoff，"
                         "调整终点用 finish，均由本人点击确认。只可报告实际状态，通知不代表同事已受理。"}
 

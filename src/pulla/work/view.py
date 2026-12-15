@@ -149,11 +149,19 @@ def evidence_metadata(value):
 
 
 def snapshot_version(data):
-    for obj in (data, data.get("data"), data.get("response"), data.get("ticket"), data.get("statement")):
+    if not isinstance(data, dict):
+        return None
+    for key in ("snapshot_version", "version"):
+        version = data.get(key)
+        if type(version) in (str, int) and str(version).strip():
+            return str(version).strip()
+    nested_keys = ("ticket", "record", "document", "bill", "order", "statement", "data", "response")
+    for obj in (data.get(k) for k in nested_keys):
         if isinstance(obj, dict):
-            version = obj.get("snapshot_version", obj.get("version"))
-            if type(version) in (str, int) and str(version).strip():
-                return version
+            for key in ("snapshot_version", "version", "revision"):
+                version = obj.get(key)
+                if type(version) in (str, int) and str(version).strip():
+                    return str(version).strip()
     return None
 
 

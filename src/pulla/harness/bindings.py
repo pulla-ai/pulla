@@ -516,7 +516,7 @@ def chat_request(
                     "直接调用 ProposeTemplateDesign 展示「前往工单模板设计台」直达卡，"
                     "自动带入当前需求与已上传材料进入模板设计台。"
                 )
-            prompt += ("\n续办、查找尚未提交的单，先用 SearchWorkLedger(scope='mine',query=短关键词)，给出返回的原单链接。"
+            prompt += ("\n续办、查找尚未提交的单，先用 SearchWorkLedger(scope='mine',query=短关键词)，按返回提示引导用户回到原单，不拼接网址。"
                        "目标改变、只要报告不写回时，先 ListAvailableActions，再 ProposeWorkAction(action='finish')。"
                        "本人归档交接可用 ProposeWorkAction(action='handoff') 等本人确认，不能宣称已发送。"
                        "两种建议均显示在当前对话回复下方，分别点击「确认提前结束」或「确认发送链接」，切勿引导到工作台执行写回。"
@@ -812,19 +812,34 @@ def _work_tools(
                     active.update(kind=session["work_kind"], order_id=session["work_id"])
             kind, order_id = active["kind"], active["order_id"]
             if _name == "SwitchWorkOrder":
+                from pulla.work.errors import Conflict as WorkConflict
+
                 target_kind, target_id = args.get("kind"), args.get("order_id")
                 if not target_kind or not target_id:
                     raise ValueError("切换工单需要 kind 和 order_id")
-                if board:
-                    view = board.focus_session_order(actor, session_id, target_kind, target_id)
-                else:
-                    work_service.require_same_work_tree(actor, kind, order_id, target_kind, target_id)
-                    view = work_service.read(actor, target_kind, target_id)
+                try:
+                    if board:
+                        view = board.focus_session_order(actor, session_id, target_kind, target_id)
+                    else:
+                        work_service.require_same_work_tree(actor, kind, order_id, target_kind, target_id)
+                        view = work_service.read(actor, target_kind, target_id)
+                except WorkConflict as exc:
+                    raise WorkConflict(
+                        f"{exc}。请告知用户可从右侧清单切换工单，切换工单本身不会自动触发你执行，"
+                        "需用户切过去后再指示或点击「让助手继续办理」；严禁承诺「切过去后我会自动提交」。"
+                    ) from None
                 return focus_result(view)
             if args.get("order_id") and args["order_id"] != order_id:
                 if _name in {"ReadWork", "ReadWorkFile", "ReadWorkHistory", "RefreshWorkSnapshot", "RestoreWorkFile", "WorkTemplate"}:
-                    raise ValueError(f"当前焦点在工单 {order_id}，要读取的是 {args['order_id']}。同树才可 SwitchWorkOrder；其他已归档工单请用 ReadArchivedWork(kind, order_id)。")
-                raise ValueError(f"当前焦点在工单 {order_id}，而你要写入工单 {args['order_id']}；请确认目标工单，仅同树可用 SwitchWorkOrder 切换焦点")
+                    raise ValueError(
+                        f"当前焦点在工单 {order_id}，要读取的是 {args['order_id']}。"
+                        "同树才可 SwitchWorkOrder；其他已归档工单请用 ReadArchivedWork(kind, order_id)。"
+                        "如需切换其他工单，请告知用户从右侧清单切换后再指示继续，勿承诺自动执行。"
+                    )
+                raise ValueError(
+                    f"当前焦点在工单 {order_id}，而你要写入工单 {args['order_id']}；"
+                    "仅同树可用 SwitchWorkOrder 切换焦点。请告知用户从右侧清单切换工单，切换本身不会自动触发你执行，严禁承诺「切过去后我会自动提交」。"
+                )
             args.update(order_id=order_id, kind=kind)
             if _name == "CloseWorkStep" and board:
                 return board.card(actor, session_id, "ProposeWorkAction", {**args, "action": "finish"})

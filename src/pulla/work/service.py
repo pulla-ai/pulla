@@ -5,6 +5,7 @@ This module depends on packs and storage, nowhere on an Agent SDK.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from uuid import uuid4
 
@@ -76,29 +77,70 @@ class WorkService(SubOrders):
             pass
         return sorted(known)
 
-    def session_briefs(self, actor, bindings):
-        """Fetch only owned, indexed orders, batched by work store."""
+    def _binding_batches(self, bindings):
         ids_by_kind = {}
         for kind, oid in bindings:
             if kind and oid:
                 ids_by_kind.setdefault(kind, set()).add(oid)
-        briefs = {}
         for kind, ids in ids_by_kind.items():
             try:
                 store = self.store(kind)
             except Missing:
                 continue
             keys = list(ids)
+            for offset in range(0, len(keys), 500):
+                batch = keys[offset:offset + 500]
+                yield kind, store, batch, ",".join("?" for _ in batch)
+
+    def session_briefs(self, actor, bindings):
+        """Fetch only owned, indexed orders, batched by work store."""
+        briefs = {}
+        for kind, store, batch, marks in self._binding_batches(bindings):
             with store.tx(False) as db:
-                for offset in range(0, len(keys), 500):
-                    batch = keys[offset:offset + 500]
-                    marks = ",".join("?" for _ in batch)
-                    for row in db.execute(
-                        "SELECT id,subject,intent,status FROM work_ledger_index "
-                        f"WHERE owner=? AND id IN ({marks})", [actor, *batch],
-                    ):
-                        briefs[kind, row["id"]] = dict(row)
+                for row in db.execute(
+                    "SELECT id,subject,intent,status FROM work_ledger_index "
+                    f"WHERE owner=? AND id IN ({marks})", [actor, *batch],
+                ):
+                    briefs[kind, row["id"]] = dict(row)
         return briefs
+
+    def queue_stages(self, actor, bindings):
+        """Read queue status without opening orders or triggering sub-order reconciliation."""
+        from pulla.work import archive, line
+
+        stages = {}
+        for kind, store, batch, marks in self._binding_batches(bindings):
+            try:
+                with store.tx(False) as db:
+                    rows = db.execute(
+                        "SELECT i.id,i.status,r.step AS review_step,"
+                        "CASE WHEN i.status='in_progress' THEN w.body END AS body "
+                        "FROM work_ledger_index i JOIN work w ON w.id=i.id AND w.owner=i.owner "
+                        "LEFT JOIN line_review r ON r.work_id=i.id AND r.revision=i.revision "
+                        f"WHERE i.owner=? AND i.id IN ({marks})", [actor, *batch],
+                    )
+                    for row in rows:
+                        key = kind, row["id"]
+                        if row["status"] != "in_progress":
+                            stages[key] = {"goal_met": "done", "pending": "frozen"}.get(row["status"], "unknown")
+                            continue
+                        try:
+                            doc = archive.read_document(db, row["body"])
+                            step = line.current(doc)
+                            if not step:
+                                continue
+                            if ((step in doc["actions"] and step == row["review_step"])
+                                    or (step in doc["needs_confirm"] and doc["slots"].get(step))):
+                                stages[key] = "waiting_confirm"
+                            elif store.pack_for(doc).slot(step).kind == "delivery":
+                                stages[key] = "needs_delivery"
+                            else:
+                                stages[key] = "in_progress"
+                        except (Missing, KeyError, ValueError, TypeError):
+                            logging.getLogger(__name__).warning("Unreadable queue entry %s/%s", *key, exc_info=True)
+            except Exception:
+                logging.getLogger(__name__).warning("Queue status unavailable for %s", kind, exc_info=True)
+        return stages
 
     def list_for(self, actor: str, kind: str | None = None, limit: int = 50) -> list[dict]:
         items = []

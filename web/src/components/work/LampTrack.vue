@@ -47,7 +47,7 @@ const props = defineProps<{
   waitingForUser?: boolean;
   trial?: string;
 }>();
-const emit = defineEmits<{ changed: [relay?: string, focused?: Order]; result: [value: Order]; deleted: [] }>();
+const emit = defineEmits<{ continueWork: [order: Order, step: string, text: string]; changed: [relay?: string, focused?: Order]; result: [value: Order]; deleted: [] }>();
 
 const snapshot = ref<Order | null>(null);
 const selected = ref("");
@@ -551,6 +551,17 @@ async function saveSkill() {
 
 function closeFrom(s: Lamp) {
   void perform("close", s);
+}
+
+function askAssistantContinue(s: Lamp) {
+  if (props.running || busy.value || props.trial || readOnly.value || !props.sid) return;
+  emit(
+    "continueWork", displayOrder.value, s.id,
+    t("work.track.relayContinueCurrent", {
+      subject: displayOrder.value.subject || displayOrder.value.intent || displayOrder.value.title,
+      label: s.label,
+    }),
+  );
 }
 
 function ensureManualProposal(s: Lamp): Record<string, any> {
@@ -1095,6 +1106,15 @@ async function focusParent(kind: string, oid: string) {
                       <p>{{ t("work.track.actionDesc") }}</p>
                       <div class="trial-btns">
                         <button
+                          v-if="!trial && sid && !readOnly"
+                          class="btn soft sm"
+                          type="button"
+                          :disabled="busy || running"
+                          @click="askAssistantContinue(s)"
+                        >
+                          {{ t("work.track.askAssistantContinue") }}
+                        </button>
+                        <button
                           class="btn sm"
                           type="button"
                           @click="toggleManualPreview(s)"
@@ -1153,6 +1173,15 @@ async function focusParent(kind: string, oid: string) {
                     <template v-else>
                       <p v-if="!manualOpen[s.id]">{{ t("work.track.deliveryDesc") }}</p>
                       <div class="trial-btns">
+                        <button
+                          v-if="!trial && sid && !readOnly"
+                          class="btn soft sm"
+                          type="button"
+                          :disabled="busy || running"
+                          @click="askAssistantContinue(s)"
+                        >
+                          {{ t("work.track.askAssistantContinue") }}
+                        </button>
                         <button
                           class="btn sm"
                           type="button"

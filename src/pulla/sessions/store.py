@@ -8,7 +8,7 @@ import json
 from uuid import uuid4
 import threading
 
-from pulla.persist import table_columns
+from pulla.persist import postgres_enabled, table_columns
 from pulla.persist import SqliteStore, load, now, row_dict
 from pulla.work.errors import Missing, Conflict
 from pulla.settings.execution import ExecutionSettings, add_execution_settings
@@ -354,6 +354,17 @@ class SessionStore(SqliteStore):
         if row[0] == "connector_studio" and self.connector_guard:
             self.connector_guard(actor)
 
+    def work_context(self, actor, session_id):
+        """Verify a binding without fetching dialogue, tools, or the full opening queue."""
+        with self.tx(False) as db:
+            row = db.execute("SELECT work_id,work_kind,work_card,workspace,source FROM chat_session "
+                             "WHERE actor=? AND id=?", (actor, session_id)).fetchone()
+        if not row:
+            raise Missing("没有这个会话")
+        if row["source"] == "connector_studio" and self.connector_guard:
+            self.connector_guard(actor)
+        return {**dict(row), "work_card": load(row["work_card"], None)}
+
     def get(self, actor: str, session_id: str) -> dict:
         with self.tx(write=False) as db:
             row = db.execute(
@@ -482,10 +493,17 @@ class SessionStore(SqliteStore):
             if not result.rowcount:
                 raise Missing("没有这个会话")
 
-    def set_work(self, actor: str, session_id: str, work_id: str | None, work_kind: str | None):
-        if self.get(actor, session_id).get("source") == "connector_studio":
-            raise Conflict("接入会话专用于企业连接器")
+    def set_work(self, actor: str, session_id: str, work_id: str | None, work_kind: str | None, *, require_idle=False):
         with self.tx() as db:
+            row = db.execute("SELECT source FROM chat_session WHERE actor=? AND id=?" +
+                             (" FOR UPDATE" if postgres_enabled() else ""), (actor, session_id)).fetchone()
+            if not row:
+                raise Missing("没有这个会话")
+            if row["source"] == "connector_studio":
+                raise Conflict("接入会话专用于企业连接器")
+            if require_idle and db.execute("SELECT 1 FROM chat_turn WHERE actor=? AND session_id=? AND status='running'",
+                                           (actor, session_id)).fetchone():
+                raise Conflict("助手仍在处理当前任务，请等待结束后再切换工单")
             db.execute(
                 "UPDATE chat_session SET work_id = ?, work_kind = ?, last_open_card=NULL, work_card=NULL, intended_template_kind='', builder_id=NULL, updated_at = ? WHERE id = ? AND actor = ?",
                 (work_id, work_kind, now(), session_id, actor),
@@ -580,10 +598,44 @@ class SessionStore(SqliteStore):
         if row:
             return {**dict(row), "status": row["status"] or ("unknown" if row["turn_id"] else "pending")}
 
+    @staticmethod
+    def _latest_work_links(db, turn_id):
+        row = db.execute("SELECT body FROM chat_event WHERE turn_id=? AND type='work_links' "
+                         "ORDER BY seq DESC LIMIT 1", (turn_id,)).fetchone()
+        return load(row["body"], {}).get("items", []) if row else []
+
+    def publish_work_links(self, actor, sid, turn_id, items):
+        # An event is a complete snapshot. SSE reconnects and the saved message
+        # use the same order, including a final search with no matches.
+        with self.tx() as db:
+            if not db.execute("SELECT 1 FROM chat_turn WHERE id=? AND actor=? AND session_id=? AND status='running'",
+                              (turn_id, actor, sid)).fetchone():
+                return False
+            links = list(items)
+            if links:
+                seen = {(r["kind"], r["order_id"]) for r in links}
+                for previous in self._latest_work_links(db, turn_id):
+                    if (previous.get("kind"), previous.get("order_id")) not in seen:
+                        links.append({**previous, "earlier": True})
+                    if len(links) >= 60:
+                        break
+            self.record_event(db, turn_id, "work_links", {"items": links})
+        self.notify_events(turn_id)
+        return True
+
     def record_turn(self, actor: str, session_id: str, turn_id: str, status: str = "running", *, user_text: str | None = None, relay=None) -> dict:
         stamp = now()
         with self.tx() as db:
             if relay:
+                # Serialize with selecting another queue entry before testing the binding.
+                if postgres_enabled():
+                    db.execute("SELECT id FROM chat_session WHERE actor=? AND id=? FOR UPDATE",
+                               (actor, session_id)).fetchone()
+                if relay.get("new_continuation"):
+                    db.execute("""INSERT INTO work_relay(session_id,actor,relay_id,kind,order_id,revision,instruction,created_at)
+                                  VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                               (session_id, actor, relay["relay_id"], relay["kind"], relay["order_id"],
+                                relay["revision"], user_text, stamp))
                 if relay.get("manual_retry"):
                     db.execute("""INSERT INTO turn_timing(turn_id,session_id,at,manual_relay_retry)
                                   VALUES (?,?,?,1)""", (turn_id, session_id, stamp))
@@ -605,7 +657,10 @@ class SessionStore(SqliteStore):
                 (turn_id, session_id, actor, status, stamp, stamp),
             )
             if user_text is not None:
-                self._append_message(db, actor, session_id, "user", {"text": user_text}, stamp)
+                body = {"text": user_text}
+                if relay:
+                    body["work_relay_id"] = relay["relay_id"]
+                self._append_message(db, actor, session_id, "user", body, stamp)
         return {"id": turn_id, "session_id": session_id, "status": status, "created_at": stamp}
 
     def finish_turn(self, turn_id: str, status: str, result: dict | None = None, *, message=None,
@@ -632,6 +687,8 @@ class SessionStore(SqliteStore):
             if not changed.rowcount:
                 return False
             if message is not None:
+                if links := self._latest_work_links(db, turn_id):
+                    message = {**message, "work_links": links}
                 self._append_message(db, turn["actor"], turn["session_id"], "assistant", message, stamp)
             if session_update is not None:
                 freeze, runtime, sdk_id = session_update

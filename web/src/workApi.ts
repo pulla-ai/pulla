@@ -74,6 +74,7 @@ export interface CatalogueItem {
   opening_fields: Field[];
 }
 export interface OpeningInput {
+  allow_new_from_active?: boolean;
   kind: string;
   intent?: string;
   scope?: Record<string, unknown>;
@@ -110,6 +111,7 @@ export interface OrderBrief {
   owner?: string;
 }
 export interface WorkCard {
+  allow_new_from_active?: boolean;
   workspace_files?: string[];
   visibility?: "enterprise_archive" | "private";
   opening_fields?: Field[];

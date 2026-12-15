@@ -684,3 +684,13 @@ def test_historical_original_preserves_bytes_and_shows_replacement(work):
     assert page["text"] == "report" and page["current_revision"] > page["revision"]
     assert page["sources"][0]["later_status"] == "replaced"
     assert "later_status" not in stored(service, oid)["slots"]["report"]
+
+
+def test_snapshot_version_reads_nested_revision_without_confusing_top_level():
+    from pulla.work.view import snapshot_version
+
+    assert snapshot_version({"ticket": {"id": "AU-671", "revision": 1}}) == "1"
+    assert snapshot_version({"revision": 5}) is None
+    assert snapshot_version({"revision": 5, "ticket": {"id": "AU-671", "revision": 2}}) == "2"
+    assert snapshot_version({"version": "v4", "ticket": {"revision": 1}}) == "v4"
+    assert snapshot_version({"record": {"snapshot_version": "s-9", "revision": 3}}) == "s-9"

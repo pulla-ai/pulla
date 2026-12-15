@@ -893,12 +893,22 @@ def _summarize_tool_output(name: str, value, *, ok: bool = True) -> str:
             return _strip_host_paths(str(parsed.get("message") or parsed.get("reason") or "交付未通过校验"))[:240]
         if short == "SearchWorkLedger":
             items = parsed.get("items") or []
+            mine = parsed.get("scope") == "mine"
             if not items:
-                return "台账暂无同类案例"
-            titles = "、".join(str(it.get("intent") or it.get("title") or "")[:24] for it in items[:3])
+                return "未找到匹配的本人在办工单" if mine else "台账暂无匹配的归档"
+            titles = "、".join(str(it.get("subject") or it.get("intent") or it.get("title") or "")[:24] for it in items[:3])
+            if mine:
+                return f"找到 {len(items)} 张本人在办工单：{titles}"
             return f"命中 {len(items)} 条历史案例：{titles}"
+        if short == "ImportArchivedFiles":
+            count = len(parsed.get("orders") or [])
+            return (f"已核对 {count} 张归档工单，取得 {parsed.get('imported_count', 0)} 份原件，"
+                    f"{parsed.get('incomplete_orders', 0)} 张未完整导入")
         if short == "ReadArchivedWork":
             title = parsed.get("title") or parsed.get("intent") or "归档工单"
+            if "imported_files" in parsed:
+                skipped = len(parsed.get("skipped_files") or [])
+                return f"已读取「{title}」，取得 {len(parsed['imported_files'])} 份原件，跳过 {skipped} 份"
             if parsed.get("imported"):
                 return f"已读取「{title}」并导入原件"
             return f"已读取归档「{title}」"

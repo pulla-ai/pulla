@@ -323,11 +323,17 @@ export const api = {
   rewindSession: (id: string, seq: number) =>
     request<ChatSessionDetail>(`/api/sessions/${id}/rewind`, { method: "POST", body: JSON.stringify({ seq }) }),
   createSession: (title = "", workOpening = false, opening?: import("./workApi").OpeningInput) =>
-    request<ChatSessionDetail>("/api/sessions", { method: "POST", body: JSON.stringify({ title, work_opening: workOpening, ...(opening && { intended_template_kind: opening.kind, intent: opening.intent, scope: opening.scope, continues: opening.continues, continues_kind: opening.continues_kind }) }) }),
+    request<ChatSessionDetail>("/api/sessions", { method: "POST", body: JSON.stringify({ title, work_opening: workOpening, ...(opening && { intended_template_kind: opening.kind, intent: opening.intent, scope: opening.scope, continues: opening.continues, continues_kind: opening.continues_kind, allow_new_from_active: opening.allow_new_from_active }) }) }),
   getSession: (id: string, signal?: AbortSignal) => request<ChatSessionDetail>(`/api/sessions/${id}`, { signal }),
   renameSession: (id: string, title: string) =>
     request<ChatSessionDetail>(`/api/sessions/${id}`, { method: "PATCH", body: JSON.stringify({ title }) }),
   deleteSession: (id: string, ifEmpty = false) => request<{ ok: boolean; id: string }>(`/api/sessions/${id}${ifEmpty ? "?if_empty=1" : ""}`, { method: "DELETE" }),
+  continueWork: (id: string, order: import("./workApi").Order, step: string, text: string) => {
+    const request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
+    const continue_work = { kind: order.kind, order_id: order.order_id, revision: order.revision, step, request_id };
+    return request<{ turn_id: string; status: string }>(`/api/sessions/${id}/messages?ack=1`,
+      { method: "POST", body: JSON.stringify({ text, continue_work }) });
+  },
   startRelay: (id: string, relay_id: string, retry_turn_id?: string | null, manual_retry = false) =>
     request<{ turn_id: string; status: string }>(`/api/sessions/${id}/messages?ack=1`,
       { method: "POST", body: JSON.stringify({ relay_id, retry_turn_id, manual_retry }) }),
@@ -699,10 +705,24 @@ export type ToolStep = {
   running?: boolean;
 };
 
+export type WorkLinkItem = {
+  earlier?: boolean;
+  kind: string;
+  order_id: string;
+  title?: string;
+  subject?: string;
+  status?: string;
+  revision?: number;
+  step?: string;
+  waiting_confirm?: boolean;
+  next?: string;
+  url: string;
+};
+
 export type ChatTurn = {
   seq: number;
   role: string;
-  body: { text?: string; tool_trace?: ToolStep[]; error_code?: string; status?: string };
+  body: { text?: string; tool_trace?: ToolStep[]; error_code?: string; status?: string; work_links?: WorkLinkItem[]; work_relay_id?: string };
   created_at: string;
 };
 
@@ -796,7 +816,15 @@ export type ChatSessionDetail = ChatSessionSummary & Partial<SessionPermission> 
   builder_sandbox?: boolean;
   intended_template_kind?: string;
   work_card?: import("./workApi").WorkCard;
-  work_queue?: {id: string; kind: string; title: string; intent: string; order_id?: string; ready?: boolean}[];
+  work_queue?: {
+    id: string;
+    kind: string;
+    title: string;
+    intent: string;
+    order_id?: string;
+    ready?: boolean;
+    stage?: "incomplete" | "queued" | "needs_delivery" | "waiting_confirm" | "frozen" | "done" | "in_progress" | "unknown";
+  }[];
   work_suggestion?: {
     id: string; action: "finish" | "handoff"; order_id: string; subject: string; label?: string;
     recipient?: string; reason?: string; removed?: string[]; result?: "dismissed" | "sent" | "finished" | "stale" | "unavailable"; revision: number; current_revision?: number;
@@ -1190,8 +1218,9 @@ export const TOOL_TITLES: Record<string, string> = {
   ToolSearch: "查找可用工具",
   ListWorkTemplates: "查看企业工单模板",
   OpenWork: "发起开单确认卡",
-  SearchWorkLedger: "检索企业历史案例",
+  SearchWorkLedger: "查找工单",
   ReadArchivedWork: "查阅历史归档原件",
+  ImportArchivedFiles: "批量导入归档原件",
   WorkTemplate: "查看工单模板要求",
   ReadWork: "查看当前工单",
   PutWorkSlot: "提交常规交付",
@@ -1256,8 +1285,9 @@ export const TOOL_TITLES_EN: Record<string, string> = {
   ToolSearch: "Search available tools",
   ListWorkTemplates: "List work order templates",
   OpenWork: "Propose new work order",
-  SearchWorkLedger: "Search archived cases",
+  SearchWorkLedger: "Find work orders",
   ReadArchivedWork: "Read archived artifact",
+  ImportArchivedFiles: "Import archived files",
   WorkTemplate: "Inspect template requirements",
   ReadWork: "Inspect current work order",
   PutWorkSlot: "Submit step deliverable",

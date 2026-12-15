@@ -15,10 +15,21 @@ from pulla.persist import postgres_enabled
 from pulla.work.outcome import skill_completion
 from pulla.work.errors import Conflict, Missing
 from pulla.work.ledger import Ledger, markdown, parse_search_tokens
-from pulla.server import work_actions
+from pulla.server import work_actions, work_imports
 from pulla.sessions.workspace import Workspace
 from pulla.work.store import MAX_ARTIFACT
 from pulla.skills.distill import draft_from_order
+
+
+class ActiveOrderConflict(Conflict):
+    """Opening a separate order needs explicit intent."""
+
+
+def _allows_related_order(card, kind, oid, parent_kind):
+    parent = card.get("continues") or {}
+    return bool(oid and card.get("type") == "opening" and card.get("kind") == kind
+                and card.get("allow_new_from_active") is True and parent.get("order_id") == oid
+                and parent_kind in (None, parent.get("kind")))
 
 
 class Workbench:
@@ -72,14 +83,31 @@ class Workbench:
                    (json.dumps(queue, ensure_ascii=False), json.dumps(card, ensure_ascii=False) if card else None,
                     card["kind"] if card and card.get("type") == "opening" else "", actor, sid))
 
-    @staticmethod
-    def queue_summary(queue):
-        return [{k: c[k] for k in ("id", "kind", "title", "intent", "ready", "order_id", "missing_fields", "workspace_files")
-                 if k in c} for c in queue]
+    def _queue_stages(self, actor, queue):
+        bindings = [(c.get("kind"), c.get("order_id")) for c in queue if c.get("order_id")]
+        return self.work.queue_stages(actor, bindings) if actor and bindings else {}
+
+    def queue_summary(self, queue, *, actor=None, stages=None):
+        if stages is None:
+            stages = self._queue_stages(actor, queue)
+        items = []
+        for c in queue:
+            entry = {
+                k: c[k]
+                for k in ("id", "kind", "title", "intent", "ready", "order_id", "missing_fields", "workspace_files")
+                if k in c
+            }
+            if c.get("order_id"):
+                key = (c.get("kind"), c.get("order_id"))
+                entry["stage"] = stages.get(key, "unknown")
+            else:
+                entry["stage"] = "queued" if c.get("ready") else "incomplete"
+            items.append(entry)
+        return items
 
     def preview(self, actor, sid, kind, intent, scope, *, continues=None, continues_kind=None,
                 allow_partial=False, merge_partial=True, turn_id=None, intended_kind=None, expected_card_id=None,
-                workspace_files=None):
+                workspace_files=None, allow_new_from_active=False):
         store = self.sessions.store
         store.require_session(actor, sid)
         values = self._scope(scope)
@@ -98,10 +126,13 @@ class Workbench:
                     and current.get("kind") == chosen and not current.get("ready")
                     and ((not kind and not intent) or (not current.get("session_id") and not current.get("intent")))):
                 expected_card_id = current["id"]
-            if (not current.get("id") and current.get("type") == "opening" and not continues
+            if (not current.get("id") and current.get("type") == "opening"
                     and current.get("kind") == chosen and not expected_card_id):
                 parent = current.get("continues") or {}
-                continues, continues_kind = parent.get("order_id"), parent.get("kind")
+                if not continues:
+                    continues, continues_kind = parent.get("order_id"), parent.get("kind")
+                if _allows_related_order(current, chosen, continues, continues_kind):
+                    allow_new_from_active = True
             if expected_card_id:
                 prior = next((c for c in queue if c["id"] == expected_card_id and not c.get("order_id")), None)
                 if not prior or prior["kind"] != chosen:
@@ -109,6 +140,8 @@ class Workbench:
                 parent = prior.get("continues") or {}
                 if not continues:
                     continues, continues_kind = parent.get("order_id"), parent.get("kind")
+                if _allows_related_order(prior, chosen, continues, continues_kind):
+                    allow_new_from_active = True
                 if allow_partial and merge_partial:
                     intent = str(intent or "").strip() or prior.get("intent")
                     previous = dict(prior.get("draft_scope", prior.get("scope") or {}))
@@ -122,7 +155,8 @@ class Workbench:
                             if "goal" not in requested:
                                 values.pop("goal", None)
         card = self.opening_details(actor, chosen, intent, values, continues=continues,
-                                    continues_kind=continues_kind, allow_partial=allow_partial)
+                                    continues_kind=continues_kind, allow_partial=allow_partial,
+                                    allow_new_from_active=allow_new_from_active)
         if workspace_files is None and expected_card_id:
             workspace_files = prior.get("workspace_files")
         if workspace_files is not None:
@@ -137,6 +171,7 @@ class Workbench:
                 paths.append(path.relative_to(workspace.root).as_posix())
             card["workspace_files"] = paths
         card["session_id"] = sid
+        prior_stages = self._queue_stages(actor, queue)
         with store.tx() as db:
             latest, current, queue = self._inbox(db, actor, sid)
             if (latest["work_id"] != row["work_id"] or
@@ -154,7 +189,7 @@ class Workbench:
             # Keep the first pending form visible while the assistant prepares the rest.
             shown = next((c for c in queue if c["id"] == current.get("id") and not c.get("order_id")), card)
             self._save_inbox(db, actor, sid, queue, shown)
-            summary = self.queue_summary(queue)
+            summary = self.queue_summary(queue, stages=prior_stages)
             if turn_id:
                 store.record_event(db, turn_id, "work_card", {"card": shown, "queue": summary})
         if turn_id:
@@ -185,7 +220,7 @@ class Workbench:
                 target = (current if current.get("id") != card_id else
                           next((c for c in queue[index:] + queue[:index] if not c.get("order_id")), None))
             self._save_inbox(db, actor, sid, queue, target)
-        return {"ok": True, "queue": self.queue_summary(queue)}
+        return {"ok": True, "queue": self.queue_summary(queue, actor=actor)}
 
     @staticmethod
     def _check_idle(db, sid):
@@ -199,7 +234,8 @@ class Workbench:
         values = {k: v.strip() if isinstance(v, str) else v for k, v in (raw or {}).items()}
         return {k: v for k, v in values.items() if v is not None and v != ""}
 
-    def opening_details(self, actor, kind, intent, scope, *, continues=None, continues_kind=None, allow_partial=False):
+    def opening_details(self, actor, kind, intent, scope, *, continues=None, continues_kind=None,
+                        allow_partial=False, allow_new_from_active=False):
         if not kind:
             raise ValueError("请选择工单模板")
         self.app.access.require_template_use(actor, kind)
@@ -210,7 +246,27 @@ class Workbench:
                                              allow_enterprise=True, is_admin=self.app.access.is_admin(actor))
             if not parent:
                 raise Missing("找不到要承接的原工单或无权查看")
-        return self.opening_card(pack, intent, scope, allow_partial=allow_partial, parent=parent)
+            if parent.get("owner") == actor and parent.get("status") != "goal_met" and not allow_new_from_active:
+                step_label = "待办理"
+                try:
+                    view = self.work.read(actor, parent["kind"], parent["order_id"])
+                    frozen_step = (view.get("frozen") or {}).get("step")
+                    active_step = next(
+                        (s for s in view.get("steps") or [] if s.get("id") == frozen_step or s.get("state") == "todo"),
+                        None,
+                    )
+                    if active_step and active_step.get("label"):
+                        step_label = str(active_step["label"])
+                except Exception:
+                    pass
+                subject = parent.get("subject") or parent.get("intent") or parent["order_id"]
+                raise ActiveOrderConflict(
+                    f"原单「{subject}」仍在办理中，当前步骤为「{step_label}」。请点击「回到原单」继续办理。"
+                )
+        card = self.opening_card(pack, intent, scope, allow_partial=allow_partial, parent=parent)
+        if allow_new_from_active and parent:
+            card["allow_new_from_active"] = True
+        return card
 
     def opening_card(self, pack, intent, scope, *, allow_partial=True, parent=None):
         intent = str(intent or "").strip()
@@ -262,7 +318,15 @@ class Workbench:
                 self.app.access.require_template_use(actor, kind)
                 if card.get("ready") is False:
                     raise ValueError("开单信息尚未填齐")
-                checked = self.opening_details(actor, kind, card.get("intent"), card.get("scope"))
+                checked = self.opening_details(
+                    actor,
+                    kind,
+                    card.get("intent"),
+                    card.get("scope"),
+                    continues=(card.get("continues") or {}).get("order_id") if isinstance(card.get("continues"), dict) else None,
+                    continues_kind=(card.get("continues") or {}).get("kind") if isinstance(card.get("continues"), dict) else None,
+                    allow_new_from_active=bool(card.get("allow_new_from_active")),
+                )
                 if checked["steps"] != card["steps"]:
                     raise Conflict("路线已更改，请重新预览")
                 origin = {"kind": "session", "session_id": sid}
@@ -569,10 +633,14 @@ class Workbench:
         if name == "OpenWork":
             scope = dict(self._scope(args.get("scope")))
             scope.update(self._scope({k: args[k] for k in ("route", "goal") if args.get(k)}))
-            card = self.preview(actor, sid, args.get("kind"), args.get("intent"), scope, continues=args.get("continues"),
-                                continues_kind=args.get("continues_kind"), allow_partial=True, turn_id=turn_id,
-                                intended_kind=intended_kind, expected_card_id=args.get("card_id"),
-                                workspace_files=args.get("workspace_files"))
+            try:
+                card = self.preview(actor, sid, args.get("kind"), args.get("intent"), scope, continues=args.get("continues"),
+                                    continues_kind=args.get("continues_kind"), allow_partial=True, turn_id=turn_id,
+                                    intended_kind=intended_kind, expected_card_id=args.get("card_id"),
+                                    workspace_files=args.get("workspace_files"),
+                                    allow_new_from_active=args.get("allow_new_from_active") is True)
+            except ActiveOrderConflict as exc:
+                raise Conflict(f"{exc}仅当用户明确要求另开关联单时，才传 allow_new_from_active=true。") from None
             labels = "、".join(f["label"] for f in card["missing_fields"])
             count = sum(not c.get("order_id") for c in card["queue"])
             return {**card, "hint": f"当前共 {count} 张待开办草稿。"
@@ -602,8 +670,15 @@ class Workbench:
                                     if row.get("origin_session_alive") else
                                     f"/ledger?tab=mine&kind={row['kind']}&order={row['order_id']}&in_progress=1")
                     summaries.append(entry)
+                published = turn_id and self.sessions.store.publish_work_links(actor, sid, turn_id, summaries)
+                if not summaries:
+                    guidance = "本页没有匹配的本人在办工单，请核对关键词或页码。"
+                elif published:
+                    guidance = "已显示站内「回到原单」按钮，请说明业务标题和当前缺项，由用户点击继续。"
+                else:
+                    guidance = "请说明业务标题和当前缺项，引导用户从本人在办清单继续。"
                 return {**result, "items": summaries, "scope": "mine",
-                        "guidance": "仅本人在办摘要。用 Markdown 链接给出原单入口，不要扫描会话目录或切换焦点。"}
+                        "guidance": guidance + "不要自行拼接网址，续办原单请勿调用 ReadArchivedWork 或 OpenWork。"}
             res = self.ledger.search(
                 actor, q=q, kind=args.get("kind"), domain=args.get("domain")
             )
@@ -627,34 +702,9 @@ class Workbench:
                 )
             return res
         if name == "ReadArchivedWork":
-            kind, oid = args.get("kind"), args.get("order_id")
-            if not all(isinstance(v, str) and v.strip() for v in (kind, oid)):
-                raise ValueError("ReadArchivedWork 必须同时提供 kind（模板标识）和 order_id（工单 ID）。请从 SearchWorkLedger 同一条结果复制。")
-            rev = args.get("revision")
-            share = self.ledger.archived(actor, kind, oid, revision=rev)
-            try:
-                sess = self.sessions.store.get(actor, sid)
-                if sess.get("work_kind") and sess.get("work_id"):
-                    self.work.record_reference(
-                        actor,
-                        sess["work_kind"],
-                        sess["work_id"],
-                        "archived_work",
-                        f"{kind}:{oid}",
-                        share.get("intent") or share.get("title") or oid,
-                    )
-            except Exception:
-                pass
-            if args.get("step"):
-                share["steps"] = [s for s in share["steps"] if s["id"] == args["step"]]
-            if sha := args.get("copy_sha256"):
-                body = self.ledger.artifact(actor, kind, oid, sha, revision=rev)
-                workspace = self.sessions.workspace(actor, sid)
-                file = next(
-                    (f["filename"] for s in share["steps"] for f in s["files"] if f["sha256"] == sha), sha
-                )
-                share["imported"] = workspace.write("imports/" + sha[:12] + "-" + Path(file).name, body)
-            return share
+            return work_imports.read_one(self, actor, sid, args)
+        if name == "ImportArchivedFiles":
+            return work_imports.import_batch(self, actor, sid, args.get("orders"), turn_id)
         raise ValueError("未知工单工具")
 
 
@@ -686,6 +736,7 @@ def work_routes(board):
         # The continuation screen is an unsubmitted prefill, not a numbered
         # draft. It only joins the queue on the first explicit preview.
         card = {"type": "opening", "kind": parent["kind"], "scope": {}, "continues": parent,
+                "allow_new_from_active": True,
                 "intent": f"承接「{parent.get('subject') or parent['intent']}」继续办理"}
         board.sessions.store.set_work_card(actor, sid, card)
         return JSONResponse(card)
@@ -695,10 +746,14 @@ def work_routes(board):
         body = await request.json()
         sid = body.get("session_id")
         if request.url.path.endswith("/options"):
+            allowed = body.get("allow_new_from_active") is True
             if sid:
-                board.sessions.store.require_session(actor, sid)
+                current = board.sessions.store.work_context(actor, sid).get("work_card") or {}
+                allowed = allowed or _allows_related_order(
+                    current, body.get("kind"), body.get("continues"), body.get("continues_kind"))
             return JSONResponse(board.opening_details(actor, body.get("kind"), body.get("intent"), body.get("scope"),
-                allow_partial=True, continues=body.get("continues"), continues_kind=body.get("continues_kind")))
+                allow_partial=True, continues=body.get("continues"), continues_kind=body.get("continues_kind"),
+                allow_new_from_active=allowed))
         if request.url.path.endswith(("/preview", "/draft")):
             return JSONResponse(
                 board.preview(
@@ -710,6 +765,7 @@ def work_routes(board):
                     continues=body.get("continues"),
                     continues_kind=body.get("continues_kind"), expected_card_id=body.get("expected_card_id"),
                     allow_partial=request.url.path.endswith("/draft"), merge_partial=False,
+                    allow_new_from_active=body.get("allow_new_from_active") is True,
                 )
             )
         if request.url.path.endswith("/select"):

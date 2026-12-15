@@ -83,6 +83,16 @@ function showResponse() {
   show("");
   pane.value?.focusWorkResponse(pendingSuggestion.value ? "suggestion" : "relay");
 }
+function queueStageLabel(entry: { order_id?: string; ready?: boolean; stage?: string }) {
+  if (entry.stage === "done") return t("work.queueStage.done");
+  if (entry.stage === "waiting_confirm") return t("work.queueStage.waiting_confirm");
+  if (entry.stage === "frozen") return t("work.queueStage.frozen");
+  if (entry.stage === "needs_delivery") return t("work.queueStage.needs_delivery");
+  if (entry.stage === "queued") return t("work.queueStage.queued");
+  if (entry.stage === "incomplete") return t("work.queueStage.incomplete");
+  if (entry.stage === "in_progress") return t("work.queueStage.in_progress");
+  return t(entry.order_id ? "work.queueStage.unknown" : entry.ready ? "work.queueStage.queued" : "work.queueStage.incomplete");
+}
 const selecting = ref(false);
 async function selectEntry(id: string) {
   if (!id || id === selectedId.value || selecting.value) return;
@@ -189,6 +199,7 @@ function resetPanelWidth() {
 watch(
   () => [props.sessionId, launchKey.value] as const,
   ([sid]) => {
+    error.value = "";
     launchMeta.value = undefined;
     draft.value = undefined;
     session.value = null;
@@ -206,7 +217,7 @@ watch(
     if (launchKind.value) {
       const kind = launchKind.value;
       const parent = typeof route.query.continues === "string" ? route.query.continues : undefined;
-      draft.value = { kind, continues: parent, continues_kind: typeof route.query.continues_kind === "string" ? route.query.continues_kind : undefined };
+      draft.value = { kind, continues: parent, allow_new_from_active: !!parent, continues_kind: typeof route.query.continues_kind === "string" ? route.query.continues_kind : undefined };
       preselectedTemplate.value = kind;
       try {
         const cached = JSON.parse(history.state?.openingTemplate || "null");
@@ -254,11 +265,30 @@ function updated(detail: ChatSessionDetail) {
     queued = false;
     void openWorkbench();
   }
-  if (!old || detail.updated_at !== old.updated_at || detail.title !== old.title) emit("changed");
+  if (!old || detail.updated_at !== old.updated_at || detail.title !== old.title ||
+      detail.work_id !== old.work_id || detail.work_kind !== old.work_kind ||
+      detail.work?.status !== old.work?.status || detail.work?.subject !== old.work?.subject) emit("changed");
 }
 
 async function sync() {
   await pane.value?.syncWork();
+}
+
+const continuing = ref(false);
+async function continueWork(order: Order, step: string, text: string) {
+  const sid = props.sessionId;
+  if (!sid || selecting.value || continuing.value || session.value?.active_turn_id) return;
+  continuing.value = true;
+  error.value = "";
+  try {
+    await api.continueWork(sid, order, step, text);
+  } catch (e) {
+    if (sid === props.sessionId) error.value = e instanceof Error ? e.message : t("work.operationFailed");
+  } finally {
+    try { if (sid === props.sessionId) await sync(); }
+    catch { if (sid === props.sessionId) error.value ||= t("work.operationFailed"); }
+    continuing.value = false;
+  }
 }
 
 async function onWorkChanged(relay?: string, focused?: Order) {
@@ -465,15 +495,15 @@ onUnmounted(() => {
 
       <div v-else class="wb-body" :class="{ 'wb-run-body': Boolean(work?.steps), 'wb-opening-body': !work?.steps && (opening || session?.work_card?.type === 'opening') }">
         <div class="work-queue" v-if="queue.length > 1 || (queue.length && !selectedId)">
-          <select :value="selectedId || ''" :disabled="selecting || !!session?.active_turn_id"
+          <select :value="selectedId || ''" :disabled="selecting || continuing || !!session?.active_turn_id"
             :aria-label="t('work.batch')" @change="selectEntry(($event.target as HTMLSelectElement).value)">
             <option disabled value="">{{ t("work.batch") }}</option>
             <option v-for="(entry, index) in queue" :value="entry.id" :key="entry.id">
-              {{ index + 1 }}/{{ queue.length }} · {{ t(entry.order_id ? "work.started" : entry.ready ? "work.queued" : "work.incomplete") }} · {{ entry.intent || entry.title }}
+              {{ index + 1 }}/{{ queue.length }} · {{ queueStageLabel(entry) }} · {{ entry.intent || entry.title }}
             </option>
           </select>
           <button v-if="nextDraft" class="btn compact" type="button"
-            :disabled="selecting || !!session?.active_turn_id" @click="selectEntry(nextDraft.id)">
+            :disabled="selecting || continuing || !!session?.active_turn_id" @click="selectEntry(nextDraft.id)">
             {{ t("work.nextDraft") }}
           </button>
         </div>
@@ -481,10 +511,12 @@ onUnmounted(() => {
           {{ pendingSuggestion ? t(pendingSuggestion.action === "finish" ? "work.reviewFinish" : "work.reviewHandoff") : t("work.reviewRelay") }} →
         </button>
         <p v-if="focusNotice && work?.steps" class="notice-bar" role="status">{{ focusNotice }}</p>
+        <p v-if="error" class="error" role="alert">{{ error }}</p>
         <LampTrack
           v-if="work?.steps"
           :order="work"
-          :key="work.order_id" :running="!!session?.active_turn_id"
+          :key="work.order_id" :running="continuing || selecting || !!session?.active_turn_id"
+          @continue-work="continueWork"
           :waiting-for-user="!!session?.pending_permissions?.length || !!pendingSuggestion"
           :sid="sessionId"
           :expanded="wide"
@@ -498,7 +530,7 @@ onUnmounted(() => {
           :card="session?.work_card"
           :batch="queue.length > 1"
           :initial-kind="preselectedTemplate" :key="session?.work_card?.id || launchKey || sessionId"
-          :launch="Boolean(launchKind)" :parent-id="draft?.continues" :parent-kind="draft?.continues_kind"
+          :launch="Boolean(launchKind)" :parent-id="launchKind ? draft?.continues : undefined" :parent-kind="launchKind ? draft?.continues_kind : undefined"
           ref="form" :ensure-session="ensureFormSession" @draft="setDraft" @metadata="launchMeta = $event"
           @changed="onOpeningChanged"
           @cancel="onOpeningCancel"
@@ -535,7 +567,6 @@ onUnmounted(() => {
             </div>
           </article>
         </div>
-        <p v-if="error" class="error">{{ error }}</p>
       </div>
     </aside>
 

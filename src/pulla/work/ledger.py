@@ -574,10 +574,9 @@ class Ledger:
                 annotate_history(view, doc)
             role = "owner" if owner == actor else "enterprise"
             origin = doc.get("origin") or {}
-            saved_dialogue = archive.read_dialogue(db, order_id)
             has_dialogue = bool(
                 origin.get("kind") == "session" and origin.get("session_id")
-            ) or bool(saved_dialogue)
+            ) or bool(db.execute("SELECT 1 FROM work_dialogue_snapshot WHERE work_id=?", (order_id,)).fetchone())
             writable = owner == actor and not historical and self.access.can_access_template(actor, kind)
             preview = None
             if writable and not doc.get("pending"):
@@ -652,11 +651,19 @@ class Ledger:
 
     def artifact(self, actor, kind, order_id, sha, revision=None):
         share = self.archived(actor, kind, order_id, revision=revision)
+        return self._artifact_from_share(actor, share, sha)
+
+    def _artifact_from_share(self, actor, share, sha):
+        """Reuse a server-rendered revision, checking visibility again when reading each blob."""
+        kind, oid = share["kind"], share["order_id"]
         for step in [*share["steps"], *share.get("closed_steps", [])]:
             if sha == step["evidence"].get("receipt_document") or any(
                 f["sha256"] == sha for f in step["files"]
             ):
-                return self.work.get_artifact(share["owner"], kind, order_id, sha)
+                store = self.work.store(kind)
+                with store.tx(False) as db:
+                    self._visible_owner(db, actor, kind, oid)
+                    return store.blob(db, share, sha)
         raise Missing("该原件未列入归档交付单")
 
     def artifact_text(self, actor, kind, order_id, sha, *, offset=0, limit=32000, revision=None):
