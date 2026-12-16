@@ -79,6 +79,17 @@ class Access:
     can_design_templates = can_manage_templates
     require_designer = require_template_admin
 
+    def template_scope(self, actor, kinds):
+        """Batch lookup for catalogues only. Writes and original reads still authorize live."""
+        keys = tuple(kinds)
+        if not self.directory:
+            return {k: {} for k in keys}
+        if not hasattr(self.directory, "template_rules"):
+            return {k: self.directory.template_policy(k) for k in keys if self.can_access_template(actor, k)}
+        rules = self.directory.template_rules(actor, keys)
+        manage = actor is None or self.can_manage_templates(actor)
+        return {k: rules.get(k, {}) for k in keys if manage or k not in rules or rules[k]["included"]}
+
     def can_access_template(self, actor, kind):
         return self.directory is None or self.directory.includes(actor, kind) or self.can_manage_templates(actor)
 

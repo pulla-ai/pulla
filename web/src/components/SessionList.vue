@@ -2,6 +2,7 @@
 import { computed, inject, onMounted, onUnmounted, ref, watch } from "vue";
 import { api, formatTime, type ChatSessionSummary } from "../api";
 import { sessionBusiness } from "../utils/sessionLabel";
+import { chatSearchKey } from "../utils/chatHistory";
 import { t } from "../i18n";
 
 const props = withDefaults(
@@ -58,6 +59,13 @@ async function load() {
 function onQuery() {
   if (timer) clearTimeout(timer);
   timer = setTimeout(load, 200);
+}
+
+const searchHit = inject(chatSearchKey, ref(null));
+function openHit(item: ChatSessionSummary) {
+  const q = query.value.trim();
+  searchHit.value = q && item.match ? { id: item.id, q } : null;
+  emit('open', item.id);
 }
 
 function compose() {
@@ -188,7 +196,7 @@ defineExpose({ load });
             </div>
           </div>
           <template v-else>
-            <button class="session-item" type="button" @click="emit('open', item.id)">
+            <button class="session-item" type="button" @click="openHit(item)">
               <strong><span v-if="item.pinned" class="pin-mark" :title="t('chat.pinnedTitle')">{{ t("chat.pinnedBadge") }}</span>{{ item.title }}</strong>
               <span v-if="item.work_brief" class="session-business" :title="sessionBusiness(item)">{{ sessionBusiness(item) }}</span>
               <span v-if="item.match || !item.work_brief" class="muted session-meta">{{ previewOf(item) }}</span>
@@ -218,7 +226,7 @@ defineExpose({ load });
         </button>
         <ul v-if="showArchived" class="session-list archived">
           <li v-for="item in archived" :key="item.id" :class="{ active: item.id === activeId }">
-            <button class="session-item" type="button" @click="emit('open', item.id)">
+            <button class="session-item" type="button" @click="openHit(item)">
               <strong>{{ item.title }}</strong>
               <span v-if="item.work_brief" class="session-business" :title="sessionBusiness(item)">{{ sessionBusiness(item) }}</span>
               <span v-if="item.match || !item.work_brief" class="muted session-meta">{{ previewOf(item) }}</span>

@@ -324,7 +324,10 @@ export const api = {
     request<ChatSessionDetail>(`/api/sessions/${id}/rewind`, { method: "POST", body: JSON.stringify({ seq }) }),
   createSession: (title = "", workOpening = false, opening?: import("./workApi").OpeningInput) =>
     request<ChatSessionDetail>("/api/sessions", { method: "POST", body: JSON.stringify({ title, work_opening: workOpening, ...(opening && { intended_template_kind: opening.kind, intent: opening.intent, scope: opening.scope, continues: opening.continues, continues_kind: opening.continues_kind, allow_new_from_active: opening.allow_new_from_active }) }) }),
-  getSession: (id: string, signal?: AbortSignal) => request<ChatSessionDetail>(`/api/sessions/${id}`, { signal }),
+  getSession: (id: string, signal?: AbortSignal, limit = 48) =>
+    request<ChatSessionDetail>(`/api/sessions/${id}${limit ? `?message_limit=${limit}` : ''}`, { signal }),
+  olderMessages: (id: string, before: number) =>
+    request<{messages: ChatTurn[]; has_older_messages: boolean}>(`/api/sessions/${id}/messages?before=${before}&limit=48`),
   renameSession: (id: string, title: string) =>
     request<ChatSessionDetail>(`/api/sessions/${id}`, { method: "PATCH", body: JSON.stringify({ title }) }),
   deleteSession: (id: string, ifEmpty = false) => request<{ ok: boolean; id: string }>(`/api/sessions/${id}${ifEmpty ? "?if_empty=1" : ""}`, { method: "DELETE" }),
@@ -430,7 +433,7 @@ export const api = {
     URL.revokeObjectURL(url);
   },
 
-  mySkills: () => request<{ skills: AccountSkill[] }>("/api/skills"),
+  mySkills: () => request<{ skills: AccountSkill[] }>("/api/skills?summary=1"),
   saveSkill: (payload: { name: string; body: string; title?: string; description?: string }) =>
     request<AccountSkill>("/api/skills", { method: "POST", body: JSON.stringify(payload) }),
   updateSkill: (name: string, payload: { body: string; title?: string; description?: string }) =>
@@ -806,6 +809,7 @@ export type TurnInterruptSummary = {
 
 export type ChatSessionDetail = ChatSessionSummary & Partial<SessionPermission> & {
   messages: ChatTurn[];
+  has_older_messages?: boolean;
   files: WorkspaceFile[];
   skills: SkillOrigin[];
   model_configured: boolean;

@@ -978,7 +978,7 @@ function closeDetail() {
           <button class="btn ghost icon-btn" type="button" :aria-label="t('work.close')" @click="closeDetail">✕</button>
           <div style="min-width: 0">
             <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-              <WorkSubject compact :order="detail" :editable="!!detail.can_write && !detail.historical"
+              <WorkSubject compact :order="detail" :editable="!!detail.can_write && !detail.historical && route.query.resume_reason !== 'busy'"
                 @renamed="detail = $event; load()" />
               <span v-if="detail.goal_met" class="pill" :class="{ published: delivered(detail.outcome) }">
                 {{ t(delivered(detail.outcome) ? "ledger.badge.done" : "work.outcome.archived") }}
@@ -1074,7 +1074,10 @@ function closeDetail() {
         <div v-if="detailNotice" class="detail-notice">{{ detailNotice }}</div>
 
         <!-- Approval controls share the content scroller so long previews never hide the steps. -->
-        <section v-if="detailTab === 'content' && detail.can_approve && !detail.historical && !detail.goal_met" class="approval-bar">
+        <p v-if="detailActionableLamp && detailTab === 'content' && !detail.frozen && route.query.resume_reason !== 'busy'" class="hint">
+          {{ t(detail.visibility === 'private' ? 'work.opening.privateDialogue' : 'work.opening.sharedDialogue') }}
+        </p>
+        <section v-if="detailTab === 'content' && detail.can_approve && !detail.historical && !detail.goal_met && route.query.resume_reason !== 'busy'" class="approval-bar">
           <div class="approval-main">
             <div class="approval-info">
               <template v-if="detailActionableLamp">

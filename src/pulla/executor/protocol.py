@@ -21,6 +21,7 @@ class Delivery:
     files: list[dict[str, str]] = field(default_factory=list)
     uploads: dict[str, bytes] = field(default_factory=dict)
     kind: str | None = None
+    revision: int | None = None
 
 
 @dataclass(frozen=True)

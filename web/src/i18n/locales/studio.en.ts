@@ -276,8 +276,6 @@ export const studioEn = {
   "studio.board.metaVisibility": "Archive Visibility",
   "studio.board.visEnterprise": "Enterprise Archive (read-only)",
   "studio.board.visPrivate": "Assignee & Admins only",
-  "studio.board.visEnterpriseExplain": "Once archived, any member with access to this template (and admins) can search and view archived deliverables (chat transcript excluded).",
-  "studio.board.visPrivateExplain": "Private archive: only the owner and super admins can view after archiving; teammates with template access cannot search each other's archived orders.",
   "studio.board.fileModeAny": "Any original file",
   "studio.board.fileModeExt": "By file extension",
   "studio.board.fileModeNamed": "By filename",

@@ -16,6 +16,7 @@ from pulla.templates.store import TemplateStore
 from pulla.work.declaration import load_pack
 from pulla.work.errors import Conflict, Missing
 from pulla.work.handlers import HandlerRegistry
+from pulla.work.hashing import fingerprint
 from pulla.work.registry import Registry
 
 
@@ -176,17 +177,24 @@ class TemplateService:
         return verified
 
     def catalogue(self, actor):
+        return self.catalogue_page(actor)["templates"]
+
+    def catalogue_page(self, actor, *, summary=False, **filters):
+        if summary:
+            return self.work_service.catalogue_page(actor=actor, summary=True, **filters)
         with self.store.tx(False) as db:
             labels = {r[0]: r[1] for r in db.execute("SELECT slug,name FROM enterprise_connector")}
             verified = self._verified_tools(db)
-        return self.work_service.catalogue(labels, actor=actor, verified_tools=verified)
+        return self.work_service.catalogue_page(labels, actor=actor, verified_tools=verified, **filters)
 
     def list(self, actor: str) -> list[dict]:
         self.require_designer(actor)
         with self.store.tx(False) as db:
             items = self.store.list(db)
             verified = self._verified_tools(db)
-            return [self._summary(item, db=db, verified=verified) for item in items]
+            policies = self.access.template_scope(actor, (item["kind"] for item in items if item.get("kind")))
+            populated = set(self.work_service.candidate_kinds()) if self.work_service else set()
+            return [self._summary(item, db=db, verified=verified, policies=policies, populated=populated) for item in items]
 
     def create(self, actor: str, *, title: str = "") -> dict:
         self.require_designer(actor)
@@ -196,18 +204,36 @@ class TemplateService:
             conversation = self.store.conversation(db, item["id"])
         return self._detail(actor, item, draft=draft, conversation=conversation)
 
-    def get(self, actor: str, template_id: str) -> dict:
+    def get(self, actor: str, template_id: str, *, since=None) -> dict:
         self.require_designer(actor)
         with self.store.tx(False) as db:
             item = self.store.get(db, template_id)
-            draft = self.store.current_draft(db, template_id)
+            draft_no = self.store.current_draft_no(db, template_id)
+            if since is not None:
+                # Draft/material writes advance template.updated_at. A dependency-only
+                # change also invalidates the board without replacing unsaved edits.
+                marker = db.execute(
+                    "SELECT (SELECT count(*) FROM handler_test WHERE template_id=?),"
+                    "(SELECT max(published_at) FROM template_version),"
+                    "(SELECT max(updated_at) FROM enterprise_connector),"
+                    "(SELECT count(*) FROM sealed_library),(SELECT max(updated_at) FROM sealed_library),"
+                    "(SELECT max(verified_at) FROM sealed_library)", (template_id,),
+                ).fetchone()
+                token = fingerprint([template_id, draft_no, item["updated_at"], item["current_version"],
+                                     item["status"], self.access.can_manage_connectors(actor), *marker])
+                if since == token:
+                    return {"unchanged": True, "sync_token": token}
+            draft = self.store.draft_at(db, template_id, draft_no)
             conversation = self.store.conversation(db, template_id)
-            turns = self.store.turns(db, conversation["id"])
+            turns = self.store.turns(db, conversation["id"]) if since is None else None
             materials = self.store.list_materials(db, template_id)
-            versions = self.store.list_versions(db, template_id)
-        return self._detail(
+            versions = self.store.list_versions(db, template_id, bodies=False)
+        result = self._detail(
             actor, item, draft=draft, conversation=conversation, turns=turns, materials=materials, versions=versions
         )
+        if since is not None:
+            result["sync_token"] = token
+        return result
 
     def save_draft(self, actor: str, template_id: str, body: dict, *, base_revision=None, editor="human", bindings_only=False) -> dict:
         self.require_designer(actor)
@@ -215,6 +241,9 @@ class TemplateService:
         with self.store.tx() as db:
             if base_revision is not None and self.store.current_draft_no(db, template_id) != base_revision:
                 raise Conflict("草稿已由其他编辑者更新，请载入新修订")
+            if "visibility" not in body:
+                previous = self.store.current_draft(db, template_id)["body"]
+                draft_body["visibility"] = previous.get("visibility", "enterprise_archive")
             if bindings_only or not self.access.can_manage_connectors(actor):
                 draft_body = self._bind_designer_draft(db, template_id, draft_body)
             saved = self.store.save_draft(db, template_id, actor, draft_body,editor=editor)
@@ -401,9 +430,8 @@ class TemplateService:
         self.require_admin(actor)
         with self.store.tx() as db:
             item = self.store.get(db, template_id)
-            versions = self.store.list_versions(db, template_id)
-            total_orders = sum(self._order_count(v["kind"], v["version"]) for v in versions)
             kind = item.get("kind") or ""
+            total_orders = sum(self._order_counts(kind).values()) if item.get("current_version") else 0
             if total_orders == 0:
                 self.store.delete_template(db, template_id, include_versions=True)
                 mode = "deleted"
@@ -430,6 +458,7 @@ class TemplateService:
         with self.store.tx(False) as db:
             item = self.store.get(db, template_id)
             entries = self.store.list_versions(db, template_id)
+        counts = self._order_counts(item.get("kind")) if entries else {}
         result = []
         for entry in entries:
             result.append(
@@ -440,7 +469,7 @@ class TemplateService:
                     "published_at": entry["published_at"],
                     "published_by": entry["published_by"],
                     "is_current": item["current_version"] == entry["version"] and item["status"] == "published",
-                    "order_count": self._order_count(entry["kind"], entry["version"]),
+                    "order_count": counts.get(entry["version"], 0),
                     "body": entry["body"] if self.access.can_manage_connectors(actor) else self._business_body(entry["body"]),
                 }
             )
@@ -459,27 +488,18 @@ class TemplateService:
         with self.store.tx() as db:
             self.store.touch(db, kind)
 
-    def _order_count(self, kind: str, version: int) -> int:
-        if self.work_service is None:
-            return 0
+    def _order_counts(self, kind: str) -> dict[int, int]:
+        if not kind or self.work_service is None:
+            return {}
         try:
             store = self.work_service.store(kind)
         except Missing:
-            return 0
-        import json
-
+            return {}
+        # The ledger removes deleted orders in the same transaction as the revision.
         with store.tx(False) as db:
-            rows = db.execute("SELECT body FROM work").fetchall()
-        count = 0
-        for (body,) in rows:
-            if not body:
-                continue
-            doc = json.loads(body)
-            if doc.get("deleted_at"):
-                continue
-            if doc.get("template_version") == version:
-                count += 1
-        return count
+            return {version: count for version, count in db.execute(
+                "SELECT version,count(*) FROM work_ledger_index GROUP BY version"
+            )}
 
     def _preview_body(self, db, item: dict) -> dict:
         if item.get("kind") and item.get("current_version"):
@@ -540,7 +560,7 @@ class TemplateService:
                 lamp.update(sub_kind=target, sub_title=self.registry.get(target).title if target in self.registry else target)
         return domain, len(routes), lamps
 
-    def _summary(self, item: dict, *, db=None, verified=None) -> dict:
+    def _summary(self, item: dict, *, db=None, verified=None, policies=None, populated=None) -> dict:
         body = {}
         domain = "general"
         route_count = 0
@@ -551,16 +571,20 @@ class TemplateService:
             if verified is None:
                 verified = self._verified_tools(db)
             domain, route_count, lamps = self._lamp_preview(body)
-            if item.get("kind") and item.get("current_version"):
-                versions = self.store.list_versions(db, item["id"])
-                order_count = sum(self._order_count(v["kind"], v["version"]) for v in versions)
+            if item.get("kind") and item.get("current_version") and (populated is None or item["kind"] in populated):
+                order_count = sum(self._order_counts(item["kind"]).values())
         handlers = body.get("forged_handlers", {})
         refs = {s.get("connector_tool") or handlers.get(s.get("handler"), {}).get("connector_tool")
                 for s in body.get("slots", []) if isinstance(s, dict)}
         kind = item.get("kind") or body.get("kind") or ""
-        policy = self.access.directory.template_policy(kind) if kind and self.access.directory else {}
+        if policies is not None:
+            policy = policies.get(kind, {})
+        else:
+            policy = self.access.directory.template_policy(kind) if kind and self.access.directory else {}
+            if not policy.get("updated_at"):
+                policy = {}
         return {
-            "tags": policy.get("tags", []) if policy.get("updated_at") else body.get("tags", []),
+            "tags": policy.get("tags", body.get("tags", [])),
             "access_mode": policy.get("access_mode", "all"),
             "id": item["id"],
             "kind": kind,
@@ -604,14 +628,12 @@ class TemplateService:
                     audit = self.forge.audit(db, item["id"], body, published=self.published_graph(db))
             except (ValueError, SyntaxError) as exc:
                 audit = {"ok":False, "issues":[{"code":"invalid","message":str(exc)}], "handlers":{}}
-            data["audit"] = audit
-        data["issues"] = data.get("audit", {}).get("issues") if self.forge else self.issues(body)
-        from pulla.templates.schema import sub_order_audit
-        with self.store.tx(False) as db:
-            nested_issues, warnings = sub_order_audit(body, self.published_graph(db))
-        if not self.forge:
-            data["issues"].extend(nested_issues)
-        data["warnings"] = warnings
+            data.update(audit=audit, issues=audit["issues"], warnings=audit.get("warnings", []))
+        else:
+            from pulla.templates.schema import sub_order_audit
+            with self.store.tx(False) as db:
+                nested_issues, warnings = sub_order_audit(body, self.published_graph(db))
+            data.update(issues=self.issues(body) + nested_issues, warnings=warnings)
         data["ready"] = not data["issues"]
         data["focus"] = data["issues"][0]["message"] if data["issues"] else "草稿已齐，可以发布。"
         if conversation is not None:
@@ -624,6 +646,7 @@ class TemplateService:
         if materials is not None:
             data["materials"] = materials
         if versions is not None:
+            counts = self._order_counts(item.get("kind")) if versions else {}
             data["versions"] = [
                 {
                     "kind": entry["kind"],
@@ -631,7 +654,7 @@ class TemplateService:
                     "ref": f"{entry['kind']}/{entry['version']}",
                     "published_at": entry["published_at"],
                     "published_by": entry["published_by"],
-                    "order_count": self._order_count(entry["kind"], entry["version"]),
+                    "order_count": counts.get(entry["version"], 0),
                 }
                 for entry in versions
             ]

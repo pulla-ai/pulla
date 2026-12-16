@@ -157,8 +157,11 @@ class Workbench:
         card = self.opening_details(actor, chosen, intent, values, continues=continues,
                                     continues_kind=continues_kind, allow_partial=allow_partial,
                                     allow_new_from_active=allow_new_from_active)
-        if workspace_files is None and expected_card_id:
-            workspace_files = prior.get("workspace_files")
+        if expected_card_id:
+            # A new confirmation ID invalidates old clicks, not the user's unsent draft.
+            card["draft_id"] = prior.get("draft_id", prior["id"])
+            if workspace_files is None:
+                workspace_files = prior.get("workspace_files")
         if workspace_files is not None:
             if not isinstance(workspace_files, list) or not all(isinstance(f, str) for f in workspace_files):
                 raise ValueError("关联材料请用本会话的文件路径列表")
@@ -282,9 +285,10 @@ class Workbench:
         route = preview["route_type"]
         goal = scope.get("goal") or route
         steps = []
+        confirm, actions = set(), set()
         if route in preview["routes"]:
             scope.update(route=route, goal=goal)
-            steps, _, _ = pack.path(scope)
+            steps, confirm, actions = pack.path(scope)
         elif allow_partial and not draft_scope.get("route"):
             missing.append({"name": "route", "label": "适用路线"})
         else:
@@ -293,6 +297,8 @@ class Workbench:
         return {**preview, "id": card_id, "card_id": card_id, "type": "opening", "scope": scope,
                 "draft_scope": draft_scope, "ready": not missing, "missing_fields": missing, "goal": goal,
                 "steps": steps, "expected_files": {s.id: list(s.expected_files) for s in pack.slots},
+                "optional_steps": [sid for sid in steps if pack.slot(sid).optional],
+                "confirm_steps": sorted(confirm), "action_steps": sorted(actions),
                 "note": "card_id 用于确认开单草稿，并非正式工单号。本人确认后才会生成 order_id。",
                 **({"continues": parent} if parent else {})}
 
@@ -486,7 +492,7 @@ class Workbench:
         return picked
 
     def require_session_work_tree(self, actor, sid, kind, order_id):
-        session = self.sessions.store.get(actor, sid)
+        session = self.sessions.store.work_context(actor, sid)
         if session.get("work_kind") and session.get("work_id"):
             self.work.require_same_work_tree(actor, session["work_kind"], session["work_id"], kind, order_id)
 
@@ -516,7 +522,7 @@ class Workbench:
                     break
             if target:
                 view["parent_lit"] = target
-                sessions = [self.sessions.store.get(actor, session_id)] if session_id else []
+                sessions = [self.sessions.store.work_context(actor, session_id)] if session_id else []
                 if not session_id:
                     with self.sessions.store.tx(False) as db:
                         sessions = [dict(r) for r in db.execute(
@@ -647,14 +653,8 @@ class Workbench:
                     + (f"本笔还缺少{labels}，补充时传本笔 card_id。" if labels else
                        "本笔待本人确认开单，尚未交付。不同笔请分别从清单选择。")}
         if name == "ListWorkTemplates":
-            items = self.templates.catalogue(actor)
-            terms = str(args.get("query") or "").casefold().split()
-            if terms:
-                items = [item for item in items if all(term in " ".join(
-                    str(item.get(k) or "") for k in ("kind", "domain", "tags", "trigger_hint", "title")
-                ).casefold() for term in terms)]
-            offset = max(0, int(args.get("offset") or 0))
-            return {"templates": items[offset:offset+20], "total": len(items), "more": len(items) > offset+20}
+            return self.templates.catalogue_page(actor, query=str(args.get("query") or ""),
+                                                 offset=max(0, int(args.get("offset") or 0)), limit=20)
         if name == "SearchWorkLedger":
             q = str(args.get("query", "") or "").strip()
             if args.get("scope") == "mine":
@@ -685,7 +685,7 @@ class Workbench:
             )
             if q:
                 try:
-                    sess = self.sessions.store.get(actor, sid)
+                    sess = self.sessions.store.work_context(actor, sid)
                     if sess.get("work_kind") and sess.get("work_id"):
                         self.work.record_reference(
                             actor,
@@ -714,11 +714,16 @@ def work_routes(board):
 
     async def catalogue(request):
         actor = app._actor(request)
-        items = board.templates.catalogue(actor)
+        query = request.query_params
+        page = await run_in_threadpool(
+            board.templates.catalogue_page, actor, kind=query.get("kind"), query=query.get("q", ""),
+            offset=max(0, int(query.get("offset", 0))), summary=query.get("summary") == "1",
+            limit=min(100, max(1, int(query["limit"]))) if "limit" in query else None,
+        )
         groups = {}
-        for item in items:
+        for item in page["templates"]:
             groups.setdefault(item["domain"], []).append(item["kind"])
-        return JSONResponse({"templates": items, "groups": groups})
+        return JSONResponse({**page, "groups": groups})
 
     async def template_preview(request):
         return JSONResponse(work.template_preview(app._actor(request), request.path_params["kind"]))
@@ -727,7 +732,7 @@ def work_routes(board):
         actor = app._actor(request)
         body = await request.json()
         sid = body["session_id"]
-        board.sessions.store.get(actor, sid)
+        board.sessions.store.require_session(actor, sid)
         parent = work._lookup_brief(actor, body["order_id"], kind=body["kind"], allow_enterprise=True,
                                     is_admin=app.access.is_admin(actor))
         if not parent:
@@ -772,11 +777,11 @@ def work_routes(board):
         if request.url.path.endswith("/select"):
             return JSONResponse(board.select_opening(actor, sid, body.get("card_id")))
         if request.url.path.endswith("/cancel"):
-            card = app.sessions.store.get(actor, sid).get("work_card") or {}
+            card = app.sessions.store.work_context(actor, sid).get("work_card") or {}
             if "revision" not in body and (body.get("card_id") or (card.get("type") == "opening" and card.get("id"))):
                 return JSONResponse(board.select_opening(actor, sid, body.get("card_id") or card["id"], cancel=True))
             if "revision" in body:
-                card = app.sessions.store.get(actor, sid).get("work_card") or {}
+                card = app.sessions.store.work_context(actor, sid).get("work_card") or {}
                 if card.get("type") != "skip" or card.get("revision") != body["revision"]:
                     raise Conflict("跳过提议已过期")
             app.sessions.store.set_work_card(actor, sid, None, cancel_opening=True)
@@ -800,9 +805,9 @@ def work_routes(board):
             limit = int(request.query_params.get("limit", 32000))
             sheet = int(request.query_params.get("sheet", 0))
             try:
-                page = work.read_artifact_text(actor, kind, oid, args["sha"], offset=offset, limit=limit, revision=rev, sheet=sheet)
+                page = await run_in_threadpool(work.read_artifact_text, actor, kind, oid, args["sha"], offset=offset, limit=limit, revision=rev, sheet=sheet)
             except Missing:
-                page = board.ledger.artifact_text(actor, kind, oid, args["sha"], offset=offset, limit=limit, revision=rev, sheet=sheet)
+                page = await run_in_threadpool(board.ledger.artifact_text, actor, kind, oid, args["sha"], offset=offset, limit=limit, revision=rev, sheet=sheet)
             return JSONResponse(page)
         if "sha" in args:
             try:
@@ -844,11 +849,12 @@ def work_routes(board):
             return JSONResponse(await run_in_threadpool(board.delete_order, actor, kind, oid))
         if request.method == "PATCH":
             body = await request.json()
-            return JSONResponse(await run_in_threadpool(work.rename, actor, kind, oid, body.get("subject")))
+            return JSONResponse(await run_in_threadpool(work.rename, actor, kind, oid, body.get("subject"),
+                                                        revision=body.get("revision")))
         if request.method == "GET":
-            view = work.read(actor, kind, oid, revision=rev)
+            view = await run_in_threadpool(work.read, actor, kind, oid, revision=rev)
             if not view.get("historical"):
-                view["related_cases"] = board.related_cases(actor, kind, oid, view.get("intent") or "", limit=3)
+                view["related_cases"] = await run_in_threadpool(board.related_cases, actor, kind, oid, view.get("intent") or "", limit=3)
             return JSONResponse(view)
         if op == "artifacts":
             data = bytearray()
@@ -856,7 +862,7 @@ def work_routes(board):
                 data.extend(chunk)
                 if len(data) > MAX_ARTIFACT:
                     raise ValueError("文件超过归档上限")
-            return JSONResponse(work.put_artifact(actor, kind, oid, bytes(data)))
+            return JSONResponse(await run_in_threadpool(work.put_artifact, actor, kind, oid, bytes(data)))
         raw_body = await request.body()
         body = json.loads(raw_body) if raw_body and raw_body.strip() else {}
         if body.get("session_id"):
@@ -880,33 +886,37 @@ def work_routes(board):
                 result = await run_in_threadpool(board.refresh, actor, kind, oid, session_id=sid)
             return JSONResponse(result)
         if op == "confirm":
-            work.confirm(actor, kind, oid, body.get("step") or body.get("stage"), body.get("revision"))
+            await run_in_threadpool(work.confirm, actor, kind, oid, body.get("step") or body.get("stage"), body.get("revision"))
         elif op == "deliver":
             deliver_data = dict(body.get("data") or {})
             deliver_data.setdefault("source", "user")
             deliver_data.setdefault("submitted_by", actor)
-            work.put(actor, kind, oid, step, data=deliver_data, files=body.get("files"), revision=body.get("revision"))
+            accepted = await run_in_threadpool(
+                work.put, actor, kind, oid, step, data=deliver_data, files=body.get("files"),
+                revision=body.get("revision"), create_only=body.get("revision") is None,
+            )
         elif op == "skip":
-            work.skip(actor, kind, oid, step, body.get("reason"), body.get("revision"))
+            await run_in_threadpool(work.skip, actor, kind, oid, step, body.get("reason"), body.get("revision"))
         elif op == "redo":
-            redone = work.redo(actor, kind, oid, step, body.get("reason"), revision=body.get("revision"))
-            board.app.skills.store.set_order_completed(kind, oid, skill_completion(redone))
+            redone = await run_in_threadpool(work.redo, actor, kind, oid, step, body.get("reason"), revision=body.get("revision"))
+            await run_in_threadpool(board.app.skills.store.set_order_completed, kind, oid, skill_completion(redone))
             if body.get("relay"):
                 redone["relay_id"] = app.sessions.store.prepare_relay(actor, body.get("session_id"), redone, op, body["relay"])
             return JSONResponse(redone)
         elif op in {"close", "restore"}:
             method = {"close": work.close_step, "restore": work.restore_step}[op]
-            method(actor, kind, oid, step, body.get("reason"), **({"revision": body.get("revision")} if op == "close" else {}))
+            await run_in_threadpool(method, actor, kind, oid, step, body.get("reason"), revision=body.get("revision"))
         elif op == "capture":
-            await run_in_threadpool(work.capture, actor, kind, oid, step, body.get("proposal"))
+            accepted = await run_in_threadpool(work.capture, actor, kind, oid, step, body.get("proposal"), revision=body.get("revision"))
         elif op == "prepare":
             return JSONResponse(
-                await run_in_threadpool(work.prepare_action, actor, kind, oid, step, body.get("proposal"))
+                await run_in_threadpool(work.prepare_action, actor, kind, oid, step, body.get("proposal"), revision=body.get("revision"))
             )
         elif op == "submit":
             if isinstance(body.get("proposal"), dict):
                 prepared = await run_in_threadpool(
-                    work.prepare_action, actor, kind, oid, step, body["proposal"], editing_token=body.get("token") or ""
+                    work.prepare_action, actor, kind, oid, step, body["proposal"],
+                    editing_token=body.get("token") or "", revision=body.get("revision"),
                 )
                 token = prepared["token"]
             else:
@@ -933,6 +943,8 @@ def work_routes(board):
         elif op != "capture":
             raise Missing("未知工单操作")
         result = await run_in_threadpool(board.refresh, actor, kind, oid, session_id=body.get("session_id"))
+        if op in {"capture", "deliver"}:
+            result["submitted_receipt"] = accepted["submitted_receipt"]
         if not result.get("goal_met") and body.get("relay"):
             result["relay_id"] = app.sessions.store.prepare_relay(actor, body.get("session_id"), result, op, body["relay"])
         return JSONResponse(result)
@@ -976,8 +988,8 @@ def work_routes(board):
                 return JSONResponse(board.dialogue(actor, kind, oid))
             if "sha" in request.path_params and path.endswith("/text"):
                 return JSONResponse(
-                    board.ledger.artifact_text(
-                        actor,
+                    await run_in_threadpool(
+                        board.ledger.artifact_text, actor,
                         kind,
                         oid,
                         request.path_params["sha"],
@@ -988,7 +1000,7 @@ def work_routes(board):
                     )
                 )
             allow_ip = args.get("include_in_progress") in {"1", "true", "yes"}
-            share = board.ledger.archived(actor, kind, oid, revision=rev, allow_in_progress=allow_ip)
+            share = await run_in_threadpool(board.ledger.archived, actor, kind, oid, revision=rev, allow_in_progress=allow_ip)
             if args.get("format") == "md":
                 events = board.ledger.history(actor, kind, oid, limit=100)
                 return PlainTextResponse(

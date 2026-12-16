@@ -3,6 +3,8 @@ import { streamTurn } from "../api";
 import {relativeName, droppedFiles} from "../droppedFiles";
 import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import WorkLinks from "./work/WorkLinks.vue";
+import { composerDraftsKey, draftKey } from "../utils/composerDrafts";
+import { chatSearchKey, mergeHistory } from "../utils/chatHistory";
 import { api, getActor, modelApi, request, type AskQuestion, type ChatSessionDetail, type ChatTurn, type InteractionField, type PendingExternalState, type TurnInterruptSummary, type TurnProgress, type WorkLinkItem, type WorkSummary, type WorkspaceFile, summarizeArgs, toolTitle, type ToolStep } from "../api";
 import { designSession, post, type CatalogueItem } from "../workApi";
 import OpeningCard from "./work/OpeningCard.vue";
@@ -22,7 +24,7 @@ import { t } from "../i18n";
 const router = useRouter();
 const enteringStudio = ref(false);
 
-const props = defineProps<{ sessionId: string; studio?: boolean; connectorStudio?: boolean; openingInPanel?: boolean;
+const props = defineProps<{ sessionId: string; studio?: boolean; connectorStudio?: boolean; openingInPanel?: boolean; switchingWork?: boolean;
   openingLaunchKey?: string; openingKind?: string; openingTemplate?: Pick<CatalogueItem, "kind" | "title" | "opening_fields">;
   createOpeningSession?: () => Promise<string>; saveOpeningEdits?: () => Promise<void> }>();
 const emit = defineEmits<{
@@ -37,6 +39,7 @@ const emit = defineEmits<{
   launchTemplate: [template: CatalogueItem];
 }>();
 const detail = ref<ChatSessionDetail | null>(null);
+const searchHit = inject(chatSearchKey, ref(null));
 const liveProgress = ref<TurnProgress | null>(null);
 const interruptSummary = ref<TurnInterruptSummary | null>(null);
 const progressExpanded = ref(false);
@@ -246,13 +249,14 @@ async function dismissTemplateDesignCard() {
   }
 }
 
+let workSync = 0;
 async function syncWork(){
   if(!props.sessionId)return;
-  const id = props.sessionId, generation = pumpGen.value;
+  const id = props.sessionId, generation = pumpGen.value, ticket = ++workSync;
   const latest = await api.getSession(id);
-  if (props.sessionId !== id || generation !== pumpGen.value) return;
-  detail.value = latest;
-  emit("updated", latest);
+  if (ticket !== workSync || props.sessionId !== id || generation !== pumpGen.value) return;
+  detail.value = mergeHistory(detail.value, latest);
+  emit("updated", detail.value);
   if(detail.value.active_turn_id && !busy.value){
     turnId.value=detail.value.active_turn_id;
     busy.value=true;
@@ -403,7 +407,7 @@ const showBind = ref(false);
 const stopping = ref(false);
 const pumpGen = ref(0);
 let turnStreamAbort: AbortController | null = null;
-let sending: { session: string | undefined; cancelled: boolean } | null = null;
+let sending: { session: string | undefined; cancelled: boolean; posted: boolean } | null = null;
 function leaveTurn() {
   pumpGen.value++;
   turnStreamAbort?.abort();
@@ -473,7 +477,8 @@ async function load() {
   }
   const sid = props.sessionId, generation = pumpGen.value;
   try {
-    const snapshot = await api.getSession(sid);
+    // Only explicit full-text search and export require the entire transcript.
+    const snapshot = await api.getSession(sid, undefined, searchHit.value?.id === sid ? 0 : 48);
     if (generation !== pumpGen.value || sid !== props.sessionId) return;
     if (snapshot.source === "connector_studio" && !props.connectorStudio) {
       await router.replace("/admin/connectors/studio/" + encodeURIComponent(sid));
@@ -482,8 +487,8 @@ async function load() {
     detail.value = snapshot;
     titleDraft.value = detail.value.title;
     emit("updated", detail.value);
-    applySearchHit();
-    if (!locatedSeq.value) scrollToBottom();
+    void applySearchHit();
+    if (locatedSeq.value == null) scrollToBottom();
     files.value = detail.value.files || [];
     if (detail.value.active_turn_id) {
       turnId.value = detail.value.active_turn_id;
@@ -869,9 +874,9 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
       try {
         const latest = await api.getSession(sessionId);
         if (mine()) {
-          detail.value = latest;
+          detail.value = mergeHistory(detail.value, latest);
           titleDraft.value = latest.title;
-          emit("updated", latest);
+          emit("updated", detail.value);
           if (latest.active_turn_id === id && finalStatus === "running") return;
           liveProgress.value = null;
           if (finalStatus === "done") {
@@ -941,99 +946,112 @@ async function finishPreviousTurn(sid: string, id: string, generation: number) {
     if (latest.active_turn_id === id) continue;
     if (latest.active_turn_id) return false;
     leaveTurn();
-    detail.value = latest;
-    emit("updated", latest);
+    detail.value = mergeHistory(detail.value, latest);
+    emit("updated", detail.value);
     return true;
   }
   return false;
 }
 
 async function send() {
-  if (modeSaving.value || supplementing.value) return;
+  if (modeSaving.value || supplementing.value || !composerKey.value || props.switchingWork) return;
+  const epoch = draftEpoch;
   await readingDrop;
-  let message = text.value.trim();
+  if (epoch !== draftEpoch || props.switchingWork) return;
+  const typed = text.value;
+  let message = typed.trim();
+  if (!message && !pendingFiles.value.length && !uploadedDraftPaths.value.length) return;
+  if (!message) message = t("chat.defaultAttachmentMsg");
   let nextTurn = false;
   if (busy.value) {
-    if ((!message && !pendingFiles.value.length) || !props.sessionId || !turnId.value || stopping.value || supplementing.value) return;
-    if (!message) message = t("chat.defaultAttachmentMsg");
+    if (!props.sessionId || !turnId.value || stopping.value || supplementing.value) return;
     const sid = props.sessionId, id = turnId.value, generation = pumpGen.value;
     let supplement = message;
-    text.value = "";
     error.value = "";
     supplementing.value = true;
     try {
       await props.saveOpeningEdits?.();
+      if (props.sessionId !== sid || epoch !== draftEpoch || props.switchingWork) return;
       if (pendingFiles.value.length || uploadedDraftPaths.value.length) {
         supplement = withAttachments(message, await uploadPending(sid));
         await refreshFiles();
       }
-      if (props.sessionId !== sid) return;
+      if (props.sessionId !== sid || epoch !== draftEpoch || props.switchingWork) return;
       const res = await api.supplementTurn(sid, id, supplement);
-      if (props.sessionId !== sid) return;
+      if (props.sessionId !== sid || epoch !== draftEpoch) return;
+      if (text.value === typed) text.value = "";
       uploadedDraftPaths.value = [];
-      clearComposerDraft(sid);
       if (!queuedSupplements.value.some(q => q.input_id === res.input_id)) queuedSupplements.value.push({ input_id: res.input_id, text: supplement, state: res.state || "queued" });
       showLocalUser(supplement);
     } catch (item) {
       // Replay only a definitive pre-delivery rejection. A lost response may already have reached the model.
       if ((item as {code?: string}).code === "turn_input_closed") nextTurn = await finishPreviousTurn(sid, id, generation);
-      if (props.sessionId !== sid) return;
-      if (!nextTurn) {
-        error.value = item instanceof Error ? item.message : t("chat.supplementFailed");
-        text.value = [message, text.value].filter(Boolean).join("\n");
-      }
+      if (props.sessionId !== sid || epoch !== draftEpoch) return;
+      if (!nextTurn) error.value = item instanceof Error ? item.message : t("chat.supplementFailed");
     } finally {
       supplementing.value = false;
     }
     if (!nextTurn) return;
   }
-  if (!message && !pendingFiles.value.length) return;
-  if (!message) message = t("chat.defaultAttachmentMsg");
   const previousSeq = detail.value?.messages.at(-1)?.seq || 0;
   const launch = props.openingLaunchKey;
-  const attempt = { session: props.sessionId, cancelled: false };
+  const attempt = { session: props.sessionId, cancelled: false, posted: false };
   sending = attempt;
   pumpGen.value++;
   const current = () => sending === attempt && !attempt.cancelled && props.sessionId === attempt.session && launch === props.openingLaunchKey;
+  // Saving an opening card or uploading files can outlive the current focus. Keep
+  // the text in its draft until the actual POST, not just until the button click.
+  const stillPreparing = () => {
+    if (!current()) return false;
+    if (epoch === draftEpoch && !props.switchingWork) return true;
+    busy.value = false;
+    status.value = "";
+    return false;
+  };
+  const beginPost = () => {
+    attempt.posted = true;
+    if (text.value === typed) text.value = "";
+    showLocalUser(message);
+    follow.value = true;
+  };
   const acknowledge = async (sid: string, id?: string) => {
-    if (current()) return true;
+    if (current() && epoch === draftEpoch) return true;
     if (attempt.cancelled && sid && id) await api.stopTurn(sid, id, AbortSignal.timeout(2800)).catch(() => {});
     return false;
   };
-  if (!nextTurn) text.value = "";
   error.value = "";
   failed.value = null;
   busy.value = true;
   status.value = t("chat.statusReplying");
   if (editingSeq.value != null && props.sessionId) {
     try {
-      detail.value = await api.rewindSession(props.sessionId, editingSeq.value);
+      const rewound = await api.rewindSession(props.sessionId, editingSeq.value);
+      if (!stillPreparing()) return;
+      detail.value = rewound;
       emit("updated", detail.value);
     } catch (item) {
+      if (!stillPreparing()) return;
       error.value = item instanceof Error ? item.message : t("chat.editMessageFailed");
       busy.value = false;
       status.value = "";
-      text.value = message;
       return;
     }
     editingSeq.value = null;
   }
-  showLocalUser(message);
-  follow.value = true;
   try {
     await props.saveOpeningEdits?.();
+    if (!stillPreparing()) return;
     if (!props.sessionId && (props.createOpeningSession || draftModeSession || pendingFiles.value.length || uploadedDraftPaths.value.length || pendingModel.value)) {
       // Apply draft settings before any first-turn model request.
       const created = { id: await ensureDraftSession() };
-      if (!current()) return;
+      if (!stillPreparing()) return;
       const paths = await uploadPending(created.id);
-      if (!current()) return;
+      if (!stillPreparing()) return;
       message = withAttachments(message, paths);
+      beginPost();
       const result = await api.sendChat(created.id, message, true);
       if (!await acknowledge(created.id, result.turn_id)) return;
       uploadedDraftPaths.value = [];
-      clearComposerDraft("");
-      clearComposerDraft(created.id);
       if (result.session) {
         detail.value = result.session;
         emit("updated", result.session);
@@ -1044,6 +1062,7 @@ async function send() {
       return;
     }
     if (!props.sessionId) {
+      beginPost();
       const started = await api.startSession(message, true);
       const id = started.session?.id || started.session_id || "";
       if (!await acknowledge(id, started.turn_id)) return;
@@ -1063,37 +1082,40 @@ async function send() {
     const sid = props.sessionId;
     if (pendingFiles.value.length || uploadedDraftPaths.value.length) {
       message = withAttachments(message, await uploadPending(sid));
-      if (!current()) return;
+      if (!stillPreparing()) return;
       await refreshFiles();
     }
-    if (!current()) return;
+    if (!stillPreparing()) return;
+    beginPost();
     const result = await api.sendChat(sid, message, true);
     if (!await acknowledge(sid, result.turn_id)) return;
     uploadedDraftPaths.value = [];
-    clearComposerDraft(sid);
     if (result.turn_id) await pump(sid, result.turn_id);
   } catch (item) {
     if (!current()) return;
+    if (epoch !== draftEpoch) { busy.value = false; status.value = ""; return; }
     // A dropped POST response does not mean the server rejected the message.
-    if (attempt.session && !(item as {status?: number})?.status) {
+    if (attempt.posted && attempt.session && !(item as {status?: number})?.status) {
       try {
         const latest = await api.getSession(attempt.session, AbortSignal.timeout(2200));
-        if (!current()) return;
+        if (!current() || epoch !== draftEpoch) return;
         const accepted = latest.messages.some(m => m.seq > previousSeq && m.role === "user" && m.body.text === message);
         if (accepted) {
-          detail.value = latest;
-          emit("updated", latest);
+          uploadedDraftPaths.value = [];
+          detail.value = mergeHistory(detail.value, latest);
+          emit("updated", detail.value);
           if (latest.active_turn_id) await pump(attempt.session, latest.active_turn_id, latest.pending_permissions || []);
           else { busy.value = false; status.value = ""; }
           return;
         }
       } catch { /* Keep the draft available if acceptance cannot be verified. */ }
     }
-    if (!current()) return;
+    if (!current() || epoch !== draftEpoch) return;
     error.value = item instanceof Error ? item.message : t("chat.sendFailed");
     busy.value = false;
     status.value = "";
-    if (!text.value) text.value = message;
+    if (!attempt.posted) return;
+    if (!text.value) text.value = typed;
     const msgs = detail.value?.messages || [];
     const last = msgs[msgs.length - 1];
     if (last?.role === "user" && (last.body?.text || "") === message) {
@@ -1105,9 +1127,9 @@ async function send() {
 async function stopAndRedirect() {
   const message = text.value.trim();
   if (!message || !props.sessionId || stopping.value) return;
-  const sid = props.sessionId;
+  const sid = props.sessionId, epoch = draftEpoch;
   await stop();
-  if (sid !== props.sessionId || stopping.value || busy.value) return;
+  if (epoch !== draftEpoch || sid !== props.sessionId || stopping.value || busy.value) return;
   text.value = message;
   await send();
 }
@@ -1159,7 +1181,7 @@ async function stop() {
   try {
     const latest = await api.getSession(sid, AbortSignal.timeout(1500));
     if (generation === pumpGen.value && sid === props.sessionId && latest.active_turn_id !== id) {
-      detail.value = latest; emit("updated", latest);
+      detail.value = mergeHistory(detail.value, latest); emit("updated", detail.value);
       if (latest.messages.at(-1)?.role === "assistant") streamText.value = "";
     }
   } catch { /* Preserve the last streamed text. */ }
@@ -1185,13 +1207,18 @@ async function retry() {
   const message = original.body?.text || "";
   failed.value = null;
   error.value = "";
+  const epoch = draftEpoch;
   try {
-    detail.value = await api.rewindSession(props.sessionId, original.seq);
+    const rewound = await api.rewindSession(props.sessionId, original.seq);
+    if (epoch !== draftEpoch) return;
+    detail.value = rewound;
     emit("updated", detail.value);
   } catch (item) {
+    if (epoch !== draftEpoch) return;
     error.value = item instanceof Error ? item.message : t("chat.retryFailed");
     return;
   }
+  if (epoch !== draftEpoch) return;
   text.value = message;
   await send();
 }
@@ -1372,13 +1399,18 @@ function onFiles(event: Event) {
   addPending(picked);
 }
 
-async function loadWorks() {
+watch(showBind, async open => {
+  bindChoice.value = "";
+  works.value = [];
+  if (!open) return;
+  const sid = props.sessionId;
   try {
-    works.value = (await api.listWorks()).works;
-  } catch {
-    works.value = [];
+    const result = await api.listWorks();
+    if (props.sessionId === sid && showBind.value) works.value = result.works;
+  } catch (e) {
+    if (props.sessionId === sid) error.value = e instanceof Error ? e.message : t("chat.loadFailed");
   }
-}
+});
 
 function workKey(item: WorkSummary) {
   return `${item.kind || ""}::${item.order_id || item.id || ""}`;
@@ -1388,12 +1420,16 @@ async function bindSelected() {
   if (!props.sessionId) return;
   const chosen = works.value.find((item) => workKey(item) === bindChoice.value);
   if (!chosen || !chosen.kind) return;
+  const sid = props.sessionId;
   try {
-    detail.value = await api.bindWork(props.sessionId, chosen.kind, String(chosen.order_id || chosen.id || ""));
+    const bound = await api.bindWork(sid, chosen.kind, String(chosen.order_id || chosen.id || ""));
+    if (sid !== props.sessionId) return;
+    workSync++;
+    detail.value = bound;
     emit("updated", detail.value);
     showBind.value = false;
   } catch (item) {
-    error.value = item instanceof Error ? item.message : t("chat.bindWorkFailed");
+    if (sid === props.sessionId) error.value = item instanceof Error ? item.message : t("chat.bindWorkFailed");
   }
 }
 
@@ -1424,6 +1460,7 @@ const EXAMPLES = computed(() => [
   t("chat.example2"),
 ]);
 const enterpriseTemplates = ref<CatalogueItem[]>([]);
+const templateTotal = ref(0);
 const openingGreeting = computed(() => {
   const card = detail.value?.work_card?.type === "opening" ? detail.value.work_card : undefined;
   if (!props.openingKind && !card) return "";
@@ -1436,11 +1473,12 @@ const openingGreeting = computed(() => {
 });
 let landingLoaded = false;
 async function loadLandingContext() {
-  if (props.sessionId || props.studio || landingLoaded) return;
+  if (props.sessionId || props.studio || props.openingKind || landingLoaded) return;
   landingLoaded = true;
   try {
-    const tplRes = await request<{ templates: CatalogueItem[] }>("/api/work/templates").catch(() => ({ templates: [] }));
+    const tplRes = await request<{ templates: CatalogueItem[]; total: number }>("/api/work/templates?summary=1&limit=3");
     enterpriseTemplates.value = tplRes.templates || [];
+    templateTotal.value = tplRes.total ?? enterpriseTemplates.value.length;
   } catch {
     // Non-fatal landing enhancement.
   }
@@ -1489,8 +1527,41 @@ function displayMessageText(item: ChatTurn): string {
   return item.body?.text || "";
 }
 
+const historyWindow = ref(48);
+const searchEnd = ref<number>();
+const loadingOlder = ref(false);
+const expandedTraces = ref(new Set<number>());
+const windowEnd = computed(() => Math.min(searchEnd.value ?? turns.value.length, turns.value.length));
+const hasEarlier = computed(() => windowEnd.value > historyWindow.value || detail.value?.has_older_messages);
+function toggleTrace(seq: number, event: Event) {
+  if ((event.currentTarget as HTMLDetailsElement).open) expandedTraces.value.add(seq);
+  else expandedTraces.value.delete(seq);
+}
+async function loadEarlier() {
+  const session = detail.value;
+  const el = scroller.value;
+  if (!session || !el || loadingOlder.value || !hasEarlier.value) return;
+  loadingOlder.value = true;
+  follow.value = false;
+  try {
+    const page = windowEnd.value <= historyWindow.value && session.has_older_messages && session.messages.length
+      ? await api.olderMessages(session.id, session.messages[0].seq) : null;
+    if (detail.value !== session) return;
+    const anchor = el.querySelector<HTMLElement>('.message[id]');
+    const top = anchor?.getBoundingClientRect().top;
+    if (page) {
+      session.messages = [...page.messages, ...session.messages];
+      session.has_older_messages = page.has_older_messages;
+    }
+    historyWindow.value += 48;
+    await nextTick();
+    if (anchor?.isConnected && top != null) el.scrollTop += anchor.getBoundingClientRect().top - top;
+  } catch (e) {
+    if (detail.value === session) error.value = e instanceof Error ? e.message : t("chat.loadFailed");
+  } finally { loadingOlder.value = false; }
+}
 const visibleTurns = computed(() =>
-  turns.value.filter((item) => {
+  turns.value.slice(Math.max(0, windowEnd.value - historyWindow.value), windowEnd.value).filter((item) => {
     if (item.role !== "user" && item.role !== "assistant" && item.role !== "system") return false;
     if (
       failed.value &&
@@ -1519,10 +1590,12 @@ function onScroll() {
   if (!el) return;
   const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
   follow.value = near;
-  showJump.value = !near;
+  showJump.value = !near || searchEnd.value != null;
+  if (!near && el.scrollTop < 32 && hasEarlier.value) void loadEarlier();
 }
 
 function scrollToBottom() {
+  searchEnd.value = undefined;
   nextTick(() => {
     const el = scroller.value;
     if (el) el.scrollTop = el.scrollHeight;
@@ -1591,10 +1664,17 @@ function stepState(step: ToolStep) {
   return step.ok === false ? t("chat.stepFailed") : t("chat.stepDone");
 }
 
-function exportMarkdown() {
-  if (!detail.value) return;
-  const lines = [`# ${detail.value.title || t("chat.title")}`, ""];
-  for (const item of turns.value) {
+async function exportMarkdown() {
+  const session = detail.value;
+  if (!session) return;
+  let messages = session.messages;
+  if (session.has_older_messages) {
+    try { messages = (await api.getSession(session.id, undefined, 0)).messages; }
+    catch (e) { error.value = e instanceof Error ? e.message : t("chat.loadFailed"); return; }
+    if (props.sessionId !== session.id) return;
+  }
+  const lines = [`# ${session.title || t("chat.title")}`, ""];
+  for (const item of messages) {
     if (item.role === "system") continue;
     lines.push(item.role === "user" ? t("chat.exportRoleUser") : t("chat.exportRoleAssistant"), "");
     for (const step of item.body?.tool_trace || []) {
@@ -1615,7 +1695,7 @@ function exportMarkdown() {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `${(detail.value.title || t("chat.title")).replace(/[\\/:*?"<>|]/g, "_").slice(0, 40)}.md`;
+  link.download = `${(session.title || t("chat.title")).replace(/[\\/:*?"<>|]/g, "_").slice(0, 40)}.md`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -1712,39 +1792,50 @@ function removePending(index: number) {
   pendingFiles.value = pendingFiles.value.filter((_, i) => i !== index);
 }
 
-const composerDrafts = new Map<string, { text: string; files: File[]; uploaded: string[] }>();
-function draftStorageKey(sid: string) {
-  return `${getActor()}:${sid || "__new__"}`;
-}
-function saveComposerDraft(sid: string) {
-  const key = draftStorageKey(sid);
-  if (text.value || pendingFiles.value.length || uploadedDraftPaths.value.length) {
-    composerDrafts.set(key, {
-      text: text.value,
-      files: [...pendingFiles.value],
-      uploaded: [...uploadedDraftPaths.value],
-    });
-  } else {
-    composerDrafts.delete(key);
-  }
-}
-function restoreComposerDraft(sid: string) {
-  const saved = composerDrafts.get(draftStorageKey(sid));
-  text.value = saved?.text || "";
-  pendingFiles.value = saved ? [...saved.files] : [];
-  uploadedDraftPaths.value = saved ? [...saved.uploaded] : [];
-}
-function clearComposerDraft(sid: string) {
-  composerDrafts.delete(draftStorageKey(sid));
-}
-
+const composerDrafts = inject(composerDraftsKey, new Map());
+const composerKey = computed(() => draftKey(getActor(), props.sessionId, detail.value, props.openingLaunchKey));
 const uploadedDraftPaths = ref<string[]>([]);
+let draftEpoch = 0;
 let uploadingPending: Promise<string[]> | null = null;
+function saveComposerDraft(key: string) {
+  if (!key) return;
+  if (text.value || pendingFiles.value.length || uploadedDraftPaths.value.length) {
+    composerDrafts.set(key, { text: text.value, files: [...pendingFiles.value], uploaded: [...uploadedDraftPaths.value] });
+  } else composerDrafts.delete(key);
+}
+// A newly materialized session inherits its own pending inputs, never a sibling's.
+let promotion: { sid: string; key: string } | undefined;
+watch(composerKey, (key, previous) => {
+  if (previous) {
+    saveComposerDraft(previous);
+    // A pending upload for the old order is not a running turn on the new one.
+    if (sending && !sending.posted) leaveTurn();
+    if (props.sessionId && props.sessionId === draftModeSession) promotion = { sid: props.sessionId, key: previous };
+  }
+  draftEpoch++;
+  uploadingPending = null;
+  readingDrop = Promise.resolve();
+  editingSeq.value = null;
+  const source = key && promotion?.sid === props.sessionId ? promotion.key : key;
+  const saved = composerDrafts.get(source);
+  composerDrafts.delete(source);
+  text.value = saved?.text || "";
+  pendingFiles.value = saved?.files || [];
+  uploadedDraftPaths.value = saved?.uploaded || [];
+  if (key) {
+    promotion = undefined;
+    applyHandoff();
+  }
+}, { immediate: true, flush: "sync" });
+onUnmounted(() => { draftEpoch++; saveComposerDraft(composerKey.value); });
 
 async function onDrop(event: DragEvent) {
   dragging.value = false;
+  const epoch = draftEpoch;
   const selection = droppedFiles(event.dataTransfer);
-  readingDrop=Promise.all([readingDrop,selection]).then(([,files])=>addPending(files)).catch(e=>{error.value=String(e)});
+  readingDrop = Promise.all([readingDrop, selection])
+    .then(([, files]) => { if (epoch === draftEpoch) addPending(files); })
+    .catch(e => { if (epoch === draftEpoch) error.value = String(e); });
   await readingDrop;
 }
 
@@ -1763,8 +1854,15 @@ function onPaste(event: ClipboardEvent) {
 
 async function uploadPending(sessionId: string): Promise<string[]> {
   if (uploadingPending) return uploadingPending;
+  const epoch = draftEpoch;
+  const checkTarget = () => {
+    if (epoch !== draftEpoch || (props.sessionId && props.sessionId !== sessionId)) {
+      throw new DOMException("Upload target changed", "AbortError");
+    }
+  };
   const run = (async () => {
     await readingDrop;
+    checkTarget();
     const batch = [...pendingFiles.value];
     const names = [...uploadedDraftPaths.value];
     let done = 0;
@@ -1773,9 +1871,7 @@ async function uploadPending(sessionId: string): Promise<string[]> {
         status.value = t("chat.uploadingFilesStatus", { done, total: batch.length });
       }
       const uploaded = await api.uploadFile(sessionId, file, `uploads/${relativeName(file)}`);
-      if (props.sessionId && props.sessionId !== sessionId) {
-        return names;
-      }
+      checkTarget();
       names.push(uploaded.path);
       uploadedDraftPaths.value = [...names];
       pendingFiles.value = pendingFiles.value.filter((item) => item !== file);
@@ -1895,23 +1991,33 @@ function onComposerKey(event: KeyboardEvent) {
   }
 }
 
-function applySearchHit() {
-  highlight.value = "";
-  locatedSeq.value = null;
-  let hit: { id?: string; q?: string } = {};
-  try {
-    hit = JSON.parse(sessionStorage.getItem("pulla.searchHit") || "{}");
-  } catch {
-    hit = {};
+watch(searchHit, hit => { if (hit) void applySearchHit(); });
+async function applySearchHit() {
+  const hit = searchHit.value, session = detail.value;
+  if (!hit || session?.id !== hit.id || props.sessionId !== hit.id) return;
+  if (session.has_older_messages) {
+    // A result in the already open chat does not cause route navigation. Only
+    // join the missing prefix; don't overwrite the active turn or work selection.
+    try {
+      const full = await api.getSession(hit.id, undefined, 0);
+      if (searchHit.value !== hit || detail.value !== session) return;
+      detail.value = mergeHistory(full, session);
+    } catch (e) {
+      if (searchHit.value === hit && detail.value === session) error.value = e instanceof Error ? e.message : t('chat.loadFailed');
+      return;
+    }
   }
-  if (!hit.q || hit.id !== props.sessionId) return;
-  const q = hit.q.toLowerCase();
+  searchHit.value = null;
   highlight.value = hit.q;
-  const found = turns.value.find((item) => (item.body?.text || "").toLowerCase().includes(q));
-  if (!found) return;
-  locatedSeq.value = found.seq;
+  locatedSeq.value = null;
+  searchEnd.value = undefined;
+  const q = highlight.value.toLowerCase();
+  const index = turns.value.findIndex((item) => (item.body?.text || "").toLowerCase().includes(q));
+  if (index < 0) return;
+  if (index + 24 < turns.value.length) searchEnd.value = index + 24;
+  locatedSeq.value = turns.value[index].seq;
   follow.value = false;
-  nextTick(() => document.getElementById(`msg-${found.seq}`)?.scrollIntoView({ block: "center" }));
+  nextTick(() => document.getElementById(`msg-${locatedSeq.value}`)?.scrollIntoView({ block: "center" }));
 }
 
 function closeRename() {
@@ -1977,7 +2083,7 @@ watch(() => props.openingLaunchKey, (key, previous) => {
 });
 watch(
   () => props.sessionId,
-  (sid, prevSid) => {
+  (sid) => {
     leaveTurn();
     draftPermission = undefined; materializing = undefined;
     const promoted = Boolean(sid && sid === draftModeSession);
@@ -1998,19 +2104,17 @@ watch(
     interruptSummary.value = null;
     progressExpanded.value = false;
     stopElapsedTicker();
-    if (!promoted) {
-      if (prevSid !== undefined) saveComposerDraft(prevSid);
-      restoreComposerDraft(sid || "");
-    } else {
-      clearComposerDraft("");
-    }
     editingSeq.value = null;
     moreOpen.value = false;
     contextOpen.value = false;
     sawBrowser.value = false;
+    expandedTraces.value.clear();
+    highlight.value = "";
+    locatedSeq.value = null;
+    showJump.value = false;
+    historyWindow.value = 48;
+    searchEnd.value = undefined;
     load();
-    loadWorks();
-    applyHandoff();
   },
 );
 onMounted(() => {
@@ -2021,8 +2125,6 @@ onMounted(() => {
     if (!document.hidden && executionMode.value?.effective_permission_level === "full_auto") void refreshMode();
   }, 10000);
   load();
-  loadWorks();
-  applyHandoff();
   document.addEventListener("mousedown", onDocMouseDown);
 });
 onUnmounted(() => {
@@ -2127,6 +2229,9 @@ onUnmounted(() => {
     </section>
     <div class="chat-body">
     <div ref="scroller" class="scroll" @scroll="onScroll">
+      <button v-if="hasEarlier" class="btn ghost compact" type="button" :disabled="loadingOlder" @click="loadEarlier">
+        {{ t(loadingOlder ? 'chat.loading' : 'chat.loadEarlier') }}
+      </button>
       <div v-if="openingGreeting" class="message assistant opening-greeting">
         <MarkdownText :source="openingGreeting" />
       </div>
@@ -2156,9 +2261,9 @@ onUnmounted(() => {
           <div class="examples">
             <button v-for="example in EXAMPLES" :key="example" class="example-chip" type="button" @click="useExample(example)">{{ example }}</button>
           </div>
-          <div v-if="enterpriseTemplates.length > 3" class="landing-more-row">
+          <div v-if="templateTotal > 3" class="landing-more-row">
             <RouterLink to="/ledger?tab=templates" class="link-btn">
-              {{ t("chat.viewAllTemplates", { count: enterpriseTemplates.length }) }}
+              {{ t("chat.viewAllTemplates", { count: templateTotal }) }}
             </RouterLink>
           </div>
         </template>
@@ -2170,9 +2275,9 @@ onUnmounted(() => {
         class="message"
         :class="[item.role, { located: locatedSeq === item.seq, editing: editingSeq === item.seq }]"
       >
-        <details v-if="item.role === 'assistant' && item.body.tool_trace?.length" class="tool-timeline" :open="false">
+        <details v-if="item.role === 'assistant' && item.body.tool_trace?.length" class="tool-timeline" @toggle="toggleTrace(item.seq, $event)">
           <summary>{{ summarizeToolTrace(item.body.tool_trace) }}</summary>
-          <ol>
+          <ol v-if="expandedTraces.has(item.seq)">
             <li v-for="(step, index) in item.body.tool_trace" :key="index" :class="{ failed: step.ok === false && !pullbackReason(step), pullback: Boolean(pullbackReason(step)) }">
               <details>
                 <summary>
@@ -2196,6 +2301,9 @@ onUnmounted(() => {
           <button v-if="item.role === 'assistant' && item.seq === lastAssistantSeq && !lastUserRelay && !busy" type="button" class="link-btn" @click="retry">{{ t("chat.regenerate") }}</button>
         </div>
       </div>
+      <button v-if="searchEnd != null" class="btn ghost compact" type="button" @click="scrollToBottom">
+        {{ t('chat.jumpToBottom') }}
+      </button>
       <div v-if="relayUnknown" role="alert" class="work-response">
         {{ t("work.relayUnknown") }}
         <button class="btn compact" @click="syncWork().then(() => relayUnknown = false)">{{ t("work.checkStatus") }}</button>
@@ -2496,7 +2604,11 @@ onUnmounted(() => {
       <slot name="quick-prompts" :busy="busy" />
       <p v-if="error" class="error">{{ error }}</p>
       <p v-if="editingSeq != null" class="hint">{{ t("chat.editingNotice") }}<button class="link-btn" type="button" @click="cancelEdit">{{ t("chat.cancelEdit") }}</button></p>
-      <ul v-if="pendingFiles.length" class="pending-files">
+      <ul v-if="pendingFiles.length || uploadedDraftPaths.length" class="pending-files">
+        <li v-for="(path, index) in uploadedDraftPaths" :key="path">
+          {{ path }}
+          <button class="link-btn" type="button" :aria-label="t('chat.removeFileAria', { name: path })" :disabled="supplementing || (busy && !turnId)" @click="uploadedDraftPaths.splice(index, 1)">{{ t("chat.remove") }}</button>
+        </li>
         <li v-for="(file, index) in pendingFiles" :key="index">
           {{ file.name }} <span class="muted">{{ formatSize(file.size) }}</span>
           <button class="link-btn" type="button" :aria-label="t('chat.removeFileAria', { name: file.name })" @click="removePending(index)">{{ t("chat.remove") }}</button>
@@ -2518,6 +2630,7 @@ onUnmounted(() => {
       <div class="composer-box">
         <textarea
           ref="composerBox"
+          :disabled="!composerKey || switchingWork"
           v-model="text"
           rows="2"
           :placeholder="dragging ? t('chat.dropPlaceholder') : t('chat.composerPlaceholder')"
@@ -2601,7 +2714,7 @@ onUnmounted(() => {
               class="btn primary composer-send-btn"
               type="button"
               :title="busy ? t('chat.queueFollowUpTitle') : t('chat.send')"
-              :disabled="modeSaving || (busy && (!sessionId || !turnId || stopping || supplementing || (!text.trim() && !pendingFiles.length)))"
+              :disabled="!composerKey || switchingWork || modeSaving || (busy && (!sessionId || !turnId || stopping || supplementing || (!text.trim() && !pendingFiles.length && !uploadedDraftPaths.length)))"
               @click="send"
             >
               {{ busy ? t("chat.queueFollowUp") : t("chat.send") }}

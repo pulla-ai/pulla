@@ -73,9 +73,8 @@ def prompt(ctx, name):
             "把调研、计算和排查路径留给办理人和 Agent。对齐后起草、预演，由本人发布。"
         )
         return {"description": PHILOSOPHY["description"], "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
-    inventory = prompt_inventory(ctx)
     slug = name.removeprefix("skill:")
-    if not name.startswith("skill:") or slug not in inventory:
+    if not name.startswith("skill:") or not slug:
         raise KeyError("找不到可见的技能")
     detail = ctx.board.app.skills.resolve_effective(ctx.actor, slug, require_enabled=True)
     return {
@@ -124,10 +123,10 @@ def call(ctx, full_name, args, meta):
             "actor": ctx.actor,
             "roles": ctx.board.app.access.roles(ctx.actor),
             "allow_admin": bool(ctx.roles),
-            "visible_templates": len(catalogue(ctx)),
+            "visible_templates": ctx.work.visible_template_count(ctx.actor, access=ctx.access),
         }
     if name == "list_templates":
-        return {"templates": catalogue(ctx)}
+        return catalogue(ctx, args)
     if name == "list_skills":
         return list_skills(ctx, args)
     if name == "read_skill":
@@ -141,6 +140,7 @@ def call(ctx, full_name, args, meta):
         "prepare_action",
         "reconcile_action",
         "search_archive",
+        "search_orders",
         "app_confirm_action",
         "app_order_control",
     }:

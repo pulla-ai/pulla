@@ -316,16 +316,18 @@ function showOutcome(parent: Element, outcome?: OrderOutcome) {
 function order() {
   const sep = L("、", ", ");
   if (data.items) {
-    if (!data.items.length) el("p", main, L("没有找到可见的归档工单。", "No visible archived work orders found."));
+    const mine = data.scope === "mine";
+    if (!data.items.length) el("p", main, mine ? L("没有找到本人在办单。", "No active work orders found.") : L("没有找到可见的归档工单。", "No visible archived work orders found."));
     for (const row of data.items) {
       action(
         main,
         row.subject || row.intent || row.order_id,
-        "search_archive",
+        mine ? "get_order" : "search_archive",
         () => ({ kind: row.kind, order_id: row.order_id }),
         false,
         false,
       );
+      if (mine && row.next) el("p", main, row.next);
       showOutcome(main, row.outcome);
     }
     return;
@@ -339,6 +341,10 @@ function order() {
   el("p", main, data.goal_met ? L("已归档", "Archived")
     : data.frozen ? L("等待核对外部回执", "Awaiting receipt reconciliation") : data.next || L("正在办理", "In Progress"));
   showOutcome(main, data.outcome);
+  if (data.compact) {
+    action(main, L("查看全部步骤", "View all steps") + ` (${data.progress.total})`, "get_order",
+      () => ({ ...orderRef(), ...(data.historical ? { revision: data.revision } : {}) }), false, false);
+  }
   if (data.closed_steps?.length)
     el("p", main, L("已移出本次办理范围 · ", "Removed from this order · ") +
       data.closed_steps.map((s: Data) => s.label).join(sep));
@@ -352,6 +358,7 @@ function order() {
   }
   if (data.last_cascade)
     el("p", main, L("连带重置 · ", "Cascade reset · ") + data.last_cascade.cleared_labels.join(sep));
+  if (data.visibility && data.can_approve && !data.goal_met) showVisibility(data.visibility);
   if (data.can_approve !== false) confirmCard();
   for (const s of data.steps ?? []) {
     const row = el("article", main);
@@ -453,10 +460,18 @@ function order() {
     }));
   }
 }
+function showVisibility(visibility: string) {
+  const who = visibility === 'private'
+    ? L('私密归档：仅办理人和有权查看的总管理员', 'Private archive: only the owner and authorized super admins')
+    : L('企业归档：有模板使用权的成员', 'Enterprise archive: members with template access');
+  el('p', main, who + L('可查阅原件，以及来源会话（如有）的全部用户与助手正文，包括开单前和归档后的内容。',
+    ' can read originals and all user and assistant messages in the source chat, if any, including messages before opening and after archiving.'));
+}
 function template() {
   const sep = L("、", ", ");
   el("h1", main, data.title || data.draft?.title || L("工单模板草稿", "Work Order Template Draft"));
   el("p", main, L("草稿修订 ", "Draft Rev ") + data.draft_no);
+  if (data.draft?.visibility) showVisibility(data.draft.visibility);
   for (const s of data.draft?.slots ?? []) {
     const row = el("article", main);
     el("h3", row, s.label);

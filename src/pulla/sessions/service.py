@@ -426,8 +426,9 @@ class SessionService:
         self.store.rewind(actor, session_id, seq)
         return self.get(actor, session_id)
 
-    def get(self, actor: str, session_id: str) -> dict:
-        item = self.store.get(actor, session_id)
+    def get(self, actor: str, session_id: str, *, message_limit=None) -> dict:
+        # The UI can request only the tail. Context, exports and snapshots still use full history.
+        item = self.store.get(actor, session_id, message_limit=0)
         if getattr(self, "workbench", None):
             item["work_queue"] = self.workbench.queue_summary(item.get("work_queue") or [], actor=actor)
             if item.get("work_suggestion"):
@@ -443,16 +444,16 @@ class SessionService:
         item["source"] = item.get("source") or "chat"
         workspace = Workspace(item["workspace"])
         item["files"] = workspace.list()
-        item["skills"] = [
-            {k: v for k, v in skill.items() if k != "body"}
-            for skill in self.skills.resolve_all(actor, workspace=workspace)
-        ]
+        effective = self.skills.resolve_all(actor, workspace=workspace, bodies=False)
+        item["skills"] = [{k: v for k, v in skill.items() if k != "body"} for skill in effective]
         session_cred = self._credential(actor, item.get("model_preset"))
         item["model_configured"] = session_cred is not None or self._model_override is not None
         item["model"] = self.settings.public_model(actor, item.get("model_preset"))
         item["browser"] = self.browser.status()
         item["sdk_available"] = sdk_available()
-        item["runtime"] = item.get("runtime") or "docker"
+        if not item.get("runtime"):
+            from pulla.container.docker import runtime_mode
+            item["runtime"] = runtime_mode()
         work_id = item.get("work_id") if (item.get("work_card") or {}).get("type") != "opening" else None
         work_kind = item.get("work_kind")
         item["work"] = None
@@ -468,7 +469,7 @@ class SessionService:
                     else:
                         item["work_relay"] = relay
                 if getattr(self, "workbench", None):
-                    recs = self.skills.work_skills(actor, item["work"], workspace=workspace)
+                    recs = self.skills.work_skills(actor, item["work"], workspace=workspace, effective=effective, bodies=False)
                     names = [s["name"] for s in recs]
                     item["work"]["recommended_skills"] = names
                     item["work"]["related_cases"] = self.workbench.related_cases(
@@ -493,12 +494,13 @@ class SessionService:
             if live_prog is not None:
                 live_prog["pending_external"] = live_pending_ext
                 item["turn_progress"] = live_prog
+        # Read messages exactly once, AFTER observing the active turn. A reply committed
+        # during enrichment must not be paired with an idle session and stale history.
+        fresh = self.store.get(actor, session_id, message_limit=message_limit)
+        item["messages"] = fresh["messages"]
+        if message_limit is not None and message_limit > 0:
+            item["has_older_messages"] = fresh["has_older_messages"]
         if not item.get("active_turn_id"):
-            # Re-read messages AFTER observing active_turn_id is empty so a turn that
-            # finished during workspace/skills/browser enrichment can never yield a stale
-            # message list paired with active_turn_id=None.
-            fresh = self.store.get(actor, session_id)
-            item["messages"] = fresh["messages"]
             item["title"] = fresh["title"]
             item["updated_at"] = fresh["updated_at"]
             item["sdk_session_id"] = fresh.get("sdk_session_id")
@@ -572,7 +574,7 @@ class SessionService:
         if self.work is None:
             return None
         try:
-            sess = self.store.get(actor, session_id)
+            sess = self.store.work_context(actor, session_id)
             if sess.get("work_id") and sess.get("work_kind"):
                 return self.work.read(actor, sess["work_kind"], sess["work_id"])
         except Exception:
@@ -741,7 +743,7 @@ class SessionService:
 
         from pulla.accounts.paths import account_browser_dir, account_config_dir, account_root
 
-        item = self.store.get(actor, session_id)
+        item = self.store.work_context(actor, session_id)
         default = account_session_dir(self.data_dir, actor, session_id)
         if not default.exists() and legacy_session_dir(self.data_dir, session_id).exists():
             default = legacy_session_dir(self.data_dir, session_id)
@@ -782,8 +784,7 @@ class SessionService:
         return self.get(actor, session_id)
 
     def workspace(self, actor: str, session_id: str) -> Workspace:
-        item = self.store.get(actor, session_id)
-        return Workspace(item["workspace"])
+        return Workspace(self.store.work_context(actor, session_id)["workspace"])
 
     def write_file(self, actor: str, session_id: str, rel: str, data: bytes) -> dict:
         if len(data) > MAX_FILE:
@@ -1126,7 +1127,7 @@ class SessionService:
                 if not self.work:
                     return
                 try:
-                    latest_sess = self.store.get(actor, session_id)
+                    latest_sess = self.store.work_context(actor, session_id)
                     wk, wid = latest_sess.get("work_kind"), latest_sess.get("work_id")
                     if wk and wid:
                         progress_state["pending_external"] = _pending_external_snapshot(
@@ -1627,7 +1628,7 @@ class SessionService:
         for meta in pending:
             sid = meta.get("session_id") or ""
             try:
-                sess = self.store.get(actor, sid)
+                sess = self.store.get(actor, sid, message_limit=0)
             except Exception:
                 continue
             meta_kind = meta.get("kind") or "permission"
@@ -1798,7 +1799,7 @@ class SessionService:
         model_name: str = "",
         model_preset: str = "",
     ) -> dict:
-        current = dict(load_usage(self.store.get(actor, session_id).get("usage")))
+        current = dict(load_usage(self.store.get(actor, session_id, message_limit=0).get("usage")))
         limit, verified = self._resolve_context_limit(
             usage.get("context_limit"),
             current,
@@ -1836,7 +1837,7 @@ class SessionService:
     def record_usage(self, actor: str, session_id: str, usage: dict, *, model_name: str = "") -> None:
         if not usage:
             return
-        item = self.store.get(actor, session_id)
+        item = self.store.get(actor, session_id, message_limit=0)
         current = load_usage(item.get("usage"))
         last_in = usage.get("context_tokens")
         if last_in is None and current.get("context_source") == "model_request":

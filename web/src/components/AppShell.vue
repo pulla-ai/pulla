@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import CommandPalette from "./CommandPalette.vue";
+import { composerDraftsKey } from "../utils/composerDrafts";
+import { chatSearchKey } from "../utils/chatHistory";
 import { api, clearSession, formatTime, getActor, getToken, toolTitle, type ModelSettings, type NotificationItem } from "../api";
 import { locale, t, toggleLocale } from "../i18n";
 
@@ -161,6 +163,8 @@ async function logout() {
   await router.replace("/login");
 }
 
+provide(composerDraftsKey, new Map());
+provide(chatSearchKey, ref(null));
 provide("pulla-refresh-me", refreshMe);
 provide("pulla-logout", logout);
 

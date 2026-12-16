@@ -166,19 +166,28 @@ function showChange(data: Config, explicit: string[] = []) {
   glow = setTimeout(() => (flash.value = []), 8500);
 }
 
+let refreshing = false;
+let refreshGeneration = 0;
+let lastFullRefresh = 0;
 async function refresh(force = false) {
   const expected = detail.value.draft?.draft_no;
-  if (!force && (busy.value || saving.value || trial.value)) return;
+  if (!force && (refreshing || busy.value || saving.value || trial.value)) return;
+  const generation = ++refreshGeneration;
+  refreshing = true;
   try {
-    const data = await api.getTemplate(props.tid);
+    // Changes outside the template DB (credentials, service health) still get
+    // a periodic full recheck. Publication always performs a fresh audit.
+    const token = force || Date.now() - lastFullRefresh > 60000 ? '' : detail.value.sync_token || '';
+    const data = await request<Config>(`${base}?since=${encodeURIComponent(token)}`);
     if (
-      !alive ||
+      data.unchanged || generation !== refreshGeneration || !alive ||
       expected !== detail.value.draft?.draft_no ||
       saving.value ||
       (!force && (busy.value || trial.value))
     ) {
       return;
     }
+    lastFullRefresh = Date.now();
     if (force) {
       apply(data);
       error.value = "";
@@ -192,9 +201,14 @@ async function refresh(force = false) {
         return;
       }
       showChange(data);
+    } else if (!dirty.value) {
+      detail.value = data;
+      audit.value = data.audit;
     }
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e);
+    if (alive && generation === refreshGeneration) error.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    if (generation === refreshGeneration) refreshing = false;
   }
 }
 
@@ -302,7 +316,7 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 function onVisibilityChange() {
-  if (!document.hidden && alive) void refresh();
+  if (!document.hidden && alive) { lastFullRefresh = 0; void refresh(); }
 }
 
 onMounted(async () => {
@@ -1034,7 +1048,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
               </label>
             </div>
             <p class="visibility-callout" :class="{ 'is-private': draft.visibility === 'private' }">
-              {{ draft.visibility === "private" ? t("studio.board.visPrivateExplain") : t("studio.board.visEnterpriseExplain") }}
+              {{ t(draft.visibility === "private" ? "work.opening.privateDialogue" : "work.opening.sharedDialogue") }}
             </p>
             <label class="field">
               {{ t("studio.board.metaTrigger") }}
@@ -1221,7 +1235,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
                 {{ t("studio.board.publishSummaryDesc", { version: (detail.current_version || 0) + 1 }) }}
               </p>
               <p class="visibility-callout" :class="{ 'is-private': draft.visibility === 'private' }" style="margin-top: 8px">
-                {{ draft.visibility === "private" ? t("studio.board.visPrivateExplain") : t("studio.board.visEnterpriseExplain") }}
+                {{ t(draft.visibility === "private" ? "work.opening.privateDialogue" : "work.opening.sharedDialogue") }}
               </p>
             </div>
 

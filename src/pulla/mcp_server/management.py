@@ -12,7 +12,7 @@ from pulla.work.outcome import skill_completion
 def account_skills(ctx):
     skills = ctx.board.app.skills
     entries = {}
-    for item in skills.inventory(ctx.actor):
+    for item in skills.effective_pool(ctx.actor, bodies=False, counts=True):
         if not item.get("enabled", True) or item.get("unavailable"):
             continue
         entries[item["name"]] = {
@@ -22,6 +22,7 @@ def account_skills(ctx):
             "source": item.get("source") or "personal",
             "version": item.get("version"),
             "mandatory": bool(item.get("mandatory")),
+            **select(item, "follow_latest pin_version"),
             "file_count": int(item.get("file_count") or 0),
             "updated_at": item.get("updated_at"),
         }
@@ -55,10 +56,11 @@ def list_skills(ctx, a):
     page = items[offset : offset + limit]
     return {
         "items": [
-            select(item, "name title description source version file_count")
+            select(item, "name title description source version mandatory follow_latest pin_version file_count")
             for item in page
         ],
         "total": total,
+        "more": offset + len(page) < total,
         "scope": "account_pool",
         "web_url": ctx.base + "/me/capabilities",
     }
@@ -90,7 +92,7 @@ def read_skill(ctx, a):
             work_kind = None
             bound_view = None
     if a.get("file"):
-        file_info = skills.read_file(ctx.actor, name, a["file"])
+        file_info = skills.read_effective_file(ctx.actor, effective, a["file"])
         if not file_info.get("text"):
             raise ValueError("该配套文件不是文本文件，请在网页查看")
         result = {
@@ -109,6 +111,7 @@ def read_skill(ctx, a):
             "source": source,
             "version": version,
             "mandatory": bool(effective.get("mandatory")),
+            **select(effective, "follow_latest pin_version"),
             **({"has_shadowed_personal": True} if effective.get("has_shadowed_personal") else {}),
             "body": effective.get("body") or "",
             "files": [

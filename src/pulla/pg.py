@@ -78,6 +78,7 @@ WORK_TABLES = {
         "id",
     ),
     "work_ledger_fts": ("rowid bigint, text text", "rowid"),
+    "work_file_excerpt": ("work_id text, sha text, text text", "work_id,sha"),
     "work_reference": (
         "work_id text, ref_type text, ref_id text, label text, at text",
         "work_id,ref_type,ref_id",
@@ -85,8 +86,10 @@ WORK_TABLES = {
 }
 
 
-def initialize_work(db):
+def initialize_work(db, *, only=None):
     for name, (fields, key) in WORK_TABLES.items():
+        if only and name != only:
+            continue
         constraints = f", PRIMARY KEY(work_kind,{key})" if key else ""
         if name == "work":
             constraints += ", UNIQUE(work_kind,owner,request)"
@@ -99,6 +102,8 @@ def initialize_work(db):
             f"CREATE OR REPLACE VIEW {name} AS SELECT {columns} FROM pulla_{name} "
             "WHERE work_kind=current_setting('pulla.work_kind') WITH LOCAL CHECK OPTION"
         )
+    if only:
+        return
     db.raw.execute(
         "CREATE INDEX IF NOT EXISTS pulla_work_owner ON pulla_work(work_kind,owner,updated)"
     )
@@ -162,6 +167,30 @@ class Connection:
             import sqlite3
 
             raise sqlite3.IntegrityError("Database constraint violation") from exc
+
+    def candidate_kinds(self, kinds, *, owner=None, parents=(), order_id=None):
+        """Only routing hints. Scope every name, including rehearsal subdirectories.
+
+        The caller always reloads actual rows through the scoped view and its access checks.
+        """
+        folder, slash, _ = self.work_kind.rpartition('/')
+        prefix = folder + slash
+        scopes = {prefix + name: name for name in kinds}
+        table = 'pulla_work_ledger_index'
+        filters = ['work_kind = ANY(%s)']
+        args = [list(scopes)]
+        if owner is not None:
+            filters.append('owner=%s')
+            args.append(owner)
+        if order_id:
+            filters.append('id=%s')
+            args.append(order_id)
+        if parents:
+            table = 'pulla_work'
+            filters.append("body!='' AND body IS JSON AND (body::jsonb #>> '{origin,continues}') = ANY(%s)")
+            args.append(list(parents))
+        rows = self.raw.execute(f"SELECT DISTINCT work_kind FROM {table} WHERE " + ' AND '.join(filters), args)
+        return sorted(scopes[row[0]] for row in rows)
 
     def executemany(self, query, rows):
         for args in rows:

@@ -171,6 +171,12 @@ CHAT_TOOL_SPECS = (
 CORE_TOOLS = frozenset(item["name"] for item in CHAT_TOOL_SPECS)
 
 
+def skill_catalogue(skills, actor, workspace):
+    """Use the metadata-only path when available; lightweight hosts may only implement resolve_all."""
+    resolve = getattr(skills, "session_catalogue", skills.resolve_all)
+    return resolve(actor, workspace=workspace)
+
+
 def chat_profile(*, workspace: str = "", skills=None, mcp=None, browser_available=False, web_available=False) -> SessionProfile:
     parts = [CHAT_PROMPT]
     if skills:
@@ -250,7 +256,7 @@ class ChatHandler:
             if name == "WriteWorkspaceFile":
                 return self.workspace.write(arguments["path"], arguments.get("text") or "")
             if name == "ListSkills":
-                items = self.skills.resolve_all(self.actor, workspace=self.workspace)
+                items = skill_catalogue(self.skills, self.actor, self.workspace)
                 recommended = getattr(self, "work_recommended", {})
                 items = [*recommended.values(), *(item for item in items if item["name"] not in recommended)]
                 return {
@@ -427,7 +433,7 @@ def bind_chat_session(
     )
     profile = chat_profile(
         workspace=".",
-        skills=skills.resolve_all(actor, workspace=workspace),
+        skills=skill_catalogue(skills, actor, workspace),
         mcp=frozen_mcp,
         browser_available=browser.available(),
         web_available=handler.web.available(),

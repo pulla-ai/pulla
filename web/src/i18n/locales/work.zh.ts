@@ -24,8 +24,8 @@ export const workZh = {
   "work.outcome.fallback": "含自述替代",
   "work.outcome.skipped": "含跳过步骤",
   "work.outcome.child": "子单 · {text}",
-  "work.opening.privateDialogue": "私密工单归档后，办理人和有权查看该单的总管理员可阅读来源会话的全部用户与助手正文，包括开单前和归档后新增的内容。删除会话会保留正文快照。",
-  "work.opening.sharedDialogue": "归档后，有权查看工单的人可阅读来源会话的全部用户与助手正文，包括开单前和归档后新增的内容。删除会话会保留正文快照。",
+  "work.opening.privateDialogue": "私密归档：仅办理人和有权查看该单的总管理员可查阅原件。有来源会话时，他们也可阅读全部用户与助手正文，包括开单前和归档后新增的内容。删除会话会保留正文快照。",
+  "work.opening.sharedDialogue": "企业归档：有模板使用权的成员可查阅归档原件。有来源会话时，他们也可阅读全部用户与助手正文，包括开单前和归档后新增的内容。删除会话会保留正文快照。",
   "ledger.dialogueSnapshot": "以下是删除会话时保留的用户与助手正文快照，与工单版本无关。",
   "ledger.dialogueLive": "以下是来源会话至今的全部用户与助手正文，包含开单前和归档后新增的消息。切换工单版本不会改变对话范围。",
   "work.sub.simulate": "模拟子单归档",
@@ -234,6 +234,8 @@ export const workZh = {
 
   // OpeningCard.vue
   "work.opening.title": "开单确认",
+  "work.opening.sharedScope": "企业归档 · 有模板使用权的成员可查看原件和来源对话全文。",
+  "work.opening.privateScope": "私密归档 · 仅办理人及有权查看的总管理员可看原件和来源对话全文。",
   "work.opening.greeting": "我们来办理「{title}」。说说这次想交付什么，也可以拖入相关材料。我会边聊边填写右侧的开单信息，等你确认。",
   "work.opening.greetingRequired": "我们来办理「{title}」。这次想交付什么？请告诉我{fields}。{optional}相关材料可以直接拖进来，我会边聊边填写右侧的开单信息。",
   "work.opening.greetingOptional": "方便的话，也请说明{fields}。",
@@ -442,8 +444,6 @@ export const workZh = {
   "work.opening.configureModelLink": "前往配置模型 →",
   "work.track.noModelManualHint": "当前未配置对话模型，请直接手动提交本步骤（或通过外部 MCP 办理）。",
   "work.track.gateDeliveryLead": "已收到交付内容，请核对后决定是否确认完成：",
-  "work.track.archiveVisEnterprise": "归档可见范围：所有拥有本模板使用权的成员及管理员可查阅归档原件（不含对话全文）。",
-  "work.track.archiveVisPrivate": "归档可见范围：私密归档，仅发起人本人与总管理员可见（不含对话全文）。",
   "work.track.confirmComplete": "确认完成",
   "work.track.returnReasonLabel": "退回理由",
   "work.track.returnReasonPlaceholder": "说明哪里需要补充或修改",

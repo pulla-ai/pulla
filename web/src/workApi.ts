@@ -66,6 +66,7 @@ export function routeLabel(label: string, steps?: number) {
 
 export interface CatalogueItem {
   connector_unverified?: boolean;
+  visibility?: 'enterprise_archive' | 'private';
   tags?: string[]; route_lengths?: Record<string,number>;
   connector_names?: string[];
   kind: string;
@@ -129,6 +130,10 @@ export interface WorkCard {
   type: string;
   id: string;
   card_id?: string;
+  draft_id?: string;
+  optional_steps?: string[];
+  confirm_steps?: string[];
+  action_steps?: string[];
   note?: string;
   kind?: string;
   title?: string;

@@ -298,6 +298,7 @@ export const chatZh = {
   // Session Pane - Composer, Context, Skills, Files, Delete Modal
   "chat.resizeFilesTitle": "拖动调节文件栏宽度（双击还原）",
   "chat.jumpToBottom": "回到底部",
+  "chat.loadEarlier": "查看更早的消息",
   "chat.pendingWorkConfirm": "「{label}」待你确认 · 查看工单",
   "chat.editingNotice": "正在编辑之前的一句，发送后这句之后的内容会被替换。",
   "chat.cancelEdit": "取消编辑",

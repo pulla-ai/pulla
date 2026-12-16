@@ -300,6 +300,7 @@ export const chatEn = {
   // Session Pane - Composer, Context, Skills, Files, Delete Modal
   "chat.resizeFilesTitle": "Drag to resize files pane (double-click to reset)",
   "chat.jumpToBottom": "Jump to bottom",
+  "chat.loadEarlier": "Load earlier messages",
   "chat.pendingWorkConfirm": "\"{label}\" needs confirmation · View Work Order",
   "chat.editingNotice": "Editing an earlier message—sending will replace everything after it.",
   "chat.cancelEdit": "Cancel edit",

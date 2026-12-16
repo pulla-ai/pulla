@@ -27,7 +27,7 @@ async function save() {
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <div v-if="policy" class="form-grid">
       <p class="visibility-callout" :class="{ 'is-private': policy.visibility === 'private' }">
-        {{ policy.visibility === "private" ? t("studio.board.visPrivateExplain") : t("studio.board.visEnterpriseExplain") }}
+        {{ t(policy.visibility === "private" ? "work.opening.privateDialogue" : "work.opening.sharedDialogue") }}
       </p>
       <label class="field">{{ t("studio.access.tagsLabel") }}<input v-model="labelText" :placeholder="t('studio.access.tagsPlaceholder')"></label>
       <label class="field">{{ t("studio.access.accessModeLabel") }}<select v-model="policy.access_mode"><option value="all">{{ t("studio.access.modeAll") }}</option><option value="scoped">{{ t("studio.access.modeScoped") }}</option></select></label>

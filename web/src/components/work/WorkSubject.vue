@@ -24,7 +24,7 @@ async function save() {
   error.value = "";
   try {
     const order = await request<Order>(orderPath(props.order.kind, props.order.order_id), {
-      method: "PATCH", body: JSON.stringify({ subject: value.value.trim() }),
+      method: "PATCH", body: JSON.stringify({ subject: value.value.trim(), revision: props.order.revision }),
     });
     emit("renamed", order);
     editing.value = false;

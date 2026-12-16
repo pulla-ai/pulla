@@ -924,6 +924,9 @@ async function focusParent(kind: string, oid: string) {
 
                   <!-- Waiting human gate / action preview confirm -->
                   <div v-else-if="lampState(s) === 'waiting' && !displayOrder.frozen" class="trial-box">
+                    <p v-if="!trial" class="archive-vis-hint muted">
+                      {{ t(displayOrder.visibility === "private" ? "work.opening.privateDialogue" : "work.opening.sharedDialogue") }}
+                    </p>
                     <template v-if="s.kind === 'action'">
                       <PriorExecutionNotice :prior="displayOrder.preview?.prior_executions" />
                       <p class="gate-lead">{{ t("work.track.gateActionLead") }}</p>
@@ -975,9 +978,6 @@ async function focusParent(kind: string, oid: string) {
                     </template>
                     <template v-else>
                       <p class="gate-lead">{{ t("work.track.gateDeliveryLead") }}</p>
-                      <p v-if="!trial" class="archive-vis-hint">
-                        {{ displayOrder.visibility === "private" ? t("work.track.archiveVisPrivate") : t("work.track.archiveVisEnterprise") }}
-                      </p>
                       <p v-if="s.evidence?.provisional" class="provisional-text">{{ t("work.provisional") }} · {{ s.evidence.provisional_note }}</p>
                     <div v-if="s.receipt_summary || s.evidence?.summary" class="fact-md">
                         <MarkdownText :source="String(s.receipt_summary || s.evidence.summary)" />
@@ -1140,7 +1140,7 @@ async function focusParent(kind: string, oid: string) {
                       </div>
                       <p v-if="!trial && sid && !readOnly && modelConfigured === false" class="muted" style="margin: 6px 0 0; font-size: 12px">
                         {{ t("work.track.noModelManualHint") }}
-                        <RouterLink to="/me/settings">{{ t("work.opening.configureModelLink") }}</RouterLink>
+                        <RouterLink to="/me/settings?tab=model">{{ t("work.opening.configureModelLink") }}</RouterLink>
                       </p>
                       <div v-if="manualOpen[s.id]" class="manual-box">
                         <div v-if="s.action_params?.bound_preview?.length" class="bound-preview-box">
@@ -1216,7 +1216,7 @@ async function focusParent(kind: string, oid: string) {
                       </div>
                       <p v-if="!trial && sid && !readOnly && modelConfigured === false" class="muted" style="margin: 6px 0 0; font-size: 12px">
                         {{ t("work.track.noModelManualHint") }}
-                        <RouterLink to="/me/settings">{{ t("work.opening.configureModelLink") }}</RouterLink>
+                        <RouterLink to="/me/settings?tab=model">{{ t("work.opening.configureModelLink") }}</RouterLink>
                       </p>
                       <div v-if="manualOpen[s.id]" class="manual-box">
                         <template v-if="s.kind === 'delivery' && !trial">

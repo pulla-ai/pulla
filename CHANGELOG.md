@@ -2,6 +2,14 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.2.9] - 2026-12-16
+
+### Highlights
+
+- **Delivery Consistency, Visibility & Composer Isolation**: Hardened concurrent Web/MCP submission locks, revision checks, and explicit visibility controls (`private` vs. `enterprise_archive`) across `work/store.py`, `work/service.py`, `work/sealed_runner.py`, `templates/schema.py` (`normalize_draft`), and `web/src/utils/actionPreview.ts`; added per-order composer draft isolation (`web/src/utils/composerDrafts.ts`: `draftKey`) and overlap-aware session history merging (`web/src/utils/chatHistory.ts`: `mergeHistory`, `chatSearchKey`) in `SessionPane.vue`.
+- **Order Routing Hints, Paged Directories & Scale Optimization**: Added `OrderLocations` (`src/pulla/work/locations.py`) for SQLite routing hints without caching authorization or content, deduplicated unchanged markdown prefix indexing (`work/ledger.py`), added paged template/skill directory endpoints and scoped `whoami` counts (`mcp_server/catalog.py`, `mcp_server/orders.py`, `skills/service.py`, `skills/store.py`), moved slow capture calls outside DB write transactions, and initialized personal MCP connections concurrently (`mcp/service.py`).
+- **Pilot Reports, Review & Scale Regression Tests**: Added the Hengrui and Qiheng pilot reports (`docs/HENGRUI_PILOT_REPORT.md`, `docs/QIHENG_PILOT_REPORT.md`), optimization review (`docs/PULLA_OPTIMIZATION_REVIEW.md`), MCP docs/card updates (`docs/MCP_SERVER.md`, `web/mcp-apps/card.ts`), and added `tests/test_delivery_consistency.py`, `tests/test_asset_scale.py`, `web/tests/action-preview.test.mjs`, `web/tests/chat-history.test.mjs`, and `web/tests/composer-drafts.test.mjs`.
+
 ## [0.2.8] - 2026-12-15
 
 ### Highlights

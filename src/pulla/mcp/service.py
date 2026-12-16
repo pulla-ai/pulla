@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import copy_context
 import re
+import time
 from uuid import uuid4
 
 from pulla.mcp.client import ConnectorHub, McpError, probe
@@ -362,7 +365,7 @@ class McpService:
     def freeze(self, actor: str, *, work_tools=(), readonly_only=False) -> dict:
         """Open enabled subscriptions for this turn. Failures degrade instead of aborting the session."""
         frozen = {"services": [], "tools": [], "degraded": [], "readonly_only":readonly_only}
-        from pulla.execution import check_active
+        from pulla.execution import CURRENT, check_active
 
         connections = {}
         subscriptions = self.store.list_subscriptions(actor)
@@ -372,70 +375,86 @@ class McpService:
             if parsed := parse_tool_name(name):
                 requested.setdefault(parsed[0], []).append(parsed[1])
         subscriptions += [{"service":name, "enabled":True, "tools":tools} for name,tools in requested.items() if name not in subscribed]
-        for sub in subscriptions:
-            try:
-                check_active()
-            except (TimeoutError, InterruptedError):
-                break
-            if not sub["enabled"]:
-                continue
-            try:
-                service = self.store.get_enterprise(sub["service"])
-            except Missing:
-                frozen["degraded"].append({"service": sub["service"], "reason": "企业池里已经没有这个服务"})
-                continue
-            if service["status"] != "published":
-                frozen["degraded"].append({"service": sub["service"], "reason": "企业服务已停用"})
-                continue
-            credentials = self.secrets.get_mcp(actor, sub["service"])
-            try:
-                connection = self.hub.open({**service, "_actor": actor}, credentials)
-                try:
-                    live_tools = connection.list_tools()
-                except Exception:
-                    connection.close()
-                    raise
-            except McpError as exc:
-                frozen["degraded"].append({"service": sub["service"], "reason": str(exc)})
-                self._note_health(sub["service"], "down", str(exc))
-                continue
-            except Exception as exc:  # noqa: BLE001 — degrade, do not crash the turn
-                frozen["degraded"].append({"service": sub["service"], "reason": "连接失败"})
-                self._note_health(sub["service"], "down", f"连接失败（{exc.__class__.__name__}）")
-                continue
-            self._note_health(sub["service"], "ok", "", tool_count=len(live_tools))
-            catalog = {item["name"]: item for item in _normalize_tools(service["tools"] or live_tools)}
-            # Prefer the live list, but stay within the enterprise catalogue when one was declared.
-            declared = {item["name"] for item in service["tools"]} if service["tools"] else set(catalog)
-            live_names = [item.get("name") for item in live_tools if item.get("name")]
-            if live_names:
-                names = [name for name in live_names if not declared or name in declared]
-            else:
-                names = list(declared)
-            if sub["tools"] is not None:
-                names = [name for name in names if name in set(sub["tools"])]
-            specs = []
-            for name in names:
-                meta = catalog.get(name) or next((item for item in live_tools if item.get("name") == name), {"name": name})
-                if meta.get("seal_for_work") or (readonly_only and not meta.get("readonly")):
-                    continue
-                public_name = tool_name(sub["service"], name)
-                specs.append(
-                    {
-                        "name": public_name,
-                        "description": meta.get("description") or f"{service['title']} / {name}",
-                        "input_schema": meta.get("input_schema") or meta.get("inputSchema") or {"type": "object"},
-                        "service": sub["service"],
-                        "tool": name,
-                        # Read-only tools auto-allow; everything else goes through confirm.
-                        "readonly": bool(meta.get("readonly")) if name in catalog else _infer_readonly(meta),
-                    }
-                )
-            frozen["services"].append({"name": sub["service"], "title": service["title"], "tools": [s["tool"] for s in specs]})
-            frozen["tools"].extend(specs)
-            connections[sub["service"]] = connection
+        subscriptions = [sub for sub in subscriptions if sub["enabled"]]
         frozen["_connections"] = connections
+        if not subscriptions:
+            return frozen
+
+        def prepare(sub):
+            check_active()
+            service = self.store.get_enterprise(sub["service"])
+            if service["status"] != "published":
+                raise McpError("企业服务已停用")
+            credentials = self.secrets.get_mcp(actor, sub["service"])
+            connection = self.hub.open({**service, "_actor": actor}, credentials)
+            try:
+                live = connection.list_tools()
+                check_active()
+                specs = self._subscribed_tools(sub, service, live, readonly_only)
+                self._note_health(sub["service"], "ok", "", tool_count=len(live))
+                return connection, service["title"], specs
+            except Exception:
+                connection.close()
+                raise
+
+        def discard(future):
+            if not future.cancelled() and future.exception() is None:
+                self.close_freeze({"_connections": {"late": future.result()[0]}})
+
+        # Propagate the turn's cancellation scope to each opener. Don't let one slow
+        # service consume the outer run_blocking deadline and lose all ready tools.
+        scope = CURRENT.get()
+        budget = max(0.0, scope.deadline - time.monotonic()) if scope else 25.0
+        pool = ThreadPoolExecutor(max_workers=min(4, len(subscriptions)), thread_name_prefix="pulla-mcp")
+        futures = []
+        try:
+            for sub in subscriptions:
+                futures.append(pool.submit(copy_context().run, prepare, sub))
+            ready, pending = wait(futures, timeout=max(0, budget - min(.25, budget / 4)))
+            for future in pending:
+                future.add_done_callback(discard)
+                future.cancel()
+            # Preserve catalogue order irrespective of connection completion order.
+            for sub, future in zip(subscriptions, futures):
+                name = sub["service"]
+                if future not in ready:
+                    frozen["degraded"].append({"service": name, "reason": "连接超时"})
+                    continue
+                try:
+                    connection, title, specs = future.result()
+                except Exception as exc:
+                    reason = ("企业池里已经没有这个服务" if isinstance(exc, Missing) else
+                              str(exc) if isinstance(exc, McpError) else "连接失败")
+                    frozen["degraded"].append({"service": name, "reason": reason})
+                    self._note_health(name, "down", reason)
+                    continue
+                connections[name] = connection
+                frozen["services"].append({"name": name, "title": title, "tools": [s["tool"] for s in specs]})
+                frozen["tools"].extend(specs)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         return frozen
+
+    @staticmethod
+    def _subscribed_tools(sub, service, live_tools, readonly_only):
+        catalog = {item["name"]: item for item in _normalize_tools(service["tools"] or live_tools)}
+        # Restrict the live list to the enterprise catalogue and selected subscription.
+        selected = set(sub["tools"]) if sub["tools"] is not None else None
+        names = [item["name"] for item in live_tools if item.get("name")] or list(catalog)
+        specs = []
+        for name in names:
+            meta = catalog.get(name)
+            if not meta or (selected is not None and name not in selected):
+                continue
+            if meta.get("seal_for_work") or (readonly_only and not meta.get("readonly")):
+                continue
+            specs.append({
+                "name": tool_name(sub["service"], name),
+                "description": meta.get("description") or f"{service['title']} / {name}",
+                "input_schema": meta.get("input_schema") or meta.get("inputSchema") or {"type": "object"},
+                "service": sub["service"], "tool": name, "readonly": bool(meta.get("readonly")),
+            })
+        return specs
 
     def _note_health(self, service: str, status: str, error: str, *, tool_count: int = 0):
         try:

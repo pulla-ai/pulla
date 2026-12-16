@@ -92,7 +92,7 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
             "sources",
         }
         for key in allowed_top:
-            if key in spec and spec[key] is not None:
+            if key in spec and (spec[key] is not None or key == "visibility"):
                 body[key] = spec[key]
         # Ensure clean defaults for routes & goals if omitted so one-shot declaration lands cleanly.
         slots = [dict(s) for s in (body.get("slots") or []) if isinstance(s, dict) and s.get("id")]

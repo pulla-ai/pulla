@@ -202,6 +202,26 @@ class Directory:
                     )
         return {"id": gid}
 
+    def template_rules(self, actor, kinds):
+        """One request-local directory snapshot. No member lists leave the directory."""
+        keys = list(dict.fromkeys(kinds))
+        result = {}
+        with self.tx(False) as db:
+            groups = {r[0] for r in db.execute(
+                "SELECT group_id FROM account_group_member WHERE account_name=?", (actor,)
+            )}
+            for start in range(0, len(keys), 500):
+                batch = keys[start:start + 500]
+                marks = ','.join('?' for _ in batch)
+                rows = db.execute(
+                    f"SELECT kind,access_mode,allowed_groups,allowed_actors,tags FROM template_access WHERE kind IN ({marks})",
+                    batch,
+                )
+                for kind, mode, allowed_groups, actors, labels in rows:
+                    included = mode == "all" or actor in json.loads(actors) or not groups.isdisjoint(json.loads(allowed_groups))
+                    result[kind] = {"access_mode": mode, "included": included, "tags": json.loads(labels)}
+        return result
+
     def template_policy(self, kind):
         with self.tx(False) as db:
             row = db.execute("SELECT * FROM template_access WHERE kind=?", (kind,)).fetchone()

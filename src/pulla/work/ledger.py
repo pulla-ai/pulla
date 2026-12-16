@@ -149,6 +149,9 @@ def _query_terms_for_match(query: str) -> list[str]:
         return [query.strip()]
     return terms
 
+EXCERPT_SCHEMA = """CREATE TABLE IF NOT EXISTS work_file_excerpt(
+    work_id TEXT NOT NULL, sha TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(work_id,sha))"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS work_rejection(work_id TEXT, stage TEXT, reason TEXT, at TEXT);
 CREATE INDEX IF NOT EXISTS work_rejection_order ON work_rejection(work_id,at);
@@ -208,6 +211,7 @@ def _extract_matches(db, doc: dict, view: dict, query: str, limit: int = 3) -> l
     if not terms:
         return []
     oid = doc["order_id"]
+    excerpts = None
     clues: list[dict] = []
     seen: set[tuple] = set()
     for step in view.get("steps") or []:
@@ -247,9 +251,15 @@ def _extract_matches(db, doc: dict, view: dict, query: str, limit: int = 3) -> l
                         }
                     )
             elif PurePath(fname).suffix.lower() in TEXT_SUFFIXES and sha:
-                row = blobs.artifact_prefix(db, oid, sha, INDEX_MAX_BYTES)
-                if row and row[0]:
-                    body = row[0].decode("utf-8", "replace")
+                if excerpts is None:
+                    # New rows have immutable excerpts. Fall back to legacy originals
+                    # only until the order is updated and the index populated.
+                    excerpts = dict(db.execute("SELECT sha,text FROM work_file_excerpt WHERE work_id=?", (oid,)))
+                body = excerpts.get(sha)
+                if body is None:
+                    row = blobs.artifact_prefix(db, oid, sha, INDEX_MAX_BYTES)
+                    body = row[0].decode("utf-8", "replace") if row and row[0] else ""
+                if body:
                     hit = _first_hit(body, terms)
                     if hit:
                         key = ("file", sid, sha)
@@ -281,10 +291,9 @@ def _extract_matches(db, doc: dict, view: dict, query: str, limit: int = 3) -> l
 
 def index_order(db, doc, pack, updated):
     oid = doc["order_id"]
-    old = db.execute("SELECT rowid FROM work_ledger_index WHERE id=?", (oid,)).fetchone()
-    if old:
-        db.execute("DELETE FROM work_ledger_fts WHERE rowid=?", old)
     if doc.get("deleted_at"):
+        db.execute("DELETE FROM work_ledger_fts WHERE rowid=(SELECT rowid FROM work_ledger_index WHERE id=?)", (oid,))
+        db.execute("DELETE FROM work_file_excerpt WHERE work_id=?", (oid,))
         db.execute("DELETE FROM work_ledger_index WHERE id=?", (oid,))
         return
     status = archive.status(doc)
@@ -308,8 +317,9 @@ def index_order(db, doc, pack, updated):
     (rowid,) = db.execute("SELECT rowid FROM work_ledger_index WHERE id=?", (oid,)).fetchone()
     texts = [oid, doc["intent"], doc.get("subject") or ""]
     texts.extend(str(v) for k, v in doc.get("scope", {}).items() if k not in {"route","goal"})
-    # Index lamp facts and text files for all non-deleted orders; enterprise search
-    # still restricts results to goal_met orders via work_ledger_index.status.
+    # Keep the large, immutable portions keyed by digest, separate from mutable facts.
+    # Older rows already contain the complete text and transition on their next write.
+    wanted = set()
     for step in doc["line"]:
         slot = doc["slots"].get(step, {})
         texts.append(pack.slot(step).label)
@@ -318,10 +328,22 @@ def index_order(db, doc, pack, updated):
         for file in slot.get("files", []):
             texts.append(file["filename"])
             if PurePath(file["filename"]).suffix.lower() in TEXT_SUFFIXES:
-                row = blobs.artifact_prefix(db, oid, file["sha256"], INDEX_MAX_BYTES)
-                if row and row[0]:
-                    texts.append(row[0].decode("utf8", "replace"))
-    db.execute("INSERT INTO work_ledger_fts(rowid,text) VALUES(?,?)", (rowid, "\n".join(texts)))
+                wanted.add(file["sha256"])
+    indexed = {r[0] for r in db.execute("SELECT sha FROM work_file_excerpt WHERE work_id=?", (oid,))}
+    for sha in indexed - wanted:
+        db.execute("DELETE FROM work_file_excerpt WHERE work_id=? AND sha=?", (oid, sha))
+    for sha in wanted - indexed:
+        row = blobs.artifact_prefix(db, oid, sha, INDEX_MAX_BYTES)
+        if row and row[0]:
+            db.execute("INSERT INTO work_file_excerpt(work_id,sha,text) VALUES(?,?,?)",
+                       (oid, sha, row[0].decode("utf8", "replace").replace("\0", "�")))
+    text = "\n".join(texts)
+    old = db.execute("SELECT text FROM work_ledger_fts WHERE rowid=?", (rowid,)).fetchone()
+    if old and old[0] == text:
+        return
+    if old:
+        db.execute("DELETE FROM work_ledger_fts WHERE rowid=?", (rowid,))
+    db.execute("INSERT INTO work_ledger_fts(rowid,text) VALUES(?,?)", (rowid, text))
 
 
 def _parse_viewers(raw) -> list[str]:
@@ -343,7 +365,8 @@ class Ledger:
         self.work = work
         self.access = access
 
-    def search(self, actor, *, scope="enterprise", q="", domain="", kind="", status="", tag="", offset=0, limit=30):
+    def search(self, actor, *, scope="enterprise", q="", domain="", kind="", status="", tag="", offset=0, limit=30,
+               authorized_only=False):
         if scope not in {"mine", "enterprise"}:
             raise ValueError("台账范围不正确")
         offset, limit = max(0, int(offset)), max(1, min(100, int(limit)))
@@ -364,6 +387,11 @@ class Ledger:
                 params.append(value)
         query = (q or "").strip()
         semantic_tokens, id_tokens = parse_search_tokens(query)
+        # EXISTS keeps a hit in many originals from duplicating orders or changing rank.
+        def in_facts_or_files(expr):
+            return ("(" + expr.format(alias="f") + " OR EXISTS (SELECT 1 FROM work_file_excerpt x "
+                    "WHERE x.work_id=i.id AND " + expr.format(alias="x") + "))")
+
         if query:
             if _UUID.fullmatch(query):
                 where.append("lower(i.id)=lower(?)")
@@ -371,29 +399,35 @@ class Ledger:
             else:
                 terms = semantic_tokens + id_tokens or [query]
                 if postgres_enabled():
-                    clause = "f.text ILIKE ? ESCAPE '!'"
-                    params.extend("%" + t.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%" for t in terms)
+                    clause = in_facts_or_files("{alias}.text ILIKE ? ESCAPE '!'")
+                    terms = ["%" + t.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%" for t in terms]
                 else:
-                    clause = "instr(lower(f.text), lower(?)) > 0"
-                    params.extend(terms)
+                    clause = in_facts_or_files("instr(lower({alias}.text), lower(?)) > 0")
+                params.extend(t for term in terms for t in (term, term))
                 where.append("(" + " OR ".join([clause] * len(terms)) + ")")
         filtered = "work_ledger_index i"
         ranking, weights = "0", []
         if query and not _UUID.fullmatch(query):
             filtered += " JOIN work_ledger_fts f ON i.rowid=f.rowid"
             terms = [(query, 100), *((t, 25) for t in id_tokens), *((t, 10) for t in semantic_tokens)]
-            ranking = " + ".join(f"CASE WHEN instr(lower(f.text),lower(?))>0 THEN {weight} ELSE 0 END" for _, weight in terms)
-            weights = [term for term, _ in terms]
+            match = in_facts_or_files("instr(lower({alias}.text),lower(?))>0")
+            ranking = " + ".join(f"CASE WHEN {match} THEN {weight} ELSE 0 END" for _, weight in terms)
+            weights = [t for term, _ in terms for t in (term, term)]
         predicate = " AND ".join(where)
         candidates, total = [], 0
-        kinds = self.work.kinds()
-        permitted = {name: self.access.can_access_template(actor, name) for name in kinds}
+        kinds = self.work.candidate_kinds(owner=actor if scope == "mine" else None,
+                                         order_id=query.lower() if _UUID.fullmatch(query) else None)
+        if kind:
+            kinds = [kind] if kind in kinds else []
+        if not kinds:
+            return {"items": [], "total": 0, "more": False}
+        rules = self.access.template_scope(actor, kinds)
         tags_by_kind = {}
-        for name in ([kind] if kind else kinds):
-            if name not in permitted or (scope == "enterprise" and not permitted[name]):
+        for name in kinds:
+            if (scope == "enterprise" or authorized_only) and name not in rules:
                 continue
             store = self.work.store(name)
-            tags = self.work.template_tags(name, store.pack.tags)
+            tags = rules.get(name, {}).get("tags", list(store.pack.tags))
             if tag and tag not in tags:
                 continue
             tags_by_kind[name] = tags
@@ -415,11 +449,16 @@ class Ledger:
         items, child_counts = {}, {}
         page_ids = [oid for _, oid in page]
         page_marks = ",".join("?" for _ in page_ids)
-        for name in kinds:
+        children = set(self.work.candidate_kinds(parents=page_ids))
+        selected = set(by_kind) | children
+        # Authorize again after page selection, not from cached location hints.
+        visible_kinds = self.access.template_scope(actor, selected)
+        for name in selected:
+            allowed = name in visible_kinds
             store = self.work.store(name)
-            visible, access_args = self._link_visibility(actor, permitted[name], admin)
+            visible, access_args = self._link_visibility(actor, allowed, admin)
             with store.tx(False) as db:
-                ids = by_kind.get(name)
+                ids = by_kind.get(name) if allowed or (scope == "mine" and not authorized_only) else None
                 if ids:
                     marks = ",".join("?" for _ in ids)
                     # Recheck visibility in the transaction that reads the actual page.
@@ -440,9 +479,11 @@ class Ledger:
                         f"SELECT work_id,step,revision FROM line_review WHERE work_id IN ({marks})", ids)}
                     for row in rows:
                         oid = row["id"]
-                        items[name, oid] = self._page_item(db, store, row, actor, permitted[name],
+                        items[name, oid] = self._page_item(db, store, row, actor, allowed,
                                                           tags_by_kind[name], query, confirmations.get(oid), reviews)
 
+                if name not in children:
+                    continue
                 counts = db.execute(
                     "SELECT json_extract(body,'$.origin.continues') AS parent_id,count(*) FROM work w "
                     "JOIN work_ledger_index i ON i.id=w.id WHERE body!='' AND json_valid(body) "
@@ -457,10 +498,10 @@ class Ledger:
                 parents.setdefault(parent["kind"], set()).add(parent["order_id"])
         briefs = {}
         for name, ids in parents.items():
-            if name not in permitted:
+            if name not in self.work.kinds():
                 continue
             marks = ",".join("?" for _ in ids)
-            visible, access_args = self._link_visibility(actor, permitted[name], admin)
+            visible, access_args = self._link_visibility(actor, self.access.can_access_template(actor, name), admin)
             with self.work.store(name).tx(False) as db:
                 for row in db.execute(f"SELECT id AS order_id,intent,subject,status,owner FROM work_ledger_index i "
                                       f"WHERE id IN ({marks}) AND {visible}", [*ids, *access_args]):
@@ -612,6 +653,7 @@ class Ledger:
                         "subject",
                         "kind",
                         "template_version",
+                        "visibility",
                         "revision",
                         "title",
                         "steps",

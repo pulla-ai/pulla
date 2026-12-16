@@ -30,8 +30,9 @@ def normalize_draft(data: dict | None) -> dict:
     draft["tags"] = tags(draft.get("tags", []))
     draft.setdefault("kind", "")
     draft.setdefault("title", "")
-    if draft.get("visibility") not in {"enterprise_archive", "private"}:
-        draft["visibility"] = "enterprise_archive"
+    # Only omission defaults to an enterprise archive. Never broaden a malformed policy.
+    if draft["visibility"] not in ("enterprise_archive", "private"):
+        raise ValueError("无效的归档可见性，请明确选择私密归档或企业归档")
     draft.setdefault("goals", {})
     draft.setdefault("route_labels", {})
     draft.setdefault("slots", [])

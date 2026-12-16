@@ -63,8 +63,8 @@ TOOLS = {
         Tool("whoami", "检查接入身份、管理权限与可见模板数。", obj({})),
         Tool(
             "list_templates",
-            "列出可用工单模板、开单字段、路线和各步必交文件。",
-            obj({}),
+            "按关键词 query 查可用模板，offset/limit 翻页。大目录默认给摘要；传 kind 查指定模板的完整开单字段、路线和各步必交文件。",
+            obj({"query": S, "kind": S, "offset": I, "limit": I, "detail": B}),
         ),
         Tool(
             "list_skills",
@@ -91,8 +91,8 @@ TOOLS = {
         ),
         Tool(
             "get_order",
-            "读取工单进度、已交原件、当前待办与连带重置记录；revision 可查阅指定修订的只读快照。",
-            obj({**ORDER, "filename": S, "sha256": S, "revision": I}, ["order_id"]),
+            "读取完整工单；compact=true 只看重点。revision 可查阅指定修订的只读快照。",
+            obj({**ORDER, "filename": S, "sha256": S, "revision": I, "compact": B}, ["order_id"]),
             OC,
         ),
         Tool("open_sub_order", "在当前子工单节点派生或复用专属子单，scope 补填子模板开单字段；完工自动点亮父单。",
@@ -101,10 +101,12 @@ TOOLS = {
              obj({**STEP, "child_order_id": S, "child_kind": S}, ["order_id", "step", "child_order_id"]), OC),
         Tool(
             "submit_step",
-            "向指定交付步骤提交原件。每项文件择一提供文本或 Base64，单份最多 64 MiB。读取步骤可用 proposal 提供读取参数。",
+            "提交原件时带上最新工单 revision；省略仅可初交空步骤，修改前先 get_order 核对。每项提供文本或 Base64（最多 64 MiB）；读取步骤传 proposal。",
             obj(
                 {
                     **STEP,
+                    "revision": I,
+                    "compact": {"type": "boolean", "description": "长单默认只返回本次收件、进度与当前待办。false 展开全部步骤。"},
                     "files": {"type": "array", "items": FILE},
                     "summary": S,
                     "proposal": O,
@@ -116,7 +118,7 @@ TOOLS = {
         Tool(
             "prepare_action",
             "填写业务参数，生成外部写入预览，供本人核对并确认。",
-            obj({**STEP, "proposal": O}, ["order_id", "step", "proposal"]),
+            obj({**STEP, "proposal": O, "revision": I}, ["order_id", "step", "proposal"]),
             AC,
         ),
         Tool(
@@ -124,6 +126,12 @@ TOOLS = {
             "对回执未知的请求进行只读对账。",
             obj({**STEP, "request_id": S}, ["order_id", "step"]),
             AC,
+        ),
+        Tool(
+            "search_orders",
+            "按关键词 q 或模板 kind 检索本人在办单（含待确认及待回执），返回进度和原单链接；不会切换会话或开单。已归档的用 pulla_search_archive。",
+            obj({"q": S, "kind": S, "offset": I, "limit": I}),
+            OC,
         ),
         Tool(
             "search_archive",

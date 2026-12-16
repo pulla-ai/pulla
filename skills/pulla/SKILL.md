@@ -6,7 +6,7 @@ description: >-
   connecting company systems, or designing work order templates（处理企业正式办单、
   原件留档、跨人交接、查阅企业归档、封装企业连接器或设计工单模板时使用）.
 metadata:
-  pulla_skill_version: "3"
+  pulla_skill_version: "4"
 ---
 
 # Pulla 企业协作与事实坍缩指南
@@ -24,10 +24,12 @@ metadata:
 ## 四个核心工作剧本
 
 ### 1. 业务办理：意图命中时主动提醒开单
-- 当用户提出涉及正式留档、同事交接、周期性核对或写入企业外部系统的工作时，先静默调用 `pulla_list_templates` 查看当前账号可见的已发布模板。
+- 用户要找回或继续未办完的事项，先用 `pulla_search_orders(q=业务关键词)` 查本人的在办单，按 `kind` 和 `order_id` 读取目标单。不要另开一单代替续办。
+- 正式留档、同事交接、周期性核对或受控写入的新业务，用 `pulla_list_templates(query=短关键词)` 查可见模板。目录有 `more` 时用 `next_offset` 翻页；传 `kind` 读取完整要求。
 - 若命中合适模板，用一句话简短告知用户并询问是否按该模板开单办理；若用户希望先自由探索，立即尊重，不反复催促。
 - 文件交付节点用 `pulla_submit_step` 提交真实、可打开的原件，不交空壳文件，不以口头汇报替代原件。
-- **凭 `submitted_receipt` 校验免回读**：`pulla_submit_step` 返回的 `submitted_receipt.files` 已包含服务端真实落盘的 `filename`、`size`、`sha256` 与 `revision`；只需核对与本地文件摘要一致即已完整归档，**摘要一致时不要再调用 `pulla_get_order` 整份下载回读**（仅摘要不一致或排查异常时才回读）。
+- 提交和准备写入时传最近核对的工单 `revision`。若冲突，先用 `pulla_get_order` 比较当前依据，不能只换修订号重试。长单提交默认只返回重点步骤，需要时用 `pulla_get_order` 展开。
+- **凭 `submitted_receipt` 校验免回读**：`files` 含文件名、字节数和 SHA-256，`submitted_receipt.recorded_revision` 是本次原件登记修订；卡片顶层 `revision` 是刷新后的当前修订，两者可能不同。摘要一致无需下载回读，但只证明已收件，不能据此宣称整单归档或写入生效。
 - **按 `delivery_state` 如实汇报进度**：向员工汇报时，必须清楚区分「仅在本地生成」「已在 Pulla 企业归档（附单号与修订）」「已生成待本人确认预览（未写入外部）」「已收到外部系统回执（附回执号）」。
 - **表格与报告交付前读回**：写出 `.xlsx` / `.csv` / `.md` 后，先用脚本或工具读回最终产物，交叉核对汇总行、分项备注文字与数据截止/查账时间是否与最新计算值一致，避免改了公式忘改备注。
 - **同步核对正文中的文件名引用**：提交前若对文件做过重命名以满足步骤声明（如改为 `evidence.csv`），正文说明中引用的文件名必须同步更新为实际提交的文件名，绝不留下归档里不存在的旧文件名。

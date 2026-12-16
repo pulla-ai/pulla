@@ -7,7 +7,7 @@ Core advancement actions are executed through the pack's handlers.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import hashlib
 import json
 from pathlib import PurePosixPath
@@ -37,23 +37,34 @@ def _ledger_indexes(db):
             WHERE body!='' AND json_valid(body)""")
 
 
-class Store(RecordStore):
-    schema_upgrades = (_ledger_indexes,)
+def _ledger_excerpts(db):
+    if hasattr(db, "raw"):
+        from pulla.pg import initialize_work
+        initialize_work(db, only="work_file_excerpt")
+    else:
+        from pulla.work.ledger import EXCERPT_SCHEMA
+        db.execute(EXCERPT_SCHEMA)
 
-    def __init__(self, path, pack: BusinessPack, registry=None):
+
+class Store(RecordStore):
+    schema_upgrades = (_ledger_indexes, _ledger_excerpts)
+
+    def __init__(self, path, pack: BusinessPack, registry=None, *, locations=None):
         super().__init__(path)
+        self.locations = locations
         self.pack = pack
         self.registry = registry
         self.kind = pack.kind
         self.labels = pack.labels()
 
     def initialize(self, db):
-        from pulla.work.ledger import SCHEMA, index_order
+        from pulla.work.ledger import SCHEMA, EXCERPT_SCHEMA, index_order
         super().initialize(db)
         with self._init_lock:
             if getattr(self, "_indexed", False):
                 return
             db.executescript(SCHEMA)
+            db.execute(EXCERPT_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
             cols = table_columns(db, "work_ledger_index")
             migrated = False
@@ -114,8 +125,7 @@ class Store(RecordStore):
             raise ValueError("成果标题请填写 1–200 个字")
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
-            if revision is not None and revision != doc["revision"]:
-                raise Conflict("工单已更新，请重新核对")
+            self._check_revision(doc, revision)
             if doc.get("subject") != subject:
                 previous_revision = doc["revision"]
                 doc["subject"] = subject
@@ -310,6 +320,8 @@ class Store(RecordStore):
             (doc["order_id"], actor, str(request_id), "", now()),
         )
         self.save(db, doc, "opened", {"intent": intent, "scope": scope, "origin": origin})
+        if self.locations is not None:
+            self.locations.opened(self.kind, doc["order_id"], actor, origin.get("continues"))
         return self.render(doc) | {"origin": origin}
 
     def store_bytes(self, db, doc, body: bytes):
@@ -335,15 +347,32 @@ class Store(RecordStore):
                 files.extend({"filename": name, "sha256": sha, "size": len(body), "type": "application/json"} for name in names)
         return data, files
 
-    def put(self, actor, order_id, slot, data=None, files=None, uploads=None, *, revision=None):
+    @staticmethod
+    def _submission_receipt(doc, step):
+        """Capture the accepted evidence before releasing the mutation, not from a later view."""
+        value = doc["slots"][step]
+        revision = value.get("recorded_revision") or doc["revision"]
+        return {
+            "kind": doc["kind"], "order_id": doc["order_id"], "step": step,
+            "revision": revision, "recorded_revision": revision,
+            "provenance": value["provenance"],
+            "files": [{key: f[key] for key in ("filename", "size", "sha256") if key in f}
+                      for f in value["files"]],
+        }
+
+    @staticmethod
+    def _check_revision(doc, revision):
+        if revision is not None and (type(revision) is not int or revision != doc["revision"]):
+            raise Conflict("工单已更新，请刷新核对最新修订后再提交")
+
+    def put(self, actor, order_id, slot, data=None, files=None, uploads=None, *, revision=None, create_only=False):
         files = list(files or [])
         provisional = (data or {}).get("provisional") is True
         note = str((data or {}).get("provisional_note") or "").strip()
         data = {key: str(value) for key, value in (data or {}).items() if key in {"summary", "source", "submitted_by"} and value}
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
-            if revision is not None and revision != doc["revision"]:
-                raise Conflict("工单已更新，请刷新核对最新修订后再提交")
+            self._check_revision(doc, revision)
             pack_obj = self.pack_for(doc)
             labels = pack_obj.labels()
             line.require(doc, labels, slot)
@@ -367,7 +396,7 @@ class Store(RecordStore):
                     raise ValueError(
                         f"files[{idx}] 缺少 {missing_k}；会话工作区内的文件请优先直接传 workspace_files"
                     )
-                stored.append({**raw_item, "filename": PurePosixPath(fn).name, "sha256": sha})
+                stored.append({**raw_item, "filename": PurePosixPath(fn).name, "sha256": sha, "size": len(self.blob(db, doc, sha))})
             for path, raw in (uploads or {}).items():
                 stored.append(
                     dict(
@@ -382,10 +411,6 @@ class Store(RecordStore):
             def read(sha):
                 return self.blob(db, doc, sha)
 
-            for item in stored:
-                blob_bytes = read(item["sha256"])
-                if item.get("size") is None:
-                    item["size"] = len(blob_bytes)
             missing_files = _missing_expected_files(spec.expected_files, stored)
             if missing_files:
                 received_names = [PurePosixPath(str(f.get("filename") or "")).name for f in stored if f.get("filename")]
@@ -408,6 +433,12 @@ class Store(RecordStore):
             if old and all(old.get(k) == v for k, v in value.items()):
                 value = old  # resubmitting unchanged files must not invalidate later steps
             else:
+                # Older clients may fill an empty step, but cannot replace accepted facts or a preview.
+                if create_only and (old or slot in doc.get("skipped", {}) or db.execute(
+                    "SELECT 1 FROM line_review WHERE work_id=? AND step=? AND revision=?",
+                    (order_id, slot, doc["revision"]),
+                ).fetchone()):
+                    raise Conflict("该步骤已有交付或预览，请先读取工单，核对后传入当前 revision 再修改")
                 value.update(recorded_at=now(), recorded_revision=doc["revision"] + 1)
             prev_rev = doc["revision"]
             cleared = line.put(doc, labels, slot, value)
@@ -439,13 +470,15 @@ class Store(RecordStore):
                         "detached_sub_orders": detached,
                     },
                 )
-            return self.change_result(doc, cleared) | {"detached_sub_orders": detached}
+            return self.change_result(doc, cleared) | {
+                "detached_sub_orders": detached, "submitted_receipt": self._submission_receipt(doc, slot),
+            }
 
     def confirm(self, actor, order_id, stage, revision):
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
             line.require(doc, self.labels_for(doc), stage)
-            if revision != doc["revision"]:
+            if type(revision) is not int or revision != doc["revision"]:
                 raise Conflict("卡上展示的内容已改变，请重新核对")
             reviewed = archive.document_at(db, doc, revision)
             if reviewed["slots"].get(stage) != doc["slots"].get(stage):
@@ -457,8 +490,7 @@ class Store(RecordStore):
     def skip(self, actor, order_id, step, reason=None, *, revision=None):
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
-            if revision is not None and revision != doc["revision"]:
-                raise Conflict("工单已更新，请重新核对")
+            self._check_revision(doc, revision)
             line.skip(doc, self.labels_for(doc), step, reason)
             detached = self.detach_sub_orders(doc, [step])
             self.save(db, doc, "skipped", {"stage": step, "reason": reason, "by": actor})
@@ -467,8 +499,7 @@ class Store(RecordStore):
     def redo(self, actor, order_id, step, reason=None, *, rehearsal=False, revision=None):
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
-            if revision is not None and revision != doc["revision"]:
-                raise Conflict("工单已更新，请重新核对")
+            self._check_revision(doc, revision)
             waiting = doc["pending"]
             prev_rev = doc["revision"]
             cleared = line.redo(doc, self.labels_for(doc), step, rehearsal=rehearsal)
@@ -494,16 +525,16 @@ class Store(RecordStore):
         """This step and everything after it leave the line."""
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
-            if revision is not None and revision != doc["revision"]:
-                raise Conflict("工单已更新，请重新核对")
+            self._check_revision(doc, revision)
             left = line.close_step(doc, self.labels_for(doc), step)
             detached = self.detach_sub_orders(doc, left)
             self.save(db, doc, "step_closed", {"stage": step, "reason": reason, "left": left})
             return self.render(doc) | {"cleared": left, "detached_sub_orders": detached}
 
-    def restore(self, actor, order_id, step, reason=None):
+    def restore(self, actor, order_id, step, reason=None, *, revision=None):
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
+            self._check_revision(doc, revision)
             back = line.restore_step(doc, self.labels_for(doc), step)
             self.save(db, doc, "step_restored", {"stage": step, "reason": reason, "back": back})
             return self.render(doc) | {"restored": back}
@@ -707,10 +738,11 @@ class Store(RecordStore):
                             inline_files.setdefault(sid, {})[fn] = self.blob(db, doc, sha)
         return inline_files
 
-    def capture(self, actor, order_id, step, proposal=None):
+    def capture(self, actor, order_id, step, proposal=None, *, revision=None):
         """The work order itself records a fact from an external system outside the write tx."""
         with self.tx(False) as db:
             doc = self.load(db, actor, order_id)
+            self._check_revision(doc, revision)
             if line.current(doc) != step:
                 raise Conflict("只能读取当前待办节点")
             pack_obj = self.pack_for(doc)
@@ -734,7 +766,8 @@ class Store(RecordStore):
             fresh = self.load(db, actor, order_id)
             if fresh["revision"] != base_revision or line.current(fresh) != step:
                 raise Conflict("工单在读取期间已更新，请重新读取")
-            return self._save_captured(db, fresh, step, data)
+            view = self._save_captured(db, fresh, step, data)
+            return view | {"submitted_receipt": self._submission_receipt(fresh, step)}
 
     def capture_in(self, db, doc, step, proposal=None):
         pack_obj = self.pack_for(doc)
@@ -828,9 +861,10 @@ class Store(RecordStore):
             result["parameter_sources"] = parameter_sources
         return result
 
-    def prepare_action(self, actor, order_id, step, proposal, *, editing_token=None):
+    def prepare_action(self, actor, order_id, step, proposal, *, editing_token=None, revision=None):
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
+            self._check_revision(doc, revision)
             pack_obj = self.pack_for(doc)
             handler = pack_obj.actions.get(step)
             if handler is None:
@@ -859,7 +893,11 @@ class Store(RecordStore):
             }
 
     def submit_action(self, actor, order_id, step, *, token=None, user_confirmed=False, authorize_dispatch=None):
-        """Claim the preview exactly once, under manual or current session authorization."""
+        """Keep the checked target stable across the transaction and the external call."""
+        with ExitStack() as dispatch:
+            return self._dispatch(dispatch, actor, order_id, step, token, user_confirmed, authorize_dispatch)
+
+    def _dispatch(self, dispatch, actor, order_id, step, token, user_confirmed, authorize_dispatch):
         if authorize_dispatch is None and not user_confirmed:
             raise Conflict("需要本人在确认卡上提交")
         mode = "full_auto" if authorize_dispatch else "manual"
@@ -875,6 +913,8 @@ class Store(RecordStore):
                 raise Conflict("此步骤不是由工单执行的对外动作")
             line.require(doc, pack_obj.labels(), step)
             prepared, saved_fp = self.prepared_with_fingerprint(db, doc, step)
+            if hasattr(handler, "pin_dispatch"):
+                dispatch.enter_context(handler.pin_dispatch())
             current_fp = handler.dispatch_fingerprint(doc, prepared) if hasattr(handler, "dispatch_fingerprint") else None
             if saved_fp is not None and current_fp is not None and saved_fp != current_fp:
                 raise Conflict("目标系统配置已变更，原预览已失效，请重新生成预览并核对")
@@ -956,7 +996,7 @@ class Store(RecordStore):
                 )
                 if entry is None:
                     raise Conflict("没有等待核对的这次动作")
-                if entry.get("status") == "done":
+                if entry.get("status") != "unresolved":
                     return self.render(doc)
                 mode = "unresolved"
                 target_req = str(entry["request"])
@@ -987,7 +1027,7 @@ class Store(RecordStore):
                 (u for u in unresolved if u.get("step") == step and str(u.get("request")) == target_req),
                 None,
             )
-            if entry is None or entry.get("status") == "done":
+            if entry is None or entry.get("status") != "unresolved":
                 return self.render(fresh)
             receipt = dict(result.data or {})
             receipt, files = self._receipt_files(
@@ -1034,8 +1074,7 @@ class Store(RecordStore):
             raise ValueError("请填写外部核实依据或说明")
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
-            if revision is not None and revision != doc["revision"]:
-                raise Conflict("工单已更新，请重新核对")
+            self._check_revision(doc, revision)
             labels = self.labels_for(doc)
             pending = doc.get("pending")
             ts = now()

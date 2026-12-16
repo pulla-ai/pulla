@@ -46,6 +46,7 @@ onMounted(load);
     @close="$emit('close')">
     <div class="template-preview">
       <p v-if="item.trigger_hint">{{ item.trigger_hint }}</p>
+      <p v-if="item.visibility" class="systems">{{ t(item.visibility === 'private' ? 'work.opening.privateDialogue' : 'work.opening.sharedDialogue') }}</p>
       <section>
         <h3>{{ t("ledger.previewInputs") }}</h3>
         <div class="fields">

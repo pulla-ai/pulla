@@ -143,7 +143,7 @@ def create_app(
     async def list_templates(request: Request):
         try:
             actor = access.require_designer(_actor(request))
-            return JSONResponse({"templates": templates.list(actor)})
+            return JSONResponse({"templates": await run_in_threadpool(templates.list, actor)})
         except Forbidden as exc:
             return _error(exc, 403)
 
@@ -159,7 +159,9 @@ def create_app(
     async def get_template(request: Request):
         try:
             actor = access.require_designer(_actor(request))
-            return JSONResponse(templates.get(actor, request.path_params["template_id"]))
+            return JSONResponse(await run_in_threadpool(
+                templates.get, actor, request.path_params["template_id"], since=request.query_params.get("since")
+            ))
         except Forbidden as exc:
             return _error(exc, 403)
         except Missing as exc:
@@ -172,7 +174,9 @@ def create_app(
             body = payload.get("draft") or payload.get("body") or payload
             if "draft" in body and set(body) <= {"draft", "body"}:
                 body = body["draft"]
-            return JSONResponse(templates.save_draft(actor, request.path_params["template_id"], body, base_revision=payload.get("draft_no")))
+            return JSONResponse(await run_in_threadpool(
+                templates.save_draft, actor, request.path_params["template_id"], body, base_revision=payload.get("draft_no")
+            ))
         except Forbidden as exc:
             return _error(exc, 403)
         except Missing as exc:
@@ -256,7 +260,8 @@ def create_app(
             actor = access.require_designer(_actor(request))
             payload = await _json(request)
             confirmed = bool(payload.get("confirmed"))
-            result = templates.publish(actor, request.path_params["template_id"], confirmed=confirmed, draft_no=payload.get("draft_no"))
+            result = await run_in_threadpool(templates.publish, actor, request.path_params["template_id"],
+                                             confirmed=confirmed, draft_no=payload.get("draft_no"))
             return JSONResponse(result)
         except Forbidden as exc:
             return _error(exc, 403)

@@ -19,7 +19,7 @@ TOOL_SPECS = {
     "WorkTemplate": "看这个模块的办理线：每条线有哪些步骤、按什么顺序、每一步要交什么。",
     "OpenWork": "申请开一张工单。由本人在开单卡上确认终点后才真正开出。",
     "ReadWork": "读这张工单现在办到哪一步、还缺什么、下一步可以做什么。可传 revision 读取只读历史快照。上下文压缩后应先读它。",
-    "PutWorkSlot": "把文件交到当前待办节点，满足其必交文件声明。可以主动声明 provisional=true 并写 provisional_note 待补说明。data 仅可选填一句 summary，正文与明细必须写在文件里。外部接口不可用或需自行解决/替代时也可直接提交文件推进。",
+    "PutWorkSlot": "把文件交到当前待办节点，满足其必交文件声明。修改已交原件须先 ReadWork 核对当前 revision，提交凭据只证明本次收件，不代表整单完成。可以主动声明 provisional=true 并写 provisional_note 待补说明。data 仅可选填一句 summary，正文与明细必须写在文件里。外部接口不可用或需自行解决/替代时也可直接提交文件推进。",
     "SkipWorkStep": "提议跳过当前可选步骤，填写 step 和 reason，由本人确认。",
     "PrepareWorkAction": "按当前节点的 proposal_schema 提供参数，生成变更预览。按当前会话授权返回待确认预览或外部执行回执，回执未知时只读对账。",
     "RefreshWorkSnapshot": "只读复查已完成的系统读取步骤，step 为原 capture 步骤 ID。用于提出登记建议或交接前核实现状，不替换原件、不改预览。",
@@ -141,6 +141,7 @@ class HarnessAdapter:
                     files=arguments.get("files") or [],
                     uploads=arguments.get("uploads") or {},
                     kind=kind,
+                    revision=arguments.get("revision"),
                 ),
             )
             if isinstance(result, Rejection):
@@ -152,30 +153,14 @@ class HarnessAdapter:
                     "attention": result.attention,
                     "view": result.view,
                 }
-            step_row = next((s for s in (result.get("steps") or ()) if s.get("id") == arguments["slot"]), None)
-            receipt_files = [
-                {k: f[k] for k in ("filename", "size", "sha256") if k in f}
-                for f in ((step_row or {}).get("files") or ())
-            ]
-            recorded_rev = (step_row or {}).get("recorded_revision") or result.get("revision")
-            return result | {
-                "attention": focus(result),
-                "rejected": False,
-                "submitted_receipt": {
-                    "step": arguments["slot"],
-                    "revision": recorded_rev,
-                    "recorded_revision": recorded_rev,
-                    "provenance": (step_row or {}).get("provenance") or "self_reported",
-                    "files": receipt_files,
-                },
-            }
+            return result | {"attention": focus(result), "rejected": False}
         if name == "RefreshWorkSnapshot":
             service.access.require_template_use(actor, kind)
             return service.store(kind).refresh_snapshot(actor, order_id, arguments.get("step"))
         if name == "CaptureWorkSlot":
-            return service.capture(actor, kind, order_id, arguments["step"], arguments.get("proposal"))
+            return service.capture(actor, kind, order_id, arguments["step"], arguments.get("proposal"), revision=arguments.get("revision"))
         if name == "PrepareWorkAction":
-            return service.prepare_action(actor, kind, order_id, arguments["step"], arguments.get("proposal"))
+            return service.prepare_action(actor, kind, order_id, arguments["step"], arguments.get("proposal"), revision=arguments.get("revision"))
         if name == "SkipWorkStep":
             view = service.read(actor, kind, order_id)
             if "SkipWorkStep" not in view["actions"] or view["actions"]["SkipWorkStep"]["step"] != arguments["step"]:
@@ -199,11 +184,11 @@ class HarnessAdapter:
                 }
             return result
         if name == "RedoWorkStep":
-            return service.redo(actor, kind, order_id, arguments["step"], arguments.get("reason"))
+            return service.redo(actor, kind, order_id, arguments["step"], arguments.get("reason"), revision=arguments.get("revision"))
         if name == "CloseWorkStep":
-            return service.close_step(actor, kind, order_id, arguments["step"], arguments.get("reason"))
+            return service.close_step(actor, kind, order_id, arguments["step"], arguments.get("reason"), revision=arguments.get("revision"))
         if name == "RestoreWorkStep":
-            return service.restore_step(actor, kind, order_id, arguments["step"], arguments.get("reason"))
+            return service.restore_step(actor, kind, order_id, arguments["step"], arguments.get("reason"), revision=arguments.get("revision"))
         if name == "ReconcileWorkEffect":
             return service.reconcile(actor, kind, order_id, arguments["stage"])
         if name == "PutWorkArtifact":

@@ -13,12 +13,21 @@ def select(data, keys):
     return {key: data[key] for key in keys.split() if key in data}
 
 
-def catalogue(ctx):
+def catalogue(ctx, args):
+    offset = max(0, args.get("offset", 0))
+    limit = max(1, min(50, args.get("limit", 20)))
+    page = ctx.board.templates.catalogue_page(
+        ctx.actor, access=ctx.access, query=args.get("query", ""), kind=args.get("kind"), offset=offset, limit=limit,
+    )
+    if page["more"]:
+        page["next_offset"] = offset + limit
+    detailed = args.get("detail", bool(args.get("kind")) or page["total"] <= limit)
     result = []
-    for row in ctx.board.templates.catalogue(ctx.actor):
-        if not ctx.access.can_access_template(ctx.actor, row["kind"]):
+    for row in page["templates"]:
+        if not detailed:
+            result.append(select(row, "kind title domain trigger_hint tags version visibility connector_unverified"))
             continue
-        pack = ctx.work.pack(row["kind"])
+        pack = ctx.work.registry.get(row["kind"], version=row["version"])
         item = select(
             row,
             "kind title domain trigger_hint tags version opening_fields visibility connector_names connector_unverified",
@@ -43,7 +52,7 @@ def catalogue(ctx):
             for s in pack.slots
         ]
         result.append(item)
-    return result
+    return {**page, "templates": result, "detail": detailed}
 
 
 def order_kind(ctx, args):
@@ -51,9 +60,8 @@ def order_kind(ctx, args):
     if kind:
         ctx.access.require_template_use(ctx.actor, kind)
         return kind
-    for kind in ctx.work.kinds():
-        if not ctx.access.can_access_template(ctx.actor, kind):
-            continue
+    kinds = ctx.work.candidate_kinds(order_id=args["order_id"])
+    for kind in ctx.access.template_scope(ctx.actor, kinds):
         try:
             ctx.ledger.archived(
                 ctx.actor, kind, args["order_id"], allow_in_progress=True
@@ -77,9 +85,12 @@ def delivery_state(view):
 def order_card(ctx, view, *, revision=None):
     result = select(
         view,
-        "kind order_id intent title subject revision current_revision historical status goal_met outcome steps closed_steps next frozen last_cascade unresolved_receipts can_write can_approve result_summary parent_chain parent_lit",
+        "kind order_id intent title subject revision current_revision template_version visibility historical status goal_met outcome steps closed_steps next frozen last_cascade unresolved_receipts can_write can_approve result_summary parent_chain parent_lit",
     )
     result["delivery_state"] = delivery_state(view)
+    if result.get("visibility"):
+        result["archive_notice"] = ("私密归档：仅办理人和有权查看的总管理员可查阅原件。" if result["visibility"] == "private"
+                                    else "企业归档：有模板使用权的成员可查阅原件。") + "如有来源会话，可见人也能查阅全部用户与助手正文。"
     if view.get("parent_lit"):
         p = view["parent_lit"]
         result["parent_lit"] = {**p, "web_url": ctx.base + "/ledger?" + urlencode({"kind": p["kind"], "order": p["order_id"], "in_progress": "1"})}
@@ -100,6 +111,19 @@ def order_card(ctx, view, *, revision=None):
             "preview_digest": preview["token"],
         }
     return result
+
+
+def compact_card(card, *, submitted=None):
+    """Keep evidence for the submitted and current steps. Full records remain in get_order."""
+    steps = card.get("steps", [])
+    done = [s for s in steps if s["state"] == "done"]
+    latest = done[-1]["id"] if done else None
+    card["progress"] = {"total": len(steps), "done": len(done),
+                        "skipped": sum(s["state"] == "skipped" for s in steps)}
+    card["steps"] = [s for s in steps if s["id"] in (submitted, latest) or s["state"] == "todo"
+                     or s.get("waiting_confirm") or s["id"] == (card.get("frozen") or {}).get("step")]
+    card["compact"] = True
+    return card
 
 
 def open_order(ctx, a):
@@ -163,6 +187,20 @@ def uploads(files):
     return result
 
 
+def active_orders(ctx, a):
+    page = ctx.ledger.search(ctx.actor, scope="mine", status="active", authorized_only=True,
+                             **select(a, "q kind offset limit"))
+    result = []
+    for row in page["items"]:
+        current = next((s for s in row["lamps"] if s["state"] in {"todo", "pending"}), None)
+        item = select(row, "kind order_id title subject intent status revision next updated")
+        item["step"] = current
+        item["web_url"] = ctx.base + "/ledger?" + urlencode({"tab": "mine", "kind": row["kind"],
+                                                              "order": row["order_id"], "in_progress": "1"})
+        result.append(item)
+    return {**page, "items": result, "scope": "mine", "web_url": ctx.base + "/ledger?tab=mine"}
+
+
 def archive(ctx, a):
     if not a.get("order_id"):
         if a.get("kind"):
@@ -178,7 +216,7 @@ def archive(ctx, a):
                 )
                 for row in result["items"]
             ],
-            "total": result["total"],
+            "total": result["total"], "more": result["more"],
             "web_url": ctx.base + "/ledger",
         }
     kind = order_kind(ctx, a)
@@ -224,6 +262,8 @@ def handle_order(ctx, name, a):
         return open_order(ctx, a)
     if name == "search_archive":
         return archive(ctx, a)
+    if name == "search_orders":
+        return active_orders(ctx, a)
     kind = order_kind(ctx, a)
     actor, oid, step = ctx.actor, a["order_id"], a.get("step")
     if name in {"open_sub_order", "attach_sub_order"}:
@@ -239,12 +279,14 @@ def handle_order(ctx, name, a):
         ctx.work.attach_sub_order(actor, kind, oid, step, child_kind, a["child_order_id"])
         return order_card(ctx, ctx.board.refresh(actor, kind, oid))
     if name == "get_order":
+        archived = False
         try:
             view = ctx.work.read(actor, kind, oid, revision=a.get("revision"))
         except Missing:
             view = ctx.ledger.archived(actor, kind, oid, revision=a.get("revision"))
-            return with_file(ctx, order_card(ctx, view, revision=a.get("revision")), a, archived=True)
-        return with_file(ctx, order_card(ctx, view, revision=a.get("revision")), a)
+            archived = True
+        result = with_file(ctx, order_card(ctx, view, revision=a.get("revision")), a, archived=archived)
+        return compact_card(result) if a.get("compact") else result
     if name == "app_order_control" and a["op"] == "continue":
         parent = ctx.ledger.archived(actor, kind, oid)
         if a["revision"] != parent["revision"]:
@@ -261,20 +303,13 @@ def handle_order(ctx, name, a):
             },
         )
     ctx.work.writable(actor, kind, oid)
-    submitted_rev = None
-    submitted_files = None
-    submitted_prov = None
     if name == "submit_step":
         if "proposal" in a:
             if a.get("files"):
                 raise ValueError("读取步骤只需提供读取参数")
-            cap_view = ctx.work.capture(actor, kind, oid, step, a["proposal"])
-            cap_step = next((s for s in (cap_view.get("steps") or ()) if s.get("id") == step), None)
-            submitted_rev = (cap_step or {}).get("recorded_revision") or cap_view.get("revision")
-            submitted_files = (cap_step or {}).get("files") or []
-            submitted_prov = (cap_step or {}).get("provenance") or "system_issued"
+            accepted = ctx.work.capture(actor, kind, oid, step, a["proposal"], revision=a.get("revision"))
         else:
-            put_res = ctx.work.put(
+            accepted = ctx.work.put(
                 actor,
                 kind,
                 oid,
@@ -285,14 +320,10 @@ def handle_order(ctx, name, a):
                     "source": "mcp",
                 },
                 uploads=uploads(a.get("files", [])),
+                revision=a.get("revision"), create_only="revision" not in a,
             )
-            post_put = ctx.work.read(actor, kind, oid)
-            put_step = next((s for s in (post_put.get("steps") or ()) if s.get("id") == step), None)
-            submitted_rev = (put_step or {}).get("recorded_revision") or (put_res or {}).get("revision") or post_put.get("revision")
-            submitted_files = (put_step or {}).get("files") or []
-            submitted_prov = (put_step or {}).get("provenance") or "self_reported"
     elif name == "prepare_action":
-        ctx.work.prepare_action(actor, kind, oid, step, a["proposal"])
+        ctx.work.prepare_action(actor, kind, oid, step, a["proposal"], revision=a.get("revision"))
     elif name == "reconcile_action":
         ctx.work.reconcile(actor, kind, oid, step, request_id=a.get("request_id"))
     elif name == "app_confirm_action":
@@ -321,7 +352,7 @@ def handle_order(ctx, name, a):
             )
         elif op == "edit":
             ctx.work.prepare_action(
-                actor, kind, oid, step, a["proposal"], editing_token=a["preview_digest"]
+                actor, kind, oid, step, a["proposal"], editing_token=a["preview_digest"], revision=a["revision"]
             )
         else:
             if "proposal" in a:
@@ -340,19 +371,10 @@ def handle_order(ctx, name, a):
             method(actor, kind, oid, a["step"], a.get("reason"), revision=rev)
     card = order_card(ctx, ctx.board.refresh(actor, kind, oid))
     if name == "submit_step":
-        step_row = next((s for s in (card.get("steps") or ()) if s.get("id") == step), None)
-        files_source = submitted_files if submitted_files is not None else ((step_row or {}).get("files") or ())
-        receipt_files = [
-            {k: f[k] for k in ("filename", "size", "sha256") if k in f}
-            for f in files_source
-        ]
-        recorded_rev = submitted_rev or (step_row or {}).get("recorded_revision") or card["revision"]
         card["submitted_receipt"] = {
-            "step": step,
-            "revision": recorded_rev,
-            "recorded_revision": recorded_rev,
-            "provenance": submitted_prov or (step_row or {}).get("provenance") or ("system_issued" if "proposal" in a else "self_reported"),
-            "files": receipt_files,
-            "verified_note": "以上文件已按所列字节数与 SHA-256 不可变落盘；与本地文件摘要一致即已完整归档，无需再次调用 get_order 下载回读正文。",
+            **accepted["submitted_receipt"],
+            "verified_note": "本次原件已保存，大小与 SHA-256 一致无需回读。整单状态与外部回执另看当前工单。",
         }
+        if a.get("compact", len(card["steps"]) > 8):
+            return compact_card(card, submitted=step)
     return card

@@ -8,7 +8,7 @@ from uuid import uuid4
 from pulla.browser.runtime import BROWSER_TOOLS, UnavailableBrowser
 from pulla.executor.surface import EngineSurface
 from pulla.harness.adapter import after_compaction, agent_work_view, TOOL_SPECS, HarnessAdapter
-from pulla.harness.chat import CHAT_NOTICE, CHAT_TOOL_SPECS, ChatHandler, chat_profile
+from pulla.harness.chat import CHAT_NOTICE, CHAT_TOOL_SPECS, ChatHandler, chat_profile, skill_catalogue
 from pulla.harness.prompts import (
     BUILDER_MISSION,
     BUILDER_RESIDENT,
@@ -375,7 +375,7 @@ def chat_request(
     else:
         profile = chat_profile(
             workspace=".",
-            skills=skills.resolve_all(actor, workspace=workspace),
+            skills=skill_catalogue(skills, actor, workspace),
             mcp=frozen_mcp,
             browser_available=browser.available(),
             web_available=handler.web.available(),
@@ -531,7 +531,7 @@ def chat_request(
                 board.app.access.require_template_use(actor, chosen_kind)
                 prompt += "\n\n" + opening_context(work_service.pack(chosen_kind).template(), draft)
             elif not work:
-                catalogue_text = format_catalogue(work_service.catalogue(actor=actor))
+                catalogue_text = format_catalogue(work_service.catalogue(actor=actor, summary=True))
                 if catalogue_text:
                     prompt += "\n\n" + catalogue_text
     work_view = None
@@ -596,7 +596,7 @@ def chat_request(
 
     def _refresh_after_compaction():
         if board and session_id:
-            current = board.sessions.store.get(actor, session_id)
+            current = board.sessions.store.work_context(actor, session_id)
             if current.get("work_id") and current.get("work_kind"):
                 active_work.update(kind=current["work_kind"], order_id=current["work_id"])
         pulled = after_compaction(HarnessAdapter(EngineSurface(work_service)), actor, active_work["order_id"], kind=active_work["kind"])
@@ -776,6 +776,10 @@ def _work_tools(
         "ReconcileWorkEffect": {"stage": {"type": "string"}},
         "ReadWorkHistory": {"before": {"type": "integer"}},
     }
+    for name in ("PutWorkSlot", "CaptureWorkSlot", "PrepareWorkAction", "RedoWorkStep", "CloseWorkStep", "RestoreWorkStep"):
+        fields[name]["revision"] = {
+            "type": "integer", "description": "最近一次核对的当前工单修订号；替换原件必须提供，冲突时先用 ReadWork 复核",
+        }
     for properties in fields.values():
         properties.setdefault("order_id", {"type": "string", "description": "目标工单 ID；必须与 active_order_id 一致，跨单先用 SwitchWorkOrder"})
 
@@ -818,7 +822,7 @@ def _work_tools(
         def handler(arguments, _name=name, _adapter=adapter):
             args = dict(arguments or {})
             if board and session_id:
-                session = board.sessions.store.get(actor, session_id)
+                session = board.sessions.store.work_context(actor, session_id)
                 if session.get("work_id") and session.get("work_kind"):
                     active.update(kind=session["work_kind"], order_id=session["work_id"])
             kind, order_id = active["kind"], active["order_id"]

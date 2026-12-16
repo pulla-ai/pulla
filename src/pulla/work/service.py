@@ -7,14 +7,17 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from threading import RLock
 from uuid import uuid4
+
+from pulla.persist import postgres_enabled
+from pulla.work.locations import OrderLocations
 
 from pulla.work.errors import Conflict, Missing
 from pulla.work.pack import BusinessPack
 from pulla.work.registry import Registry
 from pulla.work.store import Store
 from pulla.work.sub_orders import SubOrders
-from threading import RLock
 
 
 class WorkService(SubOrders):
@@ -27,10 +30,20 @@ class WorkService(SubOrders):
         self.registry = registry
         self._sub_locks_guard = RLock()
         self._sub_locks = {}
-        self._stores = {
-            pack.kind: Store(self.path / f"{pack.kind}.sqlite", pack, registry=registry)
-            for pack in registry
-        }
+        self._locations = None if postgres_enabled() else OrderLocations()
+        self._stores = {pack.kind: self._new_store(pack) for pack in registry}
+
+    def _new_store(self, pack):
+        return Store(self.path / f"{pack.kind}.sqlite", pack, registry=self.registry, locations=self._locations)
+
+    def candidate_kinds(self, *, owner=None, parents=(), order_id=None):
+        kinds = self.kinds()
+        if not kinds:
+            return []
+        if self._locations is not None:
+            return self._locations.candidates(self, kinds, owner=owner, parents=parents, order_id=order_id)
+        with self.store(kinds[0]).tx(False) as db:
+            return db.candidate_kinds(kinds, owner=owner, parents=parents, order_id=order_id)
 
     def pack(self, kind: str) -> BusinessPack:
         return self.registry.get(kind)
@@ -45,8 +58,7 @@ class WorkService(SubOrders):
             current = self.registry.get(kind, version=max(versions))
         if kind not in self._stores:
             # A pack registered after construction is still served.
-            pack = current
-            self._stores[kind] = Store(self.path / f"{pack.kind}.sqlite", pack, registry=self.registry)
+            self._stores.setdefault(kind, self._new_store(current))
         else:
             # Keep the store's current pack in sync when a new version becomes current.
             existing = self._stores[kind]
@@ -58,9 +70,9 @@ class WorkService(SubOrders):
     def drop_store(self, kind: str) -> None:
         """Drop a cached store for an unregistered, unused kind."""
         self._stores.pop(kind, None)
-        from pulla.persist import postgres_enabled
-        if postgres_enabled():
+        if self._locations is None:
             return
+        self._locations.forget(kind)
         for suffix in (".sqlite", ".sqlite-wal", ".sqlite-shm"):
             p = self.path / f"{kind}{suffix}"
             if p.exists():
@@ -143,28 +155,34 @@ class WorkService(SubOrders):
         return stages
 
     def list_for(self, actor: str, kind: str | None = None, limit: int = 50) -> list[dict]:
-        items = []
-        kinds = [kind] if kind else self.kinds()
+        # Merge lightweight index rows globally before rendering any order bodies.
+        from pulla.work import archive
+
+        candidates = []
+        kinds = [kind] if kind else self.candidate_kinds(owner=actor)
         for item_kind in kinds:
             try:
                 store = self.store(item_kind)
-            except Exception:
+            except Missing:
                 continue
-            for doc in store.list_documents(actor, limit):
-                view = store.render(doc)
-                items.append(
-                    {
-                        "id": doc.get("order_id") or view.get("id") or view.get("order_id"),
-                        "order_id": doc.get("order_id"),
-                        "kind": doc.get("kind") or item_kind,
-                        "intent": doc.get("intent") or view.get("intent") or "",
-                        "subject": view["subject"],
-                        "status": view.get("status") or "",
-                        "revision": view.get("revision") or doc.get("revision"),
-                        "next": view.get("next") or "",
-                    }
-                )
-        return items[:limit]
+            with store.tx(False) as db:
+                candidates.extend((stamp, oid, item_kind) for stamp, oid in db.execute(
+                    "SELECT updated,id FROM work_ledger_index WHERE owner=? ORDER BY updated DESC,id DESC LIMIT ?",
+                    (actor, limit),
+                ))
+        page = [(k, oid) for _, oid, k in sorted(candidates, reverse=True)[:limit]]
+        items = {}
+        for k, store, ids, marks in self._binding_batches(page):
+            with store.tx(False) as db:
+                rows = db.execute(f"SELECT id,body FROM work WHERE owner=? AND id IN ({marks})", [actor, *ids])
+                for oid, body in rows:
+                    doc = archive.read_document(db, body)
+                    if not doc.get("deleted_at"):
+                        view = store.render(doc)
+                        items[k, oid] = {"id": oid, **{key: view[key] for key in (
+                            "order_id", "kind", "intent", "subject", "status", "revision", "next"
+                        )}}
+        return [items[key] for key in page if key in items]
 
     def template_tags(self, kind, defaults=()):
         if self.access.directory:
@@ -212,10 +230,34 @@ class WorkService(SubOrders):
             ],
         }
 
-    def catalogue(self, connector_labels=None, *, actor=None, verified_tools=None):
+    def visible_template_count(self, actor, *, access=None):
+        return len((access or self.access).template_scope(actor, self.registry.kinds()))
+
+    def catalogue(self, connector_labels=None, *, actor=None, verified_tools=None, summary=False):
+        return self.catalogue_page(connector_labels, actor=actor, verified_tools=verified_tools, summary=summary)["templates"]
+
+    def catalogue_page(self, connector_labels=None, *, actor=None, access=None, verified_tools=None,
+                       query="", kind=None, offset=0, limit=None, summary=False):
+        packs = [p for p in self.registry if not kind or p.kind == kind]
+        scope = (access or self.access).template_scope(actor, (p.kind for p in packs))
+        terms = query.casefold().split()
         items = []
-        for p in self.registry:
-            if actor is not None and not self.access.can_access_template(actor, p.kind):
+        total = 0
+        for p in packs:
+            if p.kind not in scope:
+                continue
+            rule = scope[p.kind]
+            tags = rule.get("tags", list(p.tags))
+            if terms:
+                haystack = " ".join((p.kind, p.domain, p.title, p.trigger_hint, *tags)).casefold()
+                if not all(term in haystack for term in terms):
+                    continue
+            total += 1
+            if total <= offset or (limit is not None and len(items) >= limit):
+                continue
+            if summary:
+                items.append(dict(kind=p.kind, title=p.title, version=p.version, domain=p.domain, tags=tags,
+                                  visibility=p.visibility, trigger_hint=p.trigger_hint, opening_fields=list(p.opening_fields)))
                 continue
             routes = list(p.routes or ())
             chosen = self._preview_route(p)
@@ -239,14 +281,14 @@ class WorkService(SubOrders):
                     title=p.title,
                     version=p.version,
                     route_count=len(routes), route_lengths={r.id:len(r.steps) for r in routes},
-                    access_mode=self.access.directory.template_policy(p.kind)["access_mode"] if self.access.directory else "all",
+                    access_mode=rule.get("access_mode", "all"),
                     route_labels=p.route_labels or {r.id: r.label for r in routes},
                     default_route_label=(p.route_labels.get(chosen.id) or chosen.label) if chosen else "",
                     lamps=lamps,
-                    **{**p.metadata(), "tags": self.template_tags(p.kind, p.tags)},
+                    **{**p.metadata(), "tags": tags},
                 )
             )
-        return items
+        return {"templates": items, "total": total, "more": offset + len(items) < total}
 
     def advance_captures(self, actor, kind, order_id):
         if not self.access.can_access_template(actor, kind):
@@ -394,7 +436,7 @@ class WorkService(SubOrders):
     def _lookup_brief(
         self, actor: str, order_id: str, *, kind: str | None = None, allow_enterprise: bool = False, is_admin: bool = False
     ) -> dict | None:
-        kinds = [kind] if kind else self.kinds()
+        kinds = [kind] if kind else self.candidate_kinds(order_id=order_id)
         for item_kind in kinds:
             try:
                 store = self.store(item_kind)
@@ -437,7 +479,7 @@ class WorkService(SubOrders):
         children: list[dict] = []
         from pulla.work import archive
 
-        for item_kind in self.kinds():
+        for item_kind in self.candidate_kinds(parents=[parent_id]):
             try:
                 store = self.store(item_kind)
             except Missing:
@@ -487,7 +529,7 @@ class WorkService(SubOrders):
     def orders_from_session(self, actor: str, session_id: str) -> list[tuple[str, str]]:
         """Return (kind, order_id) pairs opened from this session by actor."""
         found: list[tuple[str, str]] = []
-        for item_kind in self.kinds():
+        for item_kind in self.candidate_kinds(owner=actor):
             try:
                 store = self.store(item_kind)
             except Missing:
@@ -513,8 +555,9 @@ class WorkService(SubOrders):
             raise Forbidden("模板权限已变更，本人工单仅可查阅")
         return store
 
-    def put(self, actor, kind, order_id, slot, data=None, files=None, uploads=None, *, revision=None):
-        return self._mutate("put", actor, kind, order_id, slot, data=data, files=files, uploads=uploads, revision=revision)
+    def put(self, actor, kind, order_id, slot, data=None, files=None, uploads=None, *, revision=None, create_only=False):
+        return self._mutate("put", actor, kind, order_id, slot, data=data, files=files, uploads=uploads,
+                            revision=revision, create_only=create_only)
 
     def rename(self, actor, kind, order_id, subject, *, revision=None):
         self._mutate("rename", actor, kind, order_id, subject, revision=revision)
@@ -529,14 +572,14 @@ class WorkService(SubOrders):
     def close_step(self, actor, kind, order_id, step, reason=None, *, revision=None):
         return self._mutate("drop", actor, kind, order_id, step, reason, revision=revision)
 
-    def restore_step(self, actor, kind, order_id, step, reason=None):
-        return self._mutate("restore", actor, kind, order_id, step, reason)
+    def restore_step(self, actor, kind, order_id, step, reason=None, *, revision=None):
+        return self._mutate("restore", actor, kind, order_id, step, reason, revision=revision)
 
-    def capture(self, actor, kind, order_id, step, proposal=None):
-        return self._mutate("capture", actor, kind, order_id, step, proposal)
+    def capture(self, actor, kind, order_id, step, proposal=None, *, revision=None):
+        return self._mutate("capture", actor, kind, order_id, step, proposal, revision=revision)
 
-    def prepare_action(self, actor, kind, order_id, step, proposal, *, editing_token=None):
-        return self._mutate("prepare_action", actor, kind, order_id, step, proposal, editing_token=editing_token)
+    def prepare_action(self, actor, kind, order_id, step, proposal, *, editing_token=None, revision=None):
+        return self._mutate("prepare_action", actor, kind, order_id, step, proposal, editing_token=editing_token, revision=revision)
 
     def submit_action(self, actor, kind, order_id, step, *, token=None, user_confirmed=False, authorize_dispatch=None):
         return self._mutate("submit_action", actor, kind, order_id, step, token=token, user_confirmed=user_confirmed, authorize_dispatch=authorize_dispatch
@@ -566,7 +609,7 @@ class WorkService(SubOrders):
     def locate(self, actor, order_id):
         """Find which pack owns this order for this actor."""
         last = None
-        for kind in self.registry.kinds():
+        for kind in self.candidate_kinds(owner=actor, order_id=order_id):
             try:
                 return kind, self.read(actor, kind, order_id)
             except Missing as exc:

@@ -136,56 +136,28 @@ class SkillService:
         except Missing:
             return False
 
-    def _mandatory_items(self) -> list[dict]:
-        out = []
-        for meta in self.store.list_enterprise(include_disabled=False):
-            if not meta.get("mandatory") or not meta.get("current_version"):
+    def effective_pool(self, actor, *, name=None, bodies=True, counts=False):
+        accounts, versions = self.store.pool_snapshot(actor, name=name, bodies=bodies, counts=counts)
+        for key, published in versions.items():
+            if not published["mandatory"] or published["status"] != "published" or not published["version"]:
                 continue
-            try:
-                published = self.store.enterprise_version(meta["name"], meta["current_version"])
-            except Missing:
-                continue
-            out.append(
-                {
-                    "name": meta["name"],
-                    "source": "enterprise",
-                    "follow_latest": True,
-                    "pin_version": None,
-                    "version": published["version"],
-                    "title": published["title"],
-                    "description": published["description"],
-                    "body": published["body"],
-                    "enabled": True,
-                    "mandatory": True,
-                    "readonly": True,
-                    "unavailable": False,
-                    "forked_from": None,
-                }
-            )
-        return out
+            existing = accounts.pop(key, None)
+            yield {
+                **{k: published[k] for k in ("name", "version", "title", "description", "body", "file_count") if k in published},
+                "source": "enterprise", "follow_latest": True, "pin_version": None, "enabled": True,
+                "mandatory": True, "readonly": True, "unavailable": False, "forked_from": None,
+                **({"has_shadowed_personal": True} if existing and existing["source"] == "personal" else {}),
+            }
+        for record in accounts.values():
+            yield self._resolve(actor, record, versions=versions)
 
-    def inventory(self, actor: str) -> list[dict]:
+    def inventory(self, actor: str, *, name=None, bodies=True) -> list[dict]:
         items = []
-        seen = set()
-        usage = self.store.usage_summary(actor=actor)
-        account_rows = {r["name"]: r for r in self.store.list_account(actor)}
-        for mandatory in self._mandatory_items():
-            mandatory["file_count"] = len(self._file_index(actor, mandatory))
-            existing = account_rows.get(mandatory["name"])
-            if existing and existing.get("source") == "personal" and (existing.get("body") or "").strip():
-                mandatory["has_shadowed_personal"] = True
-            stat = usage.get(mandatory["name"])
-            mandatory["usage_count"] = stat["loads"] if stat else 0
-            mandatory["completed_orders"] = stat["completed_orders"] if stat else 0
-            mandatory["last_used_at"] = stat["last_used_at"] if stat else None
-            items.append(mandatory)
-            seen.add(mandatory["name"])
-        for record in account_rows.values():
-            if record["name"] in seen:
-                continue
-            item = self._resolve(actor, record)
-            item["file_count"] = len(self._file_index(actor, item))
-            stat = usage.get(item["name"])
+        usage = self.store.usage_summary(actor=actor, by_source=True)
+        for item in self.effective_pool(actor, name=name, bodies=bodies, counts=True):
+            if not bodies:
+                item.pop("body", None)
+            stat = usage.get((item["name"], item["source"]))
             if item.get("source") == "enterprise":
                 item["completed_orders"] = stat["completed_orders"] if stat else 0
             item["usage_count"] = stat["loads"] if stat else 0
@@ -205,15 +177,6 @@ class SkillService:
         meta = self.store.enterprise_meta(name)
         if meta["status"] != "published":
             raise Conflict("这个企业技能已停用，不能安装")
-        if not overwrite_personal:
-            try:
-                existing = self.store.get_account(actor, name)
-            except Missing:
-                existing = None
-            if existing and existing.get("source") == "personal" and (existing.get("body") or "").strip():
-                raise Conflict(
-                    f"你已有同名个人技能「{name}」，直接安装会覆盖个人原稿；请先改名保留个人版，或显式确认替换"
-                )
         if version is None and follow is None:
             follow = True
         if version is not None:
@@ -237,6 +200,7 @@ class SkillService:
                 "enabled": True,
                 "forked_from": None,
             },
+            protect_personal=overwrite_personal is not True,
         )
 
     def save_personal(
@@ -303,21 +267,8 @@ class SkillService:
 
     def resolve_effective(self, actor: str, name: str, *, require_enabled: bool = False) -> dict:
         """Single authoritative resolution: mandatory enterprise > account installed/personal."""
-        mandatory = next((m for m in self._mandatory_items() if m["name"] == name), None)
-        if mandatory is not None:
-            item = dict(mandatory)
-            try:
-                existing = self.store.get_account(actor, name)
-            except Missing:
-                existing = None
-            if existing and existing.get("source") == "personal" and (existing.get("body") or "").strip():
-                item["has_shadowed_personal"] = True
-            return item
-        record = self.store.get_account(actor, name)
-        if require_enabled and not record.get("enabled", True):
-            raise Missing("找不到本账号技能池中的该技能")
-        item = self._resolve(actor, record)
-        if require_enabled and item.get("unavailable"):
+        item = next(self.effective_pool(actor, name=name), None)
+        if not item or (require_enabled and (not item.get("enabled", True) or item.get("unavailable"))):
             raise Missing("找不到本账号技能池中的该技能")
         return item
 
@@ -332,14 +283,17 @@ class SkillService:
         return item
 
     def read_file(self, actor: str, name: str, path: str) -> dict:
+        return self.read_effective_file(actor, self._resolve_for_view(actor, name), path)
+
+    def read_effective_file(self, actor, item, path):
+        # Use the exact version whose metadata was returned; never resolve 'latest' twice.
         path = bundle.clean_path(path)
-        item = self._resolve_for_view(actor, name)
-        return self._read_file_content(item, self._files_of(actor, item), path)
+        files = {} if path == bundle.SKILL_FILE else self._files_of(actor, item, path=path)
+        return self._read_file_content(item, files, path)
 
     def read_enterprise_file(self, actor: str, name: str, path: str, version: int | None = None) -> dict:
-        path = bundle.clean_path(path)
         item = self.enterprise(actor, name, version)
-        return self._read_file_content(item, self._files_of(actor, item), path)
+        return self.read_effective_file(actor, item, path)
 
     @staticmethod
     def _read_file_content(item: dict, files: dict[str, bytes], path: str) -> dict:
@@ -593,11 +547,11 @@ class SkillService:
             raise ValueError("技能文件总大小超限")
         return out
 
-    def _files_of(self, actor: str, item: dict) -> dict[str, bytes]:
+    def _files_of(self, actor: str, item: dict, *, path=None) -> dict[str, bytes]:
         if item.get("source") == "personal":
-            return self.store.files("account", actor, item["name"])
+            return self.store.files("account", actor, item["name"], path=path)
         if item.get("version"):
-            return self.store.files("enterprise", "", item["name"], item["version"])
+            return self.store.files("enterprise", "", item["name"], item["version"], path=path)
         return {}
 
     def _file_index(self, actor: str, item: dict) -> list[dict]:
@@ -607,7 +561,7 @@ class SkillService:
             return self.store.file_index("enterprise", "", item["name"], item["version"])
         return []
 
-    def resolve_all(self, actor: str, *, workspace=None, include_builtins: bool = True) -> list[dict]:
+    def resolve_all(self, actor: str, *, workspace=None, include_builtins: bool = True, bodies=True, name=None, counts=False) -> list[dict]:
         """Effective skills for a session: enabled account skills, workspace drafts,
         and read-only platform built-in skills (lowest precedence)."""
         from pulla.skills.builtins import load_builtin_skills
@@ -617,29 +571,18 @@ class SkillService:
             drafts = workspace.draft_skills()
         items = []
         seen = set()
-        for mandatory in self._mandatory_items():
-            items.append(mandatory)
-            seen.add(mandatory["name"])
-        for record in self.store.list_account(actor):
-            if record["name"] in seen or not record["enabled"]:
-                continue
-            resolved = self._resolve(actor, record)
-            if resolved.get("unavailable"):
+        selected = name
+        for resolved in self.effective_pool(actor, bodies=bodies, name=selected, counts=counts):
+            if not resolved["enabled"] or resolved.get("unavailable"):
                 continue
             name = resolved["name"]
-            if name in drafts:
-                parsed = parse_skill(drafts[name])
-                resolved = {
-                    **resolved,
-                    "body": drafts[name],
-                    "title": parsed["title"] or resolved.get("title") or name,
-                    "description": parsed["description"] or resolved.get("description") or "",
-                    "override": "workspace",
-                }
+            if name in drafts and not resolved.get("mandatory"):
+                # Resolve the draft below, without inheriting the other source's version or files.
+                continue
             items.append(resolved)
             seen.add(name)
         for name, body in drafts.items():
-            if name in seen:
+            if name in seen or (selected is not None and name != selected):
                 continue
             parsed = parse_skill(body)
             items.append(
@@ -660,26 +603,30 @@ class SkillService:
                 if item["name"] not in seen:
                     items.append(dict(item))
                     seen.add(item["name"])
+        if selected is not None:
+            items = [item for item in items if item["name"] == selected]
         return items
 
-    def work_skills(self, actor, view, *, workspace=None):
-        from pulla.skills.parse import parse_skill
-        available = {s["name"]: s for s in self.resolve_all(actor, workspace=workspace)}
+    def session_catalogue(self, actor: str, *, workspace=None):
+        return self.resolve_all(actor, workspace=workspace, bodies=False)
+
+    def work_skills(self, actor, view, *, workspace=None, effective=None, bodies=True):
+        if effective is None:
+            effective = self.resolve_all(actor, workspace=workspace, bodies=bodies)
+        available = {s["name"]: s for s in effective}
         inline = view.get("starter_skill_draft") or {}
         if inline.get("name") and inline.get("body"):
             available.setdefault(inline["name"], dict(inline, source="template", title=inline["name"], version=view.get("template_version")))
         names = list(view.get("starter_skills") or []) + self.store.ranked_for(view["kind"])
-        for meta in self.store.list_enterprise(include_disabled=False):
-            item = self.store.enterprise_version(meta["name"], meta["current_version"])
-            if view["kind"] in parse_skill(item["body"])["work_kinds"]:
-                names.append(meta["name"])
-            if meta["name"] in names:
-                available.setdefault(meta["name"], {**item, "source": "enterprise"})
+        linked, versions = self.store.work_versions(view["kind"], names, bodies=bodies)
+        names.extend(linked)
+        for item in versions:
+            available.setdefault(item["name"], {**item, "source": "enterprise"})
         return [available[name] for name in dict.fromkeys(names) if name in available]
 
     def materialize(self, actor: str, workspace) -> list[dict]:
         """Copy resolved account skills into a read-only session folder. Drafts are left in place."""
-        effective = self.resolve_all(actor, workspace=workspace)
+        effective = self.resolve_all(actor, workspace=workspace, counts=True)
         root = workspace.root / ".pulla" / "skills"
         if root.exists():
             for child in root.iterdir():
@@ -709,7 +656,8 @@ class SkillService:
             except OSError:
                 pass
             helper_paths = []
-            for rel, data in self._files_of(actor, item).items():
+            helpers = self._files_of(actor, item) if item.get("file_count") else {}
+            for rel, data in helpers.items():
                 target = dest.parent / bundle.clean_path(rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
@@ -730,12 +678,12 @@ class SkillService:
         return snapshot
 
     def read_body(self, actor: str, name: str, *, workspace=None) -> dict:
-        for item in self.resolve_all(actor, workspace=workspace):
+        for item in self.resolve_all(actor, workspace=workspace, name=name):
             if item["name"] == name:
                 return item
         raise Missing("这场会话里没有这个技能")
 
-    def _resolve(self, actor: str, record: dict) -> dict:
+    def _resolve(self, actor: str, record: dict, *, versions=None) -> dict:
         item = dict(record)
         if item["source"] == "personal":
             parsed = parse_skill(item.get("body") or "")
@@ -745,8 +693,8 @@ class SkillService:
             item["unavailable"] = False
             return item
         try:
-            meta = self.store.enterprise_meta(item["name"])
-        except Missing:
+            meta = self.store.enterprise_meta(item["name"]) if versions is None else versions[item["name"]]
+        except (Missing, KeyError):
             item["unavailable"] = True
             item["reason"] = "企业技能已经不在池里"
             return item
@@ -754,19 +702,21 @@ class SkillService:
             item["unavailable"] = True
             item["reason"] = "企业技能已停用"
             return item
-        version = item.get("pin_version") if not item.get("follow_latest") else meta["current_version"]
-        if item.get("follow_latest"):
-            version = meta["current_version"]
+        version = meta["current_version"] if item.get("follow_latest") else item.get("pin_version")
         if not version:
             item["unavailable"] = True
             item["reason"] = "还没有可跟随的企业版本"
             return item
         try:
-            published = self.store.enterprise_version(item["name"], version)
+            published = self.store.enterprise_version(item["name"], version) if versions is None else meta
+            if published.get("version") != version:
+                raise Missing("没有这个企业技能版本")
         except Missing:
             item["unavailable"] = True
             item["reason"] = f"钉住的版本 {version} 不存在"
             return item
+        if "file_count" in published:
+            item["file_count"] = published["file_count"]
         item["body"] = published["body"]
         item["version"] = published["version"]
         item["title"] = published["title"]

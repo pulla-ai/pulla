@@ -149,6 +149,7 @@ class HarnessApp:
             Route("/api/sessions/{session_id}", self.get_session),
             Route("/api/sessions/{session_id}", self.patch_session, methods=["PATCH"]),
             Route("/api/sessions/{session_id}", self.delete_session, methods=["DELETE"]),
+            Route("/api/sessions/{session_id}/messages", self.list_messages),
             Route("/api/sessions/{session_id}/messages", self.post_message, methods=["POST"]),
             Route("/api/sessions/{session_id}/turns/{turn_id}/events", self.turn_events, methods=["GET"]),
             Route("/api/sessions/{session_id}/turns/{turn_id}/stop", self.stop_turn, methods=["POST"]),
@@ -348,7 +349,7 @@ class HarnessApp:
     async def list_sessions(self, request):
         query = (request.query_params.get("q") or "").strip()
         source = (request.query_params.get("source") or "").strip() or None
-        return _ok({"sessions": self.sessions.list(self._actor(request), query=query, source=source)})
+        return _ok({"sessions": await run_in_threadpool(self.sessions.list, self._actor(request), query=query, source=source)})
 
     async def rewind_session(self, request):
         payload = await _json(request)
@@ -378,7 +379,17 @@ class HarnessApp:
         return _ok(created, 201)
 
     async def get_session(self, request):
-        return _ok(await run_in_threadpool(self.sessions.get, self._actor(request), request.path_params["session_id"]))
+        raw = request.query_params.get("message_limit")
+        limit = max(1, min(200, int(raw))) if raw is not None else None
+        return _ok(await run_in_threadpool(self.sessions.get, self._actor(request), request.path_params["session_id"],
+                                           message_limit=limit))
+
+    async def list_messages(self, request):
+        query = request.query_params
+        before = int(query["before"]) if "before" in query else None
+        limit = max(1, min(200, int(query.get("limit", "48"))))
+        return _ok(await run_in_threadpool(self.sessions.store.message_page, self._actor(request),
+                                           request.path_params["session_id"], before=before, limit=limit))
 
     async def session_permission(self, request):
         actor, sid = self._actor(request), request.path_params["session_id"]
@@ -587,7 +598,7 @@ class HarnessApp:
     async def list_works(self, request):
         if self.work is None:
             return _ok({"works": []})
-        return _ok({"works": self.work.list_for(self._actor(request), kind=request.query_params.get("kind"))})
+        return _ok({"works": await run_in_threadpool(self.work.list_for, self._actor(request), kind=request.query_params.get("kind"))})
 
     async def get_work(self, request):
         if self.work is None:
@@ -627,7 +638,7 @@ class HarnessApp:
         actor = self._actor(request)
         sid = request.path_params["session_id"]
         workspace = self.sessions.workspace(actor, sid)
-        builder = self.sessions.store.get(actor,sid).get("builder_id")
+        builder = self.sessions.store.get(actor, sid, message_limit=0).get("builder_id")
         async with request.form(max_part_size=65536, max_files=1, max_fields=8) as form:
             upload = form.get('file')
             if upload is None or not hasattr(upload, 'file'):
@@ -659,15 +670,16 @@ class HarnessApp:
         return _ok(self.sessions.delete_file(self._actor(request), request.path_params["session_id"], request.path_params["path"]))
 
     async def list_skills(self, request):
-        return _ok({"skills": self.skills.inventory(self._actor(request))})
+        return _ok({"skills": await run_in_threadpool(self.skills.inventory, self._actor(request),
+                                                       bodies=request.query_params.get("summary") != "1")})
 
     async def get_skill(self, request):
         actor = self._actor(request)
         name = request.path_params["name"]
-        item = next((s for s in self.skills.inventory(actor) if s["name"] == name), None)
-        if not item:
+        matches = await run_in_threadpool(self.skills.inventory, actor, name=name)
+        if not matches:
             raise Missing("账号下没有这个技能")
-        return _ok(item)
+        return _ok(matches[0])
 
     async def save_skill(self, request):
         payload = await _json(request)
@@ -699,7 +711,9 @@ class HarnessApp:
         payload = await _json(request)
         version = payload.get("version")
         follow = payload.get("follow")
-        overwrite = bool(payload.get("overwrite_personal"))
+        overwrite = payload.get("overwrite_personal", False)
+        if not isinstance(overwrite, bool):
+            raise ValueError("overwrite_personal 必须是布尔值，只有明确传入 true 才会替换个人原稿")
         return _ok(
             self.skills.install(
                 self._actor(request),
@@ -954,7 +968,7 @@ class HarnessApp:
         choice = ((await _json(request)).get("preset") or "").strip()
         if choice and not any(item["id"] == choice for item in self.settings.session_choices(actor)):
             raise ValueError("这个模型不可用，请先在个人设置里配置")
-        self.sessions.store.get(actor, session_id)
+        self.sessions.store.require_session(actor, session_id)
         with self.sessions._lock:
             if session_id in self.sessions._running:
                 raise ValueError("当前回复结束或停止后可切换模型")

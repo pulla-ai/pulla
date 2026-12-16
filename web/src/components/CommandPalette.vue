@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { chatSearchKey } from "../utils/chatHistory";
 import { useRouter } from "vue-router";
 import { api, type ChatSessionSummary } from "../api";
 import { t } from "../i18n";
@@ -9,6 +10,7 @@ const router = useRouter();
 const open = ref(false);
 const query = ref("");
 const index = ref(0);
+const searchHit = inject(chatSearchKey, ref(null));
 const sessions = ref<ChatSessionSummary[]>([]);
 const input = ref<HTMLInputElement | null>(null);
 let timer: ReturnType<typeof setTimeout> | null = null;
@@ -51,7 +53,7 @@ const items = computed<Item[]>(() => {
     label: row.title || t("palette.untitledChat"),
     hint: row.match || t("palette.chatHint"),
     go: () => {
-      if (q) sessionStorage.setItem("pulla.searchHit", JSON.stringify({ id: row.id, q: query.value.trim() }));
+      searchHit.value = q && row.match ? { id: row.id, q: query.value.trim() } : null;
       router.push(`/chat/${row.id}`);
     },
   }));

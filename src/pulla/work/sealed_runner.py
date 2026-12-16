@@ -43,6 +43,7 @@ _INLINE_SLOT_FILES: ContextVar[dict[str, dict[str, bytes]] | None] = ContextVar(
     "pulla_sealed_inline_slot_files", default=None
 )
 _RECONCILE_TARGET: ContextVar[dict[str, Any] | None] = ContextVar("pulla_reconcile_target", default=None)
+_DISPATCH_BASE: ContextVar[tuple[object, str | None] | None] = ContextVar("pulla_dispatch_base", default=None)
 
 
 def host_python_isolated_allowed(environ=None) -> bool:
@@ -567,6 +568,28 @@ class SealedHandler:
                 self._http_url(config, "reconcile")
         return values
 
+    @contextmanager
+    def pin_dispatch(self):
+        # Handlers are shared between orders. Resolve the live base once per dispatch,
+        # before fingerprint validation, without changing another request's handler.
+        spec = self.spec
+        relative = spec.get("relative_endpoint") or spec.get("relative_reconcile_endpoint")
+        if not self.production_base or not (relative or spec["driver"] == "python_isolated"):
+            yield
+            return
+        base = self.production_base(spec["connector_tool"])
+        token = _DISPATCH_BASE.set((self, base))
+        try:
+            yield
+        finally:
+            _DISPATCH_BASE.reset(token)
+
+    def _production_base(self):
+        pinned = _DISPATCH_BASE.get()
+        if pinned is not None and pinned[0] is self:
+            return pinned[1]
+        return self.production_base(self.spec["connector_tool"])
+
     def bind_execute(self, doc):
         # Confirm and dispatch with the same in-memory credentials, even during rotation.
         return partial(self.execute, credentials=self.check_environment(actor=doc["owner"]))
@@ -748,10 +771,10 @@ class SealedHandler:
             raise Conflict("未声明 allowed_hosts 白名单，禁止发起外部 HTTP 请求")
         base = (self.spec.get("base_urls") or {}).get(self.environment)
         pinned_target = _RECONCILE_TARGET.get()
-        if pinned_target and pinned_target.get("base_url") and not urlsplit(url).scheme:
+        if pinned_target and "base_url" in pinned_target and not urlsplit(url).scheme:
             base = pinned_target["base_url"]
         elif self.production_base and not urlsplit(url).scheme:
-            base = self.production_base(self.spec["connector_tool"]) or base
+            base = self._production_base() or base
         if base:
             url = urljoin(base.rstrip("/") + "/", url.lstrip("/")) if not urlsplit(url).scheme else url
         url = _interpolate_template(url, {}, credentials if use_credentials else {}, request_id, url_encode=True)[0]
@@ -971,7 +994,7 @@ class SealedHandler:
         main = "capture" if self.spec["kind"] == "capture" else "execute"
         relative = self.spec.get("relative_reconcile_endpoint") if phase == "reconcile" else self.spec.get("relative_endpoint") if phase == main else None
         if self.production_base and relative:
-            base = self.production_base(self.spec["connector_tool"])
+            base = self._production_base()
             if base:
                 url = urljoin(base.rstrip("/") + "/", relative.lstrip("/"))
         if not url:
@@ -998,10 +1021,10 @@ class SealedHandler:
                 url = (config.get(self.environment) or {}).get(phase) or ""
             summary["url"] = url
             summary["method"] = self.http_method(config, phase)
-        elif driver == "python_isolated":
+        if driver == "python_isolated":
             base = (spec.get("base_urls") or {}).get(self.environment) or ""
             if self.production_base and spec.get("connector_tool"):
-                base = self.production_base(spec["connector_tool"]) or base
+                base = self._production_base() or base
             summary["base_url"] = base
             summary["allowed_hosts"] = self._allowed_hosts()
         elif driver == "mcp_sealed":

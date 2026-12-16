@@ -274,8 +274,6 @@ export const studioZh = {
   "studio.board.metaVisibility": "归档可见性",
   "studio.board.visEnterprise": "企业内只读归档",
   "studio.board.visPrivate": "仅办理人与管理员可见",
-  "studio.board.visEnterpriseExplain": "工单归档后，所有拥有本模板使用权的成员（及对应管理员）可检索并查看归档原件，不含对话全文。",
-  "studio.board.visPrivateExplain": "私密归档：归档后仅发起人本人与总管理员可见；即使同组同事有模板发起权，也无法从企业归档搜到彼此工单。",
   "studio.board.fileModeAny": "任意真实原件",
   "studio.board.fileModeExt": "指定格式后缀",
   "studio.board.fileModeNamed": "指定文件名",

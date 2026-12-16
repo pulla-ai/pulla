@@ -24,11 +24,11 @@ const error = ref("");
 const optionsLoading = ref(false);
 const busy = ref(false);
 // The second card can arrive after the first has mounted during a streamed reply.
-const fetchedModelConfigured = ref(true);
+const fetchedModelConfigured = ref(false);
 const hasModel = computed(() => (props.modelConfigured !== undefined ? props.modelConfigured : fetchedModelConfigured.value));
 const chosenMode = ref<boolean>();
 const useAssistant = computed({
-  get: () => chosenMode.value ?? (!props.batch && hasModel.value),
+  get: () => hasModel.value && (chosenMode.value ?? !props.batch),
   set: (value: boolean) => { chosenMode.value = value; },
 });
 const highlights = ref<string[]>([]);
@@ -95,7 +95,9 @@ onMounted(async () => {
     api.me().then(r => { fetchedModelConfigured.value = r.model_configured !== false; }).catch(() => {});
   }
   try {
-    items.value = props.draftPreview ? [props.draftPreview.template] : (await request<{ templates: CatalogueItem[] }>("/api/work/templates")).templates;
+    const kindFilter = props.launch && props.initialKind ? `&kind=${encodeURIComponent(props.initialKind)}` : "";
+    items.value = props.draftPreview ? [props.draftPreview.template] :
+      (await request<{ templates: CatalogueItem[] }>(`/api/work/templates?summary=1${kindFilter}`)).templates;
     kind.value ||= props.initialKind || items.value[0]?.kind || "";
     if (kind.value && !chosen.value) error.value = t("work.opening.unavailable");
   } catch (e) { error.value = e instanceof Error ? e.message : t("work.operationFailed"); }
@@ -251,7 +253,11 @@ async function act(action: "open" | "cancel") {
       <ul class="opening-deliverables">
         <li v-for="(stepId, idx) in preview.steps" :key="stepId">
           <b>{{ idx + 1 }}</b>
-          <strong>{{ preview.labels?.[stepId] || stepId }}</strong>
+          <strong>{{ preview.labels?.[stepId] || stepId }}
+            <small v-if="preview.optional_steps?.includes(stepId)" class="tag">{{ t('work.track.badgeOptional') }}</small>
+            <small v-if="preview.action_steps?.includes(stepId)" class="tag">{{ t('work.miniStrip.kindAction') }}</small>
+            <small v-else-if="preview.confirm_steps?.includes(stepId)" class="tag">{{ t('work.track.badgeConfirm') }}</small>
+          </strong>
           <span>{{ describeFiles(preview.expected_files?.[stepId] || [], t("work.filesOr"), t("work.listSep"), t("work.anyFileLabel")) }}</span>
         </li>
       </ul>
@@ -264,13 +270,16 @@ async function act(action: "open" | "cancel") {
 
     </div>
     <div v-if="!draftPreview" class="opening-foot">
+      <p v-if="preview && !optionsLoading" class="opening-scope">
+        {{ t(preview.visibility === 'private' ? 'work.opening.privateScope' : 'work.opening.sharedScope') }}
+      </p>
       <div class="assist-toggle">
         <label><input type="radio" name="after-open" v-model="useAssistant" :value="true" :disabled="!hasModel" />{{ t("work.autoContinue") }}</label>
         <label><input type="radio" name="after-open" v-model="useAssistant" :value="false" />{{ t("work.manualContinue") }}</label>
       </div>
       <small v-if="!hasModel" class="opening-missing">
         {{ t("work.opening.noModelManualHint") }}
-        <RouterLink to="/me/settings">{{ t("work.opening.configureModelLink") }}</RouterLink>
+        <RouterLink to="/me/settings?tab=model">{{ t("work.opening.configureModelLink") }}</RouterLink>
       </small>
       <small v-if="missing.length" class="opening-missing">{{ t("work.opening.stillMissing", { labels: missing.map(f => f.label).join(t("work.listSep")) }) }}</small>
       <button class="btn ghost" type="button" @click="act('cancel')">
@@ -287,6 +296,7 @@ async function act(action: "open" | "cancel") {
 .assist-toggle { display:flex; flex-wrap:wrap; gap:4px 14px; flex:1 0 100%; font-size:12px; }
 .assist-toggle label { display:flex; gap:5px; align-items:center; cursor:pointer; padding-block:3px; }
 .assist-toggle input { margin:0; accent-color:var(--ink); }
+.opening-scope { flex: 1 0 100%; font-size: 12px; line-height: 1.5; color: var(--muted); margin: 0; }
 .opening-foot { flex-wrap:wrap; }
 
 .opening-deliverables { list-style: none; padding: 0; margin: 12px 0 0; }

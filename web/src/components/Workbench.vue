@@ -24,7 +24,7 @@ const panelWidth = ref(Number(localStorage.getItem("pulla.workbench.width")) || 
 const browserSeen = ref(false);
 const workSeen = ref(false);
 const admin = ref(false);
-const modelConfigured = ref(true);
+const modelConfigured = ref(false);
 const hasModel = computed(() => (session.value ? session.value.model_configured !== false : modelConfigured.value));
 const opening = ref(false);
 const preselectedTemplate = ref("");
@@ -117,12 +117,12 @@ async function resumeLinkedOrder() {
   const target = typeof route.query.workOrder === "string" ? route.query.workOrder : "";
   const targetKind = typeof route.query.workKind === "string" ? route.query.workKind : "";
   if (!target || session.value?.id !== props.sessionId) return;
-  if (session.value?.work_id === target) {
+  if (!viewingDraft.value && session.value?.work_id === target && (!targetKind || targetKind === session.value.work_kind)) {
     show("work");
     void router.replace({ path: route.path });
     return;
   }
-  const entry = queue.value.find(c => c.order_id === target);
+  const entry = queue.value.find(c => c.order_id === target && (!targetKind || c.kind === targetKind));
   if (!entry || session.value?.active_turn_id) {
     const reason = session.value?.active_turn_id ? "busy" : "unbound";
     void router.replace({
@@ -131,10 +131,12 @@ async function resumeLinkedOrder() {
     });
     return;
   }
+  const sid = props.sessionId;
   resumingTarget.value = true;
   try {
     const ok = await selectEntry(entry.id);
-    if (ok && session.value?.id === props.sessionId && session.value?.work_id === target) {
+    if (sid !== props.sessionId || route.query.workOrder !== target) return;
+    if (ok && session.value?.id === sid && session.value?.work_id === target) {
       show("work");
       void router.replace({ path: route.path });
     } else {
@@ -297,9 +299,10 @@ function updated(detail: ChatSessionDetail) {
     queued = false;
     void openWorkbench();
   }
-  if (!old || detail.updated_at !== old.updated_at || detail.title !== old.title ||
+  // SessionList already loads on mount and when the active session changes.
+  if (old && (detail.updated_at !== old.updated_at || detail.title !== old.title ||
       detail.work_id !== old.work_id || detail.work_kind !== old.work_kind ||
-      detail.work?.status !== old.work?.status || detail.work?.subject !== old.work?.subject) emit("changed");
+      detail.work?.status !== old.work?.status || detail.work?.subject !== old.work?.subject)) emit("changed");
 }
 
 async function sync() {
@@ -397,7 +400,8 @@ async function design() {
 
 async function bind(w: WorkSummary) {
   try {
-    updated(await api.bindWork(props.sessionId, w.kind, w.order_id || w.id || ""));
+    await api.bindWork(props.sessionId, w.kind, w.order_id || w.id || "");
+    await sync();
   } catch (e) {
     error.value = e instanceof Error ? e.message : t("work.operationFailed");
   }
@@ -443,6 +447,7 @@ onUnmounted(() => {
   <main class="shell chat-shell">
     <SessionPane
       :opening-in-panel="active === 'work'"
+      :switching-work="resumingTarget || selecting"
       :opening-launch-key="launchKey" :opening-template="launchMeta" :opening-kind="launchKind"
       :create-opening-session="launchKind ? createOpeningSession : undefined" :save-opening-edits="saveOpeningEdits"
       ref="pane"
@@ -549,7 +554,7 @@ onUnmounted(() => {
         <p v-if="focusNotice && work?.steps" class="notice-bar" role="status">{{ focusNotice }}</p>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
         <LampTrack
-          v-if="work?.steps"
+          v-if="work?.steps && !resumingTarget"
           :order="work"
           :key="work.order_id" :running="continuing || selecting || resumingTarget || !!session?.active_turn_id"
           :model-configured="hasModel"
@@ -573,7 +578,7 @@ onUnmounted(() => {
           @changed="onOpeningChanged"
           @cancel="onOpeningCancel"
         />
-        <div v-else class="wb-empty-stack">
+        <div v-else-if="!resumingTarget" class="wb-empty-stack">
           <article class="wb-guide-card primary-guide">
             <h3>{{ t("work.workbench.startTitle") }}</h3>
             <p class="muted">{{ t("work.workbench.startDesc") }}</p>

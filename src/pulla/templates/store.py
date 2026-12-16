@@ -412,19 +412,20 @@ class TemplateStore(DatabaseStore):
         item["body"] = json.loads(item["body"])
         return item
 
-    def list_versions(self, db, template_id: str) -> list[dict]:
+    def list_versions(self, db, template_id: str, *, bodies=True) -> list[dict]:
         row = self._load(db, template_id)
         if not row["kind"]:
             return []
+        fields = "kind,version,template_id,published_at,published_by" + (",body" if bodies else "")
         rows = db.execute(
-            "SELECT kind, version, template_id, published_at, published_by, body "
-            "FROM template_version WHERE template_id=? ORDER BY version DESC",
+            f"SELECT {fields} FROM template_version WHERE template_id=? ORDER BY version DESC",
             (template_id,),
         ).fetchall()
         result = []
         for item in rows:
             entry = dict(item)
-            entry["body"] = json.loads(entry["body"])
+            if bodies:
+                entry["body"] = json.loads(entry["body"])
             result.append(entry)
         return result
 

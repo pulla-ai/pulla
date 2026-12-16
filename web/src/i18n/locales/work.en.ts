@@ -26,8 +26,8 @@ export const workEn = {
   "work.outcome.fallback": "Includes self-reported evidence",
   "work.outcome.skipped": "Includes skipped steps",
   "work.outcome.child": "Sub-order · {text}",
-  "work.opening.privateDialogue": "After this private order is archived, its owner and authorized super admins can read all user and assistant messages in the source chat, including those before opening and after archiving. Deleting the chat preserves a snapshot.",
-  "work.opening.sharedDialogue": "After archiving, anyone with access to the order can read all user and assistant messages in the source chat, including those before opening and after archiving. Deleting the chat preserves a snapshot.",
+  "work.opening.privateDialogue": "Private archive: only the owner and authorized super admins can view the originals. If there is a source chat, they can read all user and assistant messages, including those before opening and after archiving. Deleting the chat preserves a snapshot.",
+  "work.opening.sharedDialogue": "Enterprise archive: members with template access can view the archived originals. If there is a source chat, they can read all user and assistant messages, including those before opening and after archiving. Deleting the chat preserves a snapshot.",
   "ledger.dialogueSnapshot": "These user and assistant messages were saved when the chat was deleted. They are independent of the order revision.",
   "ledger.dialogueLive": "All user and assistant messages to date are included, even those before opening or after archiving. Changing the order revision does not change the chat history.",
   "work.sub.simulate": "Simulate sub-order completion",
@@ -236,6 +236,8 @@ export const workEn = {
 
   // OpeningCard.vue
   "work.opening.title": "Confirm Work Order",
+  "work.opening.sharedScope": "Enterprise archive · Members with template access can read originals and the full source chat.",
+  "work.opening.privateScope": "Private archive · Only the owner and authorized super admins can read originals and the full source chat.",
   "work.opening.greeting": "Let's start “{title}”. What would you like to deliver? You can also drop in supporting files. I’ll fill in the opening details as we talk, ready for your review.",
   "work.opening.greetingRequired": "Let's start “{title}”. Tell me what you want to deliver and share {fields}. {optional}You can also drop in files. I’ll fill in the opening details as we talk.",
   "work.opening.greetingOptional": "If you have {fields}, you can include those too. ",
@@ -444,8 +446,6 @@ export const workEn = {
   "work.opening.configureModelLink": "Configure model →",
   "work.track.noModelManualHint": "No chat model configured yet — submit this step manually (or via external MCP).",
   "work.track.gateDeliveryLead": "Deliverables received. Review and decide whether to confirm:",
-  "work.track.archiveVisEnterprise": "Archive visibility: members with access to this template and admins can view archived originals (chat transcript excluded).",
-  "work.track.archiveVisPrivate": "Archive visibility: private — only the owner and super admins can view after archiving (chat transcript excluded).",
   "work.track.confirmComplete": "Confirm Complete",
   "work.track.returnReasonLabel": "Revision Reason",
   "work.track.returnReasonPlaceholder": "Explain what needs to be added or revised",

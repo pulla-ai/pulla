@@ -234,18 +234,18 @@ class SessionStore(SqliteStore):
                        updated_at=? WHERE actor=? AND id=? AND source='connector_studio'""", (cid, title or '', title or '', now(), actor, sid))
 
     def record_upload(self, actor: str, session_id: str, path: str):
-        self.get(actor, session_id)
+        self.require_session(actor, session_id)
         with self.tx() as db:
             db.execute('INSERT INTO session_upload(session_id,path) VALUES (?, ?) ON CONFLICT(session_id,path) DO UPDATE SET path=excluded.path', (session_id, path))
 
     def uploaded_files(self, actor: str, session_id: str) -> list[str]:
-        self.get(actor, session_id)
+        self.require_session(actor, session_id)
         with self.tx(write=False) as db:
             return [row[0] for row in db.execute(
                 'SELECT path FROM session_upload WHERE session_id=? ORDER BY rowid DESC', (session_id,))]
 
     def session_allows(self, actor: str, session_id: str) -> set[str]:
-        self.get(actor, session_id)
+        self.require_session(actor, session_id)
         with self.tx() as db:
             db.execute("CREATE TABLE IF NOT EXISTS session_allow (actor TEXT, session_id TEXT, key TEXT, PRIMARY KEY(actor, session_id, key))")
             return {row[0] for row in db.execute("SELECT key FROM session_allow WHERE actor=? AND session_id=?", (actor, session_id))}
@@ -327,7 +327,7 @@ class SessionStore(SqliteStore):
         return items
 
     def set_flags(self, actor: str, session_id: str, *, pinned=None, archived=None, builder_sandbox=None) -> None:
-        self.get(actor, session_id)
+        self.require_session(actor, session_id)
         with self.tx() as db:
             if pinned is not None:
                 db.execute("UPDATE chat_session SET pinned = ? WHERE id = ? AND actor = ?", (1 if pinned else 0, session_id, actor))
@@ -357,7 +357,7 @@ class SessionStore(SqliteStore):
     def work_context(self, actor, session_id):
         """Verify a binding without fetching dialogue, tools, or the full opening queue."""
         with self.tx(False) as db:
-            row = db.execute("SELECT work_id,work_kind,work_card,workspace,source FROM chat_session "
+            row = db.execute("SELECT id,work_id,work_kind,work_card,workspace,source FROM chat_session "
                              "WHERE actor=? AND id=?", (actor, session_id)).fetchone()
         if not row:
             raise Missing("没有这个会话")
@@ -365,7 +365,33 @@ class SessionStore(SqliteStore):
             self.connector_guard(actor)
         return {**dict(row), "work_card": load(row["work_card"], None)}
 
-    def get(self, actor: str, session_id: str) -> dict:
+    @staticmethod
+    def _message_page(db, sid, *, limit=None, before=None):
+        if limit == 0:
+            return {"messages": []}  # metadata-only read
+        sql = "SELECT seq,role,body,created_at FROM chat_message WHERE session_id=?"
+        args = [sid]
+        if before is not None:
+            sql += " AND seq<?"
+            args.append(before)
+        sql += " ORDER BY seq"
+        if limit is not None:
+            sql += " DESC LIMIT ?"
+            args.append(limit + 1)
+        rows = db.execute(sql, args).fetchall()
+        page = {}
+        if limit is not None:
+            page["has_older_messages"] = len(rows) > limit
+            rows = reversed(rows[:limit])
+        page["messages"] = [{**dict(row), "body": load(row["body"], {})} for row in rows]
+        return page
+
+    def message_page(self, actor, session_id, *, before, limit):
+        self.require_session(actor, session_id)
+        with self.tx(False) as db:
+            return self._message_page(db, session_id, before=before, limit=limit)
+
+    def get(self, actor: str, session_id: str, *, message_limit=None) -> dict:
         with self.tx(write=False) as db:
             row = db.execute(
                 "SELECT * FROM chat_session WHERE id = ? AND actor = ?",
@@ -376,22 +402,15 @@ class SessionStore(SqliteStore):
             item = row_dict(row)
             if item.get("source") == "connector_studio" and self.connector_guard:
                 self.connector_guard(actor)
-            messages = db.execute(
-                "SELECT seq, role, body, created_at FROM chat_message WHERE session_id = ? ORDER BY seq",
-                (session_id,),
-            ).fetchall()
+            item.update(self._message_page(db, session_id, limit=message_limit))
         item["work_card"] = load(item.get("work_card"), None)
         item["last_freeze"] = load(item.get("last_freeze"), None)
         item["work_queue"] = load(item.get("work_queue"), [])
         item["work_suggestion"] = load(item.get("work_suggestion"), None)
-        item["messages"] = [
-            {"seq": m["seq"], "role": m["role"], "body": load(m["body"], {}), "created_at": m["created_at"]}
-            for m in messages
-        ]
         return item
 
     def rename(self, actor: str, session_id: str, title: str) -> dict:
-        self.get(actor, session_id)
+        self.require_session(actor, session_id)
         title = (title or "").strip()
         if not title:
             raise ValueError("请填写标题")
@@ -510,7 +529,7 @@ class SessionStore(SqliteStore):
             )
 
     def set_sdk_session(self, actor: str, session_id: str, sdk_session_id: str | None, runtime: str | None = None):
-        self.get(actor, session_id)
+        self.require_session(actor, session_id)
         with self.tx() as db:
             if runtime:
                 db.execute(
@@ -524,7 +543,7 @@ class SessionStore(SqliteStore):
                 )
 
     def mark_browser_used(self, actor: str, session_id: str):
-        self.get(actor, session_id)
+        self.require_session(actor, session_id)
         with self.tx() as db:
             db.execute(
                 "UPDATE chat_session SET browser_used = 1, updated_at = ? WHERE id = ? AND actor = ?",
@@ -819,7 +838,7 @@ class SessionStore(SqliteStore):
             )
 
     def set_workspace(self, actor: str, session_id: str, workspace: str) -> None:
-        self.get(actor, session_id)
+        self.require_session(actor, session_id)
         with self.tx() as db:
             db.execute(
                 "UPDATE chat_session SET workspace = ?, updated_at = ? WHERE id = ? AND actor = ?",
@@ -829,7 +848,7 @@ class SessionStore(SqliteStore):
     def maybe_autotitle(self, actor: str, session_id: str, user: str, assistant: str) -> None:
         from pulla.sessions.title import suggest_title
 
-        item = self.get(actor, session_id)
+        item = self.get(actor, session_id, message_limit=0)
         if item.get("title_locked") or (item.get("source") or "chat") == "job":
             return
         current = (item.get("title") or "").strip()
@@ -898,7 +917,7 @@ class SessionStore(SqliteStore):
         return {"ok": True, "id": folder_id}
 
     def set_classification(self, actor: str, session_id: str, *, folder_id=None, tags=None, model_preset=None) -> None:
-        self.get(actor, session_id)
+        self.require_session(actor, session_id)
         fields = []
         values = []
         if folder_id is not None:
@@ -921,7 +940,7 @@ class SessionStore(SqliteStore):
             )
 
     def set_usage(self, actor: str, session_id: str, usage: dict) -> None:
-        self.get(actor, session_id)
+        self.require_session(actor, session_id)
         with self.tx() as db:
             db.execute(
                 "UPDATE chat_session SET usage = ? WHERE id = ? AND actor = ?",

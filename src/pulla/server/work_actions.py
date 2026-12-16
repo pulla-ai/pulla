@@ -28,7 +28,7 @@ def options(view):
 
 
 def available(board, actor, sid):
-    session = board.sessions.store.get(actor, sid)
+    session = board.sessions.store.get(actor, sid, message_limit=0)
     kind, oid = session.get("work_kind"), session.get("work_id")
     if (session.get("work_card") or {}).get("type") == "opening":
         kind = oid = None
@@ -41,7 +41,7 @@ def available(board, actor, sid):
 
 
 def propose(board, actor, sid, args):
-    session = board.sessions.store.get(actor, sid)
+    session = board.sessions.store.get(actor, sid, message_limit=0)
     action = args.get("action")
     kind = args.get("kind") or session.get("work_kind")
     oid = args.get("order_id") or session.get("work_id")
@@ -108,7 +108,7 @@ def suggestion_status(board, actor, session):
 
 def resolve(board, actor, sid, body):
     store = board.sessions.store
-    session = store.get(actor, sid)
+    session = store.get(actor, sid, message_limit=0)
     card = session.get("work_suggestion")
     if not card or card["id"] != body.get("id"):
         raise Conflict("建议已更新，请刷新")

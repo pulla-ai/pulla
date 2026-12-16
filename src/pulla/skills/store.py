@@ -5,12 +5,15 @@ from __future__ import annotations
 from hashlib import sha256
 
 from pulla import blobs
+from pulla.skills.parse import parse_skill
 from pulla.persist import table_columns
 from pulla.persist import SqliteStore, now, require_name, row_dict
 from pulla.work.errors import Conflict, Missing
 
 
 def _migrate_file_payloads(db):
+    if not hasattr(db, "raw"):
+        return
     db.execute("ALTER TABLE skill_file ADD COLUMN blob_sha text, ADD COLUMN byte_size bigint")
     db.execute("ALTER TABLE skill_file ALTER COLUMN data SET DEFAULT ''::bytea")
     while rows := db.execute("SELECT scope,owner,name,version,path,data FROM skill_file WHERE blob_sha IS NULL LIMIT 16").fetchall():
@@ -22,8 +25,23 @@ def _migrate_file_payloads(db):
     db.execute("ALTER TABLE skill_file ALTER COLUMN blob_sha SET NOT NULL, ALTER COLUMN byte_size SET NOT NULL")
 
 
+def _index_work_kinds(db, name, body):
+    db.execute("DELETE FROM current_skill_kind WHERE name=?", (name,))
+    for kind in set(parse_skill(body)["work_kinds"]):
+        db.execute("INSERT INTO current_skill_kind(name,work_kind) VALUES(?,?)", (name, kind))
+
+
+def _migrate_work_kinds(db):
+    db.execute("CREATE TABLE IF NOT EXISTS current_skill_kind(name TEXT, work_kind TEXT, PRIMARY KEY(name,work_kind))")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_skill_kind ON current_skill_kind(work_kind,name)")
+    for name, body in db.execute("SELECT m.name,v.body FROM enterprise_skill_meta m JOIN enterprise_skill_version v "
+                                 "ON v.name=m.name AND v.version=m.current_version"):
+        _index_work_kinds(db, name, body)
+
+
 class SkillStore(SqliteStore):
-    postgres_upgrades = (_migrate_file_payloads,)
+    # v2 was already used on PostgreSQL; keep migration numbering stable on upgrade.
+    schema_upgrades = (_migrate_file_payloads, _migrate_work_kinds)
 
     def initialize(self, db):
         if self._ready:
@@ -158,6 +176,7 @@ class SkillStore(SqliteStore):
                 """,
                 (name, version, title, description, mandatory_val, stamp),
             )
+            _index_work_kinds(db, name, body)
             for path, data in (files or {}).items():
                 self._write_file(db, "enterprise", "", name, version, path, data, stamp)
         return self.enterprise_version(name, version)
@@ -218,42 +237,28 @@ class SkillStore(SqliteStore):
                               "ORDER BY 2 DESC,1", (kind,))
             return [row[0] for row in rows]
 
-    def usage_summary(self, *, actor: str | None = None) -> dict[str, dict]:
-        with self.tx() as db:
-            if actor:
-                rows = db.execute(
-                    """
-                    SELECT skill_name,
-                           COUNT(*) AS loads,
-                           COUNT(DISTINCT CASE WHEN order_completed=1 AND ok=1 AND source=\'enterprise\' THEN order_id END) AS completed,
-                           SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END) AS ok_count,
-                           SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS fail_count,
-                           COUNT(DISTINCT actor) AS unique_actors,
-                           MAX(created_at) AS last_used_at
-                    FROM skill_usage
-                    WHERE actor = ?
-                    GROUP BY skill_name
-                    """,
-                    (actor,),
-                ).fetchall()
-            else:
-                rows = db.execute(
-                    """
-                    SELECT skill_name,
-                           COUNT(*) AS loads,
-                           COUNT(DISTINCT CASE WHEN order_completed=1 AND ok=1 AND source=\'enterprise\' THEN order_id END) AS completed,
-                           SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END) AS ok_count,
-                           SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS fail_count,
-                           COUNT(DISTINCT actor) AS unique_actors,
-                           MAX(created_at) AS last_used_at
-                    FROM skill_usage
-                    GROUP BY skill_name
-                    """
-                ).fetchall()
-        out: dict[str, dict] = {}
+    def usage_summary(self, *, actor: str | None = None, by_source=False) -> dict:
+        # Enterprise counters must not include a namesake personal skill or a workspace draft.
+        fields = "skill_name,source" if by_source else "skill_name"
+        predicate = "actor=?" if actor is not None else "source='enterprise'"
+        with self.tx(False) as db:
+            rows = db.execute(
+                f"""
+                SELECT {fields}, COUNT(*) AS loads,
+                       COUNT(DISTINCT CASE WHEN order_completed=1 AND ok=1 AND source='enterprise' THEN order_id END) AS completed,
+                       SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END) AS ok_count,
+                       SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS fail_count,
+                       COUNT(DISTINCT actor) AS unique_actors,
+                       MAX(created_at) AS last_used_at
+                FROM skill_usage WHERE {predicate} GROUP BY {fields}
+                """,
+                (actor,) if actor is not None else (),
+            ).fetchall()
+        out = {}
         for row in rows:
             loads = int(row["loads"] or 0)
-            out[row["skill_name"]] = {
+            key = (row["skill_name"], row["source"]) if by_source else row["skill_name"]
+            out[key] = {
                 "name": row["skill_name"],
                 "usage_count": loads, "completed_orders": row["completed"],
                 "loads": loads,
@@ -312,6 +317,52 @@ class SkillStore(SqliteStore):
         item["mandatory"] = bool(meta and meta["mandatory"])
         return item
 
+    def pool_snapshot(self, actor, *, name=None, bodies=True, counts=False):
+        """Read only the account's versions plus mandatory skills, never all historical bodies."""
+        account_body = 'a.body' if bodies else 'NULL AS body'
+        version_body = 'v.body' if bodies else 'NULL AS body'
+        personal_count = enterprise_count = ''
+        if counts:
+            personal_count = ", (SELECT count(*) FROM skill_file f WHERE f.scope='account' AND f.owner=a.actor AND f.name=a.name AND f.version=0) AS file_count"
+            enterprise_count = ", (SELECT count(*) FROM skill_file f WHERE f.scope='enterprise' AND f.owner='' AND f.name=v.name AND f.version=v.version) AS file_count"
+        args = (actor,) if name is None else (actor, name)
+        with self.tx(False) as db:
+            account = db.execute(
+                f"SELECT a.actor,a.name,a.source,a.follow_latest,a.pin_version,{account_body},a.title,a.description,"
+                f"a.enabled,a.forked_from,a.created_at,a.updated_at{personal_count} FROM account_skill a WHERE a.actor=? "
+                + ("AND a.name=? " if name is not None else "") + "ORDER BY a.updated_at DESC,a.name", args,
+            ).fetchall()
+            versions = db.execute(
+                f"SELECT m.name,m.current_version,m.mandatory,m.status,v.version,v.title,v.description,{version_body}"
+                f"{enterprise_count} FROM enterprise_skill_meta m "
+                "LEFT JOIN account_skill a ON a.actor=? AND a.name=m.name "
+                "LEFT JOIN enterprise_skill_version v ON v.name=m.name AND v.version=CASE "
+                "WHEN (m.mandatory=1 AND m.status='published') OR a.follow_latest=1 THEN m.current_version ELSE a.pin_version END "
+                "WHERE ((m.status='published' AND m.mandatory=1) OR a.source='enterprise') "
+                + ("AND m.name=? " if name is not None else "") + "ORDER BY m.updated_at DESC,m.name", args,
+            ).fetchall()
+        return ({r['name']: _account(r) for r in account}, {r['name']: dict(r) for r in versions})
+
+    def work_versions(self, kind, requested, *, bodies=True):
+        """Only hydrate versions referenced by the template, history, or indexed front matter."""
+        with self.tx(False) as db:
+            linked = [row[0] for row in db.execute(
+                "SELECT k.name FROM current_skill_kind k JOIN enterprise_skill_meta m ON k.name=m.name "
+                "WHERE k.work_kind=? AND m.status='published' ORDER BY m.mandatory DESC,m.updated_at DESC,m.name", (kind,)
+            )]
+            names = list(dict.fromkeys([*requested, *linked]))
+            result = []
+            for i in range(0, len(names), 500):
+                batch = names[i:i + 500]
+                fields = 'v.*' if bodies else 'v.name,v.version,v.title,v.description'
+                rows = db.execute(
+                    f"SELECT {fields},m.mandatory,m.status FROM enterprise_skill_meta m JOIN enterprise_skill_version v "
+                    "ON v.name=m.name AND v.version=m.current_version WHERE m.status='published' "
+                    f"AND m.name IN ({','.join('?' for _ in batch)})", batch,
+                )
+                result.extend({**dict(r), 'mandatory': bool(r['mandatory']), 'is_current': True} for r in rows)
+        return linked, result
+
     def list_enterprise(self, *, include_disabled=False) -> list[dict]:
         sql = "SELECT * FROM enterprise_skill_meta"
         if not include_disabled:
@@ -334,7 +385,7 @@ class SkillStore(SqliteStore):
             ).fetchall()
         return [row_dict(r) for r in rows]
 
-    def put_account(self, actor: str, record: dict) -> dict:
+    def put_account(self, actor: str, record: dict, *, protect_personal=False) -> dict:
         stamp = now()
         record = dict(record)
         record.setdefault("created_at", stamp)
@@ -342,6 +393,11 @@ class SkillStore(SqliteStore):
         record["actor"] = actor
         record["name"] = require_name(record["name"], label="技能名")
         with self.tx() as db:
+            if protect_personal and db.execute(
+                "SELECT 1 FROM account_skill WHERE actor=? AND name=? AND source='personal'",
+                (actor, record["name"]),
+            ).fetchone():
+                raise Conflict(f"你已有同名个人技能「{record['name']}」，直接安装会覆盖个人原稿；请先改名保留个人版，或显式确认替换")
             db.execute(
                 """
                 INSERT INTO account_skill(
@@ -442,12 +498,14 @@ class SkillStore(SqliteStore):
             if cur.rowcount == 0:
                 raise Missing("技能里没有这个文件")
 
-    def files(self, scope: str, owner: str, name: str, version: int = 0) -> dict[str, bytes]:
+    def files(self, scope: str, owner: str, name: str, version: int = 0, *, path=None) -> dict[str, bytes]:
         with self.tx(write=False) as db:
             field = "blob_sha" if hasattr(db, "raw") else "data"
+            args = (scope, owner, name, version)
             rows = db.execute(
-                f"SELECT path, {field} FROM skill_file WHERE scope = ? AND owner = ? AND name = ? AND version = ? ORDER BY path",
-                (scope, owner, name, version),
+                f"SELECT path, {field} FROM skill_file WHERE scope = ? AND owner = ? AND name = ? AND version = ? "
+                + ("ORDER BY path" if path is None else "AND path=?"),
+                args if path is None else (*args, path),
             ).fetchall()
             if field == "blob_sha":
                 return {path: blobs.path_for(db, digest).read_bytes() for path, digest in rows}

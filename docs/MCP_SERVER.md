@@ -11,6 +11,16 @@
 
 客户端对配置文件的格式和 MCP Apps 的支持各有差异。在 Cursor、Claude Code 或 Antigravity 中，以客户端支持的方式添加 HTTP 服务地址 `/mcp` 和生成的 Bearer 请求头。请只把包含凭证的配置交给你信任的客户端。连接器需要个人身份时，在 **我的设置 → 系统凭证** 选择企业系统并填写对应环境的凭证。
 
+## 按需查询与并发提交
+
+- `pulla_list_templates` 支持 `query`、`offset`、`limit`（默认 20，最多 50）；大目录默认返回摘要，按 `next_offset` 翻页，用 `kind` 或 `detail=true` 取完整要求。模板关键词、技能关键词均可只给业务短词。
+- `pulla_search_orders(q=...)` 查本人当前仍有模板使用权的在办单，包含待本人确认和待回执。`pulla_search_archive` 仍只查可见归档；两者都可按 `kind`、`offset` 和 `limit` 筛选。
+- `pulla_list_skills`、`pulla_read_skill` 只针对本账号已启用技能，包括强推方法，不会替你安装未启用的企业技能。企业技能的 `version` 是实际读取版本，`mandatory`、`follow_latest` 和 `pin_version` 区分强推、跟随与钉版。网页会话中的工作区草稿不对外部 MCP 开放，也不计入企业技能读取次数。
+- `pulla_submit_step`、`pulla_prepare_action` 应传最近核对的顶层 `revision`。兼容旧客户端首次填写空文件槽；替换已有交付必须带修订。若发生冲突，请先读取最新状态并核对，不要盲目重试。`submitted_receipt` 只证明本次收件，用其 `recorded_revision` 和 `files` 核对。后续自动取得快照或并发编辑可能使顶层修订更新。
+- 超过 8 步的工单提交默认返回重点步骤、进度、例外和完整链接；传 `compact=false` 或调用 `pulla_get_order` 可看全单。`pulla_get_order` 也可传 `compact=true` 看重点；查历史原件同时传 `revision`、`filename`、`sha256`。
+
+有来源会话的工单，获准查看归档的人也可以阅读来源会话全部用户与助手正文，包括开单前和归档后的补充。外部 MCP 独立开单不会自动上传个人 Agent 的聊天记录。
+
 ## 从现有对接创建工单能力
 
 拥有连接器管理权限且已为接入凭证开放管理工具的用户，可以让 Codex 用 `pulla_connector_manage` 建立企业系统目录、登记已接通的 HTTP MCP 源、按系统标识保存所需能力，并在卡片上用测试环境试跑。连接器专用源供工单调用，日常对话的可订阅 MCP 清单独立维护。

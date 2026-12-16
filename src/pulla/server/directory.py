@@ -55,7 +55,6 @@ def directory_routes(board):
             try:
                 pack_obj = app.work.pack(kind)
                 declared_tags = list(pack_obj.tags)
-                visibility = pack_obj.visibility
             except Missing:
                 pass
             result["tags"] = declared_tags

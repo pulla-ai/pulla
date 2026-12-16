@@ -48,10 +48,12 @@ class EngineSurface:
                 data=delivery.data,
                 files=delivery.files,
                 uploads=delivery.uploads,
+                revision=delivery.revision,
+                create_only=delivery.revision is None,
             )
             # Attach a full view so the executor can re-centre on what is still missing.
             view = self.service.read(actor, kind, delivery.order_id)
-            return view | {k: result[k] for k in ("cleared", "states", "parent_lit") if k in result}
+            return view | {k: result[k] for k in ("cleared", "states", "parent_lit", "submitted_receipt") if k in result}
         except (Blocked, Frozen, Conflict) as exc:
             store = self.service.store(kind)
             from pulla.work.records import now
