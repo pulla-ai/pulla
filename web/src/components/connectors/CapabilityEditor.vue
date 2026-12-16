@@ -253,6 +253,7 @@ async function save(trial: boolean) {
       spec: implementation,
       move_from: props.moveFrom,
       create_only: !original,
+      ...(original?.updated_at ? { expected_updated_at: original.updated_at } : {}),
     });
     emit("saved", saved, trial);
   } catch (e) {

@@ -15,7 +15,7 @@ export function roleLabel(role: string): string {
 }
 export interface Member { name: string; roles: string[]; groups: string[]; direct_templates: string[] }
 export interface Group { id: string; name: string; description?: string; members?: string[] }
-export interface Policy { access_mode: string; tags: string[]; allowed_groups: string[]; allowed_actors: string[] }
+export interface Policy { access_mode: string; tags: string[]; allowed_groups: string[]; allowed_actors: string[]; visibility?: "enterprise_archive" | "private" | string }
 export async function memberNames() {
   const names: string[] = [];
   for (let offset = 0; ; offset += 200) {

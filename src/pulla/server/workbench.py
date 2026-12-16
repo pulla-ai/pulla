@@ -680,7 +680,8 @@ class Workbench:
                 return {**result, "items": summaries, "scope": "mine",
                         "guidance": guidance + "不要自行拼接网址，续办原单请勿调用 ReadArchivedWork 或 OpenWork。"}
             res = self.ledger.search(
-                actor, q=q, kind=args.get("kind"), domain=args.get("domain")
+                actor, q=q, kind=args.get("kind"), domain=args.get("domain"),
+                offset=max(0, int(args.get("offset") or 0)),
             )
             if q:
                 try:
@@ -797,10 +798,11 @@ def work_routes(board):
         if "sha" in args and request.url.path.endswith("/text"):
             offset = int(request.query_params.get("offset", 0))
             limit = int(request.query_params.get("limit", 32000))
+            sheet = int(request.query_params.get("sheet", 0))
             try:
-                page = work.read_artifact_text(actor, kind, oid, args["sha"], offset=offset, limit=limit, revision=rev)
+                page = work.read_artifact_text(actor, kind, oid, args["sha"], offset=offset, limit=limit, revision=rev, sheet=sheet)
             except Missing:
-                page = board.ledger.artifact_text(actor, kind, oid, args["sha"], offset=offset, limit=limit, revision=rev)
+                page = board.ledger.artifact_text(actor, kind, oid, args["sha"], offset=offset, limit=limit, revision=rev, sheet=sheet)
             return JSONResponse(page)
         if "sha" in args:
             try:
@@ -883,7 +885,7 @@ def work_routes(board):
             deliver_data = dict(body.get("data") or {})
             deliver_data.setdefault("source", "user")
             deliver_data.setdefault("submitted_by", actor)
-            work.put(actor, kind, oid, step, data=deliver_data, files=body.get("files"))
+            work.put(actor, kind, oid, step, data=deliver_data, files=body.get("files"), revision=body.get("revision"))
         elif op == "skip":
             work.skip(actor, kind, oid, step, body.get("reason"), body.get("revision"))
         elif op == "redo":
@@ -924,6 +926,7 @@ def work_routes(board):
                 outcome=body.get("outcome") or "",
                 note=body.get("note") or "",
                 request_id=body.get("request") or body.get("request_id"),
+                revision=body.get("revision"),
             )
         elif op == "distill-skill":
             return JSONResponse(await run_in_threadpool(board.distill, actor, kind, oid))
@@ -981,6 +984,7 @@ def work_routes(board):
                         offset=int(args.get("offset", 0)),
                         limit=int(args.get("limit", 32000)),
                         revision=rev,
+                        sheet=int(args.get("sheet", 0)),
                     )
                 )
             allow_ip = args.get("include_in_progress") in {"1", "true", "yes"}

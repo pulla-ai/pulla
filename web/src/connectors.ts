@@ -6,12 +6,12 @@ export interface Parameter {
 }
 export interface Capability {
   name: string; title: string; description: string; kind: "capture" | "action"; driver: string;
-  default_output_file: string; param_schema: Parameter[]; spec: Record<string, any>; verified_at?: string;
+  default_output_file: string; param_schema: Parameter[]; spec: Record<string, any>; verified_at?: string; updated_at?: string;
 }
 export interface System {
   id: string; slug: string; name: string; test_system?: boolean; description: string; allowed_hosts: string[]; credential_slot: string;
   credential_fields: string[]; personal_credential_fields: string[]; base_url_test: string; base_url_prod: string; capability_count?: number; verified_count?: number;
-  allow_insecure_http?: boolean; skip_tls_verify?: boolean; common_source?: string;
+  allow_insecure_http?: boolean; skip_tls_verify?: boolean; common_source?: string; updated_at?: string;
   credentials: Record<string, { keys: string[]; configured: boolean }>; capabilities: Capability[];
 }
 export interface SourceTool {

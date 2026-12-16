@@ -1,4 +1,5 @@
 import { CardHost, cardMsg as L, isCardEn, type Data, type Result } from "./host";
+import { buildActionPreviewRows } from "../src/utils/actionPreview";
 import { outcomeNotes } from "../src/utils/orderOutcome";
 import type { OrderOutcome, OutcomeFlag } from "../src/types/work";
 import "./card.css";
@@ -186,7 +187,14 @@ function confirmCard() {
     const prepared = preview.prepared ?? {};
     el("p", sec, step?.label || preview.step);
     const target = [preview.target?.system, preview.target?.identifier].filter(Boolean).join(" · ");
-    if (target) el("strong", sec, target);
+    const targetHead = el("p", sec);
+    targetHead.className = "preview-target";
+    if (target) el("strong", targetHead, target);
+    if (preview.order_revision != null) {
+      const rev = el("span", targetHead, "r" + preview.order_revision);
+      rev.className = "rev-badge";
+    }
+    if (!targetHead.childNodes.length) targetHead.remove();
     if (preview.current_snapshot != null) {
       el("h3", sec, L("变更前 · 同系统快照", "Before · Current Snapshot"));
       el("pre", sec, view(preview.current_snapshot));
@@ -194,7 +202,47 @@ function confirmCard() {
       el("p", sec, L("无同系统前置快照", "No prior system snapshot"));
     }
     el("h3", sec, L("变更后", "After"));
-    el("pre", sec, view(prepared.after ?? prepared.change ?? prepared.proposal ?? prepared.summary ?? {}));
+    const rows = Array.isArray(prepared.parameters) || preview.parameter_sources
+      ? buildActionPreviewRows(prepared, preview.parameter_sources, {
+          targetKey: L("目标编号", "Target ID"),
+          comment: L("备注", "Comment"),
+          status: L("状态", "Status"),
+          assignee: L("负责人", "Assignee"),
+          summary: L("摘要", "Summary"),
+          sourceProposal: L("本次提案填入", "Proposed"),
+          sourceSlotFile: (fn) => L(`绑定自文件 ${fn}`, `Bound from file ${fn}`),
+          sourceSlotFileGeneric: L("绑定自前置文件", "Bound from prior file"),
+          sourceSlotData: (stepLabel) => L(`绑定自「${stepLabel}」`, `Bound from "${stepLabel}"`),
+          sourceScope: L("来自开单字段", "From opening field"),
+          sourceConst: L("模板固定值", "Template constant"),
+          sourceDefault: L("参数默认值", "Default value"),
+          sourceUnknown: L("来源未记录", "Source unknown"),
+        })
+      : [];
+    if (rows.length) {
+      const dl = el("dl", sec);
+      dl.className = "preview-params";
+      for (const r of rows) {
+        const dt = el("dt", dl);
+        dt.className = "param-head";
+        el("span", dt, r.label);
+        if (r.sourceLabel) {
+          const tag = el("span", dt, r.sourceLabel);
+          tag.className = "source-tag " + (r.sourceOrigin === "proposal" ? "is-proposal" : "is-bound");
+        }
+        const dd = el("dd", dl);
+        el("span", dd, r.value);
+        if (r.unit) {
+          const unit = el("span", dd, r.unit);
+          unit.className = "param-unit";
+        }
+        if (r.content !== undefined) {
+          details(dd, L("查看文件内容", "View file content"), r.content);
+        }
+      }
+    } else {
+      el("pre", sec, view(prepared.after ?? prepared.change ?? prepared.proposal ?? prepared.summary ?? {}));
+    }
     if (preview.prior_executions?.count)
       details(sec, L("此前写入记录", "Prior Write History"), preview.prior_executions);
     const args = () => ({
@@ -228,7 +276,9 @@ function confirmCard() {
       }));
     }
   }
-  const pending = frozen ? [frozen] : (data.unresolved_receipts ?? []);
+  const pending = frozen
+    ? [frozen]
+    : (data.unresolved_receipts ?? []).filter((p: Data) => p.status === "unresolved");
   for (const p of pending) {
     const sec = section(L("回执待核实", "Receipt Pending Verification"));
     el("p", sec, p.message || p.request);
@@ -339,13 +389,29 @@ function order() {
         el("p", row, L("无权查阅子单详情。", "Sub-order details are not accessible."));
     }
     if (s.expected_files?.length)
-      el("p", row, L("必交 · ", "Required · ") + s.expected_files.join(sep));
+      el(
+        "p",
+        row,
+        L("必交 · ", "Required · ") +
+          s.expected_files
+            .map((f: string) =>
+              f.trim().toLowerCase() === "any_file"
+                ? L("任意 1 份真实原件", "any original file")
+                : f,
+            )
+            .join(sep),
+      );
     for (const f of s.files ?? [])
       action(
         row,
         (f.generated_summary ? L("查看系统摘要 ", "View generated summary ") : L("查看 ", "View ")) + f.filename,
         "get_order",
-        () => ({ ...orderRef(), filename: f.filename, sha256: f.sha256 }),
+        () => ({
+          ...orderRef(),
+          filename: f.filename,
+          sha256: f.sha256,
+          ...(data.historical && data.revision != null ? { revision: data.revision } : {}),
+        }),
         false,
         false,
       );

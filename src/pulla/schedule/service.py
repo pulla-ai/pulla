@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+import inspect
 import threading
 
 from pulla.persist import now
@@ -133,6 +134,17 @@ class JobService:
             self.store.update(job["actor"], job["id"], {"next_run_at": nxt.isoformat() if nxt else None})
             return self._execute(job, moment, force=force)
 
+    @staticmethod
+    def _runner_accepts_title(runner) -> bool:
+        try:
+            sig = inspect.signature(runner)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "title":
+                return True
+        return False
+
     def _execute(self, job: dict, moment: datetime, *, force=False) -> dict:
         started = moment.isoformat()
         session_id = job.get("session_id")
@@ -146,13 +158,25 @@ class JobService:
                 "prompt": job["prompt"],
                 "session_id": session_id if job["session_mode"] == "continue" else None,
             }
-            try:
-                session_id, text = self.runner(job["actor"], title=job.get("title") or "", **kwargs)
-            except TypeError:
-                session_id, text = self.runner(job["actor"], **kwargs)
+            if self._runner_accepts_title(self.runner):
+                kwargs["title"] = job.get("title") or ""
+            outcome = self.runner(job["actor"], **kwargs)
+            if isinstance(outcome, dict):
+                session_id = outcome.get("session_id", session_id)
+                text = outcome.get("text")
+                raw_status = str(outcome.get("status") or "ok")
+                if raw_status != "ok":
+                    status = "error"
+                    error = str(outcome.get("error") or text or "定时任务执行失败")
+            else:
+                session_id, text = outcome
         except Exception as exc:  # noqa: BLE001 — record the failure, keep other jobs going
             status = "error"
             error = str(exc)
+            if getattr(exc, "session_id", None):
+                session_id = exc.session_id
+            if getattr(exc, "text", None) is not None:
+                text = exc.text
         finished = self._now().isoformat()
         record = self.store.add_run(
             {

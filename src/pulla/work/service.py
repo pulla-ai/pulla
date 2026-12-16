@@ -473,9 +473,9 @@ class WorkService(SubOrders):
                         )
         return children
 
-    def read_artifact_text(self, actor, kind, order_id, sha: str, *, offset: int = 0, limit: int = 32000, revision=None):
+    def read_artifact_text(self, actor, kind, order_id, sha: str, *, offset: int = 0, limit: int = 32000, revision=None, sheet: int = 0):
         return self.store(kind).read_artifact_text(
-            actor, order_id, sha, offset=offset, limit=limit, revision=revision
+            actor, order_id, sha, offset=offset, limit=limit, revision=revision, sheet=sheet
         )
 
     def save_dialogue_snapshot(self, kind: str, order_id: str, title: str, items: list[dict]) -> None:
@@ -513,8 +513,8 @@ class WorkService(SubOrders):
             raise Forbidden("模板权限已变更，本人工单仅可查阅")
         return store
 
-    def put(self, actor, kind, order_id, slot, data=None, files=None, uploads=None):
-        return self._mutate("put", actor, kind, order_id, slot, data=data, files=files, uploads=uploads)
+    def put(self, actor, kind, order_id, slot, data=None, files=None, uploads=None, *, revision=None):
+        return self._mutate("put", actor, kind, order_id, slot, data=data, files=files, uploads=uploads, revision=revision)
 
     def rename(self, actor, kind, order_id, subject, *, revision=None):
         self._mutate("rename", actor, kind, order_id, subject, revision=revision)

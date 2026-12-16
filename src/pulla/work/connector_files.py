@@ -8,7 +8,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 import re
 from urllib.parse import unquote, urlsplit
 
-from pulla.work.file_contract import alternatives, describe_files, missing_files, output_filename
+from pulla.work.file_contract import ANY_FILE, alternatives, describe_files, missing_files, output_filename
 
 MAX_FILE_BYTES = 16 * 1024**2
 MAX_FILES = 20
@@ -98,7 +98,8 @@ def json_names(expected, files, step):
         choices = alternatives(pattern)
         selected = next((p for p in choices if p.lower().endswith(".json")), None)
         if selected or not files:
-            names.append(output_filename(selected or choices[0], step))
+            target = selected or choices[0]
+            names.append(f"{step}.json" if target.lower() == ANY_FILE else output_filename(target, step))
     unmatched = missing_files(expected, [*files, *({"filename": n} for n in names)])
     if unmatched:
         raise ValueError("连接器缺少节点约定的原件：" + describe_files(unmatched))
@@ -112,7 +113,10 @@ def download_name(declarations, step, content_type, index=1):
     for pattern in (part for group in declarations for part in alternatives(group)):
         if pattern.lower().endswith(".json"):
             continue
-        name = output_filename(pattern, step) if "." in pattern else pattern + ext
+        if pattern.lower() == ANY_FILE:
+            name = f"{step}{ext}"
+        else:
+            name = output_filename(pattern, step) if "." in pattern else pattern + ext
         choices.append(name)
     matching = [n for n in choices if mimetypes.guess_type(n)[0] == content_type]
     if matching or choices:

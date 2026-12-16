@@ -1605,6 +1605,12 @@ class SessionService:
             created = self.create(actor, title=name, source="job")
             session_id = created["id"]
         result = self.turn(actor, session_id, prompt, non_interactive=True)
+        status = str(result.get("status") or "")
+        if status in {"error", "failed", "stopped"} or result.get("error_code"):
+            err = RuntimeError(str(result.get("error") or result.get("text") or "定时任务执行失败"))
+            err.session_id = session_id  # type: ignore[attr-defined]
+            err.text = result.get("text")  # type: ignore[attr-defined]
+            raise err
         return session_id, result["text"]
 
 

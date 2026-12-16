@@ -152,7 +152,23 @@ class HarnessAdapter:
                     "attention": result.attention,
                     "view": result.view,
                 }
-            return result | {"attention": focus(result), "rejected": False}
+            step_row = next((s for s in (result.get("steps") or ()) if s.get("id") == arguments["slot"]), None)
+            receipt_files = [
+                {k: f[k] for k in ("filename", "size", "sha256") if k in f}
+                for f in ((step_row or {}).get("files") or ())
+            ]
+            recorded_rev = (step_row or {}).get("recorded_revision") or result.get("revision")
+            return result | {
+                "attention": focus(result),
+                "rejected": False,
+                "submitted_receipt": {
+                    "step": arguments["slot"],
+                    "revision": recorded_rev,
+                    "recorded_revision": recorded_rev,
+                    "provenance": (step_row or {}).get("provenance") or "self_reported",
+                    "files": receipt_files,
+                },
+            }
         if name == "RefreshWorkSnapshot":
             service.access.require_template_use(actor, kind)
             return service.store(kind).refresh_snapshot(actor, order_id, arguments.get("step"))

@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from urllib.parse import quote
 
 from pulla.mcp_server.catalog import TOOLS, validate
-from pulla.mcp_server.management import manage, prompt_inventory
+from pulla.mcp_server.management import list_skills, manage, prompt_inventory, read_skill
 from pulla.mcp_server.orders import catalogue, handle_order
 from pulla.templates.access import Access, Forbidden
 from pulla.work.hashing import pack
@@ -77,13 +77,7 @@ def prompt(ctx, name):
     slug = name.removeprefix("skill:")
     if not name.startswith("skill:") or slug not in inventory:
         raise KeyError("找不到可见的技能")
-    _, personal = inventory[slug]
-    skills = ctx.board.app.skills
-    detail = (
-        skills.detail(ctx.actor, slug)
-        if personal
-        else skills.enterprise(ctx.actor, slug)
-    )
+    detail = ctx.board.app.skills.resolve_effective(ctx.actor, slug, require_enabled=True)
     return {
         "description": detail.get("description", ""),
         "messages": [
@@ -134,6 +128,10 @@ def call(ctx, full_name, args, meta):
         }
     if name == "list_templates":
         return {"templates": catalogue(ctx)}
+    if name == "list_skills":
+        return list_skills(ctx, args)
+    if name == "read_skill":
+        return read_skill(ctx, args)
     if name in {
         "open_order",
         "open_sub_order",

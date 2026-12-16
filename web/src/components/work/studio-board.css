@@ -383,5 +383,10 @@
 .skill-choice input { width: 100%; }
 .file-group { display: grid; gap: 6px; padding-block: 8px; border-bottom: 1px solid var(--line); }
 .file-group > button { justify-self: start; }
+.file-mode-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 8px; }
+.file-mode-tabs button.active { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.file-any-note { margin: 4px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--paper-2, rgba(120, 113, 108, 0.08)); }
+.visibility-callout { margin: 0; padding: 8px 10px; border-radius: 8px; font-size: 12.5px; line-height: 1.5; background: rgba(120, 113, 108, 0.08); color: var(--muted); }
+.visibility-callout.is-private { background: rgba(182, 124, 52, 0.12); color: #7a4814; }
 .file-declaration-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 6px; }
 .file-declaration-row .field { margin: 0; }

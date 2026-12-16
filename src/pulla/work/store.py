@@ -332,16 +332,18 @@ class Store(RecordStore):
             if names:
                 body = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode()
                 sha = self.store_bytes(db, doc, body)
-                files.extend({"filename": name, "sha256": sha, "type": "application/json"} for name in names)
+                files.extend({"filename": name, "sha256": sha, "size": len(body), "type": "application/json"} for name in names)
         return data, files
 
-    def put(self, actor, order_id, slot, data=None, files=None, uploads=None):
+    def put(self, actor, order_id, slot, data=None, files=None, uploads=None, *, revision=None):
         files = list(files or [])
         provisional = (data or {}).get("provisional") is True
         note = str((data or {}).get("provisional_note") or "").strip()
         data = {key: str(value) for key, value in (data or {}).items() if key in {"summary", "source", "submitted_by"} and value}
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
+            if revision is not None and revision != doc["revision"]:
+                raise Conflict("工单已更新，请刷新核对最新修订后再提交")
             pack_obj = self.pack_for(doc)
             labels = pack_obj.labels()
             line.require(doc, labels, slot)
@@ -352,12 +354,26 @@ class Store(RecordStore):
             def save(body):
                 return self.store_bytes(db, doc, body)
 
-            stored = [dict(f) for f in files]
+            stored = []
+            for idx, raw_item in enumerate(files):
+                if not isinstance(raw_item, dict):
+                    raise ValueError(
+                        f"files[{idx}] 必须是包含 filename 与 sha256 的对象；会话工作区内的文件请优先直接传 workspace_files"
+                    )
+                fn = str(raw_item.get("filename") or "").strip()
+                sha = str(raw_item.get("sha256") or "").strip()
+                if not fn or not sha:
+                    missing_k = "、".join(k for k, v in (("filename", fn), ("sha256", sha)) if not v)
+                    raise ValueError(
+                        f"files[{idx}] 缺少 {missing_k}；会话工作区内的文件请优先直接传 workspace_files"
+                    )
+                stored.append({**raw_item, "filename": PurePosixPath(fn).name, "sha256": sha})
             for path, raw in (uploads or {}).items():
                 stored.append(
                     dict(
                         filename=PurePosixPath(path).name,
                         sha256=save(raw),
+                        size=len(raw),
                         type="application/octet-stream",
                     )
                 )
@@ -367,7 +383,9 @@ class Store(RecordStore):
                 return self.blob(db, doc, sha)
 
             for item in stored:
-                read(item["sha256"])
+                blob_bytes = read(item["sha256"])
+                if item.get("size") is None:
+                    item["size"] = len(blob_bytes)
             missing_files = _missing_expected_files(spec.expected_files, stored)
             if missing_files:
                 received_names = [PurePosixPath(str(f.get("filename") or "")).name for f in stored if f.get("filename")]
@@ -550,8 +568,8 @@ class Store(RecordStore):
                 row = db.execute("SELECT body FROM line_review WHERE work_id=? AND step=? AND revision=?",
                                  (oid, step, doc["revision"])).fetchone()
                 if row:
-                    prepared = json.loads(row[0])
-                    rendered["preview"] = self.action_preview(doc, step, prepared)
+                    prepared, saved_fp = self.unpack_review(row[0])
+                    rendered["preview"] = self.action_preview(doc, step, prepared, dispatch_fp=saved_fp)
                     next(s for s in rendered["steps"] if s["id"] == step)["waiting_confirm"] = True
             return rendered
 
@@ -567,7 +585,7 @@ class Store(RecordStore):
                 return "receipt.json"
         return ""
 
-    def read_artifact_text(self, actor, oid, sha, *, offset=0, limit=32000, revision=None):
+    def read_artifact_text(self, actor, oid, sha, *, offset=0, limit=32000, revision=None, sheet=0):
         with self.tx(False) as db:
             doc = self.load(db, actor, oid, access="read")
             target = doc
@@ -580,7 +598,7 @@ class Store(RecordStore):
                     raise Missing("该修订未记录此文件")
             else:
                 filename = self.artifact_filename(doc, sha)
-            page = archive.read_text_page(db, oid, sha, offset=offset, limit=limit, filename=filename)
+            page = archive.read_text_page(db, oid, sha, offset=offset, limit=limit, filename=filename, sheet=sheet)
             page.update(revision=target["revision"], current_revision=doc["revision"])
             refs = [{"id": sid, "files": value.get("files", []), **policy.evidence_metadata(value)}
                     for sid, value in target["slots"].items()
@@ -635,14 +653,34 @@ class Store(RecordStore):
         if inputs(doc) != inputs(original):
             raise Conflict("卡上展示的内容已改变，请重新核对")
 
-    def remember_review(self, db, doc, step, result):
+    @staticmethod
+    def unpack_review(raw) -> tuple[dict, str | None]:
+        data = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+        if not isinstance(data, dict):
+            return {}, None
+        saved_fp = data.get("_dispatch_fingerprint")
+        if "_dispatch_fingerprint" in data:
+            clean = {k: v for k, v in data.items() if k != "_dispatch_fingerprint"}
+            return clean, str(saved_fp) if saved_fp is not None else None
+        return data, None
+
+    def _preview_token(self, doc, step, prepared, *, handler=None, dispatch_fp=None):
+        if dispatch_fp is None and handler is not None and hasattr(handler, "dispatch_fingerprint"):
+            dispatch_fp = handler.dispatch_fingerprint(doc, prepared)
+        parts = [doc["order_id"], step, prepared, doc["revision"]]
+        if dispatch_fp is not None:
+            parts.append(dispatch_fp)
+        return fingerprint(parts)
+
+    def remember_review(self, db, doc, step, result, *, dispatch_fp=None):
+        stored_body = {**result, "_dispatch_fingerprint": dispatch_fp} if dispatch_fp is not None else result
         db.execute(
             "INSERT INTO line_review(work_id,step,revision,body) VALUES(?,?,?,?) ON CONFLICT(work_id,step) DO UPDATE SET revision=excluded.revision,body=excluded.body",
-            (doc["order_id"], step, doc["revision"], pack(result)),
+            (doc["order_id"], step, doc["revision"], pack(stored_body)),
         )
         return result
 
-    def prepared(self, db, doc, step):
+    def prepared_with_fingerprint(self, db, doc, step):
         row = db.execute(
             "SELECT revision,body FROM line_review WHERE work_id=? AND step=?",
             (doc["order_id"], step),
@@ -652,16 +690,51 @@ class Store(RecordStore):
         if row[0] != doc["revision"]:
             raise Conflict("确认卡已更新，请重新准备")
         self.same_inputs(doc, archive.document_at(db, doc, row[0]), step)
-        return json.loads(row[1])
+        return self.unpack_review(row[1])
+
+    def prepared(self, db, doc, step):
+        return self.prepared_with_fingerprint(db, doc, step)[0]
+
+    def _preload_inline_files(self, db, doc, handler):
+        inline_files: dict[str, dict[str, bytes]] = {}
+        if hasattr(handler, "_allowed_slot_set"):
+            for sid in handler._allowed_slot_set():
+                slot = (doc.get("slots") or {}).get(sid)
+                if isinstance(slot, dict):
+                    for f in slot.get("files") or ():
+                        fn, sha = f.get("filename"), f.get("sha256")
+                        if fn and sha:
+                            inline_files.setdefault(sid, {})[fn] = self.blob(db, doc, sha)
+        return inline_files
 
     def capture(self, actor, order_id, step, proposal=None):
-        """The work order itself records a fact from an external system."""
-        # Handler is resolved from the order's sealed pack version after load.
-        with self.tx() as db:
+        """The work order itself records a fact from an external system outside the write tx."""
+        with self.tx(False) as db:
             doc = self.load(db, actor, order_id)
             if line.current(doc) != step:
                 raise Conflict("只能读取当前待办节点")
-            return self.capture_in(db, doc, step, proposal)
+            pack_obj = self.pack_for(doc)
+            handler = pack_obj.captures.get(step)
+            if handler is None:
+                raise Conflict("此步骤不是由工单读取的事实")
+            line.require(doc, pack_obj.labels(), step)
+            base_revision = doc["revision"]
+            expected_files = pack_obj.slot(step).expected_files
+            inline_files = self._preload_inline_files(db, doc, handler)
+        ctx = (
+            handler.blob_context(None, inline_files, output=(step, expected_files))
+            if hasattr(handler, "blob_context")
+            else nullcontext()
+        )
+        with ctx:
+            data = handler.capture(doc, proposal) if proposal and hasattr(handler, "resolve_inputs") else handler.capture(doc)
+        from pulla.work.file_contract import require_capture_data
+        require_capture_data(data)
+        with self.tx() as db:
+            fresh = self.load(db, actor, order_id)
+            if fresh["revision"] != base_revision or line.current(fresh) != step:
+                raise Conflict("工单在读取期间已更新，请重新读取")
+            return self._save_captured(db, fresh, step, data)
 
     def capture_in(self, db, doc, step, proposal=None):
         pack_obj = self.pack_for(doc)
@@ -669,13 +742,15 @@ class Store(RecordStore):
         if handler is None:
             raise Conflict("此步骤不是由工单读取的事实")
         line.require(doc, pack_obj.labels(), step)
-        from contextlib import nullcontext
-
         ctx = handler.blob_context(lambda sha: self.blob(db, doc, sha), output=(step, pack_obj.slot(step).expected_files)) if hasattr(handler, "blob_context") else nullcontext()
         with ctx:
             data = handler.capture(doc, proposal) if proposal and hasattr(handler, "resolve_inputs") else handler.capture(doc)
         from pulla.work.file_contract import require_capture_data
         require_capture_data(data)
+        return self._save_captured(db, doc, step, data)
+
+    def _save_captured(self, db, doc, step, data):
+        pack_obj = self.pack_for(doc)
         before = doc["slots"].get(step)
         data, files = self._receipt_files(db, doc, step, data)
         if (before and before.get("provenance") == "system_issued"
@@ -722,17 +797,36 @@ class Store(RecordStore):
     def current_snapshot(self, doc, step):
         return preview.current_snapshot(self.pack_for(doc), doc, step)
 
-    def action_preview(self, doc, step, prepared):
-        source = preview.snapshot_slot(self.pack_for(doc), doc, step) or {}
-        return {
+    def action_preview(self, doc, step, prepared, *, dispatch_fp=None):
+        prepared, embedded_fp = self.unpack_review(prepared)
+        pack_obj = self.pack_for(doc)
+        handler = pack_obj.actions.get(step)
+        source = preview.snapshot_slot(pack_obj, doc, step) or {}
+        labels = pack_obj.labels()
+        raw_sources = prepared.get("field_sources") if isinstance(prepared, dict) else None
+        parameter_sources = {}
+        if isinstance(raw_sources, dict):
+            for param_name, meta in raw_sources.items():
+                if not isinstance(meta, dict):
+                    continue
+                entry = dict(meta)
+                if entry.get("step"):
+                    entry["step_label"] = labels.get(entry["step"], entry["step"])
+                parameter_sources[param_name] = entry
+        effective_fp = dispatch_fp if dispatch_fp is not None else embedded_fp
+        result = {
             "step": step,
             "prepared": prepared,
-            "target": preview.action_target(self.pack_for(doc), step, prepared),
+            "target": preview.action_target(pack_obj, step, prepared),
             "current_snapshot": source.get("data"),
             "snapshot_metadata": policy.evidence_metadata(source),
             "prior_executions": self.prior_executions(doc, step),
-            "token": fingerprint([doc["order_id"], step, prepared, doc["revision"]]),
+            "order_revision": doc["revision"],
+            "token": self._preview_token(doc, step, prepared, handler=handler, dispatch_fp=effective_fp),
         }
+        if parameter_sources:
+            result["parameter_sources"] = parameter_sources
+        return result
 
     def prepare_action(self, actor, order_id, step, proposal, *, editing_token=None):
         with self.tx() as db:
@@ -745,18 +839,24 @@ class Store(RecordStore):
             if line.current(doc) != step:
                 raise Conflict("只能准备当前待办动作")
             if editing_token is not None and (editing_token or "param_schema" in getattr(handler, "spec", {})):
-                previous = self.prepared(db, doc, step)
-                if editing_token != fingerprint([doc["order_id"], step, previous, doc["revision"]]):
+                previous, saved_fp = self.prepared_with_fingerprint(db, doc, step)
+                current_fp = handler.dispatch_fingerprint(doc, previous) if hasattr(handler, "dispatch_fingerprint") else None
+                if saved_fp is not None and current_fp is not None and saved_fp != current_fp:
+                    raise Conflict("目标系统配置已变更，原预览已失效，请重新生成预览并核对")
+                if editing_token != self._preview_token(doc, step, previous, handler=handler, dispatch_fp=saved_fp):
                     raise Conflict("确认卡与当前预览不同，请重新核对后修改")
-            from contextlib import nullcontext
-
             ctx = handler.blob_context(lambda sha: self.blob(db, doc, sha), output=(step, pack_obj.slot(step).expected_files)) if hasattr(handler, "blob_context") else nullcontext()
             with ctx:
                 prepared = handler.prepare(doc, dict(proposal or {}))
+            dispatch_fp = handler.dispatch_fingerprint(doc, prepared) if hasattr(handler, "dispatch_fingerprint") else None
             self.check_repeated_action(doc, step, self.action_details(handler, doc, step, prepared))
             self.save(db, doc, "action_prepared", {"stage": step})
-            self.remember_review(db, doc, step, prepared)
-            return {"order_id": doc["order_id"], "revision": doc["revision"], **self.action_preview(doc, step, prepared)}
+            self.remember_review(db, doc, step, prepared, dispatch_fp=dispatch_fp)
+            return {
+                "order_id": doc["order_id"],
+                "revision": doc["revision"],
+                **self.action_preview(doc, step, prepared, dispatch_fp=dispatch_fp),
+            }
 
     def submit_action(self, actor, order_id, step, *, token=None, user_confirmed=False, authorize_dispatch=None):
         """Claim the preview exactly once, under manual or current session authorization."""
@@ -774,8 +874,11 @@ class Store(RecordStore):
             if handler is None:
                 raise Conflict("此步骤不是由工单执行的对外动作")
             line.require(doc, pack_obj.labels(), step)
-            prepared = self.prepared(db, doc, step)
-            expected = fingerprint([doc["order_id"], step, prepared, doc["revision"]])
+            prepared, saved_fp = self.prepared_with_fingerprint(db, doc, step)
+            current_fp = handler.dispatch_fingerprint(doc, prepared) if hasattr(handler, "dispatch_fingerprint") else None
+            if saved_fp is not None and current_fp is not None and saved_fp != current_fp:
+                raise Conflict("目标系统配置已变更，原预览已失效，请重新生成预览并核对")
+            expected = self._preview_token(doc, step, prepared, handler=handler, dispatch_fp=current_fp)
             if token != expected:
                 raise Conflict("确认卡与当前预览不同，请重新准备")
             execute = handler.execute
@@ -788,21 +891,20 @@ class Store(RecordStore):
             request = str(uuid4())
             line.begin(doc, pack_obj.labels(), step, request, sent_at=now())
             doc["pending"].update(confirmation)
+            reconcile_target = (
+                handler.dispatch_target_summary(phase="reconcile")
+                if hasattr(handler, "dispatch_target_summary")
+                else None
+            )
+            dispatch_meta = {"prepared": prepared, **details, **confirmation}
+            if reconcile_target is not None:
+                dispatch_meta["reconcile_target"] = reconcile_target
             db.execute(
                 "INSERT INTO action_dispatch VALUES(?,?,?)",
-                (doc["order_id"], request, pack({"prepared": prepared, **details, **confirmation})),
+                (doc["order_id"], request, pack(dispatch_meta)),
             )
             self.save(db, doc, "sent", {"stage": step, "request": request, **confirmation})
-            # Pre-load prior-slot files needed by the handler before releasing the write tx.
-            inline_files: dict[str, dict[str, bytes]] = {}
-            if hasattr(handler, "_allowed_slot_set"):
-                for sid in handler._allowed_slot_set():
-                    slot = (doc.get("slots") or {}).get(sid)
-                    if isinstance(slot, dict):
-                        for f in slot.get("files") or ():
-                            fn, sha = f.get("filename"), f.get("sha256")
-                            if fn and sha:
-                                inline_files.setdefault(sid, {})[fn] = self.blob(db, doc, sha)
+            inline_files = self._preload_inline_files(db, doc, handler)
         # Persist the dispatch before making the external call. A timeout or process
         # failure leaves the original request available for read-only reconciliation.
         ctx = handler.blob_context(None, inline_files, output=(step, pack_obj.slot(step).expected_files)) if hasattr(handler, "blob_context") else nullcontext()
@@ -818,13 +920,21 @@ class Store(RecordStore):
                 return self.render(doc)
             return self._apply_action(db, doc, step, request, result, by=actor)
 
-    def _reconcile_context(self, handler, db, doc, step):
-        if not hasattr(handler, "blob_context"):
-            return nullcontext()
-        return handler.blob_context(lambda sha: self.blob(db, doc, sha), output=(step, self.pack_for(doc).slot(step).expected_files))
+    def _reconcile_target_for(self, db, oid: str, req_id: str):
+        row = db.execute(
+            "SELECT body FROM action_dispatch WHERE work_id=? AND request=?",
+            (oid, req_id),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            body = json.loads(row[0])
+        except ValueError:
+            return None
+        return body.get("reconcile_target") if isinstance(body, dict) else None
 
     def reconcile(self, actor, order_id, step, *, request_id: str | None = None):
-        with self.tx() as db:
+        with self.tx(False) as db:
             doc = self.load(db, actor, order_id)
             pack_obj = self.pack_for(doc)
             handler = pack_obj.actions.get(step)
@@ -832,28 +942,57 @@ class Store(RecordStore):
                 raise Conflict("此步骤不是由工单执行的对外动作")
             pending = doc.get("pending")
             if pending and pending.get("step") == step and (not request_id or pending.get("request") == request_id):
-                with self._reconcile_context(handler, db, doc, step):
-                    result = handler.reconcile(doc, pending["request"])
-                return self._apply_action(db, doc, step, pending["request"], result, by=actor, reconciled_at=now())
-            # Read-only reconciliation for previously closed unresolved_receipts entries.
-            unresolved = doc.setdefault("unresolved_receipts", [])
+                mode = "pending"
+                target_req = str(pending["request"])
+            else:
+                unresolved = doc.get("unresolved_receipts") or []
+                entry = next(
+                    (
+                        u
+                        for u in unresolved
+                        if u.get("step") == step and (not request_id or u.get("request") == request_id)
+                    ),
+                    None,
+                )
+                if entry is None:
+                    raise Conflict("没有等待核对的这次动作")
+                if entry.get("status") == "done":
+                    return self.render(doc)
+                mode = "unresolved"
+                target_req = str(entry["request"])
+            expected_files = pack_obj.slot(step).expected_files
+            inline_files = self._preload_inline_files(db, doc, handler)
+            reconcile_target = self._reconcile_target_for(db, doc["order_id"], target_req)
+        blob_ctx = (
+            handler.blob_context(None, inline_files, output=(step, expected_files))
+            if hasattr(handler, "blob_context")
+            else nullcontext()
+        )
+        target_ctx = (
+            handler.reconcile_target_context(reconcile_target)
+            if hasattr(handler, "reconcile_target_context")
+            else nullcontext()
+        )
+        with blob_ctx, target_ctx:
+            result = handler.reconcile(doc, target_req)
+        with self.tx() as db:
+            fresh = self.load(db, actor, order_id)
+            if mode == "pending":
+                cur_pending = fresh.get("pending")
+                if not cur_pending or cur_pending.get("step") != step or str(cur_pending.get("request")) != target_req:
+                    return self.render(fresh)
+                return self._apply_action(db, fresh, step, target_req, result, by=actor, reconciled_at=now())
+            unresolved = fresh.setdefault("unresolved_receipts", [])
             entry = next(
-                (
-                    u
-                    for u in unresolved
-                    if u.get("step") == step and (not request_id or u.get("request") == request_id)
-                ),
+                (u for u in unresolved if u.get("step") == step and str(u.get("request")) == target_req),
                 None,
             )
-            if entry is None:
-                raise Conflict("没有等待核对的这次动作")
-            if entry.get("status") == "done":
-                return self.render(doc)
-            target_req = str(entry["request"])
-            with self._reconcile_context(handler, db, doc, step):
-                result = handler.reconcile(doc, target_req)
+            if entry is None or entry.get("status") == "done":
+                return self.render(fresh)
             receipt = dict(result.data or {})
-            receipt, files = self._receipt_files(db, doc, step, receipt, receipt_document=result.status != "pending", complete=result.status == "done")
+            receipt, files = self._receipt_files(
+                db, fresh, step, receipt, receipt_document=result.status != "pending", complete=result.status == "done"
+            )
             entry["status"] = "unresolved" if result.status == "pending" else result.status
             entry["checked_at"] = entry["reconciled_at"] = now()
             if receipt:
@@ -863,14 +1002,14 @@ class Store(RecordStore):
                 entry["provenance"] = "system_issued"
                 value = {"data": receipt, "files": files, "confirmation_mode": entry.get("confirmation_mode", "manual"),
                          "dispatched_by": entry.get("by"), "provenance": "system_issued"}
-                value.update(self._receipt_times(doc, receipt, entry, entry["reconciled_at"]))
+                value.update(self._receipt_times(fresh, receipt, entry, entry["reconciled_at"]))
                 entry.update(policy.evidence_metadata(value))
-                self.remember_success(db, doc, step, target_req, value=value)
-                if step not in doc["line"]:
-                    doc["slots"][step] = value
+                self.remember_success(db, fresh, step, target_req, value=value)
+                if step not in fresh["line"]:
+                    fresh["slots"][step] = value
             self.save(
                 db,
-                doc,
+                fresh,
                 "reconciled_unresolved",
                 {
                     "stage": step,
@@ -881,7 +1020,7 @@ class Store(RecordStore):
                     "by": actor,
                 },
             )
-            return self.render(doc)
+            return self.render(fresh)
 
     def resolve_pending(
         self, actor, order_id, step, *, outcome: str, note: str, request_id: str | None = None, revision=None
@@ -951,6 +1090,8 @@ class Store(RecordStore):
             )
             if entry is None:
                 raise Conflict("没有可登记核实结论的未决外部请求")
+            if entry.get("status") != "unresolved":
+                raise Conflict("该外部请求已有明确终态回执，不能覆盖原记录")
             req_id = str(entry["request"])
             entry["status"] = "done" if clean_outcome == "confirmed_done" else "absent"
             entry["verified_by"] = actor

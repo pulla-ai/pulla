@@ -145,10 +145,13 @@ def sniff_kind(raw: bytes, filename: str = "") -> str:
     return "text"
 
 
-def read_text_page(db, oid: str, sha: str, *, offset: int = 0, limit: int = 32000, filename: str = "") -> dict:
-    """Read a bounded character page from an archived artifact without loading giant blobs in full."""
+def read_text_page(
+    db, oid: str, sha: str, *, offset: int = 0, limit: int = 32000, filename: str = "", sheet: int = 0
+) -> dict:
+    """Read a bounded character page (or bounded read-only spreadsheet table) from an archived artifact."""
     offset = max(0, int(offset or 0))
     limit = max(256, min(128 * 1024, int(limit or 32000)))
+    sheet_idx = max(0, int(sheet or 0))
     if hasattr(db, "raw"):
         row = db.execute("SELECT bytes FROM artifact WHERE work_id=? AND sha=?", (oid, sha)).fetchone()
         if not row:
@@ -165,6 +168,39 @@ def read_text_page(db, oid: str, sha: str, *, offset: int = 0, limit: int = 3200
         prefix = blob.read(8192)
         kind = sniff_kind(prefix, filename)
         base = {"sha256": str(sha), "size": size, "kind": kind, "next_offset": None}
+        if kind == "xlsx" and size <= 32 * 1024 * 1024:
+            try:
+                import openpyxl
+
+                blob.seek(0)
+                raw = blob.read()
+                book = openpyxl.load_workbook(BytesIO(raw), read_only=True, data_only=True)
+                try:
+                    names = list(book.sheetnames)
+                    if names:
+                        active = book[names[min(sheet_idx, len(names) - 1)]]
+                        max_col = min(active.max_column or 40, 40)
+                        rows = [
+                            [str(v) if v is not None else "" for v in row_vals]
+                            for row_vals in active.iter_rows(
+                                min_row=1, max_row=201, max_col=max_col, values_only=True
+                            )
+                        ]
+                        truncated = (active.max_row or 0) > 201 or (active.max_column or 0) > 40
+                        return base | {
+                            "binary": False,
+                            "kind": "table",
+                            "text": "",
+                            "sheets": names,
+                            "sheet": active.title,
+                            "rows": rows,
+                            "truncated": truncated,
+                            "formula_cached_values": True,
+                        }
+                finally:
+                    book.close()
+            except Exception:
+                return base | {"binary": True, "text": ""}
         if kind in {"binary", "pdf", "png", "jpeg", "gif", "webp", "zip", "docx", "xlsx", "pptx"}:
             return base | {"binary": True, "text": ""}
         try:
@@ -191,8 +227,26 @@ def read_text_page(db, oid: str, sha: str, *, offset: int = 0, limit: int = 3200
                     break
         except (UnicodeError, LookupError, SyntaxError):
             return base | {"binary": True, "text": ""}
-    return base | {
+    text_body = "".join(pieces)
+    result = base | {
         "binary": False,
-        "text": "".join(pieces),
+        "text": text_body,
         "next_offset": end if seen > end else None,
     }
+    ext = PurePosixPath(filename).suffix.lower() if filename else ""
+    if (kind == "csv" or ext in {".csv", ".tsv"}) and offset == 0:
+        from io import StringIO
+
+        rows = []
+        delim = "\t" if ext == ".tsv" else ","
+        try:
+            for row_vals in csv.reader(StringIO(text_body), delimiter=delim):
+                rows.append(row_vals[:80])
+                if len(rows) >= 201:
+                    break
+            if rows:
+                result["rows"] = rows
+                result["truncated"] = result["next_offset"] is not None or len(rows) >= 201
+        except csv.Error:
+            pass
+    return result

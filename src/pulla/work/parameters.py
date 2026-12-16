@@ -69,13 +69,15 @@ def schema(fields):
     return result
 
 
-def normalize(fields, values):
+def normalize(fields, values, *, defaulted: set[str] | None = None):
     result, missing = {}, []
     for field in fields:
         name = field["name"]
         value = values.get(name)
         if value is None or (isinstance(value, str) and not value.strip()):
             value = None if field["required"] else field.get("default")
+            if value is not None and defaulted is not None:
+                defaulted.add(name)
         if value is None:
             if field["required"]:
                 missing.append(f"{field['label']}（{name}，{TYPES[field['type']]}）")

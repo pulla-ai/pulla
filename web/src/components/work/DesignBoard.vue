@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { validFiles } from "../../utils/fileContract";
+import { ANY_FILE, isAnyFile, validFiles } from "../../utils/fileContract";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from "vue-router";
 import { api, request } from "../../api";
@@ -301,12 +301,19 @@ function onKeyDown(e: KeyboardEvent) {
   if (e.key === "Escape" && drawer.value && !bindingBusy.value) drawer.value = "";
 }
 
+function onVisibilityChange() {
+  if (!document.hidden && alive) void refresh();
+}
+
 onMounted(async () => {
   window.addEventListener("beforeunload", beforeUnload);
   window.addEventListener("keydown", onKeyDown);
+  document.addEventListener("visibilitychange", onVisibilityChange);
   await refresh(true);
   if (!alive) return;
-  poll = setInterval(refresh, 1600);
+  poll = setInterval(() => {
+    if (!document.hidden) void refresh();
+  }, 1600);
   try {
     const [personal, enterprise, templates] = await Promise.all([api.mySkills(), api.catalogSkills(), request<{templates: CatalogueItem[]}>("/api/work/templates")]);
     subTemplates.value = templates.templates;
@@ -326,6 +333,7 @@ onUnmounted(() => {
   clearTimeout(glow);
   window.removeEventListener("beforeunload", beforeUnload);
   window.removeEventListener("keydown", onKeyDown);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
 });
 
 function setTitle(title: string) {
@@ -359,7 +367,7 @@ function applyArchetype(name: "review" | "closed_loop") {
     draft.value.title = draft.value.title || t("studio.board.archReviewTitle");
     draft.value.trigger_hint = draft.value.trigger_hint || t("studio.board.archReviewTrigger");
     draft.value.slots = [
-      { id: "materials", label: t("studio.board.archReviewMaterialsLabel"), kind: "delivery", description: t("studio.board.archReviewMaterialsDesc"), optional: true, expected_files: ["materials"] },
+      { id: "materials", label: t("studio.board.archReviewMaterialsLabel"), kind: "delivery", description: t("studio.board.archReviewMaterialsDesc"), optional: true, expected_files: [ANY_FILE] },
       { id: "conclusion", label: t("studio.board.archReviewConclusionLabel"), kind: "delivery", description: t("studio.board.archReviewConclusionDesc"), stoppable: true, expected_files: ["report.md"] },
     ];
     draft.value.routes = [{ id: "default", label: t("studio.board.archReviewRoute"), steps: ["materials", "conclusion"], confirm: ["conclusion"] }];
@@ -371,7 +379,7 @@ function applyArchetype(name: "review" | "closed_loop") {
     draft.value.trigger_hint = draft.value.trigger_hint || t("studio.board.archLoopTrigger");
     draft.value.slots = [
       { id: "snapshot", label: t("studio.board.archLoopSnapshotLabel"), kind: "capture", expected_files: ["snapshot.json"], description: t("studio.board.archLoopSnapshotDesc") },
-      { id: "evidence", label: t("studio.board.archLoopEvidenceLabel"), kind: "delivery", description: t("studio.board.archLoopEvidenceDesc"), optional: true, expected_files: ["materials"] },
+      { id: "evidence", label: t("studio.board.archLoopEvidenceLabel"), kind: "delivery", description: t("studio.board.archLoopEvidenceDesc"), optional: true, expected_files: [ANY_FILE] },
       { id: "report", label: t("studio.board.archLoopReportLabel"), kind: "delivery", description: t("studio.board.archLoopReportDesc"), stoppable: true, expected_files: ["report.md"] },
       { id: "writeback", label: t("studio.board.archLoopWritebackLabel"), kind: "action", expected_files: ["receipt.json"], description: t("studio.board.archLoopWritebackDesc") },
     ];
@@ -494,6 +502,32 @@ function editFileOption(index: number, option: number, value?: string) {
   else choices[option] = value;
   if (choices.length) setDeclaration(index, choices.join("|"));
   else lamp.value.expected_files = lamp.value.expected_files.filter((_: string, i: number) => i !== index);
+}
+const fileMode = computed<"any" | "ext" | "named">(() => {
+  const list = lamp.value?.expected_files || [];
+  if (list.length === 1 && isAnyFile(list[0])) return "any";
+  if (list.length && list.every((p: string) => p.split("|").every((part: string) => {
+    const v = part.trim();
+    return v.startsWith("*.") || v.startsWith(".");
+  }))) return "ext";
+  return "named";
+});
+function setFileMode(mode: "any" | "ext" | "named") {
+  if (!lamp.value) return;
+  if (mode === "any") {
+    lamp.value.expected_files = [ANY_FILE];
+    return;
+  }
+  const list = (lamp.value.expected_files || []).filter((p: string) => !isAnyFile(p) && p.trim());
+  if (mode === "ext") {
+    const extList = list.filter((p: string) => p.split("|").every((part: string) => {
+      const v = part.trim();
+      return v.startsWith("*.") || v.startsWith(".");
+    }));
+    lamp.value.expected_files = extList.length ? extList : ["*.pdf"];
+    return;
+  }
+  lamp.value.expected_files = list.length && fileMode.value !== "ext" ? list : ["report.md"];
 }
 const fileDeclarationsReady = computed(() => !!draft.value.slots?.length && draft.value.slots.every((s: Config) => s.kind === "sub_order" || validFiles(s.expected_files)));
 
@@ -927,20 +961,28 @@ const switchOptions = computed<Record<string, string>>(() => ({
             <section v-if="lamp.kind !== 'sub_order'" class="required-files" :class="{ invalid: !validFiles(lamp.expected_files) }">
               <strong>{{ t("studio.board.requiredFilesTitle") }} <span class="required-mark">*</span></strong>
               <p class="hint">{{ t("studio.board.requiredFilesHint") }}</p>
-              <div v-for="(pattern, index) in (lamp.expected_files?.length ? lamp.expected_files : [''])" :key="index" class="file-group">
-                <div v-for="(value, option) in String(pattern).split('|')" :key="option" class="file-declaration-row">
-                  <label class="field">
-                    {{ option ? t("studio.board.orPattern") : t("studio.board.filePattern", { n: Number(index) + 1 }) }}
-                    <input :value="value" :placeholder="option ? '*.csv' : '*.xlsx'"
-                      @input="editFileOption(Number(index), option, ($event.target as HTMLInputElement).value)" />
-                  </label>
-                  <button v-if="lamp.expected_files?.length > 1 || pattern" type="button" class="btn ghost compact"
-                    :aria-label="t('studio.board.removeFileAria')" @click="editFileOption(Number(index), option)">×</button>
-                </div>
-                <button type="button" class="btn ghost compact" :disabled="!validFiles([String(pattern)])"
-                  @click="setDeclaration(Number(index), pattern + '|')">{{ t("studio.board.addOption") }}</button>
+              <div class="file-mode-tabs" role="group" :aria-label="t('studio.board.requiredFilesTitle')">
+                <button type="button" class="btn ghost compact" :class="{ active: fileMode === 'any' }" @click="setFileMode('any')">{{ t("studio.board.fileModeAny") }}</button>
+                <button type="button" class="btn ghost compact" :class="{ active: fileMode === 'ext' }" @click="setFileMode('ext')">{{ t("studio.board.fileModeExt") }}</button>
+                <button type="button" class="btn ghost compact" :class="{ active: fileMode === 'named' }" @click="setFileMode('named')">{{ t("studio.board.fileModeNamed") }}</button>
               </div>
-              <button class="btn ghost compact" @click="lamp.expected_files = [...(lamp.expected_files?.length ? lamp.expected_files : ['']), '']">{{ t("studio.board.addFileBtn") }}</button>
+              <p v-if="fileMode === 'any'" class="hint file-any-note">{{ t("studio.board.fileModeAnyHint") }}</p>
+              <template v-else>
+                <div v-for="(pattern, index) in (lamp.expected_files?.length ? lamp.expected_files : [''])" :key="index" class="file-group">
+                  <div v-for="(value, option) in String(pattern).split('|')" :key="option" class="file-declaration-row">
+                    <label class="field">
+                      {{ option ? t("studio.board.orPattern") : t("studio.board.filePattern", { n: Number(index) + 1 }) }}
+                      <input :value="value" :placeholder="fileMode === 'ext' ? (option ? '*.csv' : '*.xlsx') : (option ? 'summary.md' : 'report.md')"
+                        @input="editFileOption(Number(index), option, ($event.target as HTMLInputElement).value)" />
+                    </label>
+                    <button v-if="lamp.expected_files?.length > 1 || pattern" type="button" class="btn ghost compact"
+                      :aria-label="t('studio.board.removeFileAria')" @click="editFileOption(Number(index), option)">×</button>
+                  </div>
+                  <button type="button" class="btn ghost compact" :disabled="!validFiles([String(pattern)])"
+                    @click="setDeclaration(Number(index), pattern + '|')">{{ t("studio.board.addOption") }}</button>
+                </div>
+                <button class="btn ghost compact" @click="lamp.expected_files = [...(lamp.expected_files?.length ? lamp.expected_files : ['']), '']">{{ t("studio.board.addFileBtn") }}</button>
+              </template>
               <p v-if="!validFiles(lamp.expected_files)" class="error">{{ t("studio.board.invalidFilesError") }}</p>
             </section>
             <div v-if="lamp.kind === 'delivery'" class="skill-choice">
@@ -991,6 +1033,9 @@ const switchOptions = computed<Record<string, string>>(() => ({
                 </select>
               </label>
             </div>
+            <p class="visibility-callout" :class="{ 'is-private': draft.visibility === 'private' }">
+              {{ draft.visibility === "private" ? t("studio.board.visPrivateExplain") : t("studio.board.visEnterpriseExplain") }}
+            </p>
             <label class="field">
               {{ t("studio.board.metaTrigger") }}
               <textarea v-model="draft.trigger_hint" rows="2" :placeholder="t('studio.board.metaTriggerPlaceholder')" />
@@ -1174,6 +1219,9 @@ const switchOptions = computed<Record<string, string>>(() => ({
               <strong>{{ audit?.ok && detail.ready ? t("studio.board.publishReadyTitle") : t("studio.board.publishBlockedTitle") }}</strong>
               <p class="muted" style="margin: 4px 0 0; font-size: 12.5px">
                 {{ t("studio.board.publishSummaryDesc", { version: (detail.current_version || 0) + 1 }) }}
+              </p>
+              <p class="visibility-callout" :class="{ 'is-private': draft.visibility === 'private' }" style="margin-top: 8px">
+                {{ draft.visibility === "private" ? t("studio.board.visPrivateExplain") : t("studio.board.visEnterpriseExplain") }}
               </p>
             </div>
 

@@ -84,7 +84,8 @@ const handoffOpen = ref(false);
 const recipient = ref("");
 const sending = ref(false);
 const handoffResult = ref("");
-watch(detail, () => {
+watch(detail, (next, prev) => {
+  if (next && prev && next.order_id === prev.order_id && next.revision === prev.revision) return;
   moreActions.value = false;
   handoffOpen.value = false;
   recipient.value = "";
@@ -271,7 +272,13 @@ watch(
     try {
       const revNum = typeof rev === "string" && rev.trim() ? Number(rev) : undefined;
       const result = await loadDetail(k, oid, Number.isFinite(revNum) ? revNum : undefined, inProg === "1");
-      if (active) detail.value = result;
+      if (active) {
+        detail.value = result;
+        const reason = String(route.query.resume_reason || "");
+        if (reason === "busy") detailNotice.value = t("ledger.resumeReasonBusy");
+        else if (reason === "changed") detailNotice.value = t("ledger.resumeReasonChanged");
+        else if (reason === "unbound") detailNotice.value = t("ledger.resumeReasonUnbound");
+      }
     } catch (e) {
       if (active) shareError.value = e instanceof Error ? e.message : t("work.operationFailed");
     }
@@ -418,6 +425,7 @@ async function submitReturnLamp() {
     const base = orderPath(d.kind, d.order_id);
     await post(base + `/steps/${encodeURIComponent(stepId)}/redo`, {
       reason: returnReason.value.trim() || t("ledger.returnDefaultReason"),
+      revision: d.revision,
     });
     const lbl = detailStepLabels.value[stepId] || stepId;
     detailNotice.value = t("ledger.noticeReturned", { label: lbl });
@@ -544,9 +552,17 @@ function onWindowFocus() {
   }
 }
 
+function onLedgerKeyDown(e: KeyboardEvent) {
+  if (e.key === "Escape" && detail.value) {
+    e.preventDefault();
+    closeDetail();
+  }
+}
+
 onMounted(async () => {
   window.addEventListener("focus", onWindowFocus);
   document.addEventListener("visibilitychange", onWindowFocus);
+  window.addEventListener("keydown", onLedgerKeyDown);
   catalogLoading.value = true;
   try {
     await refreshCatalogue();
@@ -572,6 +588,7 @@ onBeforeRouteLeave(() => {
 onUnmounted(() => {
   window.removeEventListener("focus", onWindowFocus);
   document.removeEventListener("visibilitychange", onWindowFocus);
+  window.removeEventListener("keydown", onLedgerKeyDown);
 });
 
 async function open(r: LedgerRow) {
@@ -584,11 +601,17 @@ async function open(r: LedgerRow) {
         query: { kind: r.kind, order: r.order_id },
       });
     } else if (r.origin_session_id && r.origin_session_alive) {
-      await router.push("/chat/" + r.origin_session_id);
+      await router.push({
+        path: "/chat/" + r.origin_session_id,
+        query: { workOrder: r.order_id, workKind: r.kind },
+      });
     } else {
       const s = await api.createSession(r.intent);
       await api.bindWork(s.id, r.kind, r.order_id);
-      await router.push("/chat/" + s.id);
+      await router.push({
+        path: "/chat/" + s.id,
+        query: { workOrder: r.order_id, workKind: r.kind },
+      });
     }
   } catch (e) {
     error.value = e instanceof Error ? e.message : t("work.operationFailed");

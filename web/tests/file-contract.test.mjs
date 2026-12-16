@@ -27,6 +27,17 @@ test("one alternative per required row", () => {
     assert.deepEqual(missingFiles(patterns, [{ name }, { name: "report.pdf" }]), []);
   }
   assert.equal(validFiles(patterns), true);
-  for (const bad of ["*.xlsx|", "|report", "x||y", "*.csv|*"]) assert.equal(validFiles([bad]), false);
+  for (const bad of ["*.xlsx|", "|report", "x||y", "*.csv|*", "any_file|*.csv", "*", "*.*", ".*"]) {
+    assert.equal(validFiles([bad]), false);
+  }
   assert.equal(describeFiles(patterns, " or ", ", "), "report.pdf, *.xlsx or *.csv");
+});
+
+test("any_file accepts any real original file, rejects empty or generated_summary only, and localizes label", () => {
+  assert.equal(validFiles(["any_file"]), true);
+  assert.equal(validFiles(["any_file|*.csv"]), false);
+  assert.deepEqual(missingFiles(["any_file"], []), ["any_file"]);
+  assert.deepEqual(missingFiles(["any_file"], [{ name: "summary.md", generated_summary: true }]), ["any_file"]);
+  assert.deepEqual(missingFiles(["any_file"], [{ name: "PR261101-业务资料包.txt" }]), []);
+  assert.equal(describeFiles(["any_file"], " 或 ", "、", "任意 1 份真实原件"), "任意 1 份真实原件");
 });

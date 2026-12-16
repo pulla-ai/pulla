@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import { request } from "../../api";
 import { t } from "../../i18n";
 import { domainText, routeLabel, type CatalogueItem, type TemplateLampPreview } from "../../workApi";
+import { describeFiles } from "../../utils/fileContract";
 import DetailDrawer from "../DetailDrawer.vue";
 
 type Preview = {
@@ -84,7 +85,7 @@ onMounted(load);
               <p v-if="preview.descriptions[step.id]">{{ preview.descriptions[step.id] }}</p>
               <div v-if="step.expected_files?.length" class="files">
                 <span>{{ t("ledger.previewFiles") }}</span>
-                <code v-for="file in step.expected_files" :key="file">{{ file.split("|").join(t("work.filesOr")) }}</code>
+                <code v-for="file in step.expected_files" :key="file">{{ describeFiles([file], t("work.filesOr"), t("work.listSep"), t("work.anyFileLabel")) }}</code>
               </div>
             </div>
           </li>

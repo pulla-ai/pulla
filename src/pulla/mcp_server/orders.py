@@ -64,11 +64,22 @@ def order_kind(ctx, args):
     raise Missing("找不到可访问的工单")
 
 
+def delivery_state(view):
+    if view.get("frozen"):
+        return "frozen"
+    if view.get("goal_met"):
+        return "archived"
+    if view.get("preview") or any(s.get("waiting_confirm") for s in (view.get("steps") or ())):
+        return "waiting_confirm"
+    return "in_progress"
+
+
 def order_card(ctx, view, *, revision=None):
     result = select(
         view,
         "kind order_id intent title subject revision current_revision historical status goal_met outcome steps closed_steps next frozen last_cascade unresolved_receipts can_write can_approve result_summary parent_chain parent_lit",
     )
+    result["delivery_state"] = delivery_state(view)
     if view.get("parent_lit"):
         p = view["parent_lit"]
         result["parent_lit"] = {**p, "web_url": ctx.base + "/ledger?" + urlencode({"kind": p["kind"], "order": p["order_id"], "in_progress": "1"})}
@@ -85,7 +96,7 @@ def order_card(ctx, view, *, revision=None):
     if view.get("preview") and revision is None:
         preview = view["preview"]
         result["preview"] = {
-            **select(preview, "step prepared target current_snapshot prior_executions"),
+            **select(preview, "step prepared target current_snapshot prior_executions parameter_sources order_revision"),
             "preview_digest": preview["token"],
         }
     return result
@@ -250,13 +261,20 @@ def handle_order(ctx, name, a):
             },
         )
     ctx.work.writable(actor, kind, oid)
+    submitted_rev = None
+    submitted_files = None
+    submitted_prov = None
     if name == "submit_step":
         if "proposal" in a:
             if a.get("files"):
                 raise ValueError("读取步骤只需提供读取参数")
-            ctx.work.capture(actor, kind, oid, step, a["proposal"])
+            cap_view = ctx.work.capture(actor, kind, oid, step, a["proposal"])
+            cap_step = next((s for s in (cap_view.get("steps") or ()) if s.get("id") == step), None)
+            submitted_rev = (cap_step or {}).get("recorded_revision") or cap_view.get("revision")
+            submitted_files = (cap_step or {}).get("files") or []
+            submitted_prov = (cap_step or {}).get("provenance") or "system_issued"
         else:
-            ctx.work.put(
+            put_res = ctx.work.put(
                 actor,
                 kind,
                 oid,
@@ -268,6 +286,11 @@ def handle_order(ctx, name, a):
                 },
                 uploads=uploads(a.get("files", [])),
             )
+            post_put = ctx.work.read(actor, kind, oid)
+            put_step = next((s for s in (post_put.get("steps") or ()) if s.get("id") == step), None)
+            submitted_rev = (put_step or {}).get("recorded_revision") or (put_res or {}).get("revision") or post_put.get("revision")
+            submitted_files = (put_step or {}).get("files") or []
+            submitted_prov = (put_step or {}).get("provenance") or "self_reported"
     elif name == "prepare_action":
         ctx.work.prepare_action(actor, kind, oid, step, a["proposal"])
     elif name == "reconcile_action":
@@ -315,4 +338,21 @@ def handle_order(ctx, name, a):
         else:
             method = {"skip": ctx.work.skip, "redo": ctx.work.redo, "close": ctx.work.close_step}[op]
             method(actor, kind, oid, a["step"], a.get("reason"), revision=rev)
-    return order_card(ctx, ctx.board.refresh(actor, kind, oid))
+    card = order_card(ctx, ctx.board.refresh(actor, kind, oid))
+    if name == "submit_step":
+        step_row = next((s for s in (card.get("steps") or ()) if s.get("id") == step), None)
+        files_source = submitted_files if submitted_files is not None else ((step_row or {}).get("files") or ())
+        receipt_files = [
+            {k: f[k] for k in ("filename", "size", "sha256") if k in f}
+            for f in files_source
+        ]
+        recorded_rev = submitted_rev or (step_row or {}).get("recorded_revision") or card["revision"]
+        card["submitted_receipt"] = {
+            "step": step,
+            "revision": recorded_rev,
+            "recorded_revision": recorded_rev,
+            "provenance": submitted_prov or (step_row or {}).get("provenance") or ("system_issued" if "proposal" in a else "self_reported"),
+            "files": receipt_files,
+            "verified_note": "以上文件已按所列字节数与 SHA-256 不可变落盘；与本地文件摘要一致即已完整归档，无需再次调用 get_order 下载回读正文。",
+        }
+    return card

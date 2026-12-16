@@ -1,19 +1,142 @@
 import difflib
 from urllib.parse import quote
 
-from pulla.mcp_server.orders import select
+from pulla.mcp_server.orders import order_kind, select
 from pulla.server.builder import run_trial
+from pulla.templates.access import Forbidden
 from pulla.work.errors import Conflict, Missing
 from pulla.work.hashing import fingerprint
+from pulla.work.outcome import skill_completion
+
+
+def account_skills(ctx):
+    skills = ctx.board.app.skills
+    entries = {}
+    for item in skills.inventory(ctx.actor):
+        if not item.get("enabled", True) or item.get("unavailable"):
+            continue
+        entries[item["name"]] = {
+            "name": item["name"],
+            "title": item.get("title") or item["name"],
+            "description": item.get("description") or "",
+            "source": item.get("source") or "personal",
+            "version": item.get("version"),
+            "mandatory": bool(item.get("mandatory")),
+            "file_count": int(item.get("file_count") or 0),
+            "updated_at": item.get("updated_at"),
+        }
+    return entries
 
 
 def prompt_inventory(ctx):
+    return {
+        name: (item, item["source"] == "personal")
+        for name, item in account_skills(ctx).items()
+    }
+
+
+def list_skills(ctx, a):
+    items = list(account_skills(ctx).values())
+    source = (a.get("source") or "").strip()
+    if source:
+        items = [item for item in items if item["source"] == source]
+    query = (a.get("query") or "").strip().casefold()
+    if query:
+        items = [
+            item
+            for item in items
+            if query in item["name"].casefold()
+            or query in item["title"].casefold()
+            or query in item["description"].casefold()
+        ]
+    total = len(items)
+    offset = max(0, int(a.get("offset") or 0))
+    limit = min(50, max(1, int(a.get("limit") or 20)))
+    page = items[offset : offset + limit]
+    return {
+        "items": [
+            select(item, "name title description source version file_count")
+            for item in page
+        ],
+        "total": total,
+        "scope": "account_pool",
+        "web_url": ctx.base + "/me/capabilities",
+    }
+
+
+def read_skill(ctx, a):
+    name = (a.get("name") or "").strip()
     skills = ctx.board.app.skills
-    entries = {s["name"]: (s, False) for s in skills.catalog(ctx.actor)}
-    for item in skills.inventory(ctx.actor):
-        if item.get("enabled", True) and item.get("source") == "personal":
-            entries[item["name"]] = (item, True)
-    return entries
+    if not name:
+        raise Missing("找不到本账号技能池中的该技能")
+    try:
+        effective = skills.resolve_effective(ctx.actor, name, require_enabled=True)
+    except Missing:
+        raise Missing("找不到本账号技能池中的该技能") from None
+    source = effective.get("source") or "personal"
+    version = effective.get("version")
+    title = effective.get("title") or name
+    order_id = (a.get("order_id") or "").strip() or None
+    work_kind = None
+    order_completed = False
+    bound_view = None
+    if order_id:
+        try:
+            work_kind = order_kind(ctx, {"kind": a.get("kind"), "order_id": order_id})
+            bound_view = ctx.work.read(ctx.actor, work_kind, order_id)
+            order_completed = skill_completion(bound_view)
+        except (Missing, PermissionError, Forbidden):
+            order_id = None
+            work_kind = None
+            bound_view = None
+    if a.get("file"):
+        file_info = skills.read_file(ctx.actor, name, a["file"])
+        if not file_info.get("text"):
+            raise ValueError("该配套文件不是文本文件，请在网页查看")
+        result = {
+            "name": name,
+            "version": version,
+            "source": source,
+            "file": file_info["path"],
+            "content": file_info["content"],
+        }
+    else:
+        files = skills._file_index(ctx.actor, effective)
+        result = {
+            "name": name,
+            "title": title,
+            "description": effective.get("description") or "",
+            "source": source,
+            "version": version,
+            "mandatory": bool(effective.get("mandatory")),
+            **({"has_shadowed_personal": True} if effective.get("has_shadowed_personal") else {}),
+            "body": effective.get("body") or "",
+            "files": [
+                {"path": f["path"], "size": f.get("size")}
+                for f in (files or [])
+            ],
+        }
+    if hasattr(skills, "record_usage"):
+        skills.record_usage(
+            ctx.actor,
+            name=name,
+            source=source,
+            version=version,
+            ok=True,
+            order_id=order_id,
+            work_kind=work_kind,
+            order_completed=order_completed,
+        )
+    if bound_view is not None and work_kind and order_id:
+        ctx.work.record_reference(
+            ctx.actor,
+            work_kind,
+            order_id,
+            "skill",
+            name,
+            title,
+        )
+    return result
 
 
 def skill_review(ctx, sid):

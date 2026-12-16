@@ -26,6 +26,9 @@ async function save() {
   <DetailDrawer :title="title" :eyebrow="t('studio.access.eyebrow')" @close="emit('close')">
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <div v-if="policy" class="form-grid">
+      <p class="visibility-callout" :class="{ 'is-private': policy.visibility === 'private' }">
+        {{ policy.visibility === "private" ? t("studio.board.visPrivateExplain") : t("studio.board.visEnterpriseExplain") }}
+      </p>
       <label class="field">{{ t("studio.access.tagsLabel") }}<input v-model="labelText" :placeholder="t('studio.access.tagsPlaceholder')"></label>
       <label class="field">{{ t("studio.access.accessModeLabel") }}<select v-model="policy.access_mode"><option value="all">{{ t("studio.access.modeAll") }}</option><option value="scoped">{{ t("studio.access.modeScoped") }}</option></select></label>
       <template v-if="policy.access_mode === 'scoped'">
@@ -37,4 +40,4 @@ async function save() {
     <template #footer><button class="btn primary" :disabled="busy || !policy" @click="save">{{ t("studio.access.saveBtn") }}</button></template>
   </DetailDrawer>
 </template>
-<style scoped>.choice{display:inline-flex;align-items:center;gap:6px;margin:5px 12px 5px 0}.choices{max-height:32vh;overflow:auto}fieldset{border:1px solid var(--line);border-radius:8px;padding:12px}</style>
+<style scoped>.choice{display:inline-flex;align-items:center;gap:6px;margin:5px 12px 5px 0}.choices{max-height:32vh;overflow:auto}fieldset{border:1px solid var(--line);border-radius:8px;padding:12px}.visibility-callout{margin:0;padding:8px 10px;border-radius:8px;font-size:12.5px;line-height:1.5;background:rgba(120,113,108,0.08);color:var(--muted)}.visibility-callout.is-private{background:rgba(182,124,52,0.12);color:#7a4814}</style>

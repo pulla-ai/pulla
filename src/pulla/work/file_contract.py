@@ -1,17 +1,32 @@
 """Objective file declarations; content and format choices belong to the author."""
 from pathlib import PurePosixPath
 
+ANY_FILE = "any_file"
+ANY_FILE_LABEL = "任意 1 份真实原件"
+
 
 def alternatives(pattern):
     return tuple(part.strip() for part in pattern.split("|"))
 
 
+def is_any_file(pattern):
+    return isinstance(pattern, str) and pattern.strip().lower() == ANY_FILE
+
+
 def describe_files(patterns):
-    return "、".join(" 或 ".join(alternatives(p)) for p in patterns)
+    return "、".join(
+        ANY_FILE_LABEL if is_any_file(p) else " 或 ".join(alternatives(p))
+        for p in patterns
+    )
 
 
 def valid_declaration(value):
-    return isinstance(value, str) and all(_valid_part(p) for p in alternatives(value))
+    if not isinstance(value, str):
+        return False
+    parts = alternatives(value)
+    if any(p.lower() == ANY_FILE for p in parts):
+        return len(parts) == 1
+    return all(_valid_part(p) for p in parts)
 
 
 def _valid_part(value):
@@ -26,14 +41,24 @@ def _valid_part(value):
 
 def require_files(values, label):
     if not isinstance(values, (list, tuple)) or not values or not all(valid_declaration(v) for v in values):
-        raise ValueError(f"节点「{label}」必须指定至少一个合法文件名或文件格式后缀，如 report、report.json 或 *.md")
-    return tuple(v.strip() for v in values)
+        raise ValueError(
+            f"节点「{label}」必须指定至少一个合法文件名或文件格式后缀（或 any_file），如 report、report.json 或 *.md"
+        )
+    return tuple(ANY_FILE if is_any_file(v) else v.strip() for v in values)
 
 
 def missing_files(expected, files):
     names = [PurePosixPath(str(f.get("filename") or "")).name.lower() for f in files]
+    real_names = [
+        PurePosixPath(str(f.get("filename") or "")).name.lower()
+        for f in files
+        if f.get("filename") and not f.get("generated_summary")
+    ]
+
     def matches(part):
         pat = part.lower()
+        if pat == ANY_FILE:
+            return bool(real_names)
         if pat.startswith("*.") or pat.startswith("."):
             suffix = pat[1:] if pat.startswith("*") else pat
             match = any(name.endswith(suffix) for name in names)
@@ -63,6 +88,8 @@ def sample_names(expected, slot):
 
 def output_filename(pattern, slot):
     pattern = alternatives(pattern)[0]
+    if pattern.lower() == ANY_FILE:
+        return f"{slot}.md"
     if pattern.startswith("*."):
         return slot + pattern[1:]
     if pattern.startswith("."):

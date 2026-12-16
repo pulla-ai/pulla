@@ -226,6 +226,7 @@ function saveSystem() {
         credential_slot: f.credential_slot,
         credential_fields: names(f.fields),
         personal_credential_fields: names(f.personalFields),
+        ...(f.id && f.updated_at ? { expected_updated_at: f.updated_at } : {}),
       }),
     });
     form.value.id = saved.id;

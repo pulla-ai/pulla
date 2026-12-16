@@ -10,6 +10,12 @@ const text = ref("");
 const kind = ref("");
 const image = ref("");
 const pdf = ref("");
+const rows = ref<string[][] | null>(null);
+const sheets = ref<string[]>([]);
+const activeSheet = ref("");
+const tableTruncated = ref(false);
+const formulaCached = ref(false);
+const tableSourceMode = ref(false);
 const error = ref("");
 const visible = ref(false);
 const busy = ref(false);
@@ -23,6 +29,7 @@ const isImage = computed(() => ["png", "jpg", "jpeg", "gif", "webp"].includes(ex
 const isPdf = computed(() => ext.value === "pdf" || kind.value === "pdf");
 const isHtml = computed(() => ["html", "htm"].includes(ext.value) || kind.value === "html");
 const isMarkdown = computed(() => ["md", "markdown"].includes(ext.value) || kind.value === "markdown");
+const isCsvLike = computed(() => ["csv", "tsv"].includes(ext.value) || kind.value === "csv");
 
 const downloadHref = computed(() => {
   const base = props.root + "/artifacts/" + props.file.sha256;
@@ -64,6 +71,12 @@ function reset() {
   pdf.value = "";
   text.value = "";
   kind.value = "";
+  rows.value = null;
+  sheets.value = [];
+  activeSheet.value = "";
+  tableTruncated.value = false;
+  formulaCached.value = false;
+  tableSourceMode.value = false;
   visible.value = false;
   busy.value = false;
   binary.value = false;
@@ -92,12 +105,13 @@ async function fetchBinaryPreview(mime: string, target: "image" | "pdf") {
   else pdf.value = url;
 }
 
-async function loadTextPage(offset = 0) {
+async function loadTextPage(offset = 0, sheet = 0) {
   busy.value = true;
   error.value = "";
   try {
     const params = new URLSearchParams({ offset: String(offset), limit: "32000" });
     if (props.revision !== undefined) params.set("revision", String(props.revision));
+    if (sheet > 0) params.set("sheet", String(sheet));
     const page = await request<ArtifactTextPage>(
       `${props.root}/artifacts/${props.file.sha256}/text?${params.toString()}`,
     );
@@ -111,6 +125,19 @@ async function loadTextPage(offset = 0) {
         binary.value = true;
       }
       return;
+    }
+    if (Array.isArray(page.rows)) {
+      rows.value = page.rows;
+      sheets.value = page.sheets || [];
+      activeSheet.value = page.sheet || "";
+      tableTruncated.value = Boolean(page.truncated);
+      formulaCached.value = Boolean(page.formula_cached_values);
+    } else if (offset === 0) {
+      rows.value = null;
+      sheets.value = [];
+      activeSheet.value = "";
+      tableTruncated.value = false;
+      formulaCached.value = false;
     }
     text.value = offset > 0 ? text.value + page.text : page.text;
     nextOffset.value = page.next_offset;
@@ -163,11 +190,41 @@ async function preview() {
       <a class="btn ghost compact" :href="downloadHref" :download="file.filename" @click.stop>{{ t("work.artifact.download") }}</a>
     </div>
     <div v-if="visible" class="artifact-body" @click.stop>
-      <small v-if="busy && !text && !image && !pdf" class="muted">{{ t("work.artifact.loading") }}</small>
+      <small v-if="busy && !text && !image && !pdf && !rows" class="muted">{{ t("work.artifact.loading") }}</small>
       <img v-else-if="image" :src="image" :alt="file.filename" class="artifact-img" />
       <iframe v-else-if="pdf" :src="pdf" :title="file.filename" class="artifact-pdf" />
       <small v-else-if="binary" class="muted">{{ t("work.artifact.binaryHint") }}</small>
+      <template v-else-if="rows && (!isCsvLike || !tableSourceMode)">
+        <div v-if="sheets.length > 1 || (isCsvLike && text)" class="table-bar">
+          <select
+            v-if="sheets.length > 1"
+            :value="Math.max(0, sheets.indexOf(activeSheet))"
+            :aria-label="t('files.sheetAria')"
+            @change="loadTextPage(0, Number(($event.target as HTMLSelectElement).value))"
+          >
+            <option v-for="(sheetName, idx) in sheets" :key="sheetName" :value="idx">{{ sheetName }}</option>
+          </select>
+          <button v-if="isCsvLike && text" type="button" class="link-btn" @click="tableSourceMode = true">
+            {{ t("work.artifact.source") }}
+          </button>
+        </div>
+        <div class="artifact-table-wrap">
+          <table class="artifact-table">
+            <tbody>
+              <tr v-for="(r, rIdx) in rows" :key="rIdx">
+                <th>{{ rIdx + 1 }}</th>
+                <td v-for="(cell, cIdx) in r" :key="cIdx">{{ cell }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <small v-if="tableTruncated" class="muted table-note">{{ t("files.tableTruncated") }}</small>
+        <small v-if="formulaCached" class="muted table-note">{{ t("work.artifact.formulaCachedHint") }}</small>
+      </template>
       <template v-else-if="text">
+        <div v-if="isCsvLike && rows" class="html-switch">
+          <button type="button" class="link-btn" @click="tableSourceMode = false">{{ t("work.artifact.tablePreview") }}</button>
+        </div>
         <div v-if="isHtml" class="html-switch">
           <button
             type="button"
@@ -288,5 +345,50 @@ async function preview() {
   margin-top: 8px;
   display: flex;
   justify-content: flex-end;
+}
+.table-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+.table-bar select {
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: #fff;
+}
+.artifact-table-wrap {
+  max-height: 300px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+}
+.artifact-table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.artifact-table th,
+.artifact-table td {
+  border: 1px solid var(--line);
+  padding: 5px 8px;
+  max-width: 240px;
+  overflow-wrap: anywhere;
+}
+.artifact-table th {
+  min-width: 28px;
+  color: var(--muted);
+  font-weight: 400;
+  background: var(--paper, #f6f3ed);
+}
+.table-note {
+  display: block;
+  margin-top: 6px;
+  font-size: 11.5px;
 }
 </style>

@@ -23,7 +23,21 @@ function viewSkill(name: string) { skillDetail.value = name; detailIsEnterprise.
 const skills = ref<EnterpriseSkill[]>([]);
 const services = ref<McpServiceInfo[]>([]);
 const pendingReviewCount = ref(0);
-const error = ref("");
+const skillsLoading = ref(false);
+const mcpLoading = ref(false);
+const skillsLoaded = ref(false);
+const mcpLoaded = ref(false);
+const skillsError = ref("");
+const mcpError = ref("");
+const skillsForbidden = ref(false);
+const mcpForbidden = ref(false);
+const actionError = ref("");
+const error = computed({
+  get: () => actionError.value || (tab.value === "skills" ? skillsError.value : mcpError.value),
+  set: (v: string) => {
+    actionError.value = v;
+  },
+});
 const notice = ref("");
 const skillForm = ref({ name: "", title: "", description: "", body: "", mandatory: false });
 const showSkillModal = ref(false);
@@ -48,22 +62,65 @@ const authKeys = computed(() =>
     .filter(Boolean),
 );
 
-async function load() {
-  error.value = "";
+async function loadSkills() {
+  skillsLoading.value = true;
+  skillsError.value = "";
+  skillsForbidden.value = false;
   try {
     skills.value = (await api.enterpriseSkills()).skills;
-    services.value = (await api.enterpriseMcp()).services;
+    skillsLoaded.value = true;
   } catch (item) {
-    error.value = item instanceof Error ? item.message : t("admin.loadFailed");
+    const status = (item as { status?: number })?.status;
+    if (status === 403) {
+      skillsForbidden.value = true;
+      skillsError.value = t("admin.noModulePermission");
+    } else {
+      skillsError.value = item instanceof Error ? item.message : t("admin.loadFailed");
+    }
+  } finally {
+    skillsLoading.value = false;
   }
 }
+
+async function loadMcp() {
+  mcpLoading.value = true;
+  mcpError.value = "";
+  mcpForbidden.value = false;
+  try {
+    services.value = (await api.enterpriseMcp()).services;
+    mcpLoaded.value = true;
+  } catch (item) {
+    const status = (item as { status?: number })?.status;
+    if (status === 403) {
+      mcpForbidden.value = true;
+      mcpError.value = t("admin.noModulePermission");
+    } else {
+      mcpError.value = item instanceof Error ? item.message : t("admin.loadFailed");
+    }
+  } finally {
+    mcpLoading.value = false;
+  }
+}
+
+async function loadActiveTab(force = false) {
+  actionError.value = "";
+  if (tab.value === "skills") {
+    if (force || !skillsLoaded.value) await loadSkills();
+  } else {
+    if (force || !mcpLoaded.value) await loadMcp();
+  }
+}
+
+watch(tab, () => {
+  void loadActiveTab(false);
+});
 
 async function publish() {
   try {
     await api.publishSkill(skillForm.value);
     skillForm.value = { name: "", title: "", description: "", body: "", mandatory: false };
     showSkillModal.value = false;
-    await load();
+    await loadSkills();
   } catch (item) {
     error.value = item instanceof Error ? item.message : t("skill.publishFailed");
   }
@@ -71,12 +128,12 @@ async function publish() {
 
 async function toggleSkill(item: EnterpriseSkill) {
   await api.setEnterpriseSkill(item.name, item.status !== "published");
-  await load();
+  await loadSkills();
 }
 
 async function toggleMandatory(item: EnterpriseSkill) {
   await api.setEnterpriseSkillMandatory(item.name, !item.mandatory);
-  await load();
+  await loadSkills();
 }
 
 function servicePayload(): Record<string, unknown> {
@@ -147,7 +204,7 @@ async function register() {
     discovered.value = [];
     discovery.value = null;
     showMcpModal.value = false;
-    await load();
+    await loadMcp();
   } catch (item) {
     error.value = item instanceof Error ? item.message : t("mcp.registerFailed");
   }
@@ -155,7 +212,7 @@ async function register() {
 
 async function toggleMcp(item: McpServiceInfo) {
   await api.setEnterpriseMcp(item.name, item.status !== "published");
-  await load();
+  await loadMcp();
 }
 
 async function check(item: McpServiceInfo, sync = false) {
@@ -167,7 +224,7 @@ async function check(item: McpServiceInfo, sync = false) {
     const extra = [] as string[];
     if (result.added.length) extra.push(t("mcp.serverAdded", { tools: result.added.join(t("admin.listSep")) }));
     if (result.missing.length) extra.push(t("mcp.serverMissing", { tools: result.missing.join(t("admin.listSep")) }));
-    await load();
+    await loadMcp();
     if (result.ok) notice.value = t("mcp.checkOkNotice", {
       name: item.title || item.name,
       ms: result.elapsed_ms,
@@ -194,7 +251,7 @@ async function saveTools() {
     await api.setMcpTools(item.name, editTools.value);
     editingService.value = null;
     notice.value = t("mcp.savedFlagsNotice", { name: item.title || item.name });
-    await load();
+    await loadMcp();
   } catch (err) {
     error.value = err instanceof Error ? err.message : t("admin.saveFailed");
   }
@@ -233,7 +290,7 @@ function sourceText(tool: McpTool) {
   return t("mcp.flagSourceDefault");
 }
 
-onMounted(load);
+onMounted(() => { void loadActiveTab(true); });
 </script>
 
 <template>
@@ -257,10 +314,21 @@ onMounted(load);
         <div v-if="pendingReviewCount > 0" class="pending-review-banner">
           <span>{{ t("skill.pendingReviewBanner", { count: pendingReviewCount }) }}</span>
         </div>
-        <SkillReview @changed="load" @pending-count="(n) => (pendingReviewCount = n)" />
+        <SkillReview @changed="loadSkills" @pending-count="(n) => (pendingReviewCount = n)" />
       </section>
 
-      <div v-if="!skills.length" class="card-block empty-card">
+      <div v-if="skillsLoading && !skillsLoaded" class="card-block empty-card">
+        <p class="hint">{{ t("admin.loading") }}</p>
+      </div>
+      <div v-else-if="skillsForbidden" class="card-block empty-card">
+        <strong>{{ t("admin.noModulePermissionTitle") }}</strong>
+        <p class="hint">{{ t("admin.noModulePermission") }}</p>
+      </div>
+      <div v-else-if="skillsError && !skills.length" class="card-block empty-card">
+        <strong>{{ t("admin.loadFailed") }}</strong>
+        <p class="hint">{{ skillsError }}</p>
+      </div>
+      <div v-else-if="!skills.length" class="card-block empty-card">
         <strong>{{ t("skill.emptyEnterpriseTitle") }}</strong>
         <p class="hint">{{ t("skill.emptyEnterpriseHint") }}</p>
       </div>
@@ -338,7 +406,18 @@ onMounted(load);
 
     <!-- Enterprise MCP Card Grid -->
     <template v-else>
-      <div v-if="!services.length" class="card-block empty-card">
+      <div v-if="mcpLoading && !mcpLoaded" class="card-block empty-card">
+        <p class="hint">{{ t("admin.loading") }}</p>
+      </div>
+      <div v-else-if="mcpForbidden" class="card-block empty-card">
+        <strong>{{ t("admin.noModulePermissionTitle") }}</strong>
+        <p class="hint">{{ t("admin.noModulePermission") }}</p>
+      </div>
+      <div v-else-if="mcpError && !services.length" class="card-block empty-card">
+        <strong>{{ t("admin.loadFailed") }}</strong>
+        <p class="hint">{{ mcpError }}</p>
+      </div>
+      <div v-else-if="!services.length" class="card-block empty-card">
         <strong>{{ t("mcp.emptyEnterpriseTitle") }}</strong>
         <p class="hint">{{ t("mcp.emptyEnterpriseHint") }}</p>
       </div>
@@ -512,7 +591,7 @@ onMounted(load);
         </div>
       </div>
     </template>
-    <SkillEditor v-if="skillDetail" :name="skillDetail" :enterprise="detailIsEnterprise" @close="skillDetail = ''" @changed="load" @renamed="(name) => { skillDetail = name; detailIsEnterprise = false; }" />
+    <SkillEditor v-if="skillDetail" :name="skillDetail" :enterprise="detailIsEnterprise" @close="skillDetail = ''" @changed="loadSkills" @renamed="(name) => { skillDetail = name; detailIsEnterprise = false; }" />
     <McpDetail v-if="selectedService" :service="selectedService" @close="serviceDetail = ''" />
   </section>
 </template>

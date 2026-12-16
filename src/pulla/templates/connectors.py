@@ -310,6 +310,9 @@ class Connectors:
                 reject_literals({k: item[k] for k in ("common_source", "description", "base_url_test", "base_url_prod")},
                                 known=fields.values())
             if cid:
+                expected_updated = body.get("expected_updated_at")
+                if expected_updated is not None and str(old.get("updated_at") or "") != str(expected_updated):
+                    raise Conflict("连接器配置已被其他窗口更新，请重新加载后再保存")
                 if old["slug"] != item["slug"]:
                     raise ValueError("系统标识已用于能力引用，请保留原标识")
                 values = _db_meta(item)
@@ -348,13 +351,15 @@ class Connectors:
             raise Missing("该系统下没有这条能力")
         return item
 
-    def _save(self, db, actor, system, cap, move_from=None, *, create_only=False):
+    def _save(self, db, actor, system, cap, move_from=None, *, create_only=False, expected_updated_at=None):
         spec = {**cap["spec"], "kind": cap["kind"], "driver": cap["driver"]}
         existing = db.execute("SELECT connector_id FROM sealed_library WHERE name=?", (cap["name"],)).fetchone()
         if existing and existing[0] != system["id"] and move_from != cap["name"]:
             raise Conflict("能力标识已被占用")
         if existing and not move_from:
             current = self.store.get_library_tool(db, cap["name"])
+            if expected_updated_at is not None and str(current.get("updated_at") or "") != str(expected_updated_at):
+                raise Conflict("能力配置已被其他窗口更新，请重新加载后再保存")
             if current["spec"] == spec and all(current[k] == cap[k] for k in CAP if k != "spec"):
                 return current
             if create_only:
@@ -375,7 +380,15 @@ class Connectors:
             system = self._system(db, cid)
             self._guard_definition(system, {k: body.get(k) for k in CAP if k != "spec"} | {k: v for k, v in (body.get("spec") or {}).items() if k != "credential_headers"}, actor)
             cap = capability(system, body)
-            return self._save(db, actor, system, cap, body.get("move_from"), create_only=body.get("create_only") is True)
+            return self._save(
+                db,
+                actor,
+                system,
+                cap,
+                body.get("move_from"),
+                create_only=body.get("create_only") is True,
+                expected_updated_at=body.get("expected_updated_at"),
+            )
 
     def _compiled(self, db, cid, name, bindings=None):
         system = self._system(db, cid)

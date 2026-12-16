@@ -453,6 +453,10 @@ def test_live_roles_prompts_apps_and_resources(site):
     key = None
     assert s.tool(editor, "app_admin_action", args, key=key)["status"] == "approved"
     s.tool(editor, "app_admin_action", args, key=key, error=True)
+    # Enterprise skills are not exposed until installed into the account's own skill pool.
+    assert "skill:brief-guide" not in str(s.rpc(personal, "prompts/list").json())
+    s.app.state.harness.skills.install("editor", "brief-guide")
+    assert "skill:brief-guide" in str(s.rpc(personal, "prompts/list").json())
     assert "original files" in str(
         s.rpc(personal, "prompts/get", {"name": "skill:brief-guide"}).json()
     )
@@ -1013,3 +1017,317 @@ def test_mcp_nested_order_spawn_attach_and_parent_lit(site):
     snapshot = s.tool(token, "get_order", snapshot_args)
     assert snapshot["historical"] and snapshot["goal_met"] and snapshot["file"]["content_text"] == "final"
     assert f"rev={revision}" in snapshot["web_url"]
+
+
+def test_mcp_account_skills_tools_and_boundaries(site):
+    s = site
+    skills = s.app.state.harness.skills
+    staff = s.create("staff")["token"]
+    editor = s.create("editor")["token"]
+
+    skills.publish(
+        "editor",
+        name="installed-corp",
+        title="对账口径",
+        description="渠道对账方法说明",
+        body="# 对账口径\n按自然月核对。",
+        files={"references/rules.md": b"rule-1: match cents\n"},
+    )
+    skills.install("staff", "installed-corp")
+
+    skills.publish(
+        "editor",
+        name="uninstalled-corp",
+        title="未安装企业技能",
+        description="不应出现在未安装账号池",
+        body="# 未安装\n不可见",
+    )
+
+    skills.publish(
+        "editor",
+        name="disabled-corp",
+        title="已停用企业技能",
+        description="账号停用后不可见",
+        body="# 停用\n不可见",
+    )
+    skills.install("staff", "disabled-corp")
+    skills.set_enabled("staff", "disabled-corp", False)
+
+    skills.save_personal(
+        "staff",
+        name="my-method",
+        title="我的核对法",
+        description="个人核对步骤",
+        body="# 我的核对法\n先查差异。",
+    )
+    skills.save_personal(
+        "staff",
+        name="my-disabled",
+        title="停用个人技能",
+        description="停用后不可见",
+        body="# 停用个人\n不可见",
+    )
+    skills.set_enabled("staff", "my-disabled", False)
+
+    skills.save_personal(
+        "editor",
+        name="editor-only",
+        title="他人个人技能",
+        description="其他账号私有",
+        body="# 他人私有\n不可见",
+    )
+    skills.submit("editor", "editor-only", note="待审投稿")
+
+    listed = s.tool(staff, "list_skills")
+    assert listed["scope"] == "account_pool"
+    names = {item["name"] for item in listed["items"]}
+    assert {"installed-corp", "my-method"} <= names
+    for forbidden in ("uninstalled-corp", "disabled-corp", "my-disabled", "editor-only"):
+        assert forbidden not in names
+
+    # prompts/list must match the exact same account-pool boundary.
+    prompt_names = {
+        p["name"] for p in s.rpc(staff, "prompts/list").json()["result"]["prompts"]
+    }
+    assert "skill:installed-corp" in prompt_names and "skill:my-method" in prompt_names
+    for forbidden in ("uninstalled-corp", "disabled-corp", "my-disabled", "editor-only"):
+        assert f"skill:{forbidden}" not in prompt_names
+
+    # Query and source filters.
+    filtered = s.tool(staff, "list_skills", {"query": "对账", "source": "enterprise"})
+    assert [i["name"] for i in filtered["items"]] == ["installed-corp"]
+    assert filtered["items"][0]["file_count"] == 1
+
+    # Read skill body + record usage (with readable order association).
+    order = s.tool(staff, "open_order", {"kind": BODY["kind"], "intent": "技能联动"})
+    other_order = s.tool(editor, "open_order", {"kind": BODY["kind"], "intent": "他人单"})
+    read = s.tool(
+        staff,
+        "read_skill",
+        {"name": "installed-corp", "order_id": order["order_id"], "kind": order["kind"]},
+    )
+    assert read["name"] == "installed-corp" and read["source"] == "enterprise" and read["version"] == 1
+    assert "按自然月核对" in read["body"]
+    assert [f["path"] for f in read["files"]] == ["references/rules.md"]
+    stats = {row["name"]: row for row in skills.usage_stats("staff")}
+    assert stats["installed-corp"]["loads"] >= 1
+
+    # Unauthorized order_id does not fail or leak; skill still reads cleanly.
+    read_unauth_order = s.tool(
+        staff,
+        "read_skill",
+        {"name": "my-method", "order_id": other_order["order_id"], "kind": other_order["kind"]},
+    )
+    assert read_unauth_order["source"] == "personal" and "先查差异" in read_unauth_order["body"]
+
+    # Read helper file and block path traversal.
+    helper = s.tool(staff, "read_skill", {"name": "installed-corp", "file": "references/rules.md"})
+    assert helper["file"] == "references/rules.md" and "match cents" in helper["content"]
+    assert s.tool(staff, "read_skill", {"name": "installed-corp", "file": "../SKILL.md"}, error=True)
+
+    # Reading any skill outside the enabled account pool is rejected.
+    for forbidden in ("uninstalled-corp", "disabled-corp", "my-disabled", "editor-only"):
+        err = s.tool(staff, "read_skill", {"name": forbidden}, error=True)
+        assert "找不到本账号技能池中的该技能" in err
+
+
+def test_mcp_delivery_receipt_and_delivery_states(site):
+    import hashlib
+
+    s = site
+    pat = s.create("staff")["token"]
+    opened = s.tool(pat, "open_order", {"kind": BODY["kind"], "intent": "回执校验测试"})
+    assert opened["delivery_state"] == "in_progress"
+    ref = {"kind": opened["kind"], "order_id": opened["order_id"]}
+
+    content = "渠道,金额(分)\nA,900\n"
+    raw = content.encode("utf-8")
+    submitted = s.tool(
+        pat,
+        "submit_step",
+        {**ref, "step": "file", "files": [{"filename": "brief.md", "content_text": content}]},
+    )
+    assert submitted["delivery_state"] == "waiting_confirm"
+    receipt = submitted["submitted_receipt"]
+    assert receipt["step"] == "file"
+    assert receipt["revision"] == submitted["revision"]
+    assert receipt["provenance"] == "self_reported"
+    assert receipt["files"] == [
+        {
+            "filename": "brief.md",
+            "size": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+    ]
+    assert "SHA-256" in receipt["verified_note"]
+    assert submitted["steps"][0]["files"][0]["size"] == len(raw)
+
+    confirmed = s.tool(
+        pat,
+        "app_order_control",
+        {**ref, "step": "file", "op": "confirm", "revision": submitted["revision"]},
+    )
+    assert confirmed["delivery_state"] == "in_progress"
+
+    prepared = s.tool(pat, "prepare_action", {**ref, "step": "record", "proposal": {"note": "450"}})
+    assert prepared["delivery_state"] == "waiting_confirm"
+    assert prepared["preview"]["order_revision"] == prepared["revision"]
+
+    s.effect.delayed = True
+    frozen = s.tool(
+        pat,
+        "app_confirm_action",
+        {
+            **ref,
+            "step": "record",
+            "op": "confirm",
+            "revision": prepared["revision"],
+            "preview_digest": prepared["preview"]["preview_digest"],
+        },
+    )
+    assert frozen["delivery_state"] == "frozen"
+
+    done = s.tool(
+        pat,
+        "reconcile_action",
+        {**ref, "step": "record", "request_id": frozen["frozen"]["request"]},
+    )
+    assert done["delivery_state"] == "archived" and done["goal_met"]
+
+
+def test_mcp_skill_same_name_consistency_personal_protection_and_web_url(site):
+    s = site
+    skills = s.app.state.harness.skills
+    staff = s.create("staff")["token"]
+
+    # 1. Personal skill exists with non-empty body.
+    skills.save_personal("staff", name="shared-sop", title="我的旧稿", body="# 个人原稿\n保留这段内容。")
+
+    # 2. Enterprise publishes same-name non-mandatory v1; ordinary install must refuse silent overwrite.
+    skills.publish("editor", name="shared-sop", title="企业规范 v1", body="# 企业 v1\n官方标准。", mandatory=False)
+    with pytest.raises(Exception, match="个人原稿"):
+        skills.install("staff", "shared-sop")
+    # Personal body must still be untouched!
+    assert "保留这段内容" in skills.detail("staff", "shared-sop")["body"]
+
+    # 3. Enterprise turns mandatory on (v2) -> mandatory enterprise wins across inventory, MCP list, MCP read, and prompts/get.
+    skills.publish("editor", name="shared-sop", title="企业强推 v2", body="# 企业 v2\n强制生效版本。", mandatory=True)
+    listed = s.tool(staff, "list_skills")
+    assert listed["web_url"].endswith("/me/capabilities")
+    entry = next(i for i in listed["items"] if i["name"] == "shared-sop")
+    assert entry["source"] == "enterprise" and entry["version"] == 2
+
+    read = s.tool(staff, "read_skill", {"name": "shared-sop"})
+    assert read["source"] == "enterprise" and read["version"] == 2 and read["mandatory"] is True
+    assert read.get("has_shadowed_personal") is True
+    assert "强制生效版本" in read["body"]
+
+    prompt_res = s.rpc(staff, "prompts/get", {"name": "skill:shared-sop"}).json()["result"]
+    assert "强制生效版本" in prompt_res["messages"][0]["content"]["text"]
+
+    # 4. Turning mandatory off restores the untouched personal draft!
+    skills.set_mandatory("editor", "shared-sop", False)
+    restored = s.tool(staff, "read_skill", {"name": "shared-sop"})
+    assert restored["source"] == "personal" and "保留这段内容" in restored["body"]
+
+    # 5. Explicit overwrite_personal=True replaces personal with enterprise v2.
+    skills.install("staff", "shared-sop", overwrite_personal=True)
+    replaced = s.tool(staff, "read_skill", {"name": "shared-sop"})
+    assert replaced["source"] == "enterprise" and replaced["version"] == 2
+
+
+def test_connector_optimistic_lock_and_xlsx_artifact_preview(site):
+    import io
+    import openpyxl
+
+    s = site
+    s.accounts.update_member("editor", {"roles": ["connector_admin"]})
+    connectors = s.app.state.templates.connectors
+    created = connectors.save_system(
+        "editor",
+        {"slug": "optlock", "name": "并发测试系统", "allowed_hosts": ["api.example.com"], "credential_fields": ["key"]},
+    )
+    stale_ts = created["updated_at"]
+    updated = connectors.save_system(
+        "editor",
+        {"name": "并发测试系统 v2", "expected_updated_at": stale_ts},
+        created["id"],
+    )
+    assert updated["name"] == "并发测试系统 v2"
+    with pytest.raises(Exception, match="已被其他窗口更新"):
+        connectors.save_system(
+            "editor",
+            {"name": "旧窗口覆盖", "expected_updated_at": stale_ts},
+            created["id"],
+        )
+
+    cap = connectors.save_cap(
+        "editor",
+        created["id"],
+        {
+            "name": "ping",
+            "title": "探活",
+            "kind": "capture",
+            "driver": "http_declarative",
+            "default_output_file": "ping.json",
+            "spec": {"endpoint": "https://api.example.com/ping", "method": "GET"},
+        },
+    )
+    stale_cap_ts = cap["updated_at"]
+    cap2 = connectors.save_cap(
+        "editor",
+        created["id"],
+        {
+            "name": "ping",
+            "title": "探活 v2",
+            "kind": "capture",
+            "driver": "http_declarative",
+            "default_output_file": "ping.json",
+            "spec": {"endpoint": "https://api.example.com/ping", "method": "GET"},
+            "expected_updated_at": stale_cap_ts,
+        },
+    )
+    assert cap2["title"] == "探活 v2"
+    with pytest.raises(Exception, match="已被其他窗口更新"):
+        connectors.save_cap(
+            "editor",
+            created["id"],
+            {
+                "name": "ping",
+                "title": "旧窗口覆盖能力",
+                "kind": "capture",
+                "driver": "http_declarative",
+                "default_output_file": "ping.json",
+                "spec": {"endpoint": "https://api.example.com/ping", "method": "GET"},
+                "expected_updated_at": stale_cap_ts,
+            },
+        )
+
+    # Bounded read-only Excel (.xlsx) artifact preview via work artifact text endpoint.
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "汇总"
+    ws.append(["项目", "金额"])
+    ws.append(["渠道A", 900])
+    ws2 = wb.create_sheet("明细")
+    ws2.append(["单号", "状态"])
+    ws2.append(["ORD-1", "已核"])
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    decl = {
+        "kind": "excel_preview_test",
+        "title": "表格预览",
+        "slots": [{"id": "sheet", "kind": "delivery", "label": "表格", "description": "提交表格", "expected_files": ["*.xlsx"]}],
+        "routes": [{"id": "full", "label": "归档", "steps": ["sheet"]}],
+    }
+    s.app.state.work.registry.register(load_pack(decl))
+    oid = s.app.state.work.open("staff", "excel_preview_test", "预览测试", {"route": "full", "goal": "full"}, approved_goal="full")["order_id"]
+    s.app.state.work.put("staff", "excel_preview_test", oid, "sheet", uploads={"report.xlsx": buf.getvalue()})
+    view = s.app.state.work.read("staff", "excel_preview_test", oid)
+    sha = view["steps"][0]["files"][0]["sha256"]
+    page0 = s.app.state.work.read_artifact_text("staff", "excel_preview_test", oid, sha, sheet=0)
+    assert page0["kind"] == "table" and page0["sheets"] == ["汇总", "明细"] and page0["sheet"] == "汇总"
+    assert page0["rows"] == [["项目", "金额"], ["渠道A", "900"]] and page0["formula_cached_values"] is True
+    page1 = s.app.state.work.read_artifact_text("staff", "excel_preview_test", oid, sha, sheet=1)
+    assert page1["sheet"] == "明细" and page1["rows"][1] == ["ORD-1", "已核"]

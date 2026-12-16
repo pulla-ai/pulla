@@ -42,6 +42,7 @@ _BLOB_READER: ContextVar[Callable[[str], bytes] | None] = ContextVar("pulla_seal
 _INLINE_SLOT_FILES: ContextVar[dict[str, dict[str, bytes]] | None] = ContextVar(
     "pulla_sealed_inline_slot_files", default=None
 )
+_RECONCILE_TARGET: ContextVar[dict[str, Any] | None] = ContextVar("pulla_reconcile_target", default=None)
 
 
 def host_python_isolated_allowed(environ=None) -> bool:
@@ -746,7 +747,10 @@ class SealedHandler:
         if not allowed_hosts:
             raise Conflict("未声明 allowed_hosts 白名单，禁止发起外部 HTTP 请求")
         base = (self.spec.get("base_urls") or {}).get(self.environment)
-        if self.production_base and not urlsplit(url).scheme:
+        pinned_target = _RECONCILE_TARGET.get()
+        if pinned_target and pinned_target.get("base_url") and not urlsplit(url).scheme:
+            base = pinned_target["base_url"]
+        elif self.production_base and not urlsplit(url).scheme:
             base = self.production_base(self.spec["connector_tool"]) or base
         if base:
             url = urljoin(base.rstrip("/") + "/", url.lstrip("/")) if not urlsplit(url).scheme else url
@@ -958,6 +962,10 @@ class SealedHandler:
         return _redact_result(result, credentials)
 
     def _http_url(self, config: dict, phase: str) -> str:
+        if phase == "reconcile":
+            pinned = _RECONCILE_TARGET.get()
+            if pinned and pinned.get("url"):
+                return str(pinned["url"])
         env_block = config.get(self.environment) or {}
         url = env_block.get(phase)
         main = "capture" if self.spec["kind"] == "capture" else "execute"
@@ -969,6 +977,45 @@ class SealedHandler:
         if not url:
             raise Conflict(f"缺少 {self.environment}.{phase} 接口地址")
         return url
+
+    def dispatch_target_summary(self, *, phase: str = "execute") -> dict[str, Any]:
+        """Credential-free summary of the target endpoint/config for preview binding and reconcile pinning."""
+        spec = self.spec
+        driver = spec["driver"]
+        summary: dict[str, Any] = {
+            "driver": driver,
+            "environment": self.environment,
+            "connector_tool": spec.get("connector_tool") or "",
+            "timeout_seconds": spec.get("timeout_seconds", 25),
+            "allow_insecure_http": bool(spec.get("allow_insecure_http")),
+            "skip_tls_verify": bool(spec.get("skip_tls_verify")),
+        }
+        if driver == "http_declarative" or spec.get("transport"):
+            config = spec.get("transport") or spec
+            try:
+                url = self._http_url(config, phase)
+            except Conflict:
+                url = (config.get(self.environment) or {}).get(phase) or ""
+            summary["url"] = url
+            summary["method"] = self.http_method(config, phase)
+        elif driver == "python_isolated":
+            base = (spec.get("base_urls") or {}).get(self.environment) or ""
+            if self.production_base and spec.get("connector_tool"):
+                base = self.production_base(spec["connector_tool"]) or base
+            summary["base_url"] = base
+            summary["allowed_hosts"] = self._allowed_hosts()
+        elif driver == "mcp_sealed":
+            summary["service"] = spec.get("service") or ""
+            summary["tool"] = spec.get(phase) or ""
+            if self.service_snapshot:
+                cfg = self.service_snapshot.get("config") or {}
+                summary["transport"] = self.service_snapshot.get("transport") or ""
+                if cfg.get("url"):
+                    summary["url"] = cfg["url"]
+        return summary
+
+    def dispatch_fingerprint(self, doc=None, prepared=None) -> str:
+        return fingerprint(self.dispatch_target_summary(phase="execute"))
 
     @staticmethod
     def http_method(config: dict, phase: str) -> str:
@@ -1197,10 +1244,11 @@ class SealedHandler:
     def args(self, value):
         return {key: value[key] for key in self.spec.get("parameters", []) if key in value}
 
-    def resolve_inputs(self, doc: dict, proposal: dict | None = None) -> dict:
+    def resolve_inputs(self, doc: dict, proposal: dict | None = None, *, sources_out: dict[str, dict[str, Any]] | None = None) -> dict:
         scope = doc.get("scope") or {}
         prop = proposal or {}
         fields = {f["name"]: f for f in self.spec.get("param_schema", [])}
+        raw_sources: dict[str, dict[str, Any]] = {}
         if "param_schema" in self.spec:
             rules = self.spec.get("input_bindings") or {}
             requested = {f["name"] for f in parameters.proposal_fields(self.spec)}
@@ -1208,8 +1256,17 @@ class SealedHandler:
             if set(prop) - allowed:
                 raise ValueError("提案含未声明或已自动绑定的参数")
             resolved = {k: v for k, v in prop.items() if k in fields and k not in rules}
+            for k in resolved:
+                raw_sources[k] = {"origin": "proposal"}
         else:
             resolved = self.args({**scope, **prop})
+            for k in resolved:
+                if k in prop:
+                    raw_sources[k] = {"origin": "proposal"}
+                elif k in scope:
+                    raw_sources[k] = {"origin": "scope", "key": k}
+                else:
+                    raw_sources[k] = {"origin": "unknown"}
         for param_name, rule in (self.spec.get("input_bindings") or {}).items():
             if not isinstance(rule, dict):
                 continue
@@ -1218,12 +1275,15 @@ class SealedHandler:
                 key = str(rule.get("key") or param_name)
                 if key in scope:
                     resolved[param_name] = scope[key]
+                    raw_sources[param_name] = {"origin": "scope", "key": key}
             elif src == "proposal":
                 key = str(rule.get("key") or param_name)
                 if key in prop:
                     resolved[param_name] = prop[key]
+                    raw_sources[param_name] = {"origin": "proposal"}
                 elif param_name in fields and param_name in prop:
                     resolved[param_name] = prop[param_name]
+                    raw_sources[param_name] = {"origin": "proposal"}
             elif src == "slot_data":
                 slot_id = str(rule.get("slot") or "")
                 sdata = self._read_slot_data(doc, slot_id)
@@ -1239,9 +1299,12 @@ class SealedHandler:
                     resolved[param_name] = cur
                 else:
                     resolved[param_name] = sdata
+                field_ref = str(rule.get("field") or key or "")
+                raw_sources[param_name] = {"origin": "slot_data", "step": slot_id, "field": field_ref}
             elif src == "slot_files":
                 slot_id = str(rule.get("slot") or "")
                 filename = rule.get("filename")
+                resolved_filename = str(filename or "")
                 if param_name in fields:
                     if not filename:
                         names = self._list_slot_file_names(doc, slot_id)
@@ -1250,6 +1313,7 @@ class SealedHandler:
                         if len(names) != 1:
                             raise ValueError(f"请为参数 {param_name} 指定前序节点中的文件名")
                         filename = names[0]
+                        resolved_filename = str(filename)
                     file = self._read_slot_file_text(doc, slot_id, filename)
                     if fields[param_name]["type"] == "file":
                         resolved[param_name] = file
@@ -1261,12 +1325,33 @@ class SealedHandler:
                     resolved[param_name] = self._read_slot_file_text(doc, slot_id, str(filename))["content"]
                 else:
                     names = self._list_slot_file_names(doc, slot_id)
+                    resolved_filename = names[0] if len(names) == 1 else "、".join(names)
                     resolved[param_name] = {
                         fn: self._read_slot_file_text(doc, slot_id, fn)["content"] for fn in names
                     }
+                raw_sources[param_name] = {
+                    "origin": "slot_files",
+                    "step": slot_id,
+                    "filename": resolved_filename,
+                }
             elif src == "const":
                 resolved[param_name] = rule.get("value")
-        return parameters.normalize(self.spec["param_schema"], resolved) if "param_schema" in self.spec else resolved
+                raw_sources[param_name] = {"origin": "const"}
+        defaulted: set[str] = set()
+        final = (
+            parameters.normalize(self.spec["param_schema"], resolved, defaulted=defaulted)
+            if "param_schema" in self.spec
+            else resolved
+        )
+        if sources_out is not None:
+            for param_name in final:
+                if param_name in defaulted:
+                    sources_out[param_name] = {"origin": "default"}
+                elif param_name in raw_sources:
+                    sources_out[param_name] = raw_sources[param_name]
+                else:
+                    sources_out[param_name] = {"origin": "unknown"}
+        return final
 
     def capture(self, doc, proposal=None):
         return self.invoke("capture", self.resolve_inputs(doc, proposal), doc=doc)
@@ -1274,11 +1359,13 @@ class SealedHandler:
     def prepare(self, doc, proposal):
         if set(proposal) - self._allowed_proposal_keys():
             raise ValueError("提案含未声明的参数")
-        data = self.resolve_inputs(doc, proposal)
+        field_sources: dict[str, dict[str, Any]] = {}
+        data = self.resolve_inputs(doc, proposal, sources_out=field_sources)
         if "param_schema" in self.spec:
             return {"summary": self.spec.get("connector_tool") or self.spec.get("service") or "确认执行",
                     "target": self.spec.get("connector_tool") or self.spec.get("service"),
                     "after": data, "parameters": self.spec["param_schema"],
+                    "field_sources": field_sources,
                     "editable": [f["name"] for f in parameters.proposal_fields(self.spec)]}
         if self.spec["driver"] == "python_isolated":
             return self.invoke("prepare", data, doc=doc)
@@ -1296,6 +1383,7 @@ class SealedHandler:
             "target": self.spec.get("service")
             or (self.spec.get(self.environment) or {}).get("execute"),
             "after": data,
+            "field_sources": field_sources,
         }
 
     def execute(self, doc, prepared, request, *, credentials=None):
@@ -1314,6 +1402,15 @@ class SealedHandler:
         payload = dict(after) if isinstance(after, dict) else self.resolve_inputs(doc, prepared)
         payload.pop("request", None)  # execute always replaces it with the dispatch ID.
         return {"handler": self.spec, "environment": self.environment, "payload": payload}
+
+    @staticmethod
+    @contextmanager
+    def reconcile_target_context(target: dict[str, Any] | None):
+        tok = _RECONCILE_TARGET.set(target if isinstance(target, dict) else None)
+        try:
+            yield
+        finally:
+            _RECONCILE_TARGET.reset(tok)
 
     def reconcile(self, doc, request):
         if self.spec["driver"] == "demo_finance":

@@ -67,6 +67,23 @@ TOOLS = {
             obj({}),
         ),
         Tool(
+            "list_skills",
+            "列出当前账号技能池（「我的能力」）中已启用的技能（含本账号已采纳的企业方法与个人技能），支持按关键词 query 检索。",
+            obj(
+                {
+                    "query": S,
+                    "source": enum("enterprise", "personal"),
+                    "offset": I,
+                    "limit": I,
+                }
+            ),
+        ),
+        Tool(
+            "read_skill",
+            "按名称读取当前账号技能池中指定技能的正文（保留来源与版本号），可选传 file 读取配套参考文件。",
+            obj({"name": S, "file": S, "order_id": S, "kind": S}, ["name"]),
+        ),
+        Tool(
             "open_order",
             "正式留档、同事交接或外部写入意图匹配已发布模板时，简短说明拟用模板，征得同意后开单。scope 填开单字段，可承接已归档工单。重试请沿用 request_id。",
             obj(OPEN, ["kind", "intent"]),

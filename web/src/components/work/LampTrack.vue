@@ -46,6 +46,7 @@ const props = defineProps<{
   running?: boolean;
   waitingForUser?: boolean;
   trial?: string;
+  modelConfigured?: boolean;
 }>();
 const emit = defineEmits<{ continueWork: [order: Order, step: string, text: string]; changed: [relay?: string, focused?: Order]; result: [value: Order]; deleted: [] }>();
 
@@ -347,7 +348,8 @@ async function perform(
           : ["prepare", "reconcile", "submit", "resolve-pending"].includes(op)
             ? "/actions/" + s.id + "/" + op
             : "/steps/" + s.id + "/" + op;
-      if (!opts?.silent && props.sid) body.relay = relayTextFor(op, s, body);
+      const canRelay = props.modelConfigured !== false;
+      if (!opts?.silent && props.sid && canRelay) body.relay = relayTextFor(op, s, body);
       const res = await post<Record<string, any>>(root.value + path, body);
       if (op === "reconcile") {
         const checked = res.unresolved_receipts?.find((u: {request:string}) => u.request === payload.request_id);
@@ -378,6 +380,7 @@ async function perform(
       }
       const reachedGoal = Boolean(res?.goal_met);
       const suppressRelay =
+        !canRelay ||
         Boolean(opts?.silent) ||
         (reachedGoal && ["confirm", "submit", "skip", "close", "reconcile", "resolve-pending"].includes(op));
       emit("changed", suppressRelay || !res.relay_id ? undefined : relayTextFor(op, s, body), res as Order);
@@ -410,10 +413,12 @@ async function submitResolvePending(s: Lamp, reqId = "") {
     error.value = t("work.track.resolveNoteRequired");
     return;
   }
+  const boundReq = reqId || (displayOrder.value.frozen?.step === s.id ? displayOrder.value.frozen?.request || "" : "");
   await perform("resolve-pending", s, {
     outcome: resolveOutcome.value,
     note: noteText,
-    ...(reqId ? { request_id: reqId } : {}),
+    revision: displayOrder.value.revision,
+    ...(boundReq ? { request_id: boundReq } : {}),
   });
 }
 
@@ -910,7 +915,7 @@ async function focusParent(kind: string, oid: string) {
                         class="btn primary sm"
                         type="button"
                         :disabled="busy || !resolveNote.trim()"
-                        @click="submitResolvePending(s)"
+                        @click="submitResolvePending(s, displayOrder.frozen?.request || '')"
                       >
                         {{ t("work.track.submitManualResolve") }}
                       </button>
@@ -970,6 +975,9 @@ async function focusParent(kind: string, oid: string) {
                     </template>
                     <template v-else>
                       <p class="gate-lead">{{ t("work.track.gateDeliveryLead") }}</p>
+                      <p v-if="!trial" class="archive-vis-hint">
+                        {{ displayOrder.visibility === "private" ? t("work.track.archiveVisPrivate") : t("work.track.archiveVisEnterprise") }}
+                      </p>
                       <p v-if="s.evidence?.provisional" class="provisional-text">{{ t("work.provisional") }} · {{ s.evidence.provisional_note }}</p>
                     <div v-if="s.receipt_summary || s.evidence?.summary" class="fact-md">
                         <MarkdownText :source="String(s.receipt_summary || s.evidence.summary)" />
@@ -1106,7 +1114,7 @@ async function focusParent(kind: string, oid: string) {
                       <p>{{ t("work.track.actionDesc") }}</p>
                       <div class="trial-btns">
                         <button
-                          v-if="!trial && sid && !readOnly"
+                          v-if="!trial && sid && !readOnly && modelConfigured !== false"
                           class="btn soft sm"
                           type="button"
                           :disabled="busy || running"
@@ -1130,6 +1138,10 @@ async function focusParent(kind: string, oid: string) {
                           {{ t("work.track.skipStep") }}
                         </button>
                       </div>
+                      <p v-if="!trial && sid && !readOnly && modelConfigured === false" class="muted" style="margin: 6px 0 0; font-size: 12px">
+                        {{ t("work.track.noModelManualHint") }}
+                        <RouterLink to="/me/settings">{{ t("work.opening.configureModelLink") }}</RouterLink>
+                      </p>
                       <div v-if="manualOpen[s.id]" class="manual-box">
                         <div v-if="s.action_params?.bound_preview?.length" class="bound-preview-box">
                           <div class="bound-preview-title">{{ t("work.track.boundParamsTitle") }}</div>
@@ -1174,7 +1186,7 @@ async function focusParent(kind: string, oid: string) {
                       <p v-if="!manualOpen[s.id]">{{ t("work.track.deliveryDesc") }}</p>
                       <div class="trial-btns">
                         <button
-                          v-if="!trial && sid && !readOnly"
+                          v-if="!trial && sid && !readOnly && modelConfigured !== false"
                           class="btn soft sm"
                           type="button"
                           :disabled="busy || running"
@@ -1202,6 +1214,10 @@ async function focusParent(kind: string, oid: string) {
                           {{ t("work.track.skipStep") }}
                         </button>
                       </div>
+                      <p v-if="!trial && sid && !readOnly && modelConfigured === false" class="muted" style="margin: 6px 0 0; font-size: 12px">
+                        {{ t("work.track.noModelManualHint") }}
+                        <RouterLink to="/me/settings">{{ t("work.opening.configureModelLink") }}</RouterLink>
+                      </p>
                       <div v-if="manualOpen[s.id]" class="manual-box">
                         <template v-if="s.kind === 'delivery' && !trial">
                           <label class="provisional-check"><input type="checkbox" v-model="provisional" />{{ t("work.provisional") }}</label>
@@ -1221,12 +1237,12 @@ async function focusParent(kind: string, oid: string) {
                             <button type="button" class="btn ghost compact" :disabled="busy"
                               @click="files.splice(index, 1); deliveryError = ''">{{ t("work.track.removeFile") }}</button>
                           </div>
-                          <small role="status" v-if="outstanding.length">{{ t("work.track.needFiles", { files: describeFiles(outstanding, t("work.filesOr"), t("work.listSep")) }) }}</small>
+                          <small role="status" v-if="outstanding.length">{{ t("work.track.needFiles", { files: describeFiles(outstanding, t("work.filesOr"), t("work.listSep"), t("work.anyFileLabel")) }) }}</small>
                           <small v-else-if="files.length">{{ t("work.track.filesReady") }}</small>
                           <p v-if="deliveryError" class="error" role="alert">{{ deliveryError }}</p>
                         </div>
                         <small v-else-if="s.expected_files?.length" class="muted">
-                          {{ t("work.track.expectedFiles", { files: describeFiles(s.expected_files, t("work.filesOr"), t("work.listSep")) }) }}
+                          {{ t("work.track.expectedFiles", { files: describeFiles(s.expected_files, t("work.filesOr"), t("work.listSep"), t("work.anyFileLabel")) }) }}
                         </small>
                         <button
                           class="btn primary sm delivery-submit"

@@ -614,3 +614,58 @@ def test_archive_batch_permissions_edits_budget_and_progress(tmp_path, backend, 
     for invalid in ([], [{}], refs * 11):
         with pytest.raises(ValueError):
             board.card("alice", sid, "ImportArchivedFiles", {"orders": invalid})
+
+
+def test_runtime_mode_enterprise_search_offset_and_job_error_semantics(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+    from pulla.schedule.service import JobService
+    from pulla.schedule.store import JobStore
+    from pulla.server.app import create_app
+    from pulla.templates.access import Access
+
+    app = create_app(tmp_path, access=Access(admins=frozenset({"alice"})), environ={"PULLA_RUNTIME": "local"})
+    client = TestClient(app, headers={"X-Pulla-Actor": "alice"})
+    rt = client.get("/api/runtime")
+    assert rt.status_code == 200 and rt.json()["runtime"] == "local"
+
+    # Enterprise SearchWorkLedger respects offset pagination.
+    work = app.state.work
+    board = app.state.harness.sessions.workbench
+    sid = app.state.harness.sessions.create("alice")["id"]
+    for i in range(4):
+        oid = work.open("alice", "issue_triage", f"分页归档 {i}", {"goal": "report"}, approved_goal="report")["order_id"]
+        work.put("alice", "issue_triage", oid, "evidence", uploads={"evidence.txt": f"ev-{i}".encode()})
+        work.put("alice", "issue_triage", oid, "report", uploads={"report.md": f"rep-{i}".encode()})
+        work.confirm("alice", "issue_triage", oid, "report", work.read("alice", "issue_triage", oid)["revision"])
+    page0 = board.card("alice", sid, "SearchWorkLedger", {"scope": "enterprise", "q": "分页归档", "offset": 0})
+    page2 = board.card("alice", sid, "SearchWorkLedger", {"scope": "enterprise", "q": "分页归档", "offset": 2})
+    assert len(page0["items"]) == 4 and len(page2["items"]) == 2
+    assert {r["order_id"] for r in page2["items"]}.isdisjoint({r["order_id"] for r in page0["items"][:2]})
+
+    # JobService: turn returning error status is recorded as error (never ok), and TypeError is not retried twice.
+    sessions = app.state.harness.sessions
+    monkeypatch.setattr(
+        sessions,
+        "turn",
+        lambda actor, session_id, prompt, non_interactive=False: {
+            "status": "error",
+            "error_code": "model_error",
+            "text": "模型未配置",
+        },
+    )
+    jobs = JobService(JobStore(tmp_path / "jobs.sqlite"), runner=sessions.run_job)
+    job = jobs.create("alice", {"title": "每日巡检", "prompt": "检查日志", "schedule": "every 1h"})
+    run = jobs.run_one("alice", job["id"])
+    assert run["status"] == "error" and "模型未配置" in (run["error"] or "") and run["session_id"]
+
+    calls = 0
+
+    def buggy_runner(actor, *, prompt, session_id=None, title=""):
+        nonlocal calls
+        calls += 1
+        raise TypeError("internal type bug")
+
+    jobs2 = JobService(JobStore(tmp_path / "jobs2.sqlite"), runner=buggy_runner)
+    job2 = jobs2.create("alice", {"title": "单次失败不重跑", "prompt": "测试", "schedule": "every 1h"})
+    run2 = jobs2.run_one("alice", job2["id"])
+    assert calls == 1 and run2["status"] == "error" and "internal type bug" in (run2["error"] or "")

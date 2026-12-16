@@ -101,7 +101,7 @@ async function bind(test: boolean) {
       <label v-if="mappings[f.name].from === 'scope'" class="field">{{ t("connector.openingField") }}<input v-model="mappings[f.name].key" list="opening-source-names" /></label>
       <template v-if="mappings[f.name].from === 'slot_files'">
         <label class="field">{{ t("connector.priorStep") }}<select v-model="mappings[f.name].slot" @change="mappings[f.name].filename=''"><option v-for="s in priorSlots" :key="s.id" :value="s.id">{{ s.label }}</option></select></label>
-        <label class="field">{{ t("connector.filename") }}<input v-model="mappings[f.name].filename" :list="'files-for-'+f.name" :placeholder="t('connector.filenamePlaceholder')" /><datalist :id="'files-for-'+f.name"><option v-for="n in before.get(mappings[f.name].slot)?.expected_files || []" :key="n" :value="n" /></datalist></label>
+        <label class="field">{{ t("connector.filename") }}<input v-model="mappings[f.name].filename" :list="'files-for-'+f.name" :placeholder="t('connector.filenamePlaceholder')" /><datalist :id="'files-for-'+f.name"><option v-for="n in (before.get(mappings[f.name].slot)?.expected_files || []).filter((x: string) => x.trim().toLowerCase() !== 'any_file')" :key="n" :value="n" /></datalist></label>
       </template>
       <label v-if="mappings[f.name].from==='const'" class="field">{{ t("connector.constValue") }}<ParameterInput v-model="mappings[f.name].value" :field="f" /></label>
       <label v-else-if="manage" class="field">{{ t("connector.testSample") }}<ParameterInput v-model="samples[f.name]" :field="mappings[f.name].from==='slot_files' ? {...f,type:'file'} : f" /></label>

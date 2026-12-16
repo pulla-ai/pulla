@@ -3,7 +3,7 @@ import { streamTurn } from "../api";
 import {relativeName, droppedFiles} from "../droppedFiles";
 import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import WorkLinks from "./work/WorkLinks.vue";
-import { api, modelApi, request, type AskQuestion, type ChatSessionDetail, type ChatTurn, type InteractionField, type PendingExternalState, type TurnInterruptSummary, type TurnProgress, type WorkLinkItem, type WorkSummary, type WorkspaceFile, summarizeArgs, toolTitle, type ToolStep } from "../api";
+import { api, getActor, modelApi, request, type AskQuestion, type ChatSessionDetail, type ChatTurn, type InteractionField, type PendingExternalState, type TurnInterruptSummary, type TurnProgress, type WorkLinkItem, type WorkSummary, type WorkspaceFile, summarizeArgs, toolTitle, type ToolStep } from "../api";
 import { designSession, post, type CatalogueItem } from "../workApi";
 import OpeningCard from "./work/OpeningCard.vue";
 import CredentialSlotCard from "./work/CredentialSlotCard.vue";
@@ -971,6 +971,7 @@ async function send() {
       const res = await api.supplementTurn(sid, id, supplement);
       if (props.sessionId !== sid) return;
       uploadedDraftPaths.value = [];
+      clearComposerDraft(sid);
       if (!queuedSupplements.value.some(q => q.input_id === res.input_id)) queuedSupplements.value.push({ input_id: res.input_id, text: supplement, state: res.state || "queued" });
       showLocalUser(supplement);
     } catch (item) {
@@ -1031,6 +1032,8 @@ async function send() {
       const result = await api.sendChat(created.id, message, true);
       if (!await acknowledge(created.id, result.turn_id)) return;
       uploadedDraftPaths.value = [];
+      clearComposerDraft("");
+      clearComposerDraft(created.id);
       if (result.session) {
         detail.value = result.session;
         emit("updated", result.session);
@@ -1067,6 +1070,7 @@ async function send() {
     const result = await api.sendChat(sid, message, true);
     if (!await acknowledge(sid, result.turn_id)) return;
     uploadedDraftPaths.value = [];
+    clearComposerDraft(sid);
     if (result.turn_id) await pump(sid, result.turn_id);
   } catch (item) {
     if (!current()) return;
@@ -1708,6 +1712,32 @@ function removePending(index: number) {
   pendingFiles.value = pendingFiles.value.filter((_, i) => i !== index);
 }
 
+const composerDrafts = new Map<string, { text: string; files: File[]; uploaded: string[] }>();
+function draftStorageKey(sid: string) {
+  return `${getActor()}:${sid || "__new__"}`;
+}
+function saveComposerDraft(sid: string) {
+  const key = draftStorageKey(sid);
+  if (text.value || pendingFiles.value.length || uploadedDraftPaths.value.length) {
+    composerDrafts.set(key, {
+      text: text.value,
+      files: [...pendingFiles.value],
+      uploaded: [...uploadedDraftPaths.value],
+    });
+  } else {
+    composerDrafts.delete(key);
+  }
+}
+function restoreComposerDraft(sid: string) {
+  const saved = composerDrafts.get(draftStorageKey(sid));
+  text.value = saved?.text || "";
+  pendingFiles.value = saved ? [...saved.files] : [];
+  uploadedDraftPaths.value = saved ? [...saved.uploaded] : [];
+}
+function clearComposerDraft(sid: string) {
+  composerDrafts.delete(draftStorageKey(sid));
+}
+
 const uploadedDraftPaths = ref<string[]>([]);
 let uploadingPending: Promise<string[]> | null = null;
 
@@ -1743,6 +1773,9 @@ async function uploadPending(sessionId: string): Promise<string[]> {
         status.value = t("chat.uploadingFilesStatus", { done, total: batch.length });
       }
       const uploaded = await api.uploadFile(sessionId, file, `uploads/${relativeName(file)}`);
+      if (props.sessionId && props.sessionId !== sessionId) {
+        return names;
+      }
       names.push(uploaded.path);
       uploadedDraftPaths.value = [...names];
       pendingFiles.value = pendingFiles.value.filter((item) => item !== file);
@@ -1944,7 +1977,7 @@ watch(() => props.openingLaunchKey, (key, previous) => {
 });
 watch(
   () => props.sessionId,
-  (sid) => {
+  (sid, prevSid) => {
     leaveTurn();
     draftPermission = undefined; materializing = undefined;
     const promoted = Boolean(sid && sid === draftModeSession);
@@ -1966,8 +1999,10 @@ watch(
     progressExpanded.value = false;
     stopElapsedTicker();
     if (!promoted) {
-      pendingFiles.value = [];
-      uploadedDraftPaths.value = [];
+      if (prevSid !== undefined) saveComposerDraft(prevSid);
+      restoreComposerDraft(sid || "");
+    } else {
+      clearComposerDraft("");
     }
     editingSeq.value = null;
     moreOpen.value = false;

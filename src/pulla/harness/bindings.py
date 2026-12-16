@@ -727,11 +727,22 @@ def _work_tools(
             "provisional_note": {"type": "string", "description": "暂用时说明后续要补什么"},
             "slot": {"type": "string", "description": "要交付的当前待办步骤编号"},
             "data": {"type": "object", "properties": {"summary": {"type": "string", "description": "可选的一句简短摘要"}}, "additionalProperties": False, "description": "仅可填写一句 summary；交付正文、明细和结构化数据必须写入文件"},
-            "files": {"type": "array", "items": {"type": "object"}, "description": "已通过 PutWorkArtifact 归档的文件引用列表"},
+            "files": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "filename": {"type": "string", "description": "交付文件名（不含路径）"},
+                        "sha256": {"type": "string", "description": "已通过 PutWorkArtifact 归档的 SHA-256 摘要"},
+                    },
+                    "required": ["filename", "sha256"],
+                },
+                "description": "仅当已调用 PutWorkArtifact 时传入 [{filename, sha256}]；会话工作区内的文件请优先直接传 workspace_files",
+            },
             "workspace_files": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "当前会话工作目录里的相对文件路径列表，直接读取并不可变归档到此步骤",
+                "description": "优先使用：当前会话工作目录里的相对文件路径列表，直接读取并不可变归档到此步骤",
             },
         },
         "PutWorkArtifact": {"content": {"type": "string"}, "path": {"type": "string"}},
@@ -909,7 +920,10 @@ def _work_tools(
                 and not result.get("rejected")
             ):
                 refreshed = refresh_active(kind, order_id)
-                result = {**focus_result(refreshed), **{k: result[k] for k in ("cleared", "rejected") if k in result}}
+                result = {
+                    **focus_result(refreshed),
+                    **{k: result[k] for k in ("cleared", "rejected", "submitted_receipt") if k in result},
+                }
             if _name in {"ReadWork", "PutWorkSlot"}:
                 if _name == "ReadWork" and not result.get("historical") and on_focus:
                     on_focus(result)

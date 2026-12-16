@@ -168,15 +168,19 @@ class SkillService:
         items = []
         seen = set()
         usage = self.store.usage_summary(actor=actor)
+        account_rows = {r["name"]: r for r in self.store.list_account(actor)}
         for mandatory in self._mandatory_items():
             mandatory["file_count"] = len(self._file_index(actor, mandatory))
+            existing = account_rows.get(mandatory["name"])
+            if existing and existing.get("source") == "personal" and (existing.get("body") or "").strip():
+                mandatory["has_shadowed_personal"] = True
             stat = usage.get(mandatory["name"])
             mandatory["usage_count"] = stat["loads"] if stat else 0
             mandatory["completed_orders"] = stat["completed_orders"] if stat else 0
             mandatory["last_used_at"] = stat["last_used_at"] if stat else None
             items.append(mandatory)
             seen.add(mandatory["name"])
-        for record in self.store.list_account(actor):
+        for record in account_rows.values():
             if record["name"] in seen:
                 continue
             item = self._resolve(actor, record)
@@ -189,10 +193,27 @@ class SkillService:
             items.append(item)
         return items
 
-    def install(self, actor: str, name: str, *, version: int | None = None, follow: bool | None = None) -> dict:
+    def install(
+        self,
+        actor: str,
+        name: str,
+        *,
+        version: int | None = None,
+        follow: bool | None = None,
+        overwrite_personal: bool = False,
+    ) -> dict:
         meta = self.store.enterprise_meta(name)
         if meta["status"] != "published":
             raise Conflict("这个企业技能已停用，不能安装")
+        if not overwrite_personal:
+            try:
+                existing = self.store.get_account(actor, name)
+            except Missing:
+                existing = None
+            if existing and existing.get("source") == "personal" and (existing.get("body") or "").strip():
+                raise Conflict(
+                    f"你已有同名个人技能「{name}」，直接安装会覆盖个人原稿；请先改名保留个人版，或显式确认替换"
+                )
         if version is None and follow is None:
             follow = True
         if version is not None:
@@ -280,18 +301,28 @@ class SkillService:
 
     # ---- detail / edit of folder skills ----
 
-    def _resolve_for_view(self, actor: str, name: str) -> dict:
-        try:
-            record = self.store.get_account(actor, name)
-            item = self._resolve(actor, record)
-            if self._is_mandatory_enterprise(name):
-                item["mandatory"] = True
+    def resolve_effective(self, actor: str, name: str, *, require_enabled: bool = False) -> dict:
+        """Single authoritative resolution: mandatory enterprise > account installed/personal."""
+        mandatory = next((m for m in self._mandatory_items() if m["name"] == name), None)
+        if mandatory is not None:
+            item = dict(mandatory)
+            try:
+                existing = self.store.get_account(actor, name)
+            except Missing:
+                existing = None
+            if existing and existing.get("source") == "personal" and (existing.get("body") or "").strip():
+                item["has_shadowed_personal"] = True
             return item
-        except Missing:
-            mandatory = next((m for m in self._mandatory_items() if m["name"] == name), None)
-            if not mandatory:
-                raise
-            return mandatory
+        record = self.store.get_account(actor, name)
+        if require_enabled and not record.get("enabled", True):
+            raise Missing("找不到本账号技能池中的该技能")
+        item = self._resolve(actor, record)
+        if require_enabled and item.get("unavailable"):
+            raise Missing("找不到本账号技能池中的该技能")
+        return item
+
+    def _resolve_for_view(self, actor: str, name: str) -> dict:
+        return self.resolve_effective(actor, name, require_enabled=False)
 
     def detail(self, actor: str, name: str) -> dict:
         item = self._resolve_for_view(actor, name)

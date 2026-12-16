@@ -2,6 +2,7 @@
 import { describeFiles } from "../../utils/fileContract";
 import { domainText } from "../../workApi";
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
+import { RouterLink } from "vue-router";
 import { api, request } from "../../api";
 import { t } from "../../i18n";
 import { post, routeLabel, type CatalogueItem, type WorkCard, type OpeningInput } from "../../workApi";
@@ -9,7 +10,7 @@ import { post, routeLabel, type CatalogueItem, type WorkCard, type OpeningInput 
 const props = defineProps<{
   draftPreview?: {template: CatalogueItem; url: string; revision: number};
   sid: string; batch?: boolean; card?: WorkCard | null; initialKind?: string; launch?: boolean; parentId?: string;
-  parentKind?: string; ensureSession?: () => Promise<string>;
+  parentKind?: string; ensureSession?: () => Promise<string>; modelConfigured?: boolean;
 }>();
 const emit = defineEmits<{
   changed: [relay?: string, sid?: string]; cancel: [relay?: string]; draft: [value: OpeningInput]; metadata: [value: CatalogueItem];
@@ -23,9 +24,11 @@ const error = ref("");
 const optionsLoading = ref(false);
 const busy = ref(false);
 // The second card can arrive after the first has mounted during a streamed reply.
+const fetchedModelConfigured = ref(true);
+const hasModel = computed(() => (props.modelConfigured !== undefined ? props.modelConfigured : fetchedModelConfigured.value));
 const chosenMode = ref<boolean>();
 const useAssistant = computed({
-  get: () => chosenMode.value ?? !props.batch,
+  get: () => chosenMode.value ?? (!props.batch && hasModel.value),
   set: (value: boolean) => { chosenMode.value = value; },
 });
 const highlights = ref<string[]>([]);
@@ -88,6 +91,9 @@ function restore(card?: WorkCard | null) {
 }
 watch(() => props.card, restore, { immediate: true });
 onMounted(async () => {
+  if (!props.draftPreview && props.modelConfigured === undefined) {
+    api.me().then(r => { fetchedModelConfigured.value = r.model_configured !== false; }).catch(() => {});
+  }
   try {
     items.value = props.draftPreview ? [props.draftPreview.template] : (await request<{ templates: CatalogueItem[] }>("/api/work/templates")).templates;
     kind.value ||= props.initialKind || items.value[0]?.kind || "";
@@ -246,7 +252,7 @@ async function act(action: "open" | "cancel") {
         <li v-for="(stepId, idx) in preview.steps" :key="stepId">
           <b>{{ idx + 1 }}</b>
           <strong>{{ preview.labels?.[stepId] || stepId }}</strong>
-          <span>{{ describeFiles(preview.expected_files?.[stepId] || [], t("work.filesOr"), t("work.listSep")) }}</span>
+          <span>{{ describeFiles(preview.expected_files?.[stepId] || [], t("work.filesOr"), t("work.listSep"), t("work.anyFileLabel")) }}</span>
         </li>
       </ul>
       <p class="muted opening-disclosure">
@@ -259,9 +265,13 @@ async function act(action: "open" | "cancel") {
     </div>
     <div v-if="!draftPreview" class="opening-foot">
       <div class="assist-toggle">
-        <label><input type="radio" name="after-open" v-model="useAssistant" :value="true" />{{ t("work.autoContinue") }}</label>
+        <label><input type="radio" name="after-open" v-model="useAssistant" :value="true" :disabled="!hasModel" />{{ t("work.autoContinue") }}</label>
         <label><input type="radio" name="after-open" v-model="useAssistant" :value="false" />{{ t("work.manualContinue") }}</label>
       </div>
+      <small v-if="!hasModel" class="opening-missing">
+        {{ t("work.opening.noModelManualHint") }}
+        <RouterLink to="/me/settings">{{ t("work.opening.configureModelLink") }}</RouterLink>
+      </small>
       <small v-if="missing.length" class="opening-missing">{{ t("work.opening.stillMissing", { labels: missing.map(f => f.label).join(t("work.listSep")) }) }}</small>
       <button class="btn ghost" type="button" @click="act('cancel')">
         {{ batch ? t("work.dismissOne") : launch ? t("work.opening.cancelEphemeral") : card?.type === "opening" ? t("work.opening.cancelInChat") : t("work.cancel") }}

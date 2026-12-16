@@ -601,6 +601,7 @@ class HarnessApp:
         )
 
     async def runtime_status(self, request):
+        from pulla.container.docker import runtime_mode
         from pulla.harness.factory import sdk_available
 
         public = self.settings.public_model(self._actor(request))
@@ -608,7 +609,7 @@ class HarnessApp:
             {
                 "sdk_available": sdk_available(),
                 "model_configured": public.get("configured"),
-                "runtime": "docker",
+                "runtime": runtime_mode(self._environ),
             }
         )
 
@@ -698,7 +699,16 @@ class HarnessApp:
         payload = await _json(request)
         version = payload.get("version")
         follow = payload.get("follow")
-        return _ok(self.skills.install(self._actor(request), request.path_params["name"], version=version, follow=follow))
+        overwrite = bool(payload.get("overwrite_personal"))
+        return _ok(
+            self.skills.install(
+                self._actor(request),
+                request.path_params["name"],
+                version=version,
+                follow=follow,
+                overwrite_personal=overwrite,
+            )
+        )
 
     async def enable_skill(self, request):
         return _ok(self.skills.set_enabled(self._actor(request), request.path_params["name"], True))

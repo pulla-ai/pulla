@@ -38,23 +38,30 @@ def directory_routes(board):
         actor = access.require_template_admin(app._actor(request))
         kind = request.path_params.get("kind")
         declared_tags = []
+        visibility = "enterprise_archive"
         if kind is None:
             draft = templates.get(actor, request.path_params["tid"])
             kind = draft.get("kind") or draft["draft"]["body"].get("kind")
             declared_tags = draft["draft"]["body"].get("tags", [])
+            visibility = draft["draft"]["body"].get("visibility") or "enterprise_archive"
         elif kind not in app.work.kinds():
             raise Missing("找不到此模板")
+        else:
+            visibility = app.work.pack(kind).visibility
         if not kind:
             raise ValueError("请先保存模板标识")
         result = store.template_policy(kind)
         if not result["updated_at"]:
             try:
-                declared_tags = list(app.work.pack(kind).tags)
+                pack_obj = app.work.pack(kind)
+                declared_tags = list(pack_obj.tags)
+                visibility = pack_obj.visibility
             except Missing:
                 pass
             result["tags"] = declared_tags
         if request.method == "PUT":
             result = store.save_policy(kind, {"tags": result["tags"], **await request.json()})
+        result = {**result, "visibility": visibility}
         return JSONResponse(result)
 
     return [

@@ -277,7 +277,7 @@ async function runNow(job: JobInfo) {
   try {
     const run = await api.runJob(job.id);
     runNotice.value =
-      run.status === "failed"
+      run.status !== "ok"
         ? t("jobs.runFailed", { title: job.title, error: run.error || t("jobs.unknownReason") })
         : t("jobs.runSucceeded", { title: job.title });
     openRuns.value = job.id;

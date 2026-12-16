@@ -60,7 +60,7 @@ def dispatch(ctx, method, p):
             "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
             "serverInfo": {"name": "pulla", "version": SERVER_VERSION},
             "instructions": (
-                "工单约定真实文件与确认写入的事实坍缩点，过程由人与 Agent 自由探索，避免拆成 Workflow。边界不清先问清；需留档或交接先查 pulla_list_templates，征询开单意愿。写入、发布须本人确认。sub_order 用 pulla_open_sub_order 派生，pulla_attach_sub_order 挂载归档快照；子单完工按 parent_lit 的 order_id、next 继续父单，勿混用步骤。"
+                "工单约定真实文件与确认写入的事实坍缩点，过程自由探索勿拆成 Workflow。留档或交接先查 pulla_list_templates 征询开单；查本账号技能用 pulla_list_skills/pulla_read_skill。提交后核对 submitted_receipt 摘要即免回读，按 delivery_state 如实汇报。写入、发布须本人确认；子单用 open/attach_sub_order，完工按 parent_lit 续办父单。"
             ),
         }
     if method == "ping":

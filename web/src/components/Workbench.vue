@@ -24,6 +24,8 @@ const panelWidth = ref(Number(localStorage.getItem("pulla.workbench.width")) || 
 const browserSeen = ref(false);
 const workSeen = ref(false);
 const admin = ref(false);
+const modelConfigured = ref(true);
+const hasModel = computed(() => (session.value ? session.value.model_configured !== false : modelConfigured.value));
 const opening = ref(false);
 const preselectedTemplate = ref("");
 const launchKind = computed(() => !props.sessionId && typeof route.query.template === "string" ? route.query.template : "");
@@ -94,26 +96,56 @@ function queueStageLabel(entry: { order_id?: string; ready?: boolean; stage?: st
   return t(entry.order_id ? "work.queueStage.unknown" : entry.ready ? "work.queueStage.queued" : "work.queueStage.incomplete");
 }
 const selecting = ref(false);
-async function selectEntry(id: string) {
-  if (!id || id === selectedId.value || selecting.value) return;
+const resumingTarget = ref(false);
+async function selectEntry(id: string): Promise<boolean> {
+  if (!id || id === selectedId.value) return true;
+  if (selecting.value) return false;
   const sid = props.sessionId;
   selecting.value = true;
   error.value = "";
   try {
     await saveOpeningEdits();
     await post("/api/work/open/select", { session_id: sid, card_id: id });
-    if (sid === props.sessionId) { await sync(); show("work"); }
-  } catch (e) { error.value = e instanceof Error ? e.message : t("work.operationFailed"); }
-  finally { selecting.value = false; }
+    if (sid === props.sessionId) { await sync(); show("work"); return true; }
+    return false;
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : t("work.operationFailed");
+    return false;
+  } finally { selecting.value = false; }
 }
-function resumeLinkedOrder() {
-  const target = route.query.workOrder;
+async function resumeLinkedOrder() {
+  const target = typeof route.query.workOrder === "string" ? route.query.workOrder : "";
+  const targetKind = typeof route.query.workKind === "string" ? route.query.workKind : "";
   if (!target || session.value?.id !== props.sessionId) return;
+  if (session.value?.work_id === target) {
+    show("work");
+    void router.replace({ path: route.path });
+    return;
+  }
   const entry = queue.value.find(c => c.order_id === target);
-  if (entry) void selectEntry(entry.id);
-  if (session.value?.work_id === target || entry) show("work");
-  else void router.replace({ path: "/ledger", query: { tab: "mine", order: target, kind: route.query.workKind, in_progress: "1" } });
-  if (session.value?.work_id === target || entry) void router.replace({path: route.path});
+  if (!entry || session.value?.active_turn_id) {
+    const reason = session.value?.active_turn_id ? "busy" : "unbound";
+    void router.replace({
+      path: "/ledger",
+      query: { tab: "mine", order: target, kind: targetKind || entry?.kind, in_progress: "1", resume_reason: reason },
+    });
+    return;
+  }
+  resumingTarget.value = true;
+  try {
+    const ok = await selectEntry(entry.id);
+    if (ok && session.value?.id === props.sessionId && session.value?.work_id === target) {
+      show("work");
+      void router.replace({ path: route.path });
+    } else {
+      void router.replace({
+        path: "/ledger",
+        query: { tab: "mine", order: target, kind: targetKind || entry.kind, in_progress: "1", resume_reason: "changed" },
+      });
+    }
+  } finally {
+    resumingTarget.value = false;
+  }
 }
 watch(() => route.query.workOrder, resumeLinkedOrder);
 const attention = computed(() => Boolean(work.value?.frozen || work.value?.steps?.some((s) => s.waiting_confirm)));
@@ -383,7 +415,10 @@ function onWindowFocus() {
 onMounted(() => {
   api
     .me()
-    .then((r) => (admin.value = r.can_design_templates))
+    .then((r) => {
+      admin.value = r.can_design_templates;
+      modelConfigured.value = r.model_configured !== false;
+    })
     .catch(() => {});
   window.addEventListener("focus", onWindowFocus);
   document.addEventListener("visibilitychange", onWindowFocus);
@@ -431,7 +466,8 @@ onUnmounted(() => {
       @dblclick="resetPanelWidth"
     />
     <aside
-      v-if="active"
+      v-if="active || opening || session?.work_card?.type === 'opening'"
+      v-show="active"
       class="work-panel"
       :class="{ expanded: wide }"
       :style="panelWidth ? { '--work-panel-width': panelWidth + 'px' } : undefined"
@@ -493,7 +529,7 @@ onUnmounted(() => {
 
       <BrowserPane embedded v-if="active === 'browser'" :status="session?.browser" @close="show('')" />
 
-      <div v-else class="wb-body" :class="{ 'wb-run-body': Boolean(work?.steps), 'wb-opening-body': !work?.steps && (opening || session?.work_card?.type === 'opening') }">
+      <div v-show="active !== 'browser'" class="wb-body" :class="{ 'wb-run-body': Boolean(work?.steps), 'wb-opening-body': !work?.steps && (opening || session?.work_card?.type === 'opening') }">
         <div class="work-queue" v-if="queue.length > 1 || (queue.length && !selectedId)">
           <select :value="selectedId || ''" :disabled="selecting || continuing || !!session?.active_turn_id"
             :aria-label="t('work.batch')" @change="selectEntry(($event.target as HTMLSelectElement).value)">
@@ -515,7 +551,8 @@ onUnmounted(() => {
         <LampTrack
           v-if="work?.steps"
           :order="work"
-          :key="work.order_id" :running="continuing || selecting || !!session?.active_turn_id"
+          :key="work.order_id" :running="continuing || selecting || resumingTarget || !!session?.active_turn_id"
+          :model-configured="hasModel"
           @continue-work="continueWork"
           :waiting-for-user="!!session?.pending_permissions?.length || !!pendingSuggestion"
           :sid="sessionId"
@@ -529,6 +566,7 @@ onUnmounted(() => {
           :sid="sessionId"
           :card="session?.work_card"
           :batch="queue.length > 1"
+          :model-configured="hasModel"
           :initial-kind="preselectedTemplate" :key="session?.work_card?.id || launchKey || sessionId"
           :launch="Boolean(launchKind)" :parent-id="launchKind ? draft?.continues : undefined" :parent-kind="launchKind ? draft?.continues_kind : undefined"
           ref="form" :ensure-session="ensureFormSession" @draft="setDraft" @metadata="launchMeta = $event"
@@ -570,7 +608,7 @@ onUnmounted(() => {
       </div>
     </aside>
 
-    <aside v-else-if="workSeen || browserSeen" class="pane-dock lamp-dock">
+    <aside v-if="!active && (workSeen || browserSeen)" class="pane-dock lamp-dock">
       <button v-if="workSeen" type="button" class="dock-btn" :class="{ urgent: attention }" @click="show('work')">
         <i v-if="attention" class="attention" :aria-label="t('work.workbench.attentionAria')" />
         <span>{{ t("work.workbench.dockWork") }}</span>

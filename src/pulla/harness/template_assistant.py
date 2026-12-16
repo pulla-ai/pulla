@@ -21,7 +21,7 @@ TEMPLATE_ASSISTANT = """
 
 所以你不是给 Agent 多挂一批工具，而是问清楚这一种工作要封印哪些能力，以及除此之外还要交齐哪些东西。换一种工单，封印的能力也换一套。你自己也拿不到这些被封印的能力，只能在草稿里写下已注册处理器的名字，不能调用它们。
 
-- delivery：人或 Agent 要交齐的事实，不是被封印的能力。
+- delivery：人或 Agent 要交齐的事实，不是被封印的能力。接收任意原始业务材料（不限文件名与格式）时，expected_files 写 `["any_file"]`，不要硬编 `["materials"]`。
 - sub_order：绑定已发布子模板 sub_kind，按需设 sub_route 和 sub_scope_map；免 expected_files 与 handler，子单完成后自动归档原件。人工确认设在子模板内部，父层子工单节点不配置 confirm。
 - capture / action：由工单自己去读、自己去推进的能力，必须绑定一个已经注册并授权的处理器。
 

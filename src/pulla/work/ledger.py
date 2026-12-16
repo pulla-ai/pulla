@@ -588,7 +588,8 @@ class Ledger:
                         (order_id, cur_step, doc["revision"]),
                     ).fetchone()
                     if row:
-                        preview = store.action_preview(doc, cur_step, json.loads(row[0]))
+                        prepared_body, saved_fp = store.unpack_review(row[0])
+                        preview = store.action_preview(doc, cur_step, prepared_body, dispatch_fp=saved_fp)
                         for s in view["steps"]:
                             if s["id"] == cur_step:
                                 s["waiting_confirm"] = True
@@ -666,7 +667,7 @@ class Ledger:
                     return store.blob(db, share, sha)
         raise Missing("该原件未列入归档交付单")
 
-    def artifact_text(self, actor, kind, order_id, sha, *, offset=0, limit=32000, revision=None):
+    def artifact_text(self, actor, kind, order_id, sha, *, offset=0, limit=32000, revision=None, sheet=0):
         share = self.archived(actor, kind, order_id, revision=revision)
         filename = ""
         found = False
@@ -686,7 +687,7 @@ class Ledger:
             raise Missing("该原件未列入归档交付单")
         store = self.work.store(kind)
         with store.tx(False) as db:
-            page = archive.read_text_page(db, order_id, sha, offset=offset, limit=limit, filename=filename)
+            page = archive.read_text_page(db, order_id, sha, offset=offset, limit=limit, filename=filename, sheet=sheet)
         from pulla.work.view import evidence_metadata
         page.update(revision=share["revision"], current_revision=share["current_revision"],
                     sources=[{"id": step["id"], **evidence_metadata(step),

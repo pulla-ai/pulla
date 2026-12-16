@@ -101,3 +101,53 @@ a {
 summary {
   cursor: pointer;
 }
+.preview-target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+.rev-badge {
+  font-size: 0.78em;
+  line-height: 1.3;
+  padding: 0.08rem 0.42rem;
+  border-radius: 999px;
+  background: light-dark(rgba(120, 113, 108, 0.14), rgba(255, 255, 255, 0.12));
+  color: var(--color-text-secondary, light-dark(#685b49, #d8caba));
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.preview-params {
+  margin: 0.35rem 0 0.65rem;
+}
+.preview-params .param-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.85em;
+  color: var(--color-text-secondary, light-dark(#685b49, #d8caba));
+}
+.preview-params dd {
+  margin: 0.12rem 0 0.5rem;
+  white-space: pre-wrap;
+}
+.source-tag {
+  font-size: 0.85em;
+  line-height: 1.3;
+  padding: 0.06rem 0.42rem;
+  border-radius: 999px;
+  font-weight: 500;
+}
+.source-tag.is-proposal {
+  background: light-dark(rgba(182, 124, 52, 0.15), rgba(244, 207, 152, 0.18));
+  color: light-dark(#8c5319, #f4cf98);
+}
+.source-tag.is-bound {
+  background: light-dark(rgba(120, 113, 108, 0.13), rgba(255, 255, 255, 0.12));
+  color: var(--color-text-secondary, light-dark(#685b49, #d8caba));
+}
+.param-unit {
+  margin-left: 0.3rem;
+  font-size: 0.88em;
+  color: var(--color-text-secondary, light-dark(#685b49, #d8caba));
+}

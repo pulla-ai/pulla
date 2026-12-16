@@ -11,6 +11,7 @@ from pulla.work.file_contract import require_files
 EMPTY_DRAFT = {
     "kind": "",
     "title": "",
+    "visibility": "enterprise_archive",
     "goals": {},
     "route_labels": {},
     "slots": [],
@@ -29,6 +30,8 @@ def normalize_draft(data: dict | None) -> dict:
     draft["tags"] = tags(draft.get("tags", []))
     draft.setdefault("kind", "")
     draft.setdefault("title", "")
+    if draft.get("visibility") not in {"enterprise_archive", "private"}:
+        draft["visibility"] = "enterprise_archive"
     draft.setdefault("goals", {})
     draft.setdefault("route_labels", {})
     draft.setdefault("slots", [])

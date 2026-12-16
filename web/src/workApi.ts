@@ -5,6 +5,12 @@ import type { StepActionParams } from "./utils/manualProposal";
 export type { ParentChainNode, SubOrderStepState } from "./types/work";
 export type { BoundPreviewItem, StepActionParams } from "./utils/manualProposal";
 import { t, type MessageKey } from "./i18n";
+import {
+  buildActionPreviewRows,
+  type ActionPreviewRow,
+  type ParameterSource,
+} from "./utils/actionPreview";
+export type { ActionPreviewRow, ParameterSource } from "./utils/actionPreview";
 
 const domainKeys: Record<string, MessageKey> = {
   general: "work.domain.general",
@@ -151,6 +157,7 @@ export interface Artifact {
   generated_summary?: boolean;
   filename: string;
   sha256: string;
+  size?: number;
   type?: string;
 }
 export interface StepVerification {
@@ -226,6 +233,7 @@ export interface Order {
   intent: string;
   subject?: string;
   order_id: string;
+  visibility?: "enterprise_archive" | "private" | string;
   status: string;
   revision: number;
   current_revision?: number;
@@ -265,7 +273,21 @@ export interface Order {
   closed_steps: Lamp[];
   not_reached_steps: Lamp[];
   recommended_skills?: string[];
-  preview?: { step: string; token: string; prepared: Record<string, unknown> & { parameters?: Parameter[]; editable?: string[] }; target?: { system: string; identifier: string }; snapshot_metadata?: EvidenceTimeFields; current_snapshot?: Record<string,unknown> | null; prior_executions?: PriorExecutions | null };
+  preview?: {
+    step: string;
+    token: string;
+    prepared: Record<string, unknown> & {
+      parameters?: Parameter[];
+      editable?: string[];
+      field_sources?: Record<string, ParameterSource>;
+    };
+    parameter_sources?: Record<string, ParameterSource>;
+    order_revision?: number;
+    target?: { system: string; identifier: string };
+    snapshot_metadata?: EvidenceTimeFields;
+    current_snapshot?: Record<string, unknown> | null;
+    prior_executions?: PriorExecutions | null;
+  };
   history_count?: number;
 }
 export interface LedgerLamp {
@@ -346,6 +368,11 @@ export interface ArtifactTextPage {
   binary: boolean;
   text: string;
   next_offset: number | null;
+  sheets?: string[];
+  sheet?: string;
+  rows?: string[][];
+  truncated?: boolean;
+  formula_cached_values?: boolean;
 }
 
 export const post = <T>(path: string, body: unknown = {}) =>
@@ -398,26 +425,23 @@ export async function designSession(
   return "/admin/templates/" + s.template_id + "/studio/" + s.session_id;
 }
 
-export function actionPreviewRows(prepared?: Record<string, any>) {
-  if (!prepared || typeof prepared !== "object") return [] as { label: string; value: string; content?: string }[];
-  const rows: { label: string; value: string; content?: string }[] = [];
-  if (Array.isArray(prepared.parameters)) {
-    for (const field of prepared.parameters) {
-      if (!Object.hasOwn(prepared.after || {}, field.name)) continue;
-      const value = prepared.after[field.name];
-      rows.push(field.type === "file" ? { label: field.label, value: value.filename, content: value.content } :
-        { label: field.label, value: typeof value === "string" ? value : JSON.stringify(value) });
-    }
-    return rows;
-  }
-  const change = prepared.change && typeof prepared.change === "object" ? prepared.change : prepared;
-  if (prepared.key) rows.push({ label: t("work.preview.targetKey"), value: String(prepared.key) });
-  if (change.comment) rows.push({ label: t("work.preview.comment"), value: String(change.comment) });
-  if (change.status) rows.push({ label: t("work.preview.status"), value: String(change.status) });
-  if (change.assignee) rows.push({ label: t("work.preview.assignee"), value: String(change.assignee) });
-  if (!rows.length && prepared.after && typeof prepared.after === "object") {
-    for (const [label,value] of Object.entries(prepared.after)) rows.push({label,value:typeof value === "string" ? value : JSON.stringify(value)});
-  }
-  if (!rows.length && prepared.summary) rows.push({ label: t("work.preview.summary"), value: String(prepared.summary) });
-  return rows;
+export function actionPreviewRows(
+  prepared?: Record<string, any>,
+  sources?: Record<string, ParameterSource>,
+): ActionPreviewRow[] {
+  return buildActionPreviewRows(prepared, sources, {
+    targetKey: t("work.preview.targetKey"),
+    comment: t("work.preview.comment"),
+    status: t("work.preview.status"),
+    assignee: t("work.preview.assignee"),
+    summary: t("work.preview.summary"),
+    sourceProposal: t("work.compare.sourceProposal"),
+    sourceSlotFile: (filename) => t("work.compare.sourceSlotFile", { filename }),
+    sourceSlotFileGeneric: t("work.compare.sourceSlotFileGeneric"),
+    sourceSlotData: (step) => t("work.compare.sourceSlotData", { step }),
+    sourceScope: t("work.compare.sourceScope"),
+    sourceConst: t("work.compare.sourceConst"),
+    sourceDefault: t("work.compare.sourceDefault"),
+    sourceUnknown: t("work.compare.sourceUnknown"),
+  });
 }
