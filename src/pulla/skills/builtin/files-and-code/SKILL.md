@@ -6,9 +6,9 @@ description: 处理文件、表格、PDF、Word、图片，或编写并运行代
 
 # 文件与代码环境
 
-- 使用当前会话提供的实际工作目录，不要假定固定路径存在。
-- 每场对话默认在 `/pulla/sessions/<会话 ID>` 内工作。`/pulla/files` 是个人长期文件，`/pulla/projects` 是项目，`/pulla/downloads` 是个人下载，`/pulla/home` 是账号主目录。旧的 `shared/` 只是个人文件区的链接，也需要授权。
-- 第一次查看、搜索或修改会话目录外的文件，先用 `RequestFileAccess(source="container", path="具体绝对路径", mode="read" 或 "write", reason="用途")` 申请。读取可只批准单个文件；写入以目录为范围，覆盖创建、替换和删除。批准后可直接操作原路径，无须复制文件。
+- 使用当前会话提供的实际工作目录（`.`），不要假定固定路径存在。
+- **云电脑容器模式下**：每场对话默认在 `/pulla/sessions/<会话 ID>` 内工作；`/pulla/files`（个人长期文件）、`/pulla/projects`（项目）、`/pulla/downloads`（个人下载）及 `/pulla/home` 在会话目录外。**本机模式下**：无 `/pulla` 容器路径，按系统提示的本会话目录与 `RequestFileAccess` 规则操作。
+- 首次查看、搜索或修改会话外文件前，先调 `RequestFileAccess` 申请授权（容器模式 `source="container"` 并填具体绝对路径与 `mode="read"|"write"`）；获批后直接操作原路径，无须复制。
 - 本轮授权仅本轮生效；本会话授权在后续轮次和恢复后仍然生效，用户可以在文件栏撤销。看到 Permission denied 时申请实际需要的范围，不要换工具规避。
 - 用户打开文件管理器或切换目录不会改变你的工作目录，也不会授予读取权限。浏览器脚本、上传和原生文件工具使用相同的授权；通用依赖或子进程执行请使用 Bash。
 - 浏览器登录态与 SDK 状态在工作文件区之外由系统管理。shell 临时文件和缓存位于当前会话 `.pulla/`；通过云电脑设置安装的账号 Python 依赖可正常使用。

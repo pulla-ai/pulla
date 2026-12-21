@@ -45,71 +45,113 @@ class Tool:
         return result
 
 
-ORDER = {"order_id": S, "kind": S}
-STEP = {**ORDER, "step": S}
-FILE = obj({"filename": S, "content_text": S, "content_base64": S}, ["filename"])
+def desc(schema, text):
+    return {**schema, "description": text}
+
+
+ORDER = {
+    "order_id": desc(S, "工单 ID（来自 pulla_search_orders / pulla_search_archive / pulla_open_order）。"),
+    "kind": desc(S, "可选：模板标识 kind（不是中文标题）；省略时自动按 order_id 在可见范围内定位。"),
+}
+STEP = {
+    **ORDER,
+    "step": desc(S, "目标步骤 ID（来自工单 steps[].id，不是步骤中文名）。"),
+}
+FILE = obj(
+    {
+        "filename": desc(S, "交付文件名（不含路径，需匹配步骤 expected_files）。"),
+        "content_text": desc(S, "UTF-8 文本文件内容；与 content_base64 二选一。"),
+        "content_base64": desc(S, "二进制文件 Base64 内容（单文件上限 64 MiB）；与 content_text 二选一。"),
+    },
+    ["filename"],
+)
 OPEN = {
-    "kind": S,
-    "intent": S,
-    "scope": O,
-    "continues": S,
-    "continues_kind": S,
-    "request_id": S,
+    "kind": desc(S, "必填：模板标识 kind（来自 pulla_list_templates，不是中文标题）。"),
+    "intent": desc(S, "必填：本次办理的中文业务意图描述。"),
+    "scope": desc(O, "可选：按模板 opening_fields[].name 填写的开单字段对象（可含 route / goal）。"),
+    "continues": desc(S, "可选：承接的已归档前序工单 order_id。"),
+    "continues_kind": desc(S, "可选：前序归档工单的模板标识 kind。"),
+    "request_id": desc(S, "可选：幂等开单请求号；网络重试务必沿用同一值。"),
 }
 OC, AC, TC, AD = "order-card", "confirm-action", "template-card", "admin-card"
 TOOLS = {
     t.name: t
     for t in [
-        Tool("whoami", "检查接入身份、管理权限与可见模板数。", obj({})),
+        Tool("whoami", "检查当前接入凭证对应的账号、管理权限与可见工单模板数量。", obj({})),
         Tool(
             "list_templates",
-            "按关键词 query 查可用模板，offset/limit 翻页。大目录默认给摘要；传 kind 查指定模板的完整开单字段、路线和各步必交文件。",
-            obj({"query": S, "kind": S, "offset": I, "limit": I, "detail": B}),
+            "按短关键词 query 分页查可用模板；大目录默认给摘要。传入 kind 可查看该模板完整 opening_fields、路线与各步必交文件。",
+            obj({
+                "query": desc(S, "可选：业务短关键词、标签、领域或 kind。"),
+                "kind": desc(S, "可选：指定模板标识以获取完整开单字段、路线与必交原件要求。"),
+                "offset": desc(I, "可选：分页偏移，默认 0。"),
+                "limit": desc(I, "可选：每页条数（1–50），默认 20。"),
+                "detail": desc(B, "可选：是否展开完整字段与步骤详情。"),
+            }),
         ),
         Tool(
             "list_skills",
-            "列出当前账号技能池（「我的能力」）中已启用的技能（含本账号已采纳的企业方法与个人技能），支持按关键词 query 检索。",
+            "列出当前账号技能池（「我的能力」）中已启用的技能（沉淀企业管控口径、核验要点与个人做法），支持按关键词检索。",
             obj(
                 {
-                    "query": S,
-                    "source": enum("enterprise", "personal"),
-                    "offset": I,
-                    "limit": I,
+                    "query": desc(S, "可选：技能名、标题或说明关键词。"),
+                    "source": desc(enum("enterprise", "personal"), "可选：仅看企业技能或个人技能。"),
+                    "offset": desc(I, "可选：分页偏移，默认 0。"),
+                    "limit": desc(I, "可选：每页条数（1–50），默认 20。"),
                 }
             ),
         ),
         Tool(
             "read_skill",
-            "按名称读取当前账号技能池中指定技能的正文（保留来源与版本号），可选传 file 读取配套参考文件。",
-            obj({"name": S, "file": S, "order_id": S, "kind": S}, ["name"]),
+            "读取当前账号技能池中指定技能的正文（保留来源与版本号）；技能只是方法提醒，不代表已交件或已授权。可传 file 读配套参考文件。",
+            obj({
+                "name": desc(S, "必填：技能标识（来自 pulla_list_skills）。"),
+                "file": desc(S, "可选：配套文本参考文件相对路径。"),
+                "order_id": desc(S, "可选：关联的当前工单 ID（用于记录引用来源）。"),
+                "kind": desc(S, "可选：关联工单的模板标识 kind。"),
+            }, ["name"]),
         ),
         Tool(
             "open_order",
-            "正式留档、同事交接或外部写入意图匹配已发布模板时，简短说明拟用模板，征得同意后开单。scope 填开单字段，可承接已归档工单。重试请沿用 request_id。",
+            "正式留档、跨岗交接或受控写入的新业务命中模板时，简短说明拟用模板并征得用户同意后开单；续办旧单请先用 pulla_search_orders。",
             obj(OPEN, ["kind", "intent"]),
             OC,
         ),
         Tool(
             "get_order",
-            "读取完整工单；compact=true 只看重点。revision 可查阅指定修订的只读快照。",
-            obj({**ORDER, "filename": S, "sha256": S, "revision": I, "compact": B}, ["order_id"]),
+            "读取工单当前状态（含 delivery_state、回执与归档可见性说明）；传 filename 可同时读取原件，传 revision 可读历史只读快照。",
+            obj({
+                **ORDER,
+                "filename": desc(S, "可选：要一并读取的留档原件文件名。"),
+                "sha256": desc(S, "可选：同名文件多份时用于精确指定原件。"),
+                "revision": desc(I, "可选：指定历史修订号（只读快照）。"),
+                "compact": desc(B, "可选：true 只返回重点步骤与当前待办。"),
+            }, ["order_id"]),
             OC,
         ),
-        Tool("open_sub_order", "在当前子工单节点派生或复用专属子单，scope 补填子模板开单字段；完工自动点亮父单。",
-             obj({**STEP, "intent": S, "scope": O}, ["order_id", "step"]), OC),
-        Tool("attach_sub_order", "将本人可见的同模板已归档子单作为不可变原件快照挂载到节点；原单后续变化不改写此快照。",
-             obj({**STEP, "child_order_id": S, "child_kind": S}, ["order_id", "step", "child_order_id"]), OC),
+        Tool("open_sub_order", "在当前 sub_order 节点派生或进入专属子单，scope 补填子模板开单字段；子单完工后按 parent_lit 回到父单。",
+             obj({
+                 **STEP,
+                 "intent": desc(S, "可选：子工单业务意图。"),
+                 "scope": desc(O, "可选：补填子模板 opening_fields。"),
+             }, ["order_id", "step"]), OC),
+        Tool("attach_sub_order", "将本人可见的同模板已归档子单挂载为不可变原件快照；原单后续变化不改写此快照，也不反锁原办理人。",
+             obj({
+                 **STEP,
+                 "child_order_id": desc(S, "必填：已归档子单的 order_id。"),
+                 "child_kind": desc(S, "可选：子单模板标识 kind，默认与节点声明一致。"),
+             }, ["order_id", "step", "child_order_id"]), OC),
         Tool(
             "submit_step",
-            "提交原件时带上最新工单 revision；省略仅可初交空步骤，修改前先 get_order 核对。每项提供文本或 Base64（最多 64 MiB）；读取步骤传 proposal。",
+            "向当前待办步骤交付真实原件，或调用读取步骤。务必带最新工单 revision（省略仅可初交空步骤，覆盖前须先 get_order 复核）。submitted_receipt 摘要一致免回读，但收件不等于归档。",
             obj(
                 {
                     **STEP,
-                    "revision": I,
-                    "compact": {"type": "boolean", "description": "长单默认只返回本次收件、进度与当前待办。false 展开全部步骤。"},
-                    "files": {"type": "array", "items": FILE},
-                    "summary": S,
-                    "proposal": O,
+                    "revision": desc(I, "当前核对的工单修订号；修改已交原件必填。"),
+                    "compact": desc(B, "长单默认只返回本次收件、进度与当前待办；false 展开全部步骤。"),
+                    "files": desc({"type": "array", "items": FILE}, "交付文件列表（每项 content_text 与 content_base64 二选一）。"),
+                    "summary": desc(S, "可选：一句简短摘要；正文与明细必须写在文件里。"),
+                    "proposal": desc(O, "仅 capture 读取步骤使用：按步骤参数要求传入读取入参。"),
                 },
                 ["order_id", "step"],
             ),
@@ -117,54 +159,73 @@ TOOLS = {
         ),
         Tool(
             "prepare_action",
-            "填写业务参数，生成外部写入预览，供本人核对并确认。",
-            obj({**STEP, "proposal": O, "revision": I}, ["order_id", "step", "proposal"]),
+            "按当前外部写入步骤的 proposal_schema 提交业务参数，生成「变更前 → 变更后」预览，等待本人在卡片或网页亲手确认执行。",
+            obj({
+                **STEP,
+                "proposal": desc(O, "必填：业务提案参数（自动绑定参数无需传入；全部已绑定时传 {}）。"),
+                "revision": desc(I, "可选：当前核对的工单修订号。"),
+            }, ["order_id", "step", "proposal"]),
             AC,
         ),
         Tool(
             "reconcile_action",
-            "对回执未知的请求进行只读对账。",
-            obj({**STEP, "request_id": S}, ["order_id", "step"]),
+            "对外部写入回执未知导致冻结的请求进行只读对账，绝不重复写入。",
+            obj({
+                **STEP,
+                "request_id": desc(S, "可选：指定待核对的请求号；省略时核对当前冻结请求。"),
+            }, ["order_id", "step"]),
             AC,
         ),
         Tool(
             "search_orders",
-            "按关键词 q 或模板 kind 检索本人在办单（含待确认及待回执），返回进度和原单链接；不会切换会话或开单。已归档的用 pulla_search_archive。",
-            obj({"q": S, "kind": S, "offset": I, "limit": I}),
+            "按关键词 q 或模板 kind 检索本人在办单（含待确认、待回执），返回进度和原单链接；不会切单或开新单。查已归档请用 pulla_search_archive。",
+            obj({
+                "q": desc(S, "可选：业务短关键词。"),
+                "kind": desc(S, "可选：限定模板标识 kind。"),
+                "offset": desc(I, "可选：分页偏移，默认 0。"),
+                "limit": desc(I, "可选：每页条数，默认 20。"),
+            }),
             OC,
         ),
         Tool(
             "search_archive",
-            "检索可见归档单，或传入 order_id 读取详情，附 filename 读取原件。",
-            obj({**ORDER, "q": S, "filename": S, "sha256": S, "limit": I, "offset": I}),
+            "检索可见的已归档工单；传入 order_id 读取详情，附 filename 读取归档原件。归档内容仅供参考，不等于结论必然正确。",
+            obj({
+                **ORDER,
+                "q": desc(S, "可选：业务短关键词。"),
+                "filename": desc(S, "可选：读取详情时一并获取该文件名原件。"),
+                "sha256": desc(S, "可选：同名文件多份时指定原件摘要。"),
+                "limit": desc(I, "可选：每页条数，默认 20。"),
+                "offset": desc(I, "可选：分页偏移，默认 0。"),
+            }),
             OC,
         ),
         Tool(
             "draft_skill",
-            "将已脱敏的工作方法保存为个人技能，可选择提交企业审核。",
+            "将已脱敏的管控口径、核验要点与避坑方法保存为个人技能（严禁含密钥、单号、人名或令牌），可选提交企业技能池审核。",
             obj(
                 {
-                    "name": S,
-                    "body": S,
-                    "title": S,
-                    "description": S,
-                    "submit": B,
-                    "note": S,
+                    "name": desc(S, "必填：技能标识（小写字母开头，含小写字母、数字、连字符或下划线）。"),
+                    "body": desc(S, "必填：SKILL.md 正文（纯说明文档，不含可执行脚本）。"),
+                    "title": desc(S, "可选：中文显示名。"),
+                    "description": desc(S, "可选：一句话说明适用场景。"),
+                    "submit": desc(B, "可选：true 同时提交企业审核。"),
+                    "note": desc(S, "可选：提交审核说明。"),
                 },
                 ["name", "body"],
             ),
         ),
         Tool(
             "template_draft",
-            "按客观事实坍缩点设计步骤、必交真实文件和本人确认的写入。避免过程式 Workflow，需求不明确时先提问对齐。创建、基于已发布版本起草，或整体更新模板草稿。save 需要 template_id、draft_no、draft。",
+            "按客观事实坍缩点创建、基于已发布版本修订或保存模板草稿（禁编排过程式 Workflow；少数关键分叉用必交说明文件，大量细碎分支合并为决策交付物）。",
             obj(
                 {
-                    "op": enum("create", "revise", "save"),
-                    "template_id": S,
-                    "title": S,
-                    "draft": O,
-                    "draft_no": I,
-                    "from_version": I,
+                    "op": desc(enum("create", "revise", "save"), "必填：create 新建、revise 基于版本修订、save 覆盖保存草稿。"),
+                    "template_id": desc(S, "revise / save 时必填：模板 ID。"),
+                    "title": desc(S, "create 时可选：模板中文标题。"),
+                    "draft": desc(O, "save 时必填：完整模板草稿对象（含 kind、title、slots、routes、goals 等）。"),
+                    "draft_no": desc(I, "save 时必填：当前草稿修订号（防止并发覆盖）。"),
+                    "from_version": desc(I, "revise 时可选：基于哪个已发布版本号起草。"),
                 },
                 ["op"],
             ),
@@ -173,40 +234,49 @@ TOOLS = {
         ),
         Tool(
             "template_insights",
-            "列出模板，或读取草稿与指定版本的重做、跳过情况。",
-            obj({"template_id": S, "version": I}),
+            "列出可见模板，或读取指定模板草稿及某已发布版本的真实重做、跳过统计。",
+            obj({
+                "template_id": desc(S, "可选：省略时列出全部模板；传入时返回该模板详情与摩擦统计。"),
+                "version": desc(I, "可选：查看指定已发布版本的统计。"),
+            }),
             role="template_admin",
         ),
         Tool(
             "connector_manage",
-            "建改企业系统、登记专用 MCP 源，或按 ID / slug 保存能力。source 可指定 connector_slug 和 auth_schema。管理员在系统加密表单填写凭证。",
+            "管理企业连接器目录、登记专用 MCP 源或保存能力定义；严禁传入明文凭据，管理员必须在系统加密表单录入凭证。",
             obj(
-                {"op": enum("list", "get", "create_connector", "update_connector", "register_mcp_source", "save"),
-                 "connector_id": S, "connector_slug": S, "connector": O, "source": O, "capability": O}
+                {
+                    "op": desc(enum("list", "get", "create_connector", "update_connector", "register_mcp_source", "save"), "操作类型，默认 list。"),
+                    "connector_id": desc(S, "可选：连接器 ID。"),
+                    "connector_slug": desc(S, "可选：连接器标识 slug。"),
+                    "connector": desc(O, "create/update_connector 时传入：slug, name, description, base_url_test/prod, allowed_hosts, credential_fields, personal_credential_fields, common_source 等（不含明文凭证）。"),
+                    "source": desc(O, "register_mcp_source 时传入：name, title, transport, url/command/args, auth_schema, connector_slug 等。"),
+                    "capability": desc(O, "save 时传入：name, title, description, kind(capture|action), driver, default_output_file, param_schema, spec 等。"),
+                }
             ),
             AD,
             "connector_admin",
         ),
         Tool(
             "skill_review_queue",
-            "查看待审核投稿或指定投稿的内容差异。",
-            obj({"submission_id": S}),
+            "查看待审核的企业技能投稿队列，或传 submission_id 查看单条投稿与当前企业版差异。",
+            obj({"submission_id": desc(S, "可选：指定投稿 ID 查看内容差异与 preview_digest。")}),
             AD,
             "skill_admin",
         ),
         Tool(
             "app_confirm_action",
-            "本人核对预览后确认执行、修改预览或登记人工核实结论。",
+            "仅供交互卡调用：本人核对预览后确认外部写入、修改预览参数或登记人工核实结论。",
             obj(
                 {
                     **STEP,
-                    "revision": I,
-                    "op": enum("confirm", "edit", "resolve"),
-                    "preview_digest": S,
-                    "proposal": O,
-                    "request_id": S,
-                    "outcome": enum("confirmed_done", "confirmed_not_applied"),
-                    "note": S,
+                    "revision": desc(I, "必填：当前工单修订号。"),
+                    "op": desc(enum("confirm", "edit", "resolve"), "必填：confirm 执行、edit 修改预览、resolve 登记人工核实。"),
+                    "preview_digest": desc(S, "confirm/edit 必填：预览令牌。"),
+                    "proposal": desc(O, "edit 时传入新提案参数。"),
+                    "request_id": desc(S, "resolve 时必填：待核实的原请求号。"),
+                    "outcome": desc(enum("confirmed_done", "confirmed_not_applied"), "resolve 时必填：人工核实结论。"),
+                    "note": desc(S, "resolve 时必填：外部核实依据说明。"),
                 },
                 ["order_id", "step", "revision", "op"],
             ),
@@ -214,20 +284,21 @@ TOOLS = {
         ),
         Tool(
             "app_order_control",
-            "本人确认交付、重做、跳过、截断收尾、修改成果标题或承接新单。",
+            "仅供交互卡调用：本人确认交付、重做、跳过、提前截断收尾、重命名成果标题或承接开新单。",
             obj(
                 {
                     **STEP,
-                    "revision": I,
-                    "op": enum(
-                        "confirm", "redo", "skip", "close", "rename", "continue"
+                    "revision": desc(I, "必填：当前工单修订号。"),
+                    "op": desc(
+                        enum("confirm", "redo", "skip", "close", "rename", "continue"),
+                        "必填：工单控制操作。",
                     ),
-                    "reason": S,
-                    "subject": S,
-                    "target_kind": S,
-                    "intent": S,
-                    "scope": O,
-                    "request_id": S,
+                    "reason": desc(S, "redo/skip/close 说明原因。"),
+                    "subject": desc(S, "rename 新的成果标题。"),
+                    "target_kind": desc(S, "continue 目标模板标识 kind。"),
+                    "intent": desc(S, "continue 新单意图。"),
+                    "scope": desc(O, "continue 新单开单字段。"),
+                    "request_id": desc(S, "continue 幂等请求号。"),
                 },
                 ["order_id", "revision", "op"],
             ),
@@ -235,14 +306,14 @@ TOOLS = {
         ),
         Tool(
             "app_publish_template",
-            "本人在线预演或确认发布核对过的模板修订。",
+            "仅供交互卡调用：本人在线预演或确认发布已核对的模板草稿修订。",
             obj(
                 {
-                    "template_id": S,
-                    "draft_no": I,
-                    "op": enum("rehearse", "publish"),
-                    "route": S,
-                    "trial": O,
+                    "template_id": desc(S, "必填：模板 ID。"),
+                    "draft_no": desc(I, "必填：核对过的草稿修订号。"),
+                    "op": desc(enum("rehearse", "publish"), "必填：rehearse 预演、publish 正式发布。"),
+                    "route": desc(S, "rehearse 可选路线 ID。"),
+                    "trial": desc(O, "rehearse 步骤动作参数。"),
                 },
                 ["template_id", "draft_no", "op"],
             ),
@@ -251,16 +322,16 @@ TOOLS = {
         ),
         Tool(
             "app_admin_action",
-            "本人试跑测试连接器或审核技能投稿。",
+            "仅供交互卡调用：本人试跑测试连接器能力，或审核通过/驳回企业技能投稿。",
             obj(
                 {
-                    "op": enum("test", "approve", "reject"),
-                    "connector_id": S,
-                    "name": S,
-                    "parameters": O,
-                    "submission_id": S,
-                    "preview_digest": S,
-                    "note": S,
+                    "op": desc(enum("test", "approve", "reject"), "必填：test 试跑、approve 通过、reject 驳回。"),
+                    "connector_id": desc(S, "test 时必填：连接器 ID。"),
+                    "name": desc(S, "test 时必填：能力名称。"),
+                    "parameters": desc(O, "test 时传入样例参数。"),
+                    "submission_id": desc(S, "approve/reject 时必填：投稿 ID。"),
+                    "preview_digest": desc(S, "必填：当前配置/投稿摘要，防过期误操作。"),
+                    "note": desc(S, "可选：审核备注。"),
                 },
                 ["op", "preview_digest"],
             ),

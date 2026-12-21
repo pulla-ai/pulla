@@ -120,14 +120,39 @@ CREDENTIAL_TOOLS = {
 
 
 REQUIRED_TOOL_ARGS = {
+    "OpenWork": ["kind", "intent"],
+    "ProposeWorkAction": ["action"],
     "ReadArchivedWork": ["kind", "order_id"],
     "ImportArchivedFiles": ["orders"],
+    "ProposeTemplateDesign": ["title"],
+    "ReadBoardMaterial": ["sha256"],
+    "ApplyLampBoard": ["board"],
+    "UpsertLamp": ["lamp"],
+    "ReorderLamps": ["route", "steps"],
+    "RemoveLamp": ["step"],
+    "UpdateBoardMeta": ["meta"],
+    "ForgeSealedHandler": ["name", "spec"],
+    "TestSealedHandler": ["name"],
+    "DraftStarterSkill": ["name", "body"],
+    "SaveToSealedLibrary": ["handler", "library_name"],
+    "AdoptSealedLibraryTool": ["library_name"],
     "UpsertEnterpriseConnector": ["slug"],
     "RegisterConnectorMcpSource": ["name", "transport"],
     "SaveConnectorCapability": ["connector_slug", "name", "kind", "driver", "default_output_file", "spec"],
     "TestConnectorCapability": ["connector_slug", "name"],
     "BindConnectorCapability": ["connector_slug", "capability_name", "step", "draft_no"],
 }
+
+DRAFT_MUTATING_TOOLS = frozenset({
+    "ApplyLampBoard",
+    "UpsertLamp",
+    "ReorderLamps",
+    "RemoveLamp",
+    "UpdateBoardMeta",
+    "ForgeSealedHandler",
+    "DraftStarterSkill",
+    "AdoptSealedLibraryTool",
+})
 
 
 def _tool(name, title, fields, call):
@@ -162,7 +187,8 @@ def builder_tools(board, actor, sid, tid):
         _tool(
             name,
             title,
-            dict(fields, draft_no="integer"),
+            (dict(fields, draft_no={"type": "integer", "description": "可选：刚读取的草稿修订号，防止覆盖他人并发修改"})
+             if name in DRAFT_MUTATING_TOOLS else fields),
             lambda args, n=name: operate(board.templates, actor, tid, n, args, editor="assistant"),
         )
         for name, (title, fields) in BUILDER.items()

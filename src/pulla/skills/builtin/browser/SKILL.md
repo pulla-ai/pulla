@@ -4,17 +4,16 @@ title: 内置浏览器用法
 description: 需要操作网页时加载：打开页面、填表单、登录、点击、下载、截图、跨页调查，或页面要执行 JavaScript 才有内容。已有 Browser / BrowserExecute 时本技能只是用法参考，不是使用它的前提。只查公开文字先用 SearchWeb / FetchWeb；做公开资料核实用 web-research。
 ---
 
-# 内置浏览器
+# 内置浏览器手册
 
-当本会话提供 `Browser` 与 `BrowserExecute` 时，它们共享同一台账号级 Chrome 浏览器、持久登录态（`accounts/<actor>/browser/`）、标签页和本会话工作目录。它是平台提供的独立浏览器，不继承用户本机桌面浏览器的登录态，也不能代替企业工单去写回或关单。
+本会话的 `Browser` 与 `BrowserExecute` 共享账号级 Chrome、持久登录态、标签页与本会话工作目录。它不继承本机桌面浏览器登录态，也不能代替工单写回或关单。
 
 ## 快速开始
 
-- `Browser({action:"open", params:{url:"https://example.com"}})` 默认复用当前活动标签页，返回页面语义视图和控件引用。
-- 只有需要同时保留旧页面时才传 `params.new_tab=true`（代码里是 `browser.open(url, {new_tab:true})`）。最多开到 8 个标签页，到了上限会报错并列出现有标签，先关掉不用的再开，平台不会替你关。
-- `Browser({action:"help"})` 查看内置辅助接口。
+- `Browser({action:"open", params:{url:"https://example.com"}})` 复用当前页并返回语义视图与控件引用；保留旧页时传 `params.new_tab=true`（最多 8 个，超限先关不用的）。
+- `Browser({action:"help"})` 查看全部辅助接口。
 
-复杂交互用 `BrowserExecute` 一次跑完，变量跨调用保留（推荐用 `var`），支持顶层 `await`，最后一个表达式的值即为返回结果（顶层不要写 `return`）：
+复杂交互用 `BrowserExecute` 一次跑完，变量跨调用保留（推荐 `var`），支持顶层 `await`，最后一个表达式的值即为返回结果（顶层勿写 `return`）：
 
 ```javascript
 var p = await browser.page()
@@ -24,9 +23,7 @@ await p.locator('.results').waitFor()
 await browser.observe({ scope: '.results' })
 ```
 
-只使用实际观察过的名称、引用或选择器。能确定的连续动作、条件等待和一次最终观察合并在同一次 `Browser.act({actions:[...], observe:true})` 或 `BrowserExecute` 里。等待可见元素、网址、文字或 `load`/`domcontentloaded`，**不要等待 `networkidle`**（长轮询或 SSE 页面会一直挂到超时）。
-
-`observe`/`read`/`screenshot`/`act` 都支持 `frame`。canvas、图表、虚拟列表等需要截图或滚动确认，不能以“未见 DOM”推断不存在。
+只使用实际观察过的名称、引用或选择器；连续动作与一次最终观察尽量合并在 `Browser.act({actions:[...], observe:true})` 或 `BrowserExecute` 内。等待可见元素、网址、文字或 `load`/`domcontentloaded`，**勿等 `networkidle`**。`observe`/`read`/`screenshot`/`act` 支持 `frame`；canvas、图表、虚拟列表需截图或滚动确认。
 
 ## 超时与长任务
 

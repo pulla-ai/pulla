@@ -91,7 +91,7 @@ def installed_version() -> str:
     try:
         return importlib.metadata.version("pulla")
     except importlib.metadata.PackageNotFoundError:
-        return "0.2.9-dev"
+        return "0.2.10-dev"
 
 
 def _pid_alive(pid: int) -> bool:

@@ -2,6 +2,14 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.2.10] - 2026-12-21
+
+### Highlights
+
+- **Prompt Isolation & Tool Schema Refinement**: Streamlined and isolated prompts across pure chat, bound work orders, template builder, and connector studio (`src/pulla/harness/prompts.py`, `src/pulla/harness/bindings.py`, `src/pulla/harness/chat.py`, `src/pulla/harness/adapter.py`, `src/pulla/harness/work_tools.py`, `src/pulla/server/builder.py`, `src/pulla/sdkhost/progress.py`).
+- **MCP Catalog, Built-in Skills & Browser Runtime Updates**: Updated MCP server catalog, protocol, tools, and skill instructions (`src/pulla/mcp_server/catalog.py`, `src/pulla/mcp_server/protocol.py`, `src/pulla/mcp_server/tools.py`, `src/pulla/mcp_server/assets/SKILL.md`, `skills/pulla/SKILL.md`, `src/pulla/skill/__init__.py`, `src/pulla/skills/builtin/browser/SKILL.md`, `src/pulla/skills/builtin/files-and-code/SKILL.md`, `src/pulla/skills/distill.py`, `src/pulla/browser/runtime.py`).
+- **Prompt Contract Tests**: Added `tests/test_prompt_contracts.py` to guard prompt isolation, tool schemas, and MCP surfaces.
+
 ## [0.2.9] - 2026-12-16
 
 ### Highlights

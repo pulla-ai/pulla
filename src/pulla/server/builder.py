@@ -59,8 +59,9 @@ def _format_friction_brief(detail: dict, version: int, record: dict) -> str:
             formatted_reasons.append(f"「{lbl}」{r['reason']}{suffix}")
         lines.append("历史真实退回原因（脱敏原文与频次）：" + "；".join(formatted_reasons) + "。")
     lines.append(
-        "请严格区分以上客观统计事实与改进猜想，不要对未查阅原件的工单凭空编造具体内容缺陷；"
-        "先用简短的业务语言总结最突出的 1–3 个摩擦点，确认后再帮我调整右侧工单模板。"
+        "请严格区分以上客观统计事实与改进猜想，不要对未查阅原件的工单凭空编造内容缺陷；"
+        "若频繁跳过或退回集中在分支判断，优先考虑合并为单一决策交付物或改用必交说明文件。"
+        "先用简洁的业务语言总结最突出的 1–3 个摩擦点，确认后再调整右侧工单模板。"
     )
     return "\n".join(lines)
 

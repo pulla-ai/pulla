@@ -50,7 +50,7 @@ def descriptions(ctx):
 PHILOSOPHY = {
     "name": "pulla:template-philosophy",
     "title": "按事实坍缩点设计工单",
-    "description": "从业务意图、必交原件和需本人确认的外部写入起草模板。",
+    "description": "从业务意图、必交原件、条件分支与需本人确认的外部写入起草模板。",
 }
 
 
@@ -68,9 +68,10 @@ def prompts(ctx):
 def prompt(ctx, name):
     if name == PHILOSOPHY["name"]:
         text = (
-            "先明确业务意图，再问哪些真实文件必须交齐、哪些外部写入须本人核对。"
-            "每次聚焦一两个业务问题。每个节点对应可打开的原件或有回执的写入，"
-            "把调研、计算和排查路径留给办理人和 Agent。对齐后起草、预演，由本人发布。"
+            "先明确业务意图，再问哪些真实原件必须交齐、哪些外部写入须本人核对。"
+            "每次聚焦 1–2 个业务问题。每个节点对应可打开的原件或有回执的写入，把调研、计算与排查路径留给办理人和助手。"
+            "少数关键分支（如超额需额外说明）用必交说明文件拉回注意力；大量细碎分支说明抽象过碎，合并为单一决策交付物。"
+            "配套技能沉淀企业管控口径、核验要点与避坑提醒，不替代交付或确认。对齐后起草、预演，由本人发布。"
         )
         return {"description": PHILOSOPHY["description"], "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
     slug = name.removeprefix("skill:")

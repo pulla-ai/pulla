@@ -39,14 +39,11 @@ BROWSER_TOOLS = (
     {
         "name": "Browser",
         "description": (
-            "平台内置浏览器（真实 Chrome + Playwright）。同一账号的登录状态跨会话保留，标签页跨轮次保持。"
-            "open(params.url) 复用当前标签页，params.new_tab=true 另开（最多 8 个）；返回页面观察结果。"
-            "observe/read/screenshot/act 支持 tab、scope、frame；act 用观察到的 ref 或 role/name、label、selector，"
-            "kind=click/double_click/right_click/hover/wheel/drag/zoom/fill/type/check/select/press/scroll/upload/wait，"
-            "params.actions 可批量并在最后 observe 一次。等待可见元素、网址、文字或 load/domcontentloaded，不要用 networkidle。"
-            "下载后调用 downloads({wait:true})，文件在本会话目录 download/ 下。"
-            "遇到登录、验证码或需要本人确认时调用 handoff(params.reason)：右侧窗格会打开真实页面让用户操作，handoff 立即返回，不占着对话等待。observe/read/screenshot 可在人工操作时查看页面；用户说明完成或页面明确显示操作已完成后，下一次操作自动接回控制，不要求点交还。不要打断正在输入的用户，也不要循环等待。"
-            "复杂操作用 BrowserExecute。不能代替工单去写回或关单，也不经 MCP 订阅。timeout_s 默认 120，最大 900。"
+            "内置 Chrome 浏览器（账号登录态与标签页跨轮保留，最多 8 个标签页）。"
+            "open(params.url) 默认复用当前页（new_tab=true 另开）并返回观察结果；"
+            "act 支持按 ref/role+name/label/selector 批量传 params.actions 并在末尾 observe 一次，等待元素/网址/load（勿等 networkidle）。"
+            "下载后调 downloads({wait:true})（落在 download/）；遇登录/验证码/人工确认调 handoff(params.reason) 后停手等待。"
+            "不能代替工单写回或关单。细节查 Browser(help) 或 browser 技能；timeout_s 默认 120（上限 900）。"
         ),
         "input_schema": {
             "type": "object",
@@ -55,7 +52,7 @@ BROWSER_TOOLS = (
                 "timeout_s": {"type": "number", "minimum": 1, "maximum": 900},
                 "params": {
                     "type": "object",
-                    "description": "url, new_tab, tab, scope, frame, ref, kind, value, role/name, selector, actions[], key, wait_for, observe, reason 等。",
+                    "description": "按 action 传 url, new_tab, tab, scope, frame, ref, kind, value, role/name, selector, actions[], key, wait_for, observe, reason 等。",
                 },
             },
             "required": ["action"],
@@ -64,11 +61,9 @@ BROWSER_TOOLS = (
     {
         "name": "BrowserExecute",
         "description": (
-            "在同一个内置浏览器里运行 JavaScript（支持顶层 await，变量跨调用保留）。"
+            "在内置浏览器执行 JS（顶层 await，var 变量跨调用保留；最后一个表达式即返回值，勿写顶层 return）。"
             "全局：browser、page（Playwright Page）、workspace（本会话目录）。"
-            "例：var p = await browser.open('https://example.com'); await p.getByRole('link').first().click(); "
-            "await browser.observe()  ← 最后一个表达式的值就是结果，顶层不要写 return。"
-            "不要等待 networkidle。page.evaluate 最长 15 秒，超时关闭该标签页停止脚本。页面 fetch 必须设置 AbortSignal.timeout(5000)，跨站 no-cors 返回 opaque 不能证明服务正常。诊断网络先用 pulla-netcheck。先用 Browser(help) 看辅助方法。"
+            "勿等 networkidle；page.evaluate 上限 15 秒；页面 fetch 须带 AbortSignal.timeout(5000)。辅助方法先查 Browser(help)。"
         ),
         "input_schema": {
             "type": "object",

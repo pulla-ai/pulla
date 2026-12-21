@@ -1,4 +1,4 @@
-"""Skill flywheel: skills record how work was done faster. They do not close slots."""
+"""Skill reminders: skills record enterprise control rules, checks, and pitfalls. They do not close slots."""
 
 from pulla.skill.flywheel import SkillDraft, SkillRecord, cannot_close_slot
 
