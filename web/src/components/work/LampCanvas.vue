@@ -192,11 +192,16 @@ function inspect(id: string) {
               <span class="badge" :class="s.kind === 'delivery' ? 'soft' : 'seal'">{{
                 types[s.kind || "delivery"]
               }}</span>
+              <span v-if="(s.capabilities?.length || 0) > 1" class="badge seal">{{
+                t("studio.board.canvasCapCount", { count: s.capabilities.length })
+              }}</span>
               <span v-if="s.kind === 'action' || route?.confirm?.includes(s.id)" class="badge confirm"
                 >{{ t("studio.canvas.badgeConfirm") }}</span
               >
               <span v-if="s.optional" class="badge soft">{{ t("studio.canvas.badgeOptional") }}</span
               ><span v-if="s.stoppable" class="badge good">{{ t("studio.canvas.badgeStoppable") }}</span>
+              <span v-if="s.skill" class="badge soft">💡 {{ s.skill }}</span>
+              <span v-if="s.prompt" class="badge soft">📝 {{ t("studio.board.canvasPromptBadge") }}</span>
               <span v-if="sources?.[s.id]" class="badge source">{{ sources[s.id] }}</span>
             </div>
             <div v-else-if="state(s.id) === 'todo'" class="trial-box trial-btns">

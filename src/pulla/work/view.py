@@ -347,6 +347,53 @@ def _slot_provenance(doc, step, kind, value):
     return None
 
 
+def _handler_action_params(doc, handler, slot_kind: str):
+    spec = getattr(handler, "spec", None)
+    if isinstance(spec, dict) and "param_schema" in spec:
+        fields = proposal_fields(spec)
+        bound = _bound_preview(doc, spec)
+        return {
+            "proposal_schema": fields,
+            "proposal_keys": [f["name"] for f in fields],
+            "bound_preview": bound,
+        }
+    if slot_kind == "action" and isinstance(spec, dict):
+        bindings = spec.get("input_bindings") or {}
+        declared_params = [str(p) for p in (spec.get("parameters") or []) if str(p)]
+        auto_bound: list[str] = []
+        proposal_keys: list[str] = []
+        for p_name, rule in bindings.items():
+            if not isinstance(rule, dict):
+                continue
+            src = rule.get("from")
+            if src == "proposal":
+                if p_name not in proposal_keys:
+                    proposal_keys.append(p_name)
+            elif src in {"scope", "slot_data", "slot_files", "const"}:
+                if p_name not in auto_bound:
+                    auto_bound.append(p_name)
+        for p_name in declared_params:
+            if p_name not in bindings and p_name not in proposal_keys:
+                proposal_keys.append(p_name)
+        return {
+            "auto_bound": auto_bound,
+            "proposal_keys": proposal_keys,
+            "bound_preview": _bound_preview(doc, spec),
+        }
+    return None
+
+
+def _step_entry_epoch(doc, step: str) -> int:
+    """Incremented every time a step is redone/cleared so one-time guidance re-shows on redo."""
+    count = 0
+    for entry in doc.get("history") or ():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("step") == step and ("value" in entry or "skipped" in entry):
+            count += 1
+    return count
+
+
 def view(doc, pack: BusinessPack):
     labels, descriptions, tools = pack.labels(), pack.descriptions(), pack.tools()
     needs_confirm, actions_on_line = doc["needs_confirm"], doc["actions"]
@@ -358,14 +405,16 @@ def view(doc, pack: BusinessPack):
     pending = doc["pending"]
     for step, state in states.items():
         value = doc["slots"].get(step) or {}
-        slot_kind = pack.slot(step).kind
+        slot_spec = pack.slot(step)
+        slot_kind = slot_spec.kind
         provenance = _slot_provenance(doc, step, slot_kind, value)
-        waiting = step in needs_confirm and bool(value) and step not in doc["confirmed"]
+        step_open = bool(value.get("_open"))
+        waiting = step in needs_confirm and bool(value) and not step_open and step not in doc["confirmed"]
         missing = None
         if state == line.GREY:
             why = (
                 "等你在确认卡上核对"
-                if current in needs_confirm and doc["slots"].get(current)
+                if current in needs_confirm and doc["slots"].get(current) and not (doc["slots"].get(current) or {}).get("_open")
                 else "还没办"
             )
             missing = f"先办「{labels[current]}」：{why}"
@@ -385,51 +434,47 @@ def view(doc, pack: BusinessPack):
                     else:
                         actions["OpenSubOrder"] = {"order_id": oid, "step": step}
                         actions["AttachSubOrder"] = {"order_id": oid, "step": step}
-        if state == line.TODO and not pending and pack.slot(step).optional:
+                    if step_open:
+                        actions["CompleteWorkStep"] = {"order_id": oid, "step": step, "revision": doc["revision"]}
+        if state == line.TODO and not pending and slot_spec.optional:
             actions["SkipWorkStep"] = {"step": step, "revision": doc["revision"]}
-        action_params = None
-        handler = pack.actions.get(step) or pack.captures.get(step)
-        spec = getattr(handler, "spec", None)
-        if isinstance(spec, dict) and "param_schema" in spec:
-            fields = proposal_fields(spec)
-            bound = _bound_preview(doc, spec)
-            action_params = {
-                "proposal_schema": fields,
-                "proposal_keys": [f["name"] for f in fields],
-                "bound_preview": bound,
-            }
-            if current == step and not pending and not waiting:
-                tool = "PrepareWorkAction" if step in pack.actions else "CaptureWorkSlot"
-                existing_tool = tools.get(step)
+        step_caps_meta: list[dict] = []
+        cap_handlers_map = pack.capture_handlers(step)
+        act_handlers_map = pack.action_handlers(step)
+        for bcap in slot_spec.bound_capabilities():
+            h_obj = act_handlers_map.get(bcap.name) if bcap.kind == "action" else cap_handlers_map.get(bcap.name)
+            if h_obj is None:
+                continue
+            ref = (getattr(h_obj, "spec", {}) or {}).get("connector_tool") or bcap.connector_tool
+            entry_params = _handler_action_params(doc, h_obj, bcap.kind)
+            step_caps_meta.append({
+                "handler": bcap.name,
+                "kind": bcap.kind,
+                "title": pack.capability_title(step, bcap.name, h_obj),
+                "connector_tool": ref,
+                "connector_name": pack.connector_names.get(ref, "") if ref else "",
+                **({"action_params": entry_params} if entry_params is not None else {}),
+            })
+        if current == step and not pending and not waiting:
+            existing_tool = tools.get(step)
+            has_typed = any(
+                isinstance(getattr(h, "spec", None), dict) and "param_schema" in getattr(h, "spec", {})
+                for h in (*act_handlers_map.values(), *cap_handlers_map.values())
+            )
+            replace_legacy_tool = has_typed or len(step_caps_meta) > 1 or not existing_tool
+            if act_handlers_map and replace_legacy_tool:
                 if existing_tool and existing_tool != "PutWorkSlot":
                     actions.pop(existing_tool, None)
-                actions[tool] = {"order_id": oid, "step": step}
+                actions["PrepareWorkAction"] = {"order_id": oid, "step": step}
                 actions["PutWorkSlot"] = {"order_id": oid, "slot": step}
-        elif pack.slot(step).kind == "action":
-            spec = getattr(handler, "spec", None)
-            if isinstance(spec, dict):
-                bindings = spec.get("input_bindings") or {}
-                declared_params = [str(p) for p in (spec.get("parameters") or []) if str(p)]
-                auto_bound: list[str] = []
-                proposal_keys: list[str] = []
-                for p_name, rule in bindings.items():
-                    if not isinstance(rule, dict):
-                        continue
-                    src = rule.get("from")
-                    if src == "proposal":
-                        if p_name not in proposal_keys:
-                            proposal_keys.append(p_name)
-                    elif src in {"scope", "slot_data", "slot_files", "const"}:
-                        if p_name not in auto_bound:
-                            auto_bound.append(p_name)
-                for p_name in declared_params:
-                    if p_name not in bindings and p_name not in proposal_keys:
-                        proposal_keys.append(p_name)
-                action_params = {
-                    "auto_bound": auto_bound,
-                    "proposal_keys": proposal_keys,
-                    "bound_preview": _bound_preview(doc, spec),
-                }
+            if cap_handlers_map and replace_legacy_tool:
+                if existing_tool and existing_tool != "PutWorkSlot":
+                    actions.pop(existing_tool, None)
+                actions["CaptureWorkSlot"] = {"order_id": oid, "step": step}
+                actions["PutWorkSlot"] = {"order_id": oid, "slot": step}
+        handler = pack.actions.get(step) or pack.captures.get(step)
+        action_params = _handler_action_params(doc, handler, slot_kind)
+        executions = [dict(e) for e in (value.get("executions") or ()) if isinstance(e, dict)]
         row_data = dict(
             id=step,
             label=labels[step],
@@ -438,9 +483,13 @@ def view(doc, pack: BusinessPack):
             provenance=provenance,
             is_fallback=slot_kind in {"capture", "action"} and provenance == "self_reported",
             state=state,
-            optional=pack.slot(step).optional, stoppable=pack.slot(step).stoppable,
-            expected_files=list(pack.slot(step).expected_files),
-            skill=pack.slot(step).skill,
+            optional=slot_spec.optional, stoppable=slot_spec.stoppable,
+            expected_files=list(slot_spec.expected_files),
+            skill=slot_spec.skill,
+            prompt=slot_spec.prompt,
+            step_epoch=_step_entry_epoch(doc, step),
+            step_open=step_open,
+            executions=executions,
             waiting_confirm=waiting,
             skip_reason=doc.get("skipped", {}).get(step), confirmed_by=doc["confirmed"].get(step),
             confirmation_mode=value.get("confirmation_mode", "manual") if step in doc["confirmed"] else None,
@@ -450,6 +499,8 @@ def view(doc, pack: BusinessPack):
             files=value.get("files", []),
             evidence=value.get("data", {}),
         )
+        if step_caps_meta:
+            row_data["capabilities"] = step_caps_meta
         row_data.update(evidence_metadata(value))
         if slot_kind == "sub_order":
             spec_slot = pack.slot(step)

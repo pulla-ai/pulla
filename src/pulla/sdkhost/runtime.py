@@ -279,7 +279,12 @@ class SdkRuntime:
                 return {**arguments, 'command': guarded_commands[arguments['command']]}
             return arguments
 
-        async def authorize_files(name, arguments):
+        async def effective_permission_level() -> str:
+            if request.current_permission:
+                return await asyncio.to_thread(request.current_permission)
+            return request.permission_level
+
+        async def authorize_files(name, arguments, *, eff_level: str):
             nonlocal waiting_for_user, last_activity
             access = request.file_access
             if access is None:
@@ -296,6 +301,11 @@ class SdkRuntime:
                     raise ValueError(
                         f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料"
                     )
+                if eff_level == "full_auto":
+                    if mode == "write":
+                        raise ValueError("不允许写入会话目录之外的路径")
+                    access.grant(target, mode, persistent=False)
+                    continue
                 if request.non_interactive:
                     raise ValueError("此任务尚未获得会话外文件授权，请在对话中先批准指定目录")
                 rid = str(uuid.uuid4())
@@ -337,6 +347,7 @@ class SdkRuntime:
 
         async def evaluate_tool(name: str, args_dict: dict, *, emit_denial: bool) -> tuple[str, str, dict | None]:
             nonlocal waiting_for_user, last_activity
+            eff_level = await effective_permission_level()
             if name == "AskUserQuestion":
                 from pulla.sdkhost.ask_user import ask_questions, ask_title, ask_updated_input
 
@@ -419,7 +430,7 @@ class SdkRuntime:
                 return "allow", "用户已提交表单", interaction_updated_input(args_dict, form, values)
 
             try:
-                updated_file_input = await authorize_files(name, args_dict)
+                updated_file_input = await authorize_files(name, args_dict, eff_level=eff_level)
             except ValueError as exc:
                 return "deny", str(exc), None
             decision = decide_tool(
@@ -428,7 +439,7 @@ class SdkRuntime:
                 roots,
                 allow_bash=request.allow_bash,
                 allow_fs=request.allow_fs,
-                permission_level=await asyncio.to_thread(request.current_permission) if request.current_permission else request.permission_level,
+                permission_level=eff_level,
                 session_allows=session_allows,
                 enterprise_readonly=_auto_allow(name, request),
                 tool_policy=getattr(request, "tool_policy", None),
@@ -441,6 +452,8 @@ class SdkRuntime:
                     emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error=decision.reason)
                 return "deny", decision.reason, None
             if decision.action == "confirm":
+                if eff_level == "full_auto":
+                    return "allow", "全自动模式自动放行", updated_file_input
                 if getattr(request, "non_interactive", False):
                     msg = (
                         f"当前为无人值守定时任务，不支持人工确认（{name}）；"
@@ -913,11 +926,18 @@ def _summarize_tool_output(name: str, value, *, ok: bool = True) -> str:
                 return f"已读取「{title}」并导入原件"
             return f"已读取归档「{title}」"
         if short == "OpenWork":
-            return f"已发出开单确认卡（{parsed.get('title') or parsed.get('kind') or '工单'}）"
+            label = parsed.get("title") or parsed.get("kind") or "工单"
+            if parsed.get("auto_opened"):
+                return f"已自动开出工单（{label}）"
+            return f"已发出开单确认卡（{label}）"
         if short == "PutWorkSlot":
             step = parsed.get("step") or parsed.get("label") or ""
             return f"已提交交付原件{('：' + str(step)) if step else ''}"
         if short == "PrepareWorkAction":
+            if parsed.get("frozen"):
+                return "已发起外部写入，回执待对账"
+            if not parsed.get("token") and parsed.get("order_id"):
+                return "已自动执行外部写入"
             return "已生成写回变更预览，等待本人确认执行"
         if short == "ReadWork":
             nxt = parsed.get("next") or ""
@@ -937,16 +957,38 @@ def _summarize_tool_output(name: str, value, *, ok: bool = True) -> str:
             name_label = parsed.get("name") or parsed.get("slug") or "企业连接器"
             caps = parsed.get("capabilities") or []
             return f"已读取「{name_label}」（{len(caps)} 项能力）"
+        if short == "ListConnectorDirectory":
+            if "connectors" in parsed:
+                return f"共 {parsed.get('total', len(parsed.get('connectors') or []))} 个企业连接器系统"
+            name_label = parsed.get("name") or parsed.get("slug") or "企业连接器"
+            caps = parsed.get("capabilities") or []
+            return f"已查看「{name_label}」（{len(caps)} 项能力）"
+        if short == "ListEnterpriseMcpCatalog":
+            if "services" in parsed:
+                return f"共 {parsed.get('total', len(parsed.get('services') or []))} 个企业 MCP 服务"
+            return f"已查看 MCP 服务「{parsed.get('name') or ''}」（{parsed.get('matched_count', len(parsed.get('tools') or []))} / {parsed.get('tool_count', 0)} 个工具）"
         if short == "UpsertEnterpriseConnector":
             name_label = parsed.get("name") or parsed.get("slug") or "企业连接器"
             return f"已保存企业连接器「{name_label}」"
         if short == "RegisterConnectorMcpSource":
             src_name = parsed.get("title") or parsed.get("name") or "MCP 源"
-            tools = parsed.get("tools") or []
-            return f"已登记专用 MCP 源「{src_name}」（同步 {len(tools)} 个工具）"
+            total = parsed.get("tool_count")
+            if total is None:
+                total = len(parsed.get("tools") or [])
+            return f"已登记专用 MCP 源「{src_name}」（同步 {total} 个工具）"
+        if short == "InspectConnectorMcpSource":
+            src_name = parsed.get("name") or "MCP 源"
+            if parsed.get("tool"):
+                return f"已查看 MCP 工具「{src_name}.{parsed['tool'].get('name', '')}」参数定义"
+            return f"已检索 MCP 源「{src_name}」（命中 {parsed.get('matched_count', len(parsed.get('tools') or []))} / {parsed.get('tool_count', 0)} 个工具）"
+        if short == "ProbeConnector":
+            mode = parsed.get("mode") or "http"
+            return f"测试环境只读探针成功（{mode}）" if parsed.get("ok") else _strip_host_paths(str(parsed.get("error") or "探针未通过"))[:240]
         if short == "SaveConnectorCapability":
             cap_label = parsed.get("title") or parsed.get("name") or "连接器能力"
             return f"已保存连接器能力「{cap_label}」"
+        if short == "BatchSaveConnectorCapabilities":
+            return f"已批量保存 {parsed.get('saved_count', 0)} 项能力" + (f"（{parsed.get('failed_count')} 项失败）" if parsed.get("failed_count") else "")
         if short == "TestConnectorCapability":
             return "连接器能力试跑通过" if parsed.get("ok") else _strip_host_paths(str(parsed.get("error") or "试跑未通过"))[:240]
         if short == "BindConnectorCapability":
@@ -959,8 +1001,18 @@ def _summarize_tool_output(name: str, value, *, ok: bool = True) -> str:
     return cleaned if len(cleaned) <= 280 else cleaned[:280] + "…"
 
 
-_AUTHORING_TOOLS = {"UpsertEnterpriseConnector", "RegisterConnectorMcpSource", "SaveConnectorCapability",
-                    "TestConnectorCapability", "RequestCredentialSlot", "CheckCredentialSlot", "BindConnectorCapability"}
+_AUTHORING_TOOLS = {
+    "UpsertEnterpriseConnector",
+    "RegisterConnectorMcpSource",
+    "InspectConnectorMcpSource",
+    "ProbeConnector",
+    "SaveConnectorCapability",
+    "BatchSaveConnectorCapabilities",
+    "TestConnectorCapability",
+    "RequestCredentialSlot",
+    "CheckCredentialSlot",
+    "BindConnectorCapability",
+}
 
 
 def _public_args(arguments, name=""):

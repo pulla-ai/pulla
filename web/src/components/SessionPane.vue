@@ -622,9 +622,14 @@ function toolLabel(name: string) {
     CheckCredentialSlot: t("chat.toolCheckCredentialSlot"),
     RequestCredentialSlot: t("chat.toolRequestCredentialSlot"),
     ListEnterpriseConnectors: t("chat.toolListEnterpriseConnectors"),
+    ListConnectorDirectory: t("chat.toolListConnectorDirectory"),
+    ListEnterpriseMcpCatalog: t("chat.toolListEnterpriseMcpCatalog"),
     UpsertEnterpriseConnector: t("chat.toolUpsertEnterpriseConnector"),
     RegisterConnectorMcpSource: t("chat.toolRegisterConnectorMcpSource"),
+    InspectConnectorMcpSource: t("chat.toolInspectConnectorMcpSource"),
+    ProbeConnector: t("chat.toolProbeConnector"),
     SaveConnectorCapability: t("chat.toolSaveConnectorCapability"),
+    BatchSaveConnectorCapabilities: t("chat.toolBatchSaveConnectorCapabilities"),
     TestConnectorCapability: t("chat.toolTestConnectorCapability"),
     BindConnectorCapability: t("chat.toolBindConnectorCapability"),
   };
@@ -780,7 +785,7 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
           // A tool that ran or was refused closes its card.
           permissions.value = permissions.value.filter((card) => card.tool !== data.name);
           const shortName = String(data.name || "").split("__").pop() || "";
-          if (props.connectorStudio && data.ok !== false && ["UpsertEnterpriseConnector","RegisterConnectorMcpSource","SaveConnectorCapability","TestConnectorCapability"].includes(shortName)) {
+          if (props.connectorStudio && data.ok !== false && ["UpsertEnterpriseConnector","RegisterConnectorMcpSource","SaveConnectorCapability","BatchSaveConnectorCapabilities","TestConnectorCapability"].includes(shortName)) {
             const step = liveTools.value[typeof data.index === "number" ? data.index : liveTools.value.length - 1];
             emit("connectorChanged", shortName, step?.arguments || {});
           }
@@ -2345,7 +2350,7 @@ onUnmounted(() => {
         :session-id="sessionId"
         :card="detail.work_card"
         @saved="(info) => relayWork(t('chat.credentialSavedRelay', { env: info.environment === 'prod' ? t('chat.envProd') : t('chat.envTest'), slot: info.slot, keys: info.keys.join(t('chat.listSeparator')) }))"
-        @dismiss="syncWork()"
+        @dismiss="() => { if (detail) detail = { ...detail, work_card: undefined }; void syncWork(); }"
       />
       <section
         v-if="detail?.work_card?.type === 'template_design'"

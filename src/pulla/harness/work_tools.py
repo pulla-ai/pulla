@@ -57,11 +57,11 @@ BUILDER = {
     "ReadLampBoard": ("读取最新草稿、draft_no、材料地址与体检结果", {}),
     "ReadBoardMaterial": ("按 SHA 读取导入的原始材料", {"sha256": "string"}),
     "ApplyLampBoard": (
-        '原子级一次性声明或更新整块工单模板草稿（首次设计或整体重构首选）。board 含 title,kind,domain,trigger_hint,opening_fields,slots(每个步骤含id,label,description,kind,optional,stoppable,expected_files(delivery/capture/action 必填；sub_order 不填。接收任意原始材料时填 ["any_file"]，不要硬编 ["materials"]；需限定格式或文件名时每项必交、项内用 | 任选其一，如["*.xlsx|*.csv","说明.md"]，不使用泛匹配*),handler,skill,sub_kind(已发布子模板),sub_route,sub_scope_map(子字段到本单字段或intent的映射)),routes(每条含id,label,steps,confirm),goals',
+        '原子级一次性声明或更新整块工单模板草稿（首次设计或整体重构首选）。board 含 title,kind,domain,trigger_hint,opening_fields,slots(每个步骤含id,label,description,kind,optional,stoppable,expected_files(delivery/capture/action 必填；sub_order 不填。接收任意原始材料时填 ["any_file"]，不要硬编 ["materials"]；需限定格式或文件名时每项必交、项内用 | 任选其一，如["*.xlsx|*.csv","说明.md"]，不使用泛匹配*),handler,capabilities(可选：同一步骤封印多个外部能力时的列表，每项含 handler,kind,connector_tool,input_bindings,title),skill(可选：绑定技能名，执行到该步时自动展示一次),prompt(可选：步骤预设提示词，执行到该步时自动展示一次),sub_kind(已发布子模板),sub_route,sub_scope_map(子字段到本单字段或intent的映射)),routes(每条含id,label,steps,confirm),goals',
         {"board": "object"},
     ),
     "UpsertLamp": (
-        '在选定路线新增或局部微调单个步骤。lamp 含 id,label,description,kind,optional,stoppable,expected_files(delivery/capture/action 必填；sub_order 不填。接收任意原始材料时填 ["any_file"]，不要硬编 ["materials"]；需限定格式或文件名时每项必交、项内用 | 任选其一，如["*.xlsx|*.csv","说明.md"]，不使用泛匹配*),handler,skill,sub_kind,sub_route,sub_scope_map',
+        '在选定路线新增或局部微调单个步骤。lamp 含 id,label,description,kind,optional,stoppable,expected_files(delivery/capture/action 必填；sub_order 不填。接收任意原始材料时填 ["any_file"]，不要硬编 ["materials"]；需限定格式或文件名时每项必交、项内用 | 任选其一，如["*.xlsx|*.csv","说明.md"]，不使用泛匹配*),handler,capabilities(可选多能力列表),skill(可选绑定技能名，进入本步自动展示一次),prompt(可选预设提示词，进入本步自动展示一次),sub_kind,sub_route,sub_scope_map',
         {"lamp": "object", "route": "string", "source": "string", "confirm": "boolean"},
     ),
     "ReorderLamps": ("调整指定路线的步骤顺序", {"route": "string", "steps": "array"}),
@@ -77,14 +77,20 @@ BUILDER = {
     ),
     "RunTemplateContractCheck": ("检查草稿和封印预演清单", {}),
     "DraftStarterSkill": ("起草当前模板配套的 SKILL.md", {"name": "string", "body": "string"}),
-    "ListSealedLibrary": ("查看企业连接器里已沉淀的可复用工具", {"kind": "string"}),
+    "ListSealedLibrary": ("查看企业连接器里已沉淀的可复用工具（扁平列表）", {"kind": "string"}),
+    "ListConnectorDirectory": ("只读查看全部企业连接器系统目录及各系统下已封装能力（不含密钥），传 slug 可展开单个系统全部能力参数与验证状态", {"query": "string", "slug": "string"}),
+    "ListEnterpriseMcpCatalog": ("只读查看全部已发布企业 MCP 池服务与工具（含只读/封印标记，不含密钥）；传 service 可检索并查看该服务下全部工具", {"query": "string", "service": "string", "offset": "integer", "limit": "integer"}),
     "SaveToSealedLibrary": (
         "把当前模板中已配置/测通的连接器能力保存到企业连接器，供其他模板复用",
         {"handler": "string", "library_name": "string", "title": "string", "description": "string"},
     ),
     "AdoptSealedLibraryTool": (
-        "选用企业连接器或封印库能力，可绑定到指定 step，并用 input_bindings 按参数名映射来源，例如 {\"参数名\":{\"from\":\"scope\",\"key\":\"开单字段名\"}}",
-        {"library_name": "string", "as_name": "string", "step": "string", "input_bindings": "object"},
+        "选用企业连接器或封印库能力并绑定到指定 step（默认支持同一步骤追加封印多个能力，传 replace=true 可替换全部旧绑定），并用 input_bindings 按参数名映射来源，例如 {\"参数名\":{\"from\":\"scope\",\"key\":\"开单字段名\"}}",
+        {"library_name": "string", "as_name": "string", "step": "string", "input_bindings": "object", "replace": "boolean"},
+    ),
+    "UnbindConnectorCapability": (
+        "从指定 step 解绑某一项已封印的外部能力（按 handler 或 connector_tool 匹配）",
+        {"step": "string", "handler": "string", "connector_tool": "string"},
     ),
 }
 
@@ -94,17 +100,25 @@ CONNECTOR_TOOLS = {
         "slug": "string", "name": "string", "description": "string", "base_url_test": "string", "base_url_prod": "string",
         "allowed_hosts": "array", "credential_fields": "array", "personal_credential_fields": "array",
         "allow_insecure_http": "boolean", "skip_tls_verify": "boolean", "common_source": "string"}),
-    "RegisterConnectorMcpSource": ("登记并同步连接器专用 MCP 源。鉴权用 auth_schema 的 key/header 映射和 connector_slug 选择系统", {
+    "RegisterConnectorMcpSource": ("登记并同步连接器专用 MCP 源，返回紧凑工具目录摘要。鉴权用 auth_schema（支持 key/header/prefix，如 prefix='Bearer '）和 connector_slug；可用 readonly_tools/write_tools 显式标注只读/写入工具", {
         "name": "string", "title": "string", "transport": "string", "url": "string", "command": "string", "args": "array",
         "headers": "object", "auth_schema": "array", "allow_insecure_http": "boolean", "skip_tls_verify": "boolean",
-        "connector_slug": "string"}),
+        "connector_slug": "string", "readonly_tools": "array", "write_tools": "array", "tools": "array", "sync": "boolean"}),
+    "InspectConnectorMcpSource": ("只读检索连接器专用 MCP 源的工具列表或按 tool_name 查看单个工具完整 input_schema（无需开启文件系统）", {
+        "name": "string", "query": "string", "tool_name": "string", "readonly_only": "boolean", "offset": "integer", "limit": "integer"}),
+    "ProbeConnector": ("测试环境只读安全探针（不落库、不污染能力目录）。支持 mode=http/mcp/python，复用系统测试凭证槽与白名单并全链路脱敏返回状态与数据结构", {
+        "connector_slug": "string", "mode": "string", "method": "string", "endpoint": "string", "url": "string",
+        "headers": "object", "credential_headers": "object", "params": "object", "json": "object", "body": "object",
+        "service": "string", "tool": "string", "arguments": "object", "source": "string", "payload": "object", "timeout_seconds": "integer"}),
     "SaveConnectorCapability": ("保存正式能力。kind 为 capture/action。HTTP 用 endpoint，MCP 用 service + capture/execute，Python 用 source", {
         "connector_slug": "string", "name": "string", "title": "string", "description": "string", "kind": "string",
         "driver": "string", "default_output_file": "string", "param_schema": "array", "spec": "object", "timeout_seconds": "integer"}),
+    "BatchSaveConnectorCapabilities": ("一次性批量保存最多 30 项正式能力；可选 test_readonly=true 自动试跑无必填参数的只读能力", {
+        "connector_slug": "string", "capabilities": "array", "test_readonly": "boolean"}),
     "TestConnectorCapability": ("使用测试凭证和样例参数真实运行。查看脱敏请求、回执及脚本日志", {
         "connector_slug": "string", "name": "string", "parameters": "object"}),
-    "BindConnectorCapability": ("把已试跑能力绑定到当前模板步骤，需提供刚读取的草稿版本。input_bindings 按参数名映射，from 取 scope、proposal、slot_files 或 const", {
-        "connector_slug": "string", "capability_name": "string", "step": "string", "input_bindings": "object", "draft_no": "integer"}),
+    "BindConnectorCapability": ("把已试跑能力绑定到当前模板步骤（支持同一步骤追加封印多个能力，传 replace=true 可替换原有全部绑定），需提供刚读取的草稿版本。input_bindings 按参数名映射，from 取 scope、proposal、slot_files 或 const", {
+        "connector_slug": "string", "capability_name": "string", "step": "string", "input_bindings": "object", "draft_no": "integer", "replace": "boolean"}),
 }
 
 CREDENTIAL_TOOLS = {
@@ -137,8 +151,11 @@ REQUIRED_TOOL_ARGS = {
     "SaveToSealedLibrary": ["handler", "library_name"],
     "AdoptSealedLibraryTool": ["library_name"],
     "UpsertEnterpriseConnector": ["slug"],
-    "RegisterConnectorMcpSource": ["name", "transport"],
+    "RegisterConnectorMcpSource": ["name"],
+    "InspectConnectorMcpSource": ["name"],
+    "ProbeConnector": ["connector_slug", "mode"],
     "SaveConnectorCapability": ["connector_slug", "name", "kind", "driver", "default_output_file", "spec"],
+    "BatchSaveConnectorCapabilities": ["connector_slug", "capabilities"],
     "TestConnectorCapability": ["connector_slug", "name"],
     "BindConnectorCapability": ["connector_slug", "capability_name", "step", "draft_no"],
 }
@@ -152,6 +169,7 @@ DRAFT_MUTATING_TOOLS = frozenset({
     "ForgeSealedHandler",
     "DraftStarterSkill",
     "AdoptSealedLibraryTool",
+    "UnbindConnectorCapability",
 })
 
 
@@ -162,20 +180,25 @@ def _tool(name, title, fields, call):
     }
     for key, prop in properties.items():
         if prop["type"] == "array" and "items" not in prop:
-            prop["items"] = {"type": "object" if key in {"auth_schema", "param_schema"} else "string"}
+            prop["items"] = {"type": "object" if key in {"auth_schema", "param_schema", "capabilities", "tools"} else "string"}
     schema = {"type": "object", "properties": properties}
     if name in REQUIRED_TOOL_ARGS:
         schema["required"] = REQUIRED_TOOL_ARGS[name]
     return InProcessTool(name, title, schema, call, auto_allow=True)
 
 
-def discovery_tools(board, actor, sid, *, turn_id=None, intended_kind=None):
+def discovery_tools(board, actor, sid, *, turn_id=None, intended_kind=None, auto_execute=None):
     specs = dict(DISCOVERY)
     if getattr(board, "app", None) is not None and board.app.access.can_design_templates(actor):
         specs.update(ADMIN_DISCOVERY)
     def invoke(name, args):
         if name in {"OpenWork", "SearchWorkLedger", "ImportArchivedFiles"} and turn_id:
-            return board.card(actor, sid, name, args, turn_id=turn_id, intended_kind=intended_kind)
+            return board.card(
+                actor, sid, name, args, turn_id=turn_id, intended_kind=intended_kind,
+                auto_open=auto_execute if name == "OpenWork" else None,
+            )
+        if name == "ProposeWorkAction" and auto_execute is not None:
+            return board.card(actor, sid, name, args, auto_open=auto_execute)
         return board.card(actor, sid, name, args)
     return [_tool(name, title, fields, lambda args, n=name: invoke(n, args)) for name, (title, fields) in specs.items()]
 
@@ -183,13 +206,130 @@ def discovery_tools(board, actor, sid, *, turn_id=None, intended_kind=None):
 def builder_tools(board, actor, sid, tid):
     board.templates.require_designer(actor)
     admin = board.templates.access.can_manage_connectors(actor)
+    directory = board.templates.connectors
+
+    def _list_connector_directory(args):
+        q = str(args.get("query") or "").strip().casefold()
+        slug = str(args.get("slug") or "").strip()
+        if slug:
+            cid = directory.resolve(slug=slug)
+            return directory.design_catalogue(cid)
+        rows = directory.design_catalogue()["connectors"]
+        matched = [r for r in rows if not q or q in (r.get("name", "") + " " + r.get("slug", "")).casefold()]
+        items = []
+        include_caps = len(matched) <= 8
+        for row in matched[:40]:
+            detail = directory.design_catalogue(row["id"])
+            caps = detail.get("capabilities") or []
+            entry = {
+                "id": detail["id"],
+                "slug": detail["slug"],
+                "name": detail["name"],
+                "capability_count": len(caps),
+                "verified_count": sum(1 for c in caps if c.get("verified_at")),
+            }
+            if include_caps:
+                entry["capabilities"] = caps
+            items.append(entry)
+        return {"total": len(matched), "connectors": items}
+
+    def _list_enterprise_mcp_catalog(args):
+        mcp = getattr(board.app, "mcp", None)
+        if mcp is None:
+            return {"total": 0, "services": []}
+        include_sources = admin
+        services = mcp.store.list_enterprise(include_disabled=False, include_connector_sources=include_sources)
+        target = str(args.get("service") or "").strip()
+        q = str(args.get("query") or "").strip().casefold()
+        offset = max(0, int(args.get("offset") or 0))
+        limit = max(1, min(60, int(args.get("limit") or 30)))
+        if target:
+            svc = next((s for s in services if s["name"] == target), None)
+            if not svc:
+                names = [s["name"] for s in services[:12]]
+                raise ValueError(f"找不到已发布 MCP 服务「{target}」" + (f"（可用：{', '.join(names)}）" if names else ""))
+            all_tools = list(svc.get("tools") or [])
+            filtered = []
+            for t in all_tools:
+                if q:
+                    hay = f"{t.get('name', '')} {t.get('title', '')} {t.get('description', '')}".casefold()
+                    if not all(term in hay for term in q.split()):
+                        continue
+                filtered.append(t)
+            page = filtered[offset : offset + limit]
+            compact = []
+            for t in page:
+                schema = t.get("input_schema") if isinstance(t.get("input_schema"), dict) else {}
+                props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+                req = [str(x) for x in (schema.get("required") or []) if isinstance(x, str)]
+                desc = str(t.get("description") or "").strip().replace("\n", " ")
+                if len(desc) > 120:
+                    desc = desc[:119] + "…"
+                compact.append({
+                    "name": t.get("name"),
+                    "title": t.get("title") or "",
+                    "description": desc,
+                    "readonly": bool(t.get("readonly")),
+                    "seal_for_work": bool(t.get("seal_for_work")),
+                    "required_params": req[:12],
+                    "param_names": list(props.keys())[:16],
+                })
+            return {
+                "name": svc["name"],
+                "title": svc.get("title") or svc["name"],
+                "description": svc.get("description") or "",
+                "transport": svc.get("transport"),
+                "connector_only": bool(svc.get("connector_only")),
+                "tool_count": len(all_tools),
+                "matched_count": len(filtered),
+                "offset": offset,
+                "has_more": offset + len(compact) < len(filtered),
+                "tools": compact,
+            }
+        matched_svcs = []
+        for s in services:
+            all_tools = list(s.get("tools") or [])
+            if q:
+                hay = " ".join([
+                    s.get("name", ""),
+                    s.get("title", ""),
+                    s.get("description", ""),
+                    *(t.get("name", "") for t in all_tools[:30]),
+                ]).casefold()
+                if not all(term in hay for term in q.split()):
+                    continue
+            matched_svcs.append({
+                "name": s["name"],
+                "title": s.get("title") or s["name"],
+                "description": str(s.get("description") or "")[:160],
+                "transport": s.get("transport"),
+                "connector_only": bool(s.get("connector_only")),
+                "tool_count": len(all_tools),
+                "readonly_count": sum(1 for t in all_tools if t.get("readonly")),
+                "sealed_count": sum(1 for t in all_tools if t.get("seal_for_work")),
+            })
+        page = matched_svcs[offset : offset + limit]
+        return {
+            "total": len(matched_svcs),
+            "offset": offset,
+            "has_more": offset + len(page) < len(matched_svcs),
+            "services": page,
+        }
+
+    def _dispatch_builder(name, args):
+        if name == "ListConnectorDirectory":
+            return _list_connector_directory(args)
+        if name == "ListEnterpriseMcpCatalog":
+            return _list_enterprise_mcp_catalog(args)
+        return operate(board.templates, actor, tid, name, args, editor="assistant")
+
     tools = [
         _tool(
             name,
             title,
             (dict(fields, draft_no={"type": "integer", "description": "可选：刚读取的草稿修订号，防止覆盖他人并发修改"})
              if name in DRAFT_MUTATING_TOOLS else fields),
-            lambda args, n=name: operate(board.templates, actor, tid, n, args, editor="assistant"),
+            lambda args, n=name: _dispatch_builder(n, args),
         )
         for name, (title, fields) in BUILDER.items()
         if admin or name not in {"ForgeSealedHandler", "TestSealedHandler", "SaveToSealedLibrary"}
@@ -244,7 +384,27 @@ def connector_tools(board, actor, sid, tid=None):
             query = str(args.get("query", "")).casefold()
             return {"connectors": [describe(directory.get(s["id"])) for s in rows if query in (s["name"] + s["slug"]).casefold()]}
         if name == "RegisterConnectorMcpSource":
-            return board.app.mcp.register_connector_source(actor, args, directory=directory)
+            saved_src = board.app.mcp.register_connector_source(
+                actor, args, directory=directory, sync=args.get("sync", True) is not False
+            )
+            return board.app.mcp.summarize_connector_source(saved_src, limit=40)
+        if name == "InspectConnectorMcpSource":
+            src = board.app.mcp.connector_source(actor, args["name"])
+            return board.app.mcp.summarize_connector_source(
+                src,
+                query=str(args.get("query") or ""),
+                tool_name=str(args.get("tool_name") or ""),
+                readonly_only=args.get("readonly_only") is True,
+                offset=int(args.get("offset") or 0),
+                limit=int(args.get("limit") or 30),
+            )
+        if name == "ProbeConnector":
+            if not cid:
+                raise ValueError("请指定 connector_slug")
+            try:
+                return directory.probe(actor, cid, args)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
         if name in CREDENTIAL_TOOLS:
             system = directory.get(cid) if cid else {}
             slot = system.get("credential_slot") or args.get("slot", "")
@@ -270,6 +430,13 @@ def connector_tools(board, actor, sid, tid=None):
             if "timeout_seconds" in args:
                 body["spec"] = {**args.get("spec", {}), "timeout_seconds": args["timeout_seconds"]}
             result = directory.public_tool(directory.save_cap(actor, cid, body))
+        elif name == "BatchSaveConnectorCapabilities":
+            result = directory.batch_save_caps(
+                actor,
+                cid,
+                args.get("capabilities") or [],
+                test_readonly=args.get("test_readonly") is True,
+            )
         elif name == "TestConnectorCapability":
             requests, diagnostics = [], {}
             try:

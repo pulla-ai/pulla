@@ -47,8 +47,20 @@ def add_turn_timings(db):
     db.execute("CREATE INDEX IF NOT EXISTS turn_timing_recency ON turn_timing(at)")
 
 
+def add_step_guidance_seen(db):
+    if "step_guidance_seen" not in table_columns(db, "chat_session"):
+        db.execute("ALTER TABLE chat_session ADD COLUMN step_guidance_seen TEXT")
+
+
 class SessionStore(SqliteStore):
-    schema_upgrades = (add_connector_studio, add_execution_settings, add_intended_template, add_work_inbox, add_turn_timings)
+    schema_upgrades = (
+        add_connector_studio,
+        add_execution_settings,
+        add_intended_template,
+        add_work_inbox,
+        add_turn_timings,
+        add_step_guidance_seen,
+    )
 
     def __init__(self, path, *, connector_guard=None):
         self.execution = ExecutionSettings(self)
@@ -946,6 +958,58 @@ class SessionStore(SqliteStore):
                 "UPDATE chat_session SET usage = ? WHERE id = ? AND actor = ?",
                 (json.dumps(usage, ensure_ascii=False), session_id, actor),
             )
+
+    def step_guidance_seen(self, actor: str, session_id: str) -> dict[str, int]:
+        with self.tx(write=False) as db:
+            row = db.execute(
+                "SELECT step_guidance_seen FROM chat_session WHERE id = ? AND actor = ?",
+                (session_id, actor),
+            ).fetchone()
+        if not row or not row["step_guidance_seen"]:
+            return {}
+        raw = load(row["step_guidance_seen"], {})
+        return {str(k): int(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+    def mark_step_guidance_seen(self, actor: str, session_id: str, key: str, epoch: int) -> None:
+        with self.tx() as db:
+            row = db.execute(
+                "SELECT step_guidance_seen FROM chat_session WHERE id = ? AND actor = ?",
+                (session_id, actor),
+            ).fetchone()
+            if not row:
+                return
+            current = load(row["step_guidance_seen"], {})
+            if not isinstance(current, dict):
+                current = {}
+            if current.get(key) == int(epoch):
+                return
+            current[key] = int(epoch)
+            db.execute(
+                "UPDATE chat_session SET step_guidance_seen = ? WHERE id = ? AND actor = ?",
+                (json.dumps(current, ensure_ascii=False), session_id, actor),
+            )
+
+    def clear_step_guidance_seen(self, actor: str, session_id: str, key: str | None = None) -> None:
+        with self.tx() as db:
+            if key is None:
+                db.execute(
+                    "UPDATE chat_session SET step_guidance_seen = NULL WHERE id = ? AND actor = ?",
+                    (session_id, actor),
+                )
+                return
+            row = db.execute(
+                "SELECT step_guidance_seen FROM chat_session WHERE id = ? AND actor = ?",
+                (session_id, actor),
+            ).fetchone()
+            if not row or not row["step_guidance_seen"]:
+                return
+            current = load(row["step_guidance_seen"], {})
+            if isinstance(current, dict) and key in current:
+                current.pop(key, None)
+                db.execute(
+                    "UPDATE chat_session SET step_guidance_seen = ? WHERE id = ? AND actor = ?",
+                    (json.dumps(current, ensure_ascii=False), session_id, actor),
+                )
 
     def known_context_limit(self, model_name: str = "", model_preset: str = "") -> int | None:
         """Return the latest SDK-reported context_limit previously observed for this model/preset."""

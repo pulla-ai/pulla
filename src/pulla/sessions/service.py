@@ -1875,6 +1875,7 @@ class SessionService:
             if self._running.get(session_id):
                 raise ValueError("这一轮还在回复，先停止再清空上下文")
         self.store.set_sdk_session(actor, session_id, None)
+        self.store.clear_step_guidance_seen(actor, session_id)
         before = load_usage(item.get("usage"))
         after = dict(before)
         after["context_tokens"] = 0

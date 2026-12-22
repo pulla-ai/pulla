@@ -94,9 +94,60 @@ class TemplateService:
         for key in ("sources", "readonly_tools", "hooks"):
             if key in previous:
                 body[key] = previous[key]
+        from pulla.work.declaration import slot_capabilities
+
         handlers = {}
         old_slots = {s["id"]: s for s in previous.get("slots", [])}
         for slot in body.get("slots", []):
+            if not isinstance(slot, dict):
+                continue
+            raw_caps = slot.get("capabilities")
+            if isinstance(raw_caps, list) and raw_caps:
+                old = old_slots.get(slot["id"], {})
+                old_caps = {c.get("handler"): c for c in slot_capabilities(old) if c.get("handler")}
+                compiled_caps = []
+                used_local: set[str] = set()
+                for idx, cap in enumerate(raw_caps):
+                    if not isinstance(cap, dict):
+                        continue
+                    ref = cap.get("connector_tool")
+                    hname = cap.get("handler")
+                    if ref:
+                        item = self.store.get_library_tool(db, ref)
+                        spec, _ = self.connectors._compiled(db, item["connector_id"], ref, cap.get("input_bindings"))
+                        if not item["connector_id"]:
+                            raise Forbidden("请从企业连接器中选用能力")
+                        if len(raw_caps) == 1 and spec["kind"] != slot.get("kind"):
+                            raise Forbidden("请选择同类型的企业连接器能力")
+                        short = ref.split(".", 1)[-1] if "." in ref else ref
+                        target_h = "connector." + slot["id"] if len(raw_caps) == 1 else f"connector.{slot['id']}.{short}"
+                        if target_h in used_local or target_h in handlers:
+                            target_h = f"{target_h}_{idx + 1}"
+                        if target_h in handlers:
+                            raise Forbidden("连接器能力名称重复")
+                        used_local.add(target_h)
+                        handlers[target_h] = spec
+                        compiled_caps.append({**cap, "handler": target_h, "kind": spec["kind"], "connector_tool": ref})
+                    elif hname:
+                        prev_cap = old_caps.get(hname)
+                        if not prev_cap or prev_cap.get("connector_tool") or prev_cap.get("kind") != cap.get("kind"):
+                            raise Forbidden("新增系统操作请从企业连接器中选用")
+                        if hname in previous.get("forged_handlers", {}):
+                            if hname in handlers:
+                                raise Forbidden("连接器能力名称重复")
+                            handlers[hname] = previous["forged_handlers"][hname]
+                        compiled_caps.append(cap)
+                slot["capabilities"] = compiled_caps
+                if compiled_caps:
+                    has_action = any(c.get("kind") == "action" for c in compiled_caps)
+                    slot["kind"] = "action" if has_action else "capture"
+                    primary = next((c for c in compiled_caps if c.get("kind") == slot["kind"]), compiled_caps[0])
+                    slot["handler"] = primary.get("handler", "")
+                    if primary.get("connector_tool"):
+                        slot["connector_tool"] = primary["connector_tool"]
+                    if isinstance(primary.get("input_bindings"), dict):
+                        slot["input_bindings"] = primary["input_bindings"]
+                continue
             ref, handler = slot.get("connector_tool"), slot.get("handler")
             if ref:
                 item = self.store.get_library_tool(db, ref)
@@ -573,9 +624,15 @@ class TemplateService:
             domain, route_count, lamps = self._lamp_preview(body)
             if item.get("kind") and item.get("current_version") and (populated is None or item["kind"] in populated):
                 order_count = sum(self._order_counts(item["kind"]).values())
+        from pulla.work.declaration import slot_capabilities
+
         handlers = body.get("forged_handlers", {})
-        refs = {s.get("connector_tool") or handlers.get(s.get("handler"), {}).get("connector_tool")
-                for s in body.get("slots", []) if isinstance(s, dict)}
+        refs = {
+            c.get("connector_tool") or handlers.get(c.get("handler"), {}).get("connector_tool")
+            for s in body.get("slots", [])
+            if isinstance(s, dict)
+            for c in (slot_capabilities(s) or [{"handler": s.get("handler"), "connector_tool": s.get("connector_tool")}])
+        }
         kind = item.get("kind") or body.get("kind") or ""
         if policies is not None:
             policy = policies.get(kind, {})

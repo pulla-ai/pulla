@@ -2,6 +2,15 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.2.11] - 2026-12-23
+
+### Highlights
+
+- **Multi-Capability Sealed Steps & Step-Bound Guidance**: Support multiple sealed capabilities per work-order step, repeatable unsealed executions with explicit `CompleteWorkStep`, and step-bound skill & preset prompt guidance (`src/pulla/work/declaration.py`, `src/pulla/work/pack.py`, `src/pulla/work/store.py`, `src/pulla/work/view.py`, `src/pulla/templates/board.py`, `src/pulla/templates/connectors.py`, `DesignBoard.vue`, `LampTrack.vue`).
+- **Role-Scoped Workspace & Enterprise Admin Tools**: Added `ManageMyWorkspace` and RBAC-gated `ManageEnterprise` tools (`src/pulla/harness/workspace_admin_tools.py`: `enterprise_modules_for`, `_reject_plaintext_secrets`) for everyday chat sessions while blocking plaintext credentials or auth headers in tool arguments.
+- **Client-Side Safe Connector Import**: Added `web/src/utils/connectorImport.ts` (`ParsedMcpImport`, `ParsedCurlImport`) to parse `mcpServers` JSON and cURL commands in memory, send extracted credentials directly to encrypted test credential slots, and emit redacted summaries to chat (`EnterpriseConnectors.vue`, `ConnectorStudio.vue`, `ConnectorSources.vue`, `ConnectorBinding.vue`).
+- **Tests**: Added `tests/test_multi_cap_step_guidance_and_admin_chat.py` and `web/tests/connector-import.test.mjs`, and expanded `tests/test_chat_execution_modes.py` and `tests/test_connector_unblock_and_agent_authoring.py`.
+
 ## [0.2.10] - 2026-12-21
 
 ### Highlights

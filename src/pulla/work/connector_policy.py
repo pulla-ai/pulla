@@ -12,8 +12,11 @@ TOKEN = re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9_+/=-]{6,}|\b(?:sk-(?:proj-)
 
 
 class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        raise ValueError("连接器请求不能重定向，请直接配置目标地址")
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parts = urlsplit(str(newurl or ""))
+        target = f"{parts.scheme}://{parts.netloc}{parts.path}" if parts.scheme and parts.netloc else parts.path
+        hint = f"（HTTP {code} → {target}）" if target else f"（HTTP {code}）"
+        raise ValueError(f"连接器请求不能自动重定向{hint}，请直接配置最终目标地址")
 
 
 def redact_material(text):
@@ -52,8 +55,18 @@ def reject_literals(value, *, known=(), fields=(), in_headers=False):
         raise ValueError("检测到明文凭据，请改用 ${cred.field} 并通过加密凭证表单录入")
 
     def check(item, key="", *, inside_headers=False):
-        if key == "credential_headers" and isinstance(item, dict) and all(isinstance(v, str) and v in fields for v in item.values()):
-            return  # A header-to-field declaration contains only identifiers.
+        if key == "credential_headers" and isinstance(item, dict) and all(
+            (isinstance(v, str) and v in fields)
+            or (
+                isinstance(v, dict)
+                and isinstance(v.get("field"), str)
+                and v["field"] in fields
+                and isinstance(v.get("prefix", ""), str)
+                and not TOKEN.search(v.get("prefix", ""))
+            )
+            for v in item.values()
+        ):
+            return  # A header-to-field declaration contains only identifiers and safe prefixes.
         if isinstance(item, dict):
             child_headers = inside_headers or key == "headers"
             for k, v in item.items():

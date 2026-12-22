@@ -6,8 +6,8 @@ import { defaultValues, paramTypeLabel, path, type Capability, type ConnectorBin
 import { t } from "../../i18n";
 import ParameterInput from "./ParameterInput.vue";
 type Config = Record<string, any>;
-const props = defineProps<{ manage: boolean; tid: string; lamp: Config; priorSlots: Config[]; openingFields: Config[];
-  persist: (change: ConnectorBindingChange) => Promise<boolean> }>();
+const props = defineProps<{ manage: boolean; tid: string; lamp: Config; editingCap?: Config | null; priorSlots: Config[]; openingFields: Config[];
+  persist: (change: ConnectorBindingChange & { title?: string }) => Promise<boolean> }>();
 const emit = defineEmits<{ tested: []; busy: [value: boolean]; close: []; finished: [message: string] }>();
 const systems = ref<System[]>([]), active = ref(""), tools = ref<Capability[]>([]), chosen = ref<Capability>();
 const mappings = ref<Record<string, Config>>({}), samples = ref<Config>({}), result = ref<any>();
@@ -23,14 +23,15 @@ async function loadSystem(cid: string) {
     const data = await request<System>(path(cid));
     if (active.value !== cid) return;
     tools.value = data.capabilities;
-    const existing = tools.value.find(t => t.name === props.lamp.connector_tool);
+    const targetTool = props.editingCap?.connector_tool || "";
+    const existing = targetTool ? tools.value.find(t => t.name === targetTool) : undefined;
     if (existing) choose(existing);
   } catch (e) { if (active.value === cid) error.value = String(e); }
   finally { if (active.value === cid) loading.value = false; }
 }
 function choose(t: Capability) {
   chosen.value = t; error.value = ""; note.value = ""; result.value = undefined;
-  const saved = props.lamp.connector_tool === t.name ? props.lamp.input_bindings || {} : {};
+  const saved = props.editingCap?.connector_tool === t.name ? props.editingCap.input_bindings || {} : {};
   mappings.value = Object.fromEntries(t.param_schema.map(f => [f.name, { ...(saved[f.name] || { from: "proposal" }) }]));
   samples.value = defaultValues(t.param_schema);
 }
@@ -43,7 +44,8 @@ function source(name: string, from: string) {
 onMounted(async () => {
   try {
     const data = await request<Directory>("/api/connectors?catalog=1"); systems.value = data.connectors;
-    const cid = systems.value.find(s => props.lamp.connector_tool?.startsWith(s.slug + "."))?.id || systems.value[0]?.id;
+    const targetTool = props.editingCap?.connector_tool || "";
+    const cid = systems.value.find(s => targetTool.startsWith(s.slug + "."))?.id || systems.value[0]?.id;
     if (cid) await loadSystem(cid);
   } catch (e) { error.value = String(e); }
 });
@@ -65,8 +67,10 @@ async function bind(test: boolean) {
   try {
     const cap = chosen.value;
     const compiled = await post<Config>(path(active.value, cap.name) + "/binding", { input_bindings: mappings.value });
-    const name = "connector." + props.lamp.id;
-    if (!await props.persist({ name, spec: compiled.spec, output: compiled.default_output_file })) throw new Error(t("connector.errDraftSave"));
+    const hasOthers = (props.lamp.capabilities?.length || (props.lamp.handler ? 1 : 0)) > 0 && !props.editingCap;
+    const short = cap.name.split(".").pop() || "cap";
+    const name = props.editingCap?.handler || (hasOthers ? `connector.${props.lamp.id}.${short}` : `connector.${props.lamp.id}`);
+    if (!await props.persist({ name, spec: compiled.spec, output: compiled.default_output_file, title: cap.title })) throw new Error(t("connector.errDraftSave"));
     note.value = t("connector.boundToStep");
     if (test) {
       const res = await post<Config>("/api/templates/" + props.tid + "/handlers/" + encodeURIComponent(name) + "/test", trialSample());

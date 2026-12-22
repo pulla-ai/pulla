@@ -265,9 +265,19 @@ class WorkService(SubOrders):
             systems = []
             refs = set()
             for slot in p.slots:
-                handler = (p.actions if slot.kind == "action" else p.captures).get(slot.id)
-                ref = getattr(handler, "spec", {}).get("connector_tool") or slot.connector_tool
-                if ref:
+                caps = slot.bound_capabilities()
+                cap_refs = []
+                for cap in caps:
+                    h_obj = (p.action_handlers(slot.id) if cap.kind == "action" else p.capture_handlers(slot.id)).get(cap.name)
+                    ref = getattr(h_obj, "spec", {}).get("connector_tool") or cap.connector_tool
+                    if ref:
+                        cap_refs.append(ref)
+                if not cap_refs:
+                    handler = (p.actions if slot.kind == "action" else p.captures).get(slot.id)
+                    ref = getattr(handler, "spec", {}).get("connector_tool") or slot.connector_tool
+                    if ref:
+                        cap_refs.append(ref)
+                for ref in cap_refs:
                     refs.add(ref)
                     slug = ref.split(".", 1)[0]
                     name = p.connector_names.get(ref) or (connector_labels or {}).get(slug, slug)
@@ -299,10 +309,14 @@ class WorkService(SubOrders):
             doc = store.read(actor, order_id)
             from pulla.work.line import current
             step = current(doc)
-            if doc["pending"] or not step or step in doc["slots"] or store.pack_for(doc).slot(step).kind != "capture":
+            if doc["pending"] or not step or step in doc["slots"]:
+                break
+            pack_obj = store.pack_for(doc)
+            slot_spec = pack_obj.slot(step)
+            if slot_spec.kind != "capture" or len(slot_spec.bound_capabilities()) != 1:
                 break
             from pulla.work.parameters import proposal_fields
-            spec = getattr(store.pack_for(doc).captures.get(step), "spec", {})
+            spec = getattr(pack_obj.captures.get(step), "spec", {})
             if any(f["required"] for f in proposal_fields(spec)):
                 break
             try:
@@ -563,8 +577,8 @@ class WorkService(SubOrders):
         self._mutate("rename", actor, kind, order_id, subject, revision=revision)
         return self.read(actor, kind, order_id)
 
-    def confirm(self, actor, kind, order_id, stage, revision):
-        return self._mutate("confirm", actor, kind, order_id, stage, revision)
+    def confirm(self, actor, kind, order_id, stage, revision, *, authorize_dispatch=None):
+        return self._mutate("confirm", actor, kind, order_id, stage, revision, authorize_dispatch=authorize_dispatch)
 
     def redo(self, actor, kind, order_id, step, reason=None, *, revision=None):
         return self._mutate("redo", actor, kind, order_id, step, reason, revision=revision)
@@ -575,15 +589,17 @@ class WorkService(SubOrders):
     def restore_step(self, actor, kind, order_id, step, reason=None, *, revision=None):
         return self._mutate("restore", actor, kind, order_id, step, reason, revision=revision)
 
-    def capture(self, actor, kind, order_id, step, proposal=None, *, revision=None):
-        return self._mutate("capture", actor, kind, order_id, step, proposal, revision=revision)
+    def capture(self, actor, kind, order_id, step, proposal=None, *, revision=None, handler_name: str | None = None, keep_open: bool | None = None):
+        return self._mutate("capture", actor, kind, order_id, step, proposal, revision=revision, handler_name=handler_name, keep_open=keep_open)
 
-    def prepare_action(self, actor, kind, order_id, step, proposal, *, editing_token=None, revision=None):
-        return self._mutate("prepare_action", actor, kind, order_id, step, proposal, editing_token=editing_token, revision=revision)
+    def prepare_action(self, actor, kind, order_id, step, proposal, *, editing_token=None, revision=None, handler_name: str | None = None, keep_open: bool | None = None, allow_repeat: bool = False):
+        return self._mutate("prepare_action", actor, kind, order_id, step, proposal, editing_token=editing_token, revision=revision, handler_name=handler_name, keep_open=keep_open, allow_repeat=allow_repeat)
 
-    def submit_action(self, actor, kind, order_id, step, *, token=None, user_confirmed=False, authorize_dispatch=None):
-        return self._mutate("submit_action", actor, kind, order_id, step, token=token, user_confirmed=user_confirmed, authorize_dispatch=authorize_dispatch
-        )
+    def submit_action(self, actor, kind, order_id, step, *, token=None, user_confirmed=False, authorize_dispatch=None, keep_open: bool | None = None):
+        return self._mutate("submit_action", actor, kind, order_id, step, token=token, user_confirmed=user_confirmed, authorize_dispatch=authorize_dispatch, keep_open=keep_open)
+
+    def complete_step(self, actor, kind, order_id, step, *, summary: str | None = None, revision=None, authorize_dispatch=None):
+        return self._mutate("complete_step", actor, kind, order_id, step, summary=summary, revision=revision, authorize_dispatch=authorize_dispatch)
 
     def reconcile(self, actor, kind, order_id, step, *, request_id: str | None = None):
         return self._mutate("reconcile", actor, kind, order_id, step, request_id=request_id)

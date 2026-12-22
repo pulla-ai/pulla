@@ -201,6 +201,26 @@ export interface LastUnappliedAction extends EvidenceTimeFields {
   external_conflict?: ExternalConflictInfo | null;
   statement: string;
 }
+export interface StepCapability {
+  handler: string;
+  kind: "capture" | "action";
+  title?: string;
+  connector_tool?: string;
+  connector_name?: string;
+  action_params?: StepActionParams | null;
+}
+export interface StepExecution {
+  request_id?: string;
+  handler?: string;
+  capability_title?: string;
+  kind?: "capture" | "action";
+  status?: string;
+  confirmation_mode?: "manual" | "full_auto";
+  by?: string;
+  recorded_at?: string;
+  executed_at?: string;
+  files?: { filename: string; sha256: string }[];
+}
 export interface Lamp extends EvidenceTimeFields {
   id: string;
   label: string;
@@ -211,6 +231,9 @@ export interface Lamp extends EvidenceTimeFields {
   verification?: StepVerification | null;
   last_unapplied_action?: LastUnappliedAction | null;
   action_params?: StepActionParams | null;
+  capabilities?: StepCapability[];
+  executions?: StepExecution[];
+  step_open?: boolean;
   sub_order?: SubOrderStepState;
   is_fallback?: boolean;
   optional: boolean;
@@ -226,6 +249,7 @@ export interface Lamp extends EvidenceTimeFields {
   confirmed_by?: string;
   confirmation_mode?: "manual" | "full_auto" | null;
   skill?: string;
+  prompt?: string;
   method?: { skill: string; hint: string };
 }
 export interface Order {
@@ -281,6 +305,9 @@ export interface Order {
   preview?: {
     step: string;
     token: string;
+    handler?: string;
+    capability_title?: string;
+    keep_open?: boolean;
     prepared: Record<string, unknown> & {
       parameters?: Parameter[];
       editable?: string[];

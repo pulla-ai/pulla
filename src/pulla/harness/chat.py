@@ -231,6 +231,7 @@ class ChatHandler:
         file_grants=None,
         interact=None,
         connector_inspection=False,
+        include_enterprise_skills=False,
     ):
         self.workspace = workspace
         self.skills = skills
@@ -243,6 +244,7 @@ class ChatHandler:
         self.file_grants = file_grants
         self.interact = interact
         self.connector_inspection = connector_inspection
+        self.include_enterprise_skills = include_enterprise_skills
 
     def handle(self, name: str, arguments: dict | None = None):
         arguments = dict(arguments or {})
@@ -257,6 +259,22 @@ class ChatHandler:
                 items = skill_catalogue(self.skills, self.actor, self.workspace)
                 recommended = getattr(self, "work_recommended", {})
                 items = [*recommended.values(), *(item for item in items if item["name"] not in recommended)]
+                if self.include_enterprise_skills and hasattr(self.skills, "catalog"):
+                    seen = {item["name"] for item in items}
+                    for ent in self.skills.catalog(self.actor):
+                        if ent["name"] in seen:
+                            continue
+                        seen.add(ent["name"])
+                        items.append(
+                            {
+                                "name": ent["name"],
+                                "title": ent.get("title") or ent["name"],
+                                "description": ent.get("description") or "",
+                                "source": "enterprise",
+                                "override": None,
+                                "version": ent.get("current_version"),
+                            }
+                        )
                 return {
                     "skills": [
                         {
@@ -272,7 +290,24 @@ class ChatHandler:
                 }
             if name == "ReadSkill":
                 try:
-                    item = getattr(self, "work_recommended", {}).get(arguments["name"]) or self.skills.read_body(self.actor, arguments["name"], workspace=self.workspace)
+                    item = getattr(self, "work_recommended", {}).get(arguments["name"])
+                    if not item:
+                        try:
+                            item = self.skills.read_body(self.actor, arguments["name"], workspace=self.workspace)
+                        except Missing:
+                            if self.include_enterprise_skills and hasattr(self.skills, "enterprise"):
+                                ent = self.skills.enterprise(self.actor, arguments["name"])
+                                item = {
+                                    "name": ent["name"],
+                                    "title": ent.get("title") or ent["name"],
+                                    "description": ent.get("description") or "",
+                                    "body": ent.get("body") or "",
+                                    "source": "enterprise",
+                                    "version": ent.get("version"),
+                                    "files": ent.get("files") or [],
+                                }
+                            else:
+                                raise
                 except Missing:
                     if hasattr(self.skills, "record_usage"):
                         self.skills.record_usage(

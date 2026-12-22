@@ -150,8 +150,22 @@ def capability(system, body):
     fields = set(system["credential_fields"] + system.get("personal_credential_fields", []))
     for config in (spec, spec.get("transport") or {}):
         mappings = config.get("credential_headers", {}) if isinstance(config, dict) else {}
-        if not isinstance(mappings, dict) or any(not isinstance(v, str) or v not in fields for v in mappings.values()):
-            raise ValueError("credential_headers 应映射至系统已声明的凭证字段")
+        if not isinstance(mappings, dict) or any(
+            not (
+                (isinstance(v, str) and v in fields)
+                or (
+                    isinstance(v, dict)
+                    and set(v) <= {"field", "prefix"}
+                    and isinstance(v.get("field"), str)
+                    and v["field"] in fields
+                    and isinstance(v.get("prefix", ""), str)
+                    and len(v.get("prefix", "")) <= 64
+                    and not any(c in v.get("prefix", "") for c in "\r\n")
+                )
+            )
+            for v in mappings.values()
+        ):
+            raise ValueError("credential_headers 应映射至系统已声明的凭证字段（可写字段名或 {field, prefix}）")
     reject_literals(spec,
                     fields=system["credential_fields"] + system.get("personal_credential_fields", []))
     item = dict(name=system["slug"] + "." + local, title=str(body.get("title") or local).strip(),
@@ -427,6 +441,168 @@ class Connectors:
             stamp = now()
             db.execute("UPDATE sealed_library SET verified_at=?, verified_snapshot=? WHERE name=?", (stamp, fingerprint(snapshots), row["name"]))
         return {"ok": True, "verified_at": stamp, "request_preview": requests, **diagnostics, "result": result}
+
+    def batch_save_caps(self, actor, cid, items, *, test_readonly=False):
+        """Save multiple capabilities for one connector in a single call, optionally testing no-required-param captures."""
+        if not isinstance(items, list) or not items:
+            raise ValueError("capabilities 应为非空能力列表")
+        if len(items) > 30:
+            raise ValueError("单次批量封装最多 30 项能力")
+        saved_items = []
+        failed_items = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                failed_items.append({"name": "", "error": "能力项应为对象"})
+                continue
+            body = dict(entry)
+            if "timeout_seconds" in body:
+                body["spec"] = {**(body.get("spec") or {}), "timeout_seconds": body["timeout_seconds"]}
+            local_name = str(body.get("name") or "")
+            try:
+                saved = self.save_cap(actor, cid, body)
+                pub = self.public_tool(saved)
+                trial = None
+                if test_readonly and pub["kind"] == "capture":
+                    has_req = any(f.get("required") for f in (pub.get("param_schema") or []))
+                    if not has_req:
+                        try:
+                            trial = self.test(cid, pub["name"], {}, actor=actor)
+                            pub["verified_at"] = trial.get("verified_at", "")
+                        except ValueError as exc:
+                            trial = {"ok": False, "error": str(exc)}
+                saved_items.append({"name": pub["name"], "title": pub["title"], "kind": pub["kind"],
+                                    "driver": pub.get("driver") or saved.get("driver") or "",
+                                    "verified_at": pub.get("verified_at") or "",
+                                    **({"test": {"ok": trial.get("ok", True), "error": trial.get("error", "")}} if trial is not None else {})})
+            except ValueError as exc:
+                failed_items.append({"name": local_name, "error": str(exc)})
+        return {
+            "ok": not failed_items,
+            "saved_count": len(saved_items),
+            "failed_count": len(failed_items),
+            "saved": saved_items,
+            "failed": failed_items,
+        }
+
+    def probe(self, actor, cid, payload):
+        """Run a non-persistent, strictly read-only test-environment probe without polluting sealed_library."""
+        if not isinstance(payload, dict):
+            raise ValueError("探针参数应为对象")
+        mode = str(payload.get("mode") or "http").strip().lower()
+        if mode not in {"http", "mcp", "python"}:
+            raise ValueError("mode 仅支持 http / mcp / python")
+        with self.store.tx(False) as db:
+            system = self._system(db, cid)
+        timeout = int(payload.get("timeout_seconds") or 25)
+        timeout = max(5, min(60, timeout))
+        requests, diagnostics = [], {}
+
+        def _probe_param_schema(values: dict) -> list[dict]:
+            fields = []
+            for key, val in (values or {}).items():
+                if not isinstance(key, str) or not SLOT_NAME.fullmatch(key) or key == "request":
+                    continue
+                if isinstance(val, bool):
+                    ptype = "boolean"
+                elif isinstance(val, int):
+                    ptype = "integer"
+                elif isinstance(val, float):
+                    ptype = "number"
+                elif isinstance(val, (dict, list)):
+                    ptype = "json"
+                else:
+                    ptype = "string"
+                fields.append({"name": key, "label": key, "type": ptype, "required": False})
+            return fields
+
+        if mode == "http":
+            method = str(payload.get("method") or "GET").upper()
+            if method not in {"GET", "HEAD", "OPTIONS", "POST"}:
+                raise ValueError("只读探针 HTTP 方法仅支持 GET / HEAD / OPTIONS / 查询用 POST")
+            endpoint = str(payload.get("endpoint") or payload.get("url") or "").strip()
+            if not endpoint:
+                raise ValueError("HTTP 探针需要提供 endpoint 或 url")
+            params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+            spec = {
+                "kind": "capture",
+                "driver": "http_declarative",
+                "endpoint": endpoint,
+                "method": method,
+                "timeout_seconds": timeout,
+                **({"headers": payload["headers"]} if isinstance(payload.get("headers"), dict) else {}),
+                **({"credential_headers": payload["credential_headers"]} if isinstance(payload.get("credential_headers"), dict) else {}),
+                **({"body_template": payload["body"]} if "body" in payload else {}),
+                **({"body_template": payload["json"]} if "json" in payload else {}),
+            }
+            temp_cap = {
+                "name": system["slug"] + ".__probe__",
+                "title": "Probe",
+                "description": "",
+                "kind": "capture",
+                "driver": "http_declarative",
+                "default_output_file": "probe.json",
+                "param_schema": _probe_param_schema(params),
+                "spec": spec,
+            }
+            compiled = compile_spec(system, temp_cap)
+            result = self.forge.run_sample(compiled, {"proposal": params}, {}, request_log=requests, diagnostics=diagnostics, actor=actor)
+        elif mode == "mcp":
+            service = str(payload.get("service") or "").strip()
+            tool_name = str(payload.get("tool") or "").strip()
+            if not service or not tool_name:
+                raise ValueError("MCP 探针需要提供 service 和 tool")
+            args = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else {}
+            temp_cap = {
+                "name": system["slug"] + ".__probe__",
+                "title": "Probe",
+                "description": "",
+                "kind": "capture",
+                "driver": "mcp_sealed",
+                "default_output_file": "probe.json",
+                "param_schema": _probe_param_schema(args),
+                "spec": {"service": service, "capture": tool_name, "timeout_seconds": timeout},
+            }
+            compiled = compile_spec(system, temp_cap)
+            snapshots = self.forge.snapshots(compiled)
+            result = self.forge.run_sample(compiled, {"proposal": args}, snapshots, request_log=requests, diagnostics=diagnostics, actor=actor)
+        else:
+            source = str(payload.get("source") or "")
+            if not source.strip():
+                raise ValueError("Python 探针需要提供包含 def capture(payload, ctx) 的 source 代码")
+            reject_literals({"source": source}, fields=system["credential_fields"] + system.get("personal_credential_fields", []))
+            args = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+            temp_cap = {
+                "name": system["slug"] + ".__probe__",
+                "title": "Probe",
+                "description": "",
+                "kind": "capture",
+                "driver": "python_isolated",
+                "default_output_file": "probe.json",
+                "param_schema": _probe_param_schema(args),
+                "spec": {"source": source, "timeout_seconds": timeout},
+            }
+            compiled = compile_spec(system, temp_cap)
+            result = self.forge.run_sample(compiled, {"proposal": args}, {}, request_log=requests, diagnostics=diagnostics, actor=actor)
+        # Keep probe output compact so huge API payloads never blow the agent tool window.
+        preview = json.dumps(result, ensure_ascii=False)
+        truncated = len(preview) > 12000
+        if truncated:
+            summary = {
+                "truncated": True,
+                "total_chars": len(preview),
+                "top_keys": list(result.keys())[:30] if isinstance(result, dict) else [],
+                "sample": preview[:12000] + "…",
+            }
+        else:
+            summary = result
+        return {
+            "ok": True,
+            "mode": mode,
+            "ephemeral": True,
+            "request_preview": requests,
+            **diagnostics,
+            "result": summary,
+        }
 
     def export(self, cid):
         data = self.get(cid)

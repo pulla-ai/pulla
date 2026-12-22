@@ -27,7 +27,7 @@ const blank = () => ({
   tls: false,
   slug: "",
   headers: [] as { key: string; value: string }[],
-  auth: [] as { key: string; header: string }[],
+  auth: [] as { key: string; header: string; prefix: string }[],
 });
 const draft = ref(blank());
 
@@ -62,7 +62,7 @@ function edit(source?: ConnectorSource) {
     headers: Object.entries(config?.headers || {}).map(([key, value]) => ({ key, value: String(value) })),
     auth: (source?.auth_schema || [])
       .filter((f) => !f.key.startsWith("header:"))
-      .map((f) => ({ key: f.key, header: source?.transport === "stdio" ? f.env || f.key : f.header || "" })),
+      .map((f) => ({ key: f.key, header: source?.transport === "stdio" ? f.env || f.key : f.header || "", prefix: f.prefix || "" })),
   };
   editing.value = true;
 }
@@ -94,7 +94,7 @@ function save(sync: boolean) {
       : {};
     const nonEmptyAuth = network || localStdio.value
       ? f.auth
-          .map((item) => ({ key: item.key.trim(), header: item.header.trim() }))
+          .map((item) => ({ key: item.key.trim(), header: item.header.trim(), prefix: item.prefix }))
           .filter((item) => item.key || item.header)
       : [];
     if (nonEmptyAuth.some((item) => !item.key || !item.header)) {
@@ -116,7 +116,9 @@ function save(sync: boolean) {
           allow_insecure_http: network && f.http,
           skip_tls_verify: network && f.tls,
           headers: cleanHeaders,
-          auth_schema: network ? nonEmptyAuth : nonEmptyAuth.map(f => ({ key: f.key, env: f.header })),
+          auth_schema: network
+            ? nonEmptyAuth.map((item) => ({ key: item.key, header: item.header, ...(item.prefix ? { prefix: item.prefix } : {}) }))
+            : nonEmptyAuth.map((item) => ({ key: item.key, env: item.header })),
           connector_slug: nonEmptyAuth.length ? f.slug || props.system?.slug || "" : "",
           sync,
         }),
@@ -204,7 +206,7 @@ onMounted(() => load().catch((e) => (error.value = formatErr(e))));
         <div v-if="draft.transport !== 'stdio' || localStdio" class="src-section">
           <div class="src-section-head">
             <h3>{{ t(draft.transport === "stdio" ? "connector.envMapping" : "connector.author.mapping") }}</h3>
-            <button class="btn ghost compact" type="button" @click="draft.auth.push({ key: '', header: '' })">
+            <button class="btn ghost compact" type="button" @click="draft.auth.push({ key: '', header: '', prefix: '' })">
               + {{ t("connector.author.add") }}
             </button>
           </div>
@@ -212,7 +214,7 @@ onMounted(() => load().catch((e) => (error.value = formatErr(e))));
             {{ t("connector.author.target") }}
             <input v-model.trim="draft.slug" :placeholder="system?.slug" />
           </label>
-          <div v-for="(f, i) in draft.auth" :key="i" class="mapping">
+          <div v-for="(f, i) in draft.auth" :key="i" class="mapping" :class="{ 'mapping-prefix': draft.transport !== 'stdio' }">
             <input
               v-model.trim="f.key"
               :placeholder="t('connector.author.credKey')"
@@ -223,6 +225,12 @@ onMounted(() => load().catch((e) => (error.value = formatErr(e))));
               v-model.trim="f.header"
               :placeholder="t(draft.transport === 'stdio' ? 'connector.envName' : 'connector.author.header')"
               :aria-label="t(draft.transport === 'stdio' ? 'connector.envName' : 'connector.author.header')"
+            />
+            <input
+              v-if="draft.transport !== 'stdio'"
+              v-model="f.prefix"
+              :placeholder="t('connector.author.prefixPlaceholder')"
+              :aria-label="t('connector.author.prefixPlaceholder')"
             />
             <button class="btn ghost compact" type="button" @click="draft.auth.splice(i, 1)">{{ t("admin.remove") }}</button>
           </div>

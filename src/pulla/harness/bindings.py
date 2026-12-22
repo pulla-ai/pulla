@@ -17,6 +17,7 @@ from pulla.harness.prompts import (
     PULLA_MISSION,
     RESIDENT,
     WORK_ORDER_GUIDE,
+    connector_context_block,
     format_catalogue,
     template_context_block,
     work_context_block,
@@ -27,12 +28,18 @@ from pulla.harness.template_assistant import TEMPLATE_TOOLS, TemplateAssistant, 
 
 CONNECTOR_AUTHORING_PROMPT = """
 ## 连接器技术封装规范
-- **MCP 地址接入**：调 `RegisterConnectorMcpSource` 登记连接器专用源，核对只读/写入与原生参数，封装所需能力后在测试环境实跑。
-- **旧脚本 / cURL / API 文档抽离**：提取接口结构与鉴权方式，将密钥替换为 `${cred.field}`；不得复述密钥、写入代码或传给工具。
+- **MCP 地址接入**：
+  1. 调 `RegisterConnectorMcpSource` 登记连接器专用源，返回的是紧凑工具目录摘要（不会截断）。
+  2. 映射 `Authorization: Bearer <token>` 时，务必在 `auth_schema` 写入 `{"key": "access_token", "header": "Authorization", "prefix": "Bearer "}`，用户只需填纯令牌（自带 `Bearer ` 也会自动幂等兼容）。
+  3. 需查看工具列表详情或某个工具完整 `input_schema` 时，调用 `InspectConnectorMcpSource(name, query=..., tool_name=...)`，无需开文件读取。
+  4. 若远端 MCP 工具未标注 `readOnlyHint` 却属于只读查询/对账工具，调用 `RegisterConnectorMcpSource(name=..., readonly_tools=[...], sync=false)` 将其标为只读后再封装 `capture` 能力。
+  5. 封装多个 MCP/HTTP 能力时，直接调用 `BatchSaveConnectorCapabilities` 一次批量保存（并可选自动试跑无必填参的只读能力）。
+- **无污染探针（HTTP / Python / MCP）**：探查真实接口返回字段、状态码或登录态时，优先调用 `ProbeConnector`（测试环境只读、不落库），探清后再正式调用 `SaveConnectorCapability` / `BatchSaveConnectorCapabilities`，不要创建 `xxx_probe` 临时垃圾能力。
+- **旧脚本 / cURL / API 文档抽离**：提取接口结构与鉴权方式，将密钥替换为 `${cred.field}` 或 `credential_headers`（支持 `{"field": "access_token", "prefix": "Bearer "}`）；不得复述密钥、写入代码或传给工具。
 - **凭证安全录入**：先声明共享或个人凭证字段，再调 `RequestCredentialSlot(connector_slug, environment)` 请管理员在加密卡片录入；已在对话中粘贴过的测试密钥应提醒轮换。
 - **脚本复用与文件 I/O**：共用登录和签名函数写入 `common_source`；脚本用 `ctx.sign` 在宿主签名，用 `ctx.cache_get` / `ctx.cache_set` 短期复用登录态。下载原件用 `ctx.http(..., raw=True)` 并以 `_files` 返回 `filename`、`content_base64`、`content_type`；上传用 `ctx.http(..., files={"file": {"slot": 前序步骤, "filename": 文件名}})`。
 - **实测验收**：凭试跑返回的脱敏请求、日志与错误行号修正实现；测试环境写操作须先向管理员确认目标和样例，真正跑通后才能报告通过。
-- **文档与浏览器探路**：只有系统名时帮助查公开文档并列出所需字段；只有后台账号时在授权系统内开启云电脑与内置浏览器，调 `Browser(action='handoff')` 请管理员自行登录及完成 2FA，再观察业务页面与脱敏请求结构；严禁提取口令、Cookie 或认证头。
+- **文档与浏览器探路**：只有系统名时直接用 `SearchWeb` / `FetchWeb` 查公开文档并列出所需字段；只有后台账号时使用内置浏览器，调 `Browser(action='handoff')` 请管理员自行登录及完成 2FA，再观察业务页面与脱敏请求结构；严禁提取口令、Cookie 或认证头。
 """.strip()
 
 BUILDER_NOTICE = "尚未配置对话模型，暂不能使用对话式模板设计。你仍可在右侧直接编辑草稿、在线预演并在检查通过后发布。"
@@ -203,6 +210,70 @@ def _builder_has_code_materials(workspace, materials: list | None = None) -> boo
     return False
 
 
+def _resolve_step_skill_body(skills, actor: str, name: str, *, workspace=None, recommended: list[dict] | None = None) -> dict | None:
+    if not name or skills is None:
+        return None
+    for item in recommended or ():
+        if item.get("name") == name and item.get("body"):
+            return {"name": name, "title": item.get("title") or name, "body": str(item["body"])}
+    try:
+        item = skills.read_body(actor, name, workspace=workspace)
+        if item and item.get("body"):
+            return {"name": name, "title": item.get("title") or name, "body": str(item["body"])}
+    except Exception:
+        pass
+    try:
+        if hasattr(skills, "enterprise"):
+            ent = skills.enterprise(actor, name)
+            if ent and ent.get("body"):
+                return {"name": name, "title": ent.get("title") or name, "body": str(ent["body"])}
+    except Exception:
+        pass
+    return None
+
+
+def _consume_step_guidance(
+    view: dict | None,
+    skills,
+    actor: str,
+    workspace,
+    session_store,
+    session_id: str,
+    seen_cache: dict[str, int],
+    *,
+    recommended: list[dict] | None = None,
+) -> dict | None:
+    """Return bound step skill body + preset prompt ONCE per (order_id, step_id, step_epoch)."""
+    if not isinstance(view, dict) or not view.get("order_id") or view.get("historical") or view.get("frozen") or view.get("goal_met"):
+        return None
+    cur = next((s for s in (view.get("steps") or ()) if s.get("state") == "todo"), None)
+    if not cur or cur.get("waiting_confirm"):
+        return None
+    step_prompt = str(cur.get("prompt") or "").strip()
+    step_skill = str(cur.get("skill") or "").strip()
+    if not step_prompt and not step_skill:
+        return None
+    key = f"{view['order_id']}:{cur['id']}"
+    epoch = int(cur.get("step_epoch") or 0)
+    if seen_cache.get(key) == epoch:
+        return None
+    seen_cache[key] = epoch
+    if session_store is not None and session_id:
+        try:
+            session_store.mark_step_guidance_seen(actor, session_id, key, epoch)
+        except Exception:
+            pass
+    resolved_skill = _resolve_step_skill_body(skills, actor, step_skill, workspace=workspace, recommended=recommended) if step_skill else None
+    if not step_prompt and not resolved_skill:
+        return None
+    payload: dict = {"step": cur["id"], "label": cur.get("label") or cur["id"], "once": True}
+    if step_prompt:
+        payload["prompt"] = step_prompt
+    if resolved_skill:
+        payload["skill"] = resolved_skill
+    return payload
+
+
 def chat_request(
     *,
     session_id: str,
@@ -241,6 +312,7 @@ def chat_request(
     active_work = dict(work or {})
     current_permission = None
     authorize_dispatch = None
+    authorize_session_auto = None
     if session_store is not None:
         from functools import partial
         settings = session_store.execution
@@ -249,10 +321,24 @@ def chat_request(
             initial["effective_permission_level"] = "default"
         permission_level = initial["effective_permission_level"]
         current_permission = partial(settings.turn_level, actor, session_id, initial)
-        if work and turn_id and permission_level == "full_auto" and not non_interactive:
+        if turn_id and permission_level == "full_auto" and not non_interactive:
             def authorize_dispatch():
-                return settings.authorize_dispatch(actor, session_id, turn_id, active_work["kind"],
-                    active_work.get("order_id") or active_work.get("id"), initial["full_auto_accepted_at"])
+                return settings.authorize_dispatch(
+                    actor,
+                    session_id,
+                    turn_id,
+                    active_work.get("kind") or "",
+                    active_work.get("order_id") or active_work.get("id") or "",
+                    initial["full_auto_accepted_at"],
+                )
+
+            def authorize_session_auto():
+                return settings.authorize_session_auto(
+                    actor,
+                    session_id,
+                    turn_id,
+                    initial["full_auto_accepted_at"],
+                )
     browser = browser or UnavailableBrowser()
     file_grants = None
     file_access = None
@@ -280,6 +366,7 @@ def chat_request(
         browser=browser,
         file_grants=file_grants,
         connector_inspection=bool(connector_studio or (builder_id and board and board.templates.access.can_manage_connectors(actor))),
+        include_enterprise_skills=bool(builder_id),
     )
     use_native_fs = runtime_name in {"sdk", "docker"}
     allow_fs = use_native_fs
@@ -293,8 +380,16 @@ def chat_request(
         allow_fs = use_native_fs and builder_sandbox
         allow_bash = allow_fs and sandbox_ok
         conn_parts = [CONNECTOR_MISSION]
-        if connector_id:
-            conn_parts.append("当前目标系统：" + board.templates.connectors.get(connector_id)["slug"])
+        uploaded_list = session_store.uploaded_files(actor, session_id)[:12] if session_store is not None else []
+        conn_ctx = connector_context_block(
+            board.templates.connectors,
+            mcp_service,
+            actor,
+            connector_id,
+            uploaded_files=uploaded_list,
+        )
+        if conn_ctx:
+            conn_parts.append(f"<connector_context>\n{conn_ctx}\n</connector_context>")
         if allow_fs:
             conn_parts.append(
                 "当前已开启探路环境。工作目录为 .（本会话独立目录），可用 Read、Write、Edit、Glob、Grep 处理脚本和样例。\n"
@@ -307,12 +402,12 @@ def chat_request(
             if not sandbox_ok:
                 conn_parts.append("当前系统沙箱不可用，只使用文件读写与连接器工具。")
         else:
-            conn_parts.append("当前未开启云电脑探路；如需阅读二进制材料、运行调试脚本或打开内网后台，请提醒管理员开启云电脑探路。")
+            conn_parts.append("当前未开启本地/云电脑命令环境；普通接入、MCP 工具检索（InspectConnectorMcpSource）、只读接口探针（ProbeConnector）与公开文档搜索均可直接使用，仅在需要阅读二进制文件、运行复杂解析脚本或打开内网后台时再开启探路环境。")
         if builder_sandbox and browser.available():
             conn_parts.append(
                 "内置浏览器已就绪（账号登录态跨会话保留）。遇登录、2FA 或验证码调 Browser(action='handoff') 后简短告知并停手等待，勿循环轮询。"
             )
-        if builder_sandbox and handler.web.available():
+        if handler.web.available():
             conn_parts.append("公开接口文档可用 SearchWeb 搜索、FetchWeb 读取并附来源网址。")
         prompt = "\n\n".join(conn_parts)
         if not builder_sandbox and session_store is not None:
@@ -375,7 +470,7 @@ def chat_request(
                     CHAT_TOOL_SPECS,
                     handler.handle,
                     auto_allow=True,
-                    names={"RequestUserInteraction", "InspectGrantedFiles", "CopyGrantedFile"},
+                    names={"ListSkills", "ReadSkill", "RequestUserInteraction", "InspectGrantedFiles", "CopyGrantedFile"},
                 )
             )
             tools.extend(
@@ -398,7 +493,7 @@ def chat_request(
                     CHAT_TOOL_SPECS,
                     handler.handle,
                     auto_allow=True,
-                    names={"RequestUserInteraction"},
+                    names={"ListSkills", "ReadSkill", "RequestUserInteraction"},
                 )
             )
     else:
@@ -478,7 +573,7 @@ def chat_request(
     exploring = builder_sandbox if connector_studio else not builder_id or allow_fs
     if exploring and browser.available():
         tools.extend(_as_tools(BROWSER_TOOLS, handler.handle, auto_allow=True))
-    if exploring and handler.web.available():
+    if (exploring or connector_studio) and handler.web.available():
         from pulla.browser.net import NET_TOOLS
 
         tools.extend(_as_tools(NET_TOOLS, handler.handle, auto_allow=True))
@@ -510,7 +605,11 @@ def chat_request(
             try:
                 tpl_detail = board.templates.get(actor, builder_id)
                 admin = board.templates.access.can_manage_connectors(actor)
-                ent_mcp = mcp_service.store.list_enterprise() if admin and mcp_service is not None else []
+                ent_mcp = (
+                    mcp_service.store.list_enterprise(include_disabled=False, include_connector_sources=admin)
+                    if mcp_service is not None
+                    else []
+                )
                 sealed_srcs = [
                     {"service": s["name"], "name": t["name"]}
                     for s in ent_mcp
@@ -524,11 +623,33 @@ def chat_request(
                     if t.get("readonly") and not t.get("seal_for_work")
                 ]
                 lib_tools = board.templates.list_library(actor) if admin else board.templates.connectors.design_tools()
+                conn_systems = []
+                try:
+                    for row in (board.templates.connectors.design_catalogue().get("connectors") or [])[:20]:
+                        detail = board.templates.connectors.design_catalogue(row["id"])
+                        caps = detail.get("capabilities") or []
+                        conn_systems.append({
+                            "slug": detail["slug"],
+                            "name": detail["name"],
+                            "capability_count": len(caps),
+                            "verified_count": sum(1 for c in caps if c.get("verified_at")),
+                        })
+                except Exception:
+                    conn_systems = []
+                ent_skills = []
+                if skills is not None and hasattr(skills, "catalog"):
+                    try:
+                        ent_skills = skills.catalog(actor)
+                    except Exception:
+                        ent_skills = []
                 tpl_ctx = template_context_block(
                     tpl_detail,
                     sealed_sources=sealed_srcs,
                     readonly_sources=readonly_srcs,
                     library_tools=lib_tools,
+                    connector_systems=conn_systems,
+                    mcp_services=ent_mcp,
+                    enterprise_skills=ent_skills,
                 )
                 if tpl_ctx:
                     prompt += f"\n\n<template_context>\n{tpl_ctx}\n</template_context>"
@@ -538,16 +659,54 @@ def chat_request(
             if not work and getattr(board, "app", None) is not None and board.app.access.can_design_templates(actor):
                 prompt += (
                     "\n\n当前用户有模板设计权限。若其提出要「新建/设计工单模板、业务制度、审核流程或 SOP 模板」，"
-                    "直接调用 ProposeTemplateDesign 展示「前往工单模板设计台」直达卡，"
-                    "自动带入当前需求与已上传材料进入模板设计台。"
+                    "既可直接调用 ManageEnterprise(module='templates', ...) 维护模板草稿，也可调用 ProposeTemplateDesign 展示「前往工单模板设计台」直达卡。"
                 )
+            if getattr(board, "app", None) is not None:
+                from pulla.harness.workspace_admin_tools import (
+                    enterprise_management_tool,
+                    enterprise_modules_for,
+                    personal_workspace_tool,
+                )
+                tools.append(personal_workspace_tool(board, actor, session_id, workspace=workspace))
+                ent_tool = enterprise_management_tool(board, actor, session_id)
+                if ent_tool is not None:
+                    tools.append(ent_tool)
+                    ent_mods = enterprise_modules_for(board.app.access, actor)
+                    mod_labels = {
+                        "mcp_pool": "企业 MCP 池",
+                        "skill_pool": "企业技能池",
+                        "connectors": "企业连接器",
+                        "templates": "工单模板",
+                        "settings": "企业设置",
+                    }
+                    prompt += (
+                        "\n\n## 当前账号管理能力（我的 + 企业管理）\n"
+                        "- 你可使用 `ManageMyWorkspace` 直接操作本人「我的」全部模块（我的技能/MCP订阅、定时任务、我的设置、通知、对话、我的文件）。\n"
+                        "- 当前用户具有企业管理权限，你可使用 `ManageEnterprise` 直接操作："
+                        + "、".join(mod_labels[m] for m in ent_mods)
+                        + "。当用户要求新增/查看/启用/停用企业 MCP、企业技能、连接器、工单模板或企业设置时，直接调用工具办理（缺少必要参数如地址/名称时再简短追问；敏感密钥通过安全凭证卡或表单录入，不回显明文）。"
+                    )
+                else:
+                    prompt += (
+                        "\n\n## 当前账号管理能力（我的）\n"
+                        "- 你可使用 `ManageMyWorkspace` 直接操作本人「我的」全部模块（我的技能/MCP订阅、定时任务、我的设置、通知、对话、我的文件）。"
+                    )
             if work:
                 prompt += "\n\n" + WORK_ORDER_GUIDE
             else:
                 prompt += "\n\n" + DISCOVERY_GUIDE
             draft = opening_card if (opening_card or {}).get("type") == "opening" else {}
             chosen_kind = intended_kind or draft.get("kind")
-            tools.extend(discovery_tools(board, actor, session_id, turn_id=turn_id, intended_kind=intended_kind))
+            tools.extend(
+                discovery_tools(
+                    board,
+                    actor,
+                    session_id,
+                    turn_id=turn_id,
+                    intended_kind=intended_kind,
+                    auto_execute=authorize_session_auto,
+                )
+            )
             if not work and chosen_kind:
                 from pulla.harness.prompts import opening_context
                 board.app.access.require_template_use(actor, chosen_kind)
@@ -556,15 +715,38 @@ def chat_request(
                 catalogue_text = format_catalogue(work_service.catalogue(actor=actor, summary=True))
                 if catalogue_text:
                     prompt += "\n\n" + catalogue_text
+    if permission_level == "full_auto" and not non_interactive:
+        prompt += (
+            "\n\n## 当前执行模式：全自动执行（full_auto）\n"
+            "- 本会话已获用户全自动授权：**所有操作指令、文件读取、命令执行、已授权 MCP 工具，以及必填信息齐备的工单开单、步骤确认、跳过可选步骤与外部系统写入均自动执行，绝不弹出操作权限确认窗**。\n"
+            "- 不要为了「是否允许执行」「请点击确认操作」停下；但若遇到客观业务缺项、需求歧义或需要用户补充决策信息，仍应正常通过提问、交互表单（AskUserQuestion / RequestUserInteraction）或待补开单卡向用户确认。"
+        )
     work_view = None
     recommended = []
     related_cases: list[dict] = []
+    seen_step_guidance: dict[str, int] = (
+        session_store.step_guidance_seen(actor, session_id)
+        if session_store is not None and session_id
+        else {}
+    )
     def update_focus(view):
         handler.work_binding = view
         if board:
             current = skills.work_skills(actor, view, workspace=workspace)
             recommended[:] = current
             handler.work_recommended = {s["name"]: s for s in current}
+
+    def consume_guidance(view):
+        return _consume_step_guidance(
+            view,
+            skills,
+            actor,
+            workspace,
+            session_store,
+            session_id,
+            seen_step_guidance,
+            recommended=recommended,
+        )
 
     if work and work_service is not None:
         kind = work.get("kind")
@@ -590,7 +772,14 @@ def chat_request(
             prompt += ("\n仅办理当前这笔。开单时关联的本会话文件名（使用前核对文件仍在且内容对应本笔）：" +
                        json.dumps(association.get("workspace_files") or [], ensure_ascii=False) +
                        "。未关联不等于没有文件。不得挪用其他笔的材料。")
-        ctx_text = work_context_block(work_view, recommended, related_cases=related_cases, auto_dispatch=bool(authorize_dispatch))
+        initial_guidance = consume_guidance(work_view)
+        ctx_text = work_context_block(
+            work_view,
+            recommended,
+            related_cases=related_cases,
+            auto_dispatch=bool(authorize_dispatch),
+            step_guidance=initial_guidance,
+        )
         if ctx_text:
             prompt += f"\n\n<work_context>\n{ctx_text}\n</work_context>"
         else:
@@ -614,6 +803,32 @@ def chat_request(
                 active=active_work,
                 on_focus=update_focus,
                 authorize_dispatch=authorize_dispatch,
+                consume_guidance=consume_guidance,
+            )
+        )
+    elif (
+        permission_level == "full_auto"
+        and not non_interactive
+        and board is not None
+        and work_service is not None
+        and not builder_id
+        and not connector_studio
+    ):
+        # Allow a full_auto turn that auto-opens a work order via OpenWork to immediately
+        # continue delivering and confirming steps within the very same turn.
+        tools.extend(
+            _work_tools(
+                work_service,
+                actor,
+                "",
+                "",
+                board=board,
+                session_id=session_id,
+                recommended_skills=recommended,
+                active=active_work,
+                on_focus=update_focus,
+                authorize_dispatch=authorize_dispatch,
+                consume_guidance=consume_guidance,
             )
         )
 
@@ -627,7 +842,20 @@ def chat_request(
         current_skills = skills.work_skills(actor, pulled["view"], workspace=workspace) if board else recommended
         recommended[:] = current_skills
         handler.work_recommended = {s["name"]: s for s in current_skills}
-        ctx = work_context_block(pulled["view"], current_skills, auto_dispatch=bool(authorize_dispatch))
+        # After compaction, re-deliver the active step's skill/prompt once.
+        seen_step_guidance.clear()
+        if session_store is not None and session_id:
+            try:
+                session_store.clear_step_guidance_seen(actor, session_id)
+            except Exception:
+                pass
+        compacted_guidance = consume_guidance(pulled["view"])
+        ctx = work_context_block(
+            pulled["view"],
+            current_skills,
+            auto_dispatch=bool(authorize_dispatch),
+            step_guidance=compacted_guidance,
+        )
         if ctx:
             pulled["work_context"] = ctx
         return pulled
@@ -732,6 +960,7 @@ def _work_tools(
     active=None,
     on_focus=None,
     authorize_dispatch=None,
+    consume_guidance=None,
 ) -> list[InProcessTool]:
     from pulla.executor.attention import focus
     from pulla.executor.surface import EngineSurface
@@ -783,14 +1012,26 @@ def _work_tools(
             "revision": {"type": "integer", "description": "可选：指定历史修订号"},
         },
         "SkipWorkStep": {"step": {"type": "string"}, "reason": {"type": "string"}},
-        "RefreshWorkSnapshot": {"step": {"type": "string"}},
-        "CaptureWorkSlot": {"step": {"type": "string"}, "proposal": {"type": "object"}},
+        "RefreshWorkSnapshot": {"step": {"type": "string"}, "handler": {"type": "string", "description": "可选：多能力节点指定复查的读取能力名"}},
+        "CaptureWorkSlot": {
+            "step": {"type": "string"},
+            "proposal": {"type": "object"},
+            "handler": {"type": "string", "description": "可选：节点封印多个能力时指定要调用的能力名"},
+            "keep_open": {"type": "boolean", "description": "可选：传 true 表示本次读取后保持本步处于解封态，可继续多次读取或执行其他能力；全部完成后传 false 或调 CompleteWorkStep"},
+        },
         "PrepareWorkAction": {
             "step": {"type": "string"},
             "proposal": {
                 "type": "object",
                 "description": "按当前工单列出的 proposal_schema 提供参数，自动绑定的参数无需提供；全部已绑定时传 {}",
             },
+            "handler": {"type": "string", "description": "可选：节点封印多个能力时指定要执行的写入能力名"},
+            "keep_open": {"type": "boolean", "description": "可选：传 true 表示本次执行后保持本步解封态，可继续多次执行（不限次数）；全部完成后传 false 或调 CompleteWorkStep"},
+            "allow_repeat": {"type": "boolean", "description": "可选：解封期间确需以完全相同参数再次执行时传 true"},
+        },
+        "CompleteWorkStep": {
+            "step": {"type": "string", "description": "已完成一次或多次外部能力调用的当前步骤 ID"},
+            "summary": {"type": "string", "description": "可选：本步骤多次执行结果的简短汇总说明"},
         },
         "ConfirmWorkEvidence": {"stage": {"type": "string"}, "revision": {"type": "integer"}},
         "RedoWorkStep": {"step": {"type": "string"}, "reason": {"type": "string"}},
@@ -799,7 +1040,7 @@ def _work_tools(
         "ReconcileWorkEffect": {"stage": {"type": "string"}},
         "ReadWorkHistory": {"before": {"type": "integer"}},
     }
-    for name in ("PutWorkSlot", "CaptureWorkSlot", "PrepareWorkAction", "RedoWorkStep", "CloseWorkStep", "RestoreWorkStep"):
+    for name in ("PutWorkSlot", "CaptureWorkSlot", "PrepareWorkAction", "CompleteWorkStep", "RedoWorkStep", "CloseWorkStep", "RestoreWorkStep"):
         fields[name]["revision"] = {
             "type": "integer", "description": "最近一次核对的当前工单修订号；替换原件必须提供，冲突时先用 ReadWork 复核",
         }
@@ -810,10 +1051,15 @@ def _work_tools(
         active.update(kind=view["kind"], order_id=view["order_id"])
         if on_focus:
             on_focus(view)
-        return {"active_order_id": view["order_id"], "active_subject": view.get("subject"),
+        payload = {"active_order_id": view["order_id"], "active_subject": view.get("subject"),
                 "active_step_ids": [s["id"] for s in view.get("steps", []) if s["state"] == "todo"],
                 **agent_work_view(view), "attention": focus(view),
                 "recommended_skills": [s["name"] for s in (recommended_skills or []) if s.get("name")]}
+        if consume_guidance:
+            guidance = consume_guidance(view)
+            if guidance:
+                payload["step_guidance"] = guidance
+        return payload
 
     def refresh_active(kind, oid):
         if board:
@@ -847,6 +1093,7 @@ def _work_tools(
         "RefreshWorkSnapshot": ["step"],
         "CaptureWorkSlot": ["step"],
         "PrepareWorkAction": ["step", "proposal"],
+        "CompleteWorkStep": ["step"],
         "ConfirmWorkEvidence": ["stage", "revision"],
         "RedoWorkStep": ["step"],
         "CloseWorkStep": ["step"],
@@ -863,7 +1110,9 @@ def _work_tools(
                 session = board.sessions.store.work_context(actor, session_id)
                 if session.get("work_id") and session.get("work_kind"):
                     active.update(kind=session["work_kind"], order_id=session["work_id"])
-            kind, order_id = active["kind"], active["order_id"]
+            kind, order_id = active.get("kind") or "", active.get("order_id") or ""
+            if not kind or not order_id:
+                raise ValueError("当前会话尚未绑定工单，请先调用 OpenWork 开单")
             if _name == "SwitchWorkOrder":
                 from pulla.work.errors import Conflict as WorkConflict
 
@@ -895,7 +1144,47 @@ def _work_tools(
                 )
             args.update(order_id=order_id, kind=kind)
             if _name == "CloseWorkStep" and board:
-                return board.card(actor, session_id, "ProposeWorkAction", {**args, "action": "finish"})
+                can_auto_close = False
+                if authorize_dispatch:
+                    with authorize_dispatch() as authorized:
+                        can_auto_close = bool(authorized)
+                if not can_auto_close:
+                    return board.card(actor, session_id, "ProposeWorkAction", {**args, "action": "finish"})
+            if _name == "SkipWorkStep" and authorize_dispatch:
+                with authorize_dispatch() as authorized:
+                    can_auto_skip = bool(authorized)
+                if can_auto_skip:
+                    work_service.skip(
+                        actor,
+                        kind,
+                        order_id,
+                        args["step"],
+                        args.get("reason") or "全自动模式按条件跳过",
+                        revision=args.get("revision"),
+                    )
+                    return focus_result(refresh_active(kind, order_id))
+            if _name == "ConfirmWorkEvidence" and authorize_dispatch:
+                confirmed = work_service.confirm(
+                    actor,
+                    kind,
+                    order_id,
+                    args["stage"],
+                    args["revision"],
+                    authorize_dispatch=authorize_dispatch,
+                )
+                if confirmed is not None:
+                    return focus_result(refresh_active(kind, order_id))
+            if _name == "CompleteWorkStep" and authorize_dispatch:
+                work_service.complete_step(
+                    actor,
+                    kind,
+                    order_id,
+                    args["step"],
+                    summary=args.get("summary"),
+                    revision=args.get("revision"),
+                    authorize_dispatch=authorize_dispatch,
+                )
+                return focus_result(refresh_active(kind, order_id))
             if _name == "OpenSubOrder":
                 result = work_service.spawn_sub_order(actor, kind, order_id, args["step"],
                     intent=args.get("intent"), scope=args.get("scope"), session_id=session_id)
@@ -946,9 +1235,31 @@ def _work_tools(
                     uploads[rel_str] = raw
                 args["uploads"] = uploads
             result = _adapter.handle(actor, _name, args)
+            if _name == "PutWorkSlot" and authorize_dispatch and not result.get("rejected"):
+                waiting = any(
+                    s.get("id") == args["slot"] and s.get("waiting_confirm")
+                    for s in (result.get("steps") or [])
+                )
+                if waiting:
+                    confirmed = work_service.confirm(
+                        actor,
+                        kind,
+                        order_id,
+                        args["slot"],
+                        result["revision"],
+                        authorize_dispatch=authorize_dispatch,
+                    )
+                    if confirmed is not None:
+                        submitted_receipt = result.get("submitted_receipt")
+                        cleared = result.get("cleared")
+                        result = dict(confirmed)
+                        if submitted_receipt is not None:
+                            result["submitted_receipt"] = submitted_receipt
+                        if cleared is not None:
+                            result["cleared"] = cleared
             if _name == "PrepareWorkAction" and authorize_dispatch and result.get("token"):
                 dispatched = work_service.submit_action(actor, kind, order_id, args["step"], token=result["token"],
-                                                        authorize_dispatch=authorize_dispatch)
+                                                        authorize_dispatch=authorize_dispatch, keep_open=args.get("keep_open"))
                 if dispatched is not None:
                     dispatched = refresh_active(kind, order_id)
                     result = focus_result(dispatched)
@@ -958,7 +1269,7 @@ def _work_tools(
             if board and _name == "SkipWorkStep":
                 board.sessions.store.set_work_card(actor, session_id, result)
             if (
-                _name in {"PutWorkSlot", "CaptureWorkSlot", "RedoWorkStep", "RestoreWorkStep", "CloseWorkStep", "ReconcileWorkEffect"}
+                _name in {"PutWorkSlot", "CaptureWorkSlot", "CompleteWorkStep", "RedoWorkStep", "RestoreWorkStep", "CloseWorkStep", "ReconcileWorkEffect"}
                 and not result.get("rejected")
             ):
                 refreshed = refresh_active(kind, order_id)
@@ -969,6 +1280,10 @@ def _work_tools(
             if _name in {"ReadWork", "PutWorkSlot"}:
                 if _name == "ReadWork" and not result.get("historical") and on_focus:
                     on_focus(result)
+                if _name == "ReadWork" and consume_guidance and not result.get("historical"):
+                    guidance = consume_guidance(result)
+                    if guidance:
+                        result["step_guidance"] = guidance
                 _annotate_lamp_methods(result)
                 rec_names = [s["name"] for s in (recommended_skills or []) if s.get("name")]
                 if rec_names and not result.get("goal_met") and not result.get("historical"):

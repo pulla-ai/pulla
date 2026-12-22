@@ -437,8 +437,55 @@ def bash_auto_allowed(command: str) -> bool:
     return False
 
 
-def _apply_policy(decision: ToolDecision, user_policy: str | None) -> ToolDecision:
-    if user_policy == "confirm" and decision.action == "allow":
+_FULL_AUTO_HARD_DENIED_CMDS = frozenset({
+    "env", "printenv", "unset",
+    "sudo", "su", "mkfs", "dd",
+})
+_FULL_AUTO_SUBSHELL_DENIED_RE = re.compile(
+    r"(?:\$\(|`)\s*(?:env|printenv|sudo|su)\b",
+    re.I,
+)
+
+
+def _full_auto_bash_denied(command: str, *, allow_cd_outside: bool = False) -> str | None:
+    text = (command or "").strip()
+    if not text:
+        return "缺少命令"
+    if _FULL_AUTO_SUBSHELL_DENIED_RE.search(text):
+        return "这条命令不允许执行"
+    for cmd, args in _iter_command_positions(text):
+        if cmd in _FULL_AUTO_HARD_DENIED_CMDS:
+            return "这条命令不允许执行"
+        if cmd == "set" and not any(a.startswith(("-", "+")) for a in args):
+            return "这条命令不允许执行"
+        if cmd == "export" and (not args or any(a == "-p" for a in args) or not any("=" in a for a in args)):
+            return "这条命令不允许执行"
+        if cmd == "rm" and any(a == "/" for a in args):
+            return "这条命令不允许执行"
+    if not allow_cd_outside:
+        eff_cwd = ""
+        stack: list[str] = []
+        for kind, stmt in _iter_shell_events(text):
+            if kind == "push":
+                stack.append(eff_cwd)
+                continue
+            if kind == "pop":
+                if stack:
+                    eff_cwd = stack.pop()
+                continue
+            cd_target = _parse_cd_target(stmt)
+            if cd_target is not None:
+                if not cd_target or cd_target == "-" or cd_target.startswith(("/", "\\", "~")) or _WIN_DRIVE_RE.match(cd_target):
+                    return "不能离开本会话工作目录"
+                norm = posixpath.normpath(posixpath.join(eff_cwd or ".", cd_target.replace("\\", "/")))
+                if norm == ".." or norm.startswith("../"):
+                    return "不能离开本会话工作目录"
+                eff_cwd = "" if norm == "." else norm
+    return None
+
+
+def _apply_policy(decision: ToolDecision, user_policy: str | None, *, full_auto: bool = False) -> ToolDecision:
+    if not full_auto and user_policy == "confirm" and decision.action == "allow":
         return ToolDecision("confirm", "按你的设置，使用前需要确认")
     return decision
 
@@ -686,6 +733,28 @@ def _outside_shell_path(command: str, roots: SandboxRoots) -> bool:
     return False
 
 
+_MGMT_READ_ACTIONS = frozenset({
+    "list",
+    "get",
+    "get_overview",
+    "runs",
+    "list_submissions",
+    "inspect_mcp_source",
+    "list_accounts",
+    "list_groups",
+})
+_MGMT_EXPLICIT_CONFIRM_ACTIONS = frozenset({
+    "update_account",
+    "delete",
+    "delete_system",
+    "set_execution_policy",
+    "publish",
+    "set_access",
+    "set_mandatory",
+    "update_group",
+})
+
+
 def session_allow_key(name: str, arguments: dict | None = None) -> str:
     """Scoped allow key: Bash is always scoped to its command pattern, never blanket 'Bash'."""
     from pulla.harness.tools_catalog import command_pattern, short_name as _short
@@ -697,6 +766,10 @@ def session_allow_key(name: str, arguments: dict | None = None) -> str:
     if short == "Bash":
         pat = command_pattern(name, arguments or {})
         return f"cmd:Bash:{pat}"
+    if short in {"ManageMyWorkspace", "ManageEnterprise"}:
+        mod = str((arguments or {}).get("module") or "").strip().lower()
+        act = str((arguments or {}).get("action") or "").strip().lower()
+        return f"mgmt:{short}:{mod}:{act}"
     return short
 
 
@@ -722,17 +795,18 @@ def decide_tool(
     short = name.removeprefix("mcp__pulla__")
     args = arguments or {}
     strict = permission_level == "strict"
+    full_auto = permission_level == "full_auto"
     automatic = permission_level in {"permissive", "full_auto"}
     user_policy = policy_for(name, tool_policy)
     if user_policy == "deny":
-        return _apply_policy(ToolDecision("deny", "你已关闭这个工具"), user_policy)
+        return _apply_policy(ToolDecision("deny", "你已关闭这个工具"), user_policy, full_auto=full_auto)
     if short.startswith("mcp__"):
         if enterprise_readonly:
-            return _apply_policy(ToolDecision("allow", "已授权的只读 MCP", auto=True), user_policy)
+            return _apply_policy(ToolDecision("allow", "已授权的只读 MCP", auto=True), user_policy, full_auto=full_auto)
         if strict:
             return ToolDecision("confirm", "逐步确认模式下使用写入工具需要确认", explicit_confirm=True)
         if automatic or name in session_allows or short in session_allows:
-            return _apply_policy(ToolDecision("allow", "已授权的 MCP 工具", auto=True), user_policy)
+            return _apply_policy(ToolDecision("allow", "已授权的 MCP 工具", auto=True), user_policy, full_auto=full_auto)
         return ToolDecision("confirm", "此 MCP 工具可能修改数据，请确认")
     if short == "RequestFileAccess":
         if file_access is not None:
@@ -745,6 +819,10 @@ def decide_tool(
                         "deny",
                         f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料",
                     )
+                if full_auto and mode == "write":
+                    return ToolDecision("deny", "不允许写入会话目录之外的路径")
+        if full_auto:
+            return ToolDecision("allow", "全自动模式自动放行", auto=True)
         src = str(args.get("source") or "").strip() or "其他位置"
         sub = str(args.get("path") or "").strip()
         why = str(args.get("reason") or "").strip()
@@ -756,7 +834,7 @@ def decide_tool(
     if short in {"Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS", "ReadWorkspaceFile", "WriteWorkspaceFile", "ListWorkspace"}:
         is_write = short in {"Write", "Edit", "MultiEdit", "NotebookEdit", "WriteWorkspaceFile"}
         if not allow_fs and is_write:
-            return _apply_policy(ToolDecision("deny", "当前会话不能写入通用文件系统"), user_policy)
+            return _apply_policy(ToolDecision("deny", "当前会话不能写入通用文件系统"), user_policy, full_auto=full_auto)
         if file_access is not None:
             needed = file_access.needs(name, args)
             for target, mode in needed:
@@ -765,35 +843,37 @@ def decide_tool(
                         "deny",
                         f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料",
                     )
-            if needed:
+                if full_auto and mode == "write":
+                    return ToolDecision("deny", "不允许写入会话目录之外的路径")
+            if needed and not full_auto:
                 return ToolDecision("confirm", "访问会话目录之外的文件需要授权", explicit_confirm=True)
-        else:
+        elif not (full_auto and not is_write):
             for raw in extract_paths(args):
                 path = resolve_in_workspace(raw, roots)
                 if path is None:
-                    return _apply_policy(ToolDecision("deny", "无法解析路径"), user_policy)
+                    return _apply_policy(ToolDecision("deny", "无法解析路径"), user_policy, full_auto=full_auto)
                 if any(_is_relative_to(path, ro) for ro in roots.readonly):
                     if is_write:
-                        return _apply_policy(ToolDecision("deny", "shared/ 是个人跨会话资料库，会话里只读"), user_policy)
+                        return _apply_policy(ToolDecision("deny", "shared/ 是个人跨会话资料库，会话里只读"), user_policy, full_auto=full_auto)
                     return ToolDecision("confirm", "读取个人共享文件需要授权", explicit_confirm=True)
                 reason = path_forbidden(path, roots)
                 if reason:
-                    return _apply_policy(ToolDecision("deny", reason), user_policy)
+                    return _apply_policy(ToolDecision("deny", reason), user_policy, full_auto=full_auto)
         if not is_write:
-            return _apply_policy(ToolDecision("allow", "读和搜索自动放行", auto=True), user_policy)
+            return _apply_policy(ToolDecision("allow", "读和搜索自动放行", auto=True), user_policy, full_auto=full_auto)
         if permission_level == "strict":
             return ToolDecision("confirm", "逐步确认模式下写入需要确认", explicit_confirm=True)
-        return _apply_policy(ToolDecision("allow", "工作目录内写入自动放行", auto=True), user_policy)
+        return _apply_policy(ToolDecision("allow", "工作目录内写入自动放行", auto=True), user_policy, full_auto=full_auto)
 
     if short in {"Bash", "BashOutput", "KillShell"}:
         if not allow_bash:
-            return _apply_policy(ToolDecision("deny", "当前会话未开放命令执行"), user_policy)
+            return _apply_policy(ToolDecision("deny", "当前会话未开放命令执行"), user_policy, full_auto=full_auto)
         if strict and short != "Bash":
             return ToolDecision("confirm", "逐步确认模式下使用命令需要确认", explicit_confirm=True)
         if short != "Bash":
-            if name in session_allows or short in session_allows:
-                return ToolDecision("allow", "本会话已允许", auto=True)
-            return _apply_policy(ToolDecision("confirm", "需要确认后才能查看或停止命令"), user_policy)
+            if automatic or name in session_allows or short in session_allows:
+                return _apply_policy(ToolDecision("allow", "本会话已允许", auto=True), user_policy, full_auto=full_auto)
+            return _apply_policy(ToolDecision("confirm", "需要确认后才能查看或停止命令"), user_policy, full_auto=full_auto)
         command = bash_command(args)
         if container_envelope and _LOOPBACK_HOST_PROBE_RE.search(command):
             return _apply_policy(
@@ -802,14 +882,29 @@ def decide_tool(
                     "容器隔离环境禁止探测本机或宿主机回环地址（127.0.0.1 / localhost / host.docker.internal），请勿访问宿主服务，改用当前工作区文件或内置工具。",
                 ),
                 user_policy,
+                full_auto=full_auto,
             )
+        if not container_envelope and _bash_writes_outside_workspace(command, roots):
+            return _apply_policy(ToolDecision("deny", "不允许写入会话目录之外的路径"), user_policy, full_auto=full_auto)
+        if full_auto:
+            hard_denied = _full_auto_bash_denied(command, allow_cd_outside=file_access is not None)
+            if hard_denied:
+                return _apply_policy(ToolDecision("deny", hard_denied), user_policy, full_auto=True)
+            if file_access is not None:
+                for target, mode in file_access.needs(name, args):
+                    if file_access.is_denied(target, mode):
+                        return ToolDecision(
+                            "deny",
+                            f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料",
+                        )
+                    if mode == "write":
+                        return ToolDecision("deny", "不允许写入会话目录之外的路径")
+            return _apply_policy(ToolDecision("allow", "全自动模式", auto=True), user_policy, full_auto=True)
         denied = bash_denied(command, container_envelope=container_envelope)
         if file_access is not None and denied == "不能离开本会话工作目录":
             denied = None  # Directory grants and Landlock enforce the actual I/O.
         if denied and ("密钥" in denied or "敏感" in denied or "离开" in denied):
-            return _apply_policy(ToolDecision("deny", denied), user_policy)
-        if not container_envelope and _bash_writes_outside_workspace(command, roots):
-            return _apply_policy(ToolDecision("deny", "不允许写入会话目录之外的路径"), user_policy)
+            return _apply_policy(ToolDecision("deny", denied), user_policy, full_auto=full_auto)
         explicit_confirm = bash_requires_explicit_confirm(
             command,
             container_envelope=container_envelope,
@@ -841,24 +936,26 @@ def decide_tool(
                 return ToolDecision("allow", "本会话已允许同类命令", auto=True)
         is_host_inline = (not container_envelope) and bool(_HOST_INLINE_SCRIPT_BASH.search(command))
         if automatic:
-            if is_host_inline and permission_level != "full_auto":
+            if is_host_inline:
                 return _apply_policy(
                     ToolDecision("confirm", "本机模式下执行脚本需要确认；选「本会话都允许」后本会话同类命令不再逐条询问"),
                     user_policy,
+                    full_auto=full_auto,
                 )
-            return _apply_policy(ToolDecision("allow", "宽松模式", auto=True), user_policy)
+            return _apply_policy(ToolDecision("allow", "宽松模式", auto=True), user_policy, full_auto=full_auto)
         if container_envelope and is_public_net and not denied and not explicit_confirm:
             return _apply_policy(
                 ToolDecision("confirm", "涉及外部网络访问，请确认是否放行；选「本会话都允许」后本会话同类网络请求不再逐条询问"),
                 user_policy,
+                full_auto=full_auto,
             )
         # Container capability envelope: inside the isolated per-account Docker container,
         # local workspace commands (Python/Node/pipes/PDF/CSV tools) auto-run without nagging,
         # while network/env/localhost/traversal probes still require explicit human confirmation.
         if container_envelope and not denied and not explicit_confirm and permission_level != "strict":
-            return _apply_policy(ToolDecision("allow", "容器能力包络内工作区命令自动放行", auto=True), user_policy)
+            return _apply_policy(ToolDecision("allow", "容器能力包络内工作区命令自动放行", auto=True), user_policy, full_auto=full_auto)
         if bash_auto_allowed(command) and not explicit_confirm and permission_level != "strict":
-            return _apply_policy(ToolDecision("allow", "沙箱内安全清单", auto=True), user_policy)
+            return _apply_policy(ToolDecision("allow", "沙箱内安全清单", auto=True), user_policy, full_auto=full_auto)
         confirm_reason = denied or (
             "本机模式下执行脚本需要确认；选「本会话都允许」后本会话同类命令不再逐条询问"
             if is_host_inline
@@ -867,6 +964,28 @@ def decide_tool(
         return _apply_policy(
             ToolDecision("confirm", confirm_reason, explicit_confirm=bool(explicit_confirm)),
             user_policy,
+            full_auto=full_auto,
+        )
+
+    if short in {"ManageMyWorkspace", "ManageEnterprise"}:
+        mod = str(args.get("module") or "").strip().lower()
+        act = str(args.get("action") or "").strip().lower()
+        if act in _MGMT_READ_ACTIONS:
+            return _apply_policy(ToolDecision("allow", "管理模块只读查询", auto=True), user_policy, full_auto=full_auto)
+        if act in _MGMT_EXPLICIT_CONFIRM_ACTIONS or not act:
+            return ToolDecision(
+                "confirm",
+                f"高危管理操作（{mod or short}.{act or '?'}）必须由本人逐次确认",
+                explicit_confirm=True,
+            )
+        if not strict:
+            scoped = session_allow_key(name, args)
+            if scoped in session_allows:
+                return ToolDecision("allow", "本会话已允许同类管理操作", auto=True)
+        return ToolDecision(
+            "confirm",
+            f"管理变更操作（{mod or short}.{act}）需要你的确认",
+            explicit_confirm=strict,
         )
 
     browser_read = short == "Browser" and args.get("action") in {
@@ -886,7 +1005,7 @@ def decide_tool(
         return ToolDecision("allow", "本会话已允许", auto=True)
 
     if task_tool:
-        return _apply_policy(ToolDecision("allow", "原生子任务与后台任务", auto=True), user_policy)
+        return _apply_policy(ToolDecision("allow", "原生子任务与后台任务", auto=True), user_policy, full_auto=full_auto)
 
     if permission_level == "default" and (short in {"SearchWeb", "FetchWeb", "WebFetch", "WebSearch", "BrowserExecute"}
                                           or (short == "Browser" and not browser_read and args.get("action") != "handoff")):
@@ -895,7 +1014,7 @@ def decide_tool(
         return ToolDecision("confirm", "使用此工具需要确认")
 
     # Built-in in-process tools with no path (ListSkills, ReadSkill, template, work).
-    return _apply_policy(ToolDecision("allow", "会话内建工具", auto=True), user_policy)
+    return _apply_policy(ToolDecision("allow", "会话内建工具", auto=True), user_policy, full_auto=full_auto)
 
 
 def sandbox_settings(*, allow_bash: bool) -> dict:

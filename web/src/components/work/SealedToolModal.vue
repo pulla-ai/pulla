@@ -7,8 +7,8 @@ import { post } from "../../workApi";
 import ConnectorBinding from "../connectors/ConnectorBinding.vue";
 
 type Config = Record<string, any>;
-const props = defineProps<{ manage: boolean; tid: string; lamp: Config; priorSlots: Config[]; openingFields: Config[];
-  persist: (change: ConnectorBindingChange) => Promise<boolean> }>();
+const props = defineProps<{ manage: boolean; tid: string; lamp: Config; editingCap?: Config | null; priorSlots: Config[]; openingFields: Config[];
+  persist: (change: ConnectorBindingChange & { title?: string }) => Promise<boolean> }>();
 const emit = defineEmits<{ close: []; finished: [message: string]; mention: [text: string]; tested: []; busy: [value: boolean] }>();
 const tab = ref<"catalog" | "quick">("catalog");
 const systems = ref<System[]>([]), cid = ref(""), title = ref(""), input = ref("");
@@ -22,7 +22,8 @@ onMounted(async () => {
   try {
     const data = await request<Directory>("/api/connectors?catalog=1");
     systems.value = data.connectors;
-    cid.value = data.connectors.find(s => props.lamp.connector_tool?.startsWith(s.slug + "."))?.id || data.connectors[0]?.id || "";
+    const targetTool = props.editingCap?.connector_tool || "";
+    cid.value = data.connectors.find(s => targetTool.startsWith(s.slug + "."))?.id || data.connectors[0]?.id || "";
   } catch (e) { error.value = e instanceof Error ? e.message : String(e); }
 });
 async function save() {
@@ -50,7 +51,8 @@ async function save() {
     const cap = created.value;
     const bindings = Object.fromEntries(cap.param_schema.map(f => [f.name, {from: "proposal"}]));
     const compiled = await post<Config>(path(cid.value, cap.name) + "/binding", {input_bindings: bindings});
-    if (!await props.persist({name: "connector." + props.lamp.id, spec: compiled.spec, output: compiled.default_output_file}))
+    const capHandler = props.editingCap?.handler || ("connector." + props.lamp.id + (props.lamp.capabilities?.length ? "." + cap.name.split(".").pop() : ""));
+    if (!await props.persist({name: capHandler, spec: compiled.spec, output: compiled.default_output_file, title: cap.title}))
       throw new Error(t("studio.tool.draftSaveFailed"));
     emit("finished", t("studio.tool.createdAndBound", { title: cap.title }));
   } catch (e) { error.value = (created.value ? t("studio.tool.savedToConnectorsPrefix") : "") + (e instanceof Error ? e.message : String(e)); }

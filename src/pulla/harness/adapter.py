@@ -21,9 +21,10 @@ TOOL_SPECS = {
     "ReadWork": "读取当前工单进度、缺项与可执行动作；传 revision 可读历史只读快照。压缩后先调此工具。",
     "PutWorkSlot": "向当前待办步骤交付真实原件（会话内优先传 workspace_files）。修改已交原件须先 ReadWork 核对并传当前 revision；submitted_receipt 仅证本次收件。可标 provisional=true + provisional_note；data 仅放一句 summary。外部接口不可用时也可直接交文件推进。",
     "SkipWorkStep": "提议跳过当前可选步骤（填 step、reason），须本人确认。",
-    "PrepareWorkAction": "按 proposal_schema 提交业务参数生成外部写入预览；按当前授权返回待确认预览或执行回执，回执未知时冻结并只读对账。",
-    "RefreshWorkSnapshot": "只读复查已完成的 capture 步骤（不替换原件、不改预览），用于交接或写入前核实现状。",
-    "CaptureWorkSlot": "调用当前节点绑定的外部接口读取数据并归档；不可用或超时时可自行解决并改用 PutWorkSlot 提交。",
+    "PrepareWorkAction": "按 proposal_schema 提交业务参数生成外部写入预览；多能力节点用 handler 指定能力；解封期间不限次数，传 keep_open=true 保持本步继续多次调用，最后传 keep_open=false 或调 CompleteWorkStep 结步。按当前授权返回待确认预览或执行回执，回执未知时冻结并只读对账。",
+    "RefreshWorkSnapshot": "只读复查已完成的 capture 步骤（不替换原件、不改预览），多能力节点可传 handler 指定。",
+    "CaptureWorkSlot": "调用当前节点绑定的外部接口读取数据并归档；多能力节点用 handler 指定能力；解封期间不限次数，传 keep_open=true 保持本步继续多次读取；不可用或超时时可自行解决并改用 PutWorkSlot 提交。",
+    "CompleteWorkStep": "在当前解封步骤已完成一次或多次外部能力调用后，结束本步骤并推进到下一步。",
     "ConfirmWorkEvidence": "请本人在右侧确认卡认可当前待确认内容。",
     "RedoWorkStep": "要求某一步重做。回执未知时先对账；下游已有真实外部写入时不能回退上游。",
     "CloseWorkStep": "仅向本人提议从指定 step 起移出后续步骤，须本人点击确认。",
@@ -156,11 +157,39 @@ class HarnessAdapter:
             return result | {"attention": focus(result), "rejected": False}
         if name == "RefreshWorkSnapshot":
             service.access.require_template_use(actor, kind)
-            return service.store(kind).refresh_snapshot(actor, order_id, arguments.get("step"))
+            return service.store(kind).refresh_snapshot(actor, order_id, arguments.get("step"), handler_name=arguments.get("handler"))
         if name == "CaptureWorkSlot":
-            return service.capture(actor, kind, order_id, arguments["step"], arguments.get("proposal"), revision=arguments.get("revision"))
+            return service.capture(
+                actor,
+                kind,
+                order_id,
+                arguments["step"],
+                arguments.get("proposal"),
+                revision=arguments.get("revision"),
+                handler_name=arguments.get("handler"),
+                keep_open=arguments.get("keep_open"),
+            )
         if name == "PrepareWorkAction":
-            return service.prepare_action(actor, kind, order_id, arguments["step"], arguments.get("proposal"), revision=arguments.get("revision"))
+            return service.prepare_action(
+                actor,
+                kind,
+                order_id,
+                arguments["step"],
+                arguments.get("proposal"),
+                revision=arguments.get("revision"),
+                handler_name=arguments.get("handler"),
+                keep_open=arguments.get("keep_open"),
+                allow_repeat=bool(arguments.get("allow_repeat")),
+            )
+        if name == "CompleteWorkStep":
+            return service.complete_step(
+                actor,
+                kind,
+                order_id,
+                arguments["step"],
+                summary=arguments.get("summary"),
+                revision=arguments.get("revision"),
+            )
         if name == "SkipWorkStep":
             view = service.read(actor, kind, order_id)
             if "SkipWorkStep" not in view["actions"] or view["actions"]["SkipWorkStep"]["step"] != arguments["step"]:

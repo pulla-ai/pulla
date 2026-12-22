@@ -142,13 +142,17 @@ class Store(RecordStore):
                 "at": completed[-1].get("at", "")} if completed else None
 
     @staticmethod
-    def action_details(handler, doc, step, prepared):
+    def action_details(handler, doc, step, prepared, *, handler_name: str | None = None, multi_cap: bool = False):
         identity = handler.action_identity(doc, prepared) if hasattr(handler, "action_identity") else prepared
-        return {"action_fingerprint": fingerprint([step, identity]),
-                "summary": " ".join(str(prepared.get("summary") or pack(identity)).split())[:200]}
+        fp_parts = [step, handler_name, identity] if (multi_cap and handler_name) else [step, identity]
+        return {"action_fingerprint": fingerprint(fp_parts),
+                "summary": " ".join(str(prepared.get("summary") or pack(identity)).split())[:200],
+                **({"handler_name": handler_name} if handler_name else {})}
 
     @staticmethod
-    def check_repeated_action(doc, step, details):
+    def check_repeated_action(doc, step, details, *, allow_repeat: bool = False):
+        if allow_repeat:
+            return
         for entry in doc["history"]:
             if (entry.get("step") == step and entry.get("completed")
                     and entry.get("action_fingerprint") == details["action_fingerprint"]):
@@ -474,8 +478,12 @@ class Store(RecordStore):
                 "detached_sub_orders": detached, "submitted_receipt": self._submission_receipt(doc, slot),
             }
 
-    def confirm(self, actor, order_id, stage, revision):
-        with self.tx() as db:
+    def confirm(self, actor, order_id, stage, revision, *, authorize_dispatch=None):
+        mode = "full_auto" if authorize_dispatch else "manual"
+        grant = authorize_dispatch() if authorize_dispatch else nullcontext(True)
+        with grant as authorized, self.tx() as db:
+            if not authorized:
+                return None
             doc = self.load(db, actor, order_id)
             line.require(doc, self.labels_for(doc), stage)
             if type(revision) is not int or revision != doc["revision"]:
@@ -484,7 +492,9 @@ class Store(RecordStore):
             if reviewed["slots"].get(stage) != doc["slots"].get(stage):
                 raise Conflict("卡上展示的内容已改变，请重新核对")
             line.confirm(doc, self.labels_for(doc), stage, actor)
-            self.save(db, doc, "user_confirmed", {"stage": stage, "by": actor, "confirmation_mode": "manual"})
+            if isinstance(doc["slots"].get(stage), dict):
+                doc["slots"][stage] = {**doc["slots"][stage], "confirmation_mode": mode}
+            self.save(db, doc, "user_confirmed", {"stage": stage, "by": actor, "confirmation_mode": mode})
             return self.render(doc)
 
     def skip(self, actor, order_id, step, reason=None, *, revision=None):
@@ -599,8 +609,11 @@ class Store(RecordStore):
                 row = db.execute("SELECT body FROM line_review WHERE work_id=? AND step=? AND revision=?",
                                  (oid, step, doc["revision"])).fetchone()
                 if row:
-                    prepared, saved_fp = self.unpack_review(row[0])
-                    rendered["preview"] = self.action_preview(doc, step, prepared, dispatch_fp=saved_fp)
+                    prepared, saved_fp, meta = self.unpack_review_meta(row[0])
+                    rendered["preview"] = self.action_preview(
+                        doc, step, prepared, dispatch_fp=saved_fp,
+                        handler_name=meta.get("handler_name"), keep_open=bool(meta.get("keep_open")),
+                    )
                     next(s for s in rendered["steps"] if s["id"] == step)["waiting_confirm"] = True
             return rendered
 
@@ -684,34 +697,57 @@ class Store(RecordStore):
         if inputs(doc) != inputs(original):
             raise Conflict("卡上展示的内容已改变，请重新核对")
 
-    @staticmethod
-    def unpack_review(raw) -> tuple[dict, str | None]:
+    _REVIEW_META_KEYS = ("_dispatch_fingerprint", "_handler_name", "_keep_open", "_allow_repeat")
+
+    @classmethod
+    def unpack_review_meta(cls, raw) -> tuple[dict, str | None, dict]:
         data = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
         if not isinstance(data, dict):
-            return {}, None
+            return {}, None, {}
         saved_fp = data.get("_dispatch_fingerprint")
-        if "_dispatch_fingerprint" in data:
-            clean = {k: v for k, v in data.items() if k != "_dispatch_fingerprint"}
-            return clean, str(saved_fp) if saved_fp is not None else None
-        return data, None
+        meta = {
+            "handler_name": data.get("_handler_name") or None,
+            "keep_open": bool(data.get("_keep_open")),
+            "allow_repeat": bool(data.get("_allow_repeat")),
+        }
+        clean = {k: v for k, v in data.items() if k not in cls._REVIEW_META_KEYS}
+        return clean, (str(saved_fp) if saved_fp is not None else None), meta
 
-    def _preview_token(self, doc, step, prepared, *, handler=None, dispatch_fp=None):
+    @classmethod
+    def unpack_review(cls, raw) -> tuple[dict, str | None]:
+        clean, saved_fp, _ = cls.unpack_review_meta(raw)
+        return clean, saved_fp
+
+    def _preview_token(self, doc, step, prepared, *, handler=None, dispatch_fp=None, handler_name=None):
         if dispatch_fp is None and handler is not None and hasattr(handler, "dispatch_fingerprint"):
             dispatch_fp = handler.dispatch_fingerprint(doc, prepared)
         parts = [doc["order_id"], step, prepared, doc["revision"]]
         if dispatch_fp is not None:
             parts.append(dispatch_fp)
+        pack_obj = self.pack_for(doc)
+        if handler_name and len(pack_obj.action_handlers(step)) > 1:
+            parts.append(handler_name)
         return fingerprint(parts)
 
-    def remember_review(self, db, doc, step, result, *, dispatch_fp=None):
-        stored_body = {**result, "_dispatch_fingerprint": dispatch_fp} if dispatch_fp is not None else result
+    def remember_review(
+        self, db, doc, step, result, *, dispatch_fp=None, handler_name=None, keep_open: bool = False, allow_repeat: bool = False
+    ):
+        stored_body = dict(result)
+        if dispatch_fp is not None:
+            stored_body["_dispatch_fingerprint"] = dispatch_fp
+        if handler_name:
+            stored_body["_handler_name"] = handler_name
+        if keep_open:
+            stored_body["_keep_open"] = True
+        if allow_repeat:
+            stored_body["_allow_repeat"] = True
         db.execute(
             "INSERT INTO line_review(work_id,step,revision,body) VALUES(?,?,?,?) ON CONFLICT(work_id,step) DO UPDATE SET revision=excluded.revision,body=excluded.body",
             (doc["order_id"], step, doc["revision"], pack(stored_body)),
         )
         return result
 
-    def prepared_with_fingerprint(self, db, doc, step):
+    def prepared_with_meta(self, db, doc, step):
         row = db.execute(
             "SELECT revision,body FROM line_review WHERE work_id=? AND step=?",
             (doc["order_id"], step),
@@ -721,7 +757,11 @@ class Store(RecordStore):
         if row[0] != doc["revision"]:
             raise Conflict("确认卡已更新，请重新准备")
         self.same_inputs(doc, archive.document_at(db, doc, row[0]), step)
-        return self.unpack_review(row[1])
+        return self.unpack_review_meta(row[1])
+
+    def prepared_with_fingerprint(self, db, doc, step):
+        clean, saved_fp, _ = self.prepared_with_meta(db, doc, step)
+        return clean, saved_fp
 
     def prepared(self, db, doc, step):
         return self.prepared_with_fingerprint(db, doc, step)[0]
@@ -738,7 +778,36 @@ class Store(RecordStore):
                             inline_files.setdefault(sid, {})[fn] = self.blob(db, doc, sha)
         return inline_files
 
-    def capture(self, actor, order_id, step, proposal=None, *, revision=None):
+    @staticmethod
+    def _merge_files(existing_files: list[dict], new_files: list[dict]) -> list[dict]:
+        merged = [dict(f) for f in (existing_files or ()) if isinstance(f, dict)]
+        seen_pairs = {(f.get("filename"), f.get("sha256")) for f in merged}
+        used_names = {f.get("filename") for f in merged if f.get("filename")}
+        for raw in new_files or ():
+            if not isinstance(raw, dict):
+                continue
+            item = dict(raw)
+            pair = (item.get("filename"), item.get("sha256"))
+            if pair in seen_pairs:
+                continue
+            fname = str(item.get("filename") or "")
+            if fname and fname in used_names:
+                p = PurePosixPath(fname)
+                stem, suffix = p.stem, p.suffix
+                idx = 2
+                cand = f"{stem}-{idx}{suffix}"
+                while cand in used_names:
+                    idx += 1
+                    cand = f"{stem}-{idx}{suffix}"
+                item["filename"] = cand
+                fname = cand
+            if fname:
+                used_names.add(fname)
+            seen_pairs.add((item.get("filename"), item.get("sha256")))
+            merged.append(item)
+        return merged
+
+    def capture(self, actor, order_id, step, proposal=None, *, revision=None, handler_name: str | None = None, keep_open: bool | None = None):
         """The work order itself records a fact from an external system outside the write tx."""
         with self.tx(False) as db:
             doc = self.load(db, actor, order_id)
@@ -746,13 +815,16 @@ class Store(RecordStore):
             if line.current(doc) != step:
                 raise Conflict("只能读取当前待办节点")
             pack_obj = self.pack_for(doc)
-            handler = pack_obj.captures.get(step)
+            resolved_name, handler = pack_obj.resolve_capture(step, handler_name)
             if handler is None:
                 raise Conflict("此步骤不是由工单读取的事实")
             line.require(doc, pack_obj.labels(), step)
             base_revision = doc["revision"]
-            expected_files = pack_obj.slot(step).expected_files
+            slot_spec = pack_obj.slot(step)
+            expected_files = slot_spec.expected_files
             inline_files = self._preload_inline_files(db, doc, handler)
+            default_open = len(slot_spec.bound_capabilities()) > 1
+            cap_title = pack_obj.capability_title(step, resolved_name or "", handler)
         ctx = (
             handler.blob_context(None, inline_files, output=(step, expected_files))
             if hasattr(handler, "blob_context")
@@ -762,16 +834,19 @@ class Store(RecordStore):
             data = handler.capture(doc, proposal) if proposal and hasattr(handler, "resolve_inputs") else handler.capture(doc)
         from pulla.work.file_contract import require_capture_data
         require_capture_data(data)
+        stay_open = default_open if keep_open is None else bool(keep_open)
         with self.tx() as db:
             fresh = self.load(db, actor, order_id)
             if fresh["revision"] != base_revision or line.current(fresh) != step:
                 raise Conflict("工单在读取期间已更新，请重新读取")
-            view = self._save_captured(db, fresh, step, data)
+            view = self._save_captured(
+                db, fresh, step, data, handler_name=resolved_name, capability_title=cap_title, keep_open=stay_open
+            )
             return view | {"submitted_receipt": self._submission_receipt(fresh, step)}
 
-    def capture_in(self, db, doc, step, proposal=None):
+    def capture_in(self, db, doc, step, proposal=None, *, handler_name: str | None = None, keep_open: bool = False):
         pack_obj = self.pack_for(doc)
-        handler = pack_obj.captures.get(step)
+        resolved_name, handler = pack_obj.resolve_capture(step, handler_name)
         if handler is None:
             raise Conflict("此步骤不是由工单读取的事实")
         line.require(doc, pack_obj.labels(), step)
@@ -780,33 +855,54 @@ class Store(RecordStore):
             data = handler.capture(doc, proposal) if proposal and hasattr(handler, "resolve_inputs") else handler.capture(doc)
         from pulla.work.file_contract import require_capture_data
         require_capture_data(data)
-        return self._save_captured(db, doc, step, data)
+        cap_title = pack_obj.capability_title(step, resolved_name or "", handler)
+        return self._save_captured(
+            db, doc, step, data, handler_name=resolved_name, capability_title=cap_title, keep_open=keep_open
+        )
 
-    def _save_captured(self, db, doc, step, data):
+    def _save_captured(self, db, doc, step, data, *, handler_name=None, capability_title="", keep_open: bool = False):
         pack_obj = self.pack_for(doc)
         before = doc["slots"].get(step)
         data, files = self._receipt_files(db, doc, step, data)
-        if (before and before.get("provenance") == "system_issued"
+        prior_open = isinstance(before, dict) and bool(before.get("_open"))
+        if (not prior_open and not keep_open and before and before.get("provenance") == "system_issued"
                 and before.get("data") == data and before.get("files") == files):
             return self.render(doc)
         stamp = now()
-        value = {"data": data, "files": files, "provenance": "system_issued",
+        prior_execs = list(before.get("executions") or ()) if prior_open else []
+        exec_entry = {
+            "handler": handler_name or pack_obj.slot(step).handler,
+            "capability_title": capability_title or handler_name or "",
+            "kind": "capture",
+            "status": "done",
+            "recorded_at": stamp,
+            "files": [{"filename": f["filename"], "sha256": f["sha256"]} for f in files if f.get("filename")],
+        }
+        merged_files = self._merge_files(before.get("files") or [], files) if prior_open else files
+        executions = [*prior_execs, exec_entry] if (prior_open or keep_open) else []
+        value = {"data": data, "files": merged_files, "provenance": "system_issued",
                  "captured_at": stamp, "snapshot_version": policy.snapshot_version(data),
                  "recorded_at": stamp, "recorded_revision": doc["revision"] + 1}
+        if executions:
+            value["executions"] = executions
+        if keep_open:
+            value["_open"] = True
         cleared = line.put(doc, pack_obj.labels(), step, value)
         if before != value:
             self.save(db, doc, "slot_changed", {
                 "stage": step, "result": data, "cleared": cleared, **policy.evidence_metadata(value),
                 "provenance": "system_issued", "slot_kind": "capture", "fallback": False,
+                **({"handler_name": handler_name} if handler_name else {}),
+                **({"keep_open": True} if keep_open else {}),
             })
         return self.render(doc)
 
-    def refresh_snapshot(self, actor, order_id, step):
+    def refresh_snapshot(self, actor, order_id, step, *, handler_name: str | None = None):
         """Re-read a bound source for comparison, without reopening or editing the order."""
         with self.tx(False) as db:
             doc = self.load(db, actor, order_id)
             pack_obj = self.pack_for(doc)
-            handler = pack_obj.captures.get(step)
+            _, handler = pack_obj.resolve_capture(step, handler_name)
             slot = doc["slots"].get(step) or {}
             if (not handler or slot.get("provenance") != "system_issued"
                     or line.states(doc).get(step) != line.DONE):
@@ -827,14 +923,16 @@ class Store(RecordStore):
                 "evidence": data, "archived": False, "original": policy.evidence_metadata(slot),
                 "notice": "仅本次只读复查，原件和预览未变。若依据改变，先核实再办理。"}
 
-    def current_snapshot(self, doc, step):
-        return preview.current_snapshot(self.pack_for(doc), doc, step)
+    def current_snapshot(self, doc, step, *, handler_name: str | None = None):
+        return preview.current_snapshot(self.pack_for(doc), doc, step, handler_name=handler_name)
 
-    def action_preview(self, doc, step, prepared, *, dispatch_fp=None):
-        prepared, embedded_fp = self.unpack_review(prepared)
+    def action_preview(self, doc, step, prepared, *, dispatch_fp=None, handler_name=None, keep_open: bool = False):
+        prepared, embedded_fp, embedded_meta = self.unpack_review_meta(prepared)
+        handler_name = handler_name or embedded_meta.get("handler_name")
+        keep_open = bool(keep_open or embedded_meta.get("keep_open"))
         pack_obj = self.pack_for(doc)
-        handler = pack_obj.actions.get(step)
-        source = preview.snapshot_slot(pack_obj, doc, step) or {}
+        resolved_name, handler = pack_obj.resolve_action(step, handler_name)
+        source = preview.snapshot_slot(pack_obj, doc, step, handler_name=resolved_name) or {}
         labels = pack_obj.labels()
         raw_sources = prepared.get("field_sources") if isinstance(prepared, dict) else None
         parameter_sources = {}
@@ -850,54 +948,106 @@ class Store(RecordStore):
         result = {
             "step": step,
             "prepared": prepared,
-            "target": preview.action_target(pack_obj, step, prepared),
+            "target": preview.action_target(pack_obj, step, prepared, handler_name=resolved_name),
             "current_snapshot": source.get("data"),
             "snapshot_metadata": policy.evidence_metadata(source),
             "prior_executions": self.prior_executions(doc, step),
             "order_revision": doc["revision"],
-            "token": self._preview_token(doc, step, prepared, handler=handler, dispatch_fp=effective_fp),
+            "token": self._preview_token(
+                doc, step, prepared, handler=handler, dispatch_fp=effective_fp, handler_name=resolved_name
+            ),
         }
+        if resolved_name and len(pack_obj.slot(step).bound_capabilities()) > 1:
+            result["handler"] = resolved_name
+            result["capability_title"] = pack_obj.capability_title(step, resolved_name, handler)
+        if keep_open:
+            result["keep_open"] = True
         if parameter_sources:
             result["parameter_sources"] = parameter_sources
         return result
 
-    def prepare_action(self, actor, order_id, step, proposal, *, editing_token=None, revision=None):
+    def prepare_action(
+        self,
+        actor,
+        order_id,
+        step,
+        proposal,
+        *,
+        editing_token=None,
+        revision=None,
+        handler_name: str | None = None,
+        keep_open: bool | None = None,
+        allow_repeat: bool = False,
+    ):
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
             self._check_revision(doc, revision)
             pack_obj = self.pack_for(doc)
-            handler = pack_obj.actions.get(step)
+            slot_spec = pack_obj.slot(step)
+            if editing_token is not None and not handler_name:
+                try:
+                    _, _, prev_meta = self.prepared_with_meta(db, doc, step)
+                    handler_name = prev_meta.get("handler_name")
+                    if keep_open is None and prev_meta.get("keep_open"):
+                        keep_open = True
+                except Conflict:
+                    pass
+            resolved_name, handler = pack_obj.resolve_action(step, handler_name)
             if handler is None:
                 raise Conflict("此步骤不是由工单执行的对外动作")
             line.require(doc, pack_obj.labels(), step)
             if line.current(doc) != step:
                 raise Conflict("只能准备当前待办动作")
             if editing_token is not None and (editing_token or "param_schema" in getattr(handler, "spec", {})):
-                previous, saved_fp = self.prepared_with_fingerprint(db, doc, step)
+                previous, saved_fp, prev_meta = self.prepared_with_meta(db, doc, step)
                 current_fp = handler.dispatch_fingerprint(doc, previous) if hasattr(handler, "dispatch_fingerprint") else None
                 if saved_fp is not None and current_fp is not None and saved_fp != current_fp:
                     raise Conflict("目标系统配置已变更，原预览已失效，请重新生成预览并核对")
-                if editing_token != self._preview_token(doc, step, previous, handler=handler, dispatch_fp=saved_fp):
+                if editing_token != self._preview_token(
+                    doc, step, previous, handler=handler, dispatch_fp=saved_fp, handler_name=prev_meta.get("handler_name")
+                ):
                     raise Conflict("确认卡与当前预览不同，请重新核对后修改")
-            ctx = handler.blob_context(lambda sha: self.blob(db, doc, sha), output=(step, pack_obj.slot(step).expected_files)) if hasattr(handler, "blob_context") else nullcontext()
+            ctx = handler.blob_context(lambda sha: self.blob(db, doc, sha), output=(step, slot_spec.expected_files)) if hasattr(handler, "blob_context") else nullcontext()
             with ctx:
                 prepared = handler.prepare(doc, dict(proposal or {}))
             dispatch_fp = handler.dispatch_fingerprint(doc, prepared) if hasattr(handler, "dispatch_fingerprint") else None
-            self.check_repeated_action(doc, step, self.action_details(handler, doc, step, prepared))
-            self.save(db, doc, "action_prepared", {"stage": step})
-            self.remember_review(db, doc, step, prepared, dispatch_fp=dispatch_fp)
+            multi_cap = len(slot_spec.bound_capabilities()) > 1
+            stay_open = multi_cap if keep_open is None else bool(keep_open)
+            details = self.action_details(handler, doc, step, prepared, handler_name=resolved_name, multi_cap=multi_cap)
+            self.check_repeated_action(doc, step, details, allow_repeat=allow_repeat)
+            self.save(db, doc, "action_prepared", {"stage": step, **({"handler_name": resolved_name} if multi_cap and resolved_name else {})})
+            self.remember_review(
+                db,
+                doc,
+                step,
+                prepared,
+                dispatch_fp=dispatch_fp,
+                handler_name=resolved_name if multi_cap else None,
+                keep_open=stay_open,
+                allow_repeat=allow_repeat,
+            )
             return {
                 "order_id": doc["order_id"],
                 "revision": doc["revision"],
-                **self.action_preview(doc, step, prepared, dispatch_fp=dispatch_fp),
+                **self.action_preview(doc, step, prepared, dispatch_fp=dispatch_fp, handler_name=resolved_name, keep_open=stay_open),
             }
 
-    def submit_action(self, actor, order_id, step, *, token=None, user_confirmed=False, authorize_dispatch=None):
+    def submit_action(
+        self,
+        actor,
+        order_id,
+        step,
+        *,
+        token=None,
+        user_confirmed=False,
+        authorize_dispatch=None,
+        keep_open: bool | None = None,
+    ):
         """Keep the checked target stable across the transaction and the external call."""
         with ExitStack() as dispatch:
-            return self._dispatch(dispatch, actor, order_id, step, token, user_confirmed, authorize_dispatch)
+            return self._dispatch(dispatch, actor, order_id, step, token, user_confirmed, authorize_dispatch, keep_open=keep_open)
 
-    def _dispatch(self, dispatch, actor, order_id, step, token, user_confirmed, authorize_dispatch):
+    def _dispatch(self, dispatch, actor, order_id, step, token, user_confirmed, authorize_dispatch, *, keep_open: bool | None = None):
         if authorize_dispatch is None and not user_confirmed:
             raise Conflict("需要本人在确认卡上提交")
         mode = "full_auto" if authorize_dispatch else "manual"
@@ -908,17 +1058,20 @@ class Store(RecordStore):
                 return None  # The preview is still available for manual submission.
             doc = self.load(db, actor, order_id)
             pack_obj = self.pack_for(doc)
-            handler = pack_obj.actions.get(step)
+            slot_spec = pack_obj.slot(step)
+            line.require(doc, pack_obj.labels(), step)
+            prepared, saved_fp, review_meta = self.prepared_with_meta(db, doc, step)
+            resolved_name, handler = pack_obj.resolve_action(step, review_meta.get("handler_name"))
             if handler is None:
                 raise Conflict("此步骤不是由工单执行的对外动作")
-            line.require(doc, pack_obj.labels(), step)
-            prepared, saved_fp = self.prepared_with_fingerprint(db, doc, step)
             if hasattr(handler, "pin_dispatch"):
                 dispatch.enter_context(handler.pin_dispatch())
             current_fp = handler.dispatch_fingerprint(doc, prepared) if hasattr(handler, "dispatch_fingerprint") else None
             if saved_fp is not None and current_fp is not None and saved_fp != current_fp:
                 raise Conflict("目标系统配置已变更，原预览已失效，请重新生成预览并核对")
-            expected = self._preview_token(doc, step, prepared, handler=handler, dispatch_fp=current_fp)
+            expected = self._preview_token(
+                doc, step, prepared, handler=handler, dispatch_fp=current_fp, handler_name=resolved_name
+            )
             if token != expected:
                 raise Conflict("确认卡与当前预览不同，请重新准备")
             execute = handler.execute
@@ -926,28 +1079,38 @@ class Store(RecordStore):
                 execute = handler.bind_execute(doc)
             elif hasattr(handler, "check_environment"):
                 handler.check_environment()
-            details = self.action_details(handler, doc, step, prepared)
-            self.check_repeated_action(doc, step, details)
+            multi_cap = len(slot_spec.bound_capabilities()) > 1
+            stay_open = review_meta.get("keep_open", False) if keep_open is None else bool(keep_open)
+            allow_repeat = bool(review_meta.get("allow_repeat"))
+            details = self.action_details(handler, doc, step, prepared, handler_name=resolved_name, multi_cap=multi_cap)
+            self.check_repeated_action(doc, step, details, allow_repeat=allow_repeat)
             request = str(uuid4())
             line.begin(doc, pack_obj.labels(), step, request, sent_at=now())
             doc["pending"].update(confirmation)
+            if resolved_name:
+                doc["pending"]["handler_name"] = resolved_name
+                doc["pending"]["capability_title"] = pack_obj.capability_title(step, resolved_name, handler)
+            if stay_open:
+                doc["pending"]["keep_open"] = True
             reconcile_target = (
                 handler.dispatch_target_summary(phase="reconcile")
                 if hasattr(handler, "dispatch_target_summary")
                 else None
             )
             dispatch_meta = {"prepared": prepared, **details, **confirmation}
+            if stay_open:
+                dispatch_meta["keep_open"] = True
             if reconcile_target is not None:
                 dispatch_meta["reconcile_target"] = reconcile_target
             db.execute(
                 "INSERT INTO action_dispatch VALUES(?,?,?)",
                 (doc["order_id"], request, pack(dispatch_meta)),
             )
-            self.save(db, doc, "sent", {"stage": step, "request": request, **confirmation})
+            self.save(db, doc, "sent", {"stage": step, "request": request, **confirmation, **({"handler_name": resolved_name} if resolved_name else {})})
             inline_files = self._preload_inline_files(db, doc, handler)
         # Persist the dispatch before making the external call. A timeout or process
         # failure leaves the original request available for read-only reconciliation.
-        ctx = handler.blob_context(None, inline_files, output=(step, pack_obj.slot(step).expected_files)) if hasattr(handler, "blob_context") else nullcontext()
+        ctx = handler.blob_context(None, inline_files, output=(step, slot_spec.expected_files)) if hasattr(handler, "blob_context") else nullcontext()
         try:
             with ctx:
                 result = execute(doc, prepared, request)
@@ -960,30 +1123,70 @@ class Store(RecordStore):
                 return self.render(doc)
             return self._apply_action(db, doc, step, request, result, by=actor)
 
-    def _reconcile_target_for(self, db, oid: str, req_id: str):
+    def complete_step(self, actor, order_id, step, *, summary: str | None = None, revision=None, authorize_dispatch=None):
+        """Finish an unsealed step after one or more executions and advance the line."""
+        with self.tx() as db:
+            doc = self.load(db, actor, order_id)
+            self._check_revision(doc, revision)
+            pack_obj = self.pack_for(doc)
+            labels = pack_obj.labels()
+            if line.current(doc) != step:
+                raise Conflict("只能完成当前待办步骤")
+            slot = doc["slots"].get(step)
+            if not isinstance(slot, dict) or not slot.get("_open"):
+                raise Conflict(f"「{labels[step]}」尚未执行任何外部能力，请先执行后再完成本步骤")
+            cleared = line.complete_open(doc, labels, step)
+            sealed = doc["slots"][step]
+            if summary and isinstance(sealed.get("data"), dict):
+                sealed["data"] = {**sealed["data"], "summary": str(summary).strip()}
+            if step in doc["actions"]:
+                doc["confirmed"][step] = actor
+                if "confirmation_mode" not in sealed:
+                    sealed["confirmation_mode"] = "full_auto" if authorize_dispatch else "manual"
+            elif authorize_dispatch and step in doc["needs_confirm"]:
+                with authorize_dispatch() as authorized:
+                    if authorized:
+                        doc["confirmed"][step] = actor
+                        sealed["confirmation_mode"] = "full_auto"
+            self.save(
+                db,
+                doc,
+                "step_completed",
+                {
+                    "stage": step,
+                    "executions": len(sealed.get("executions") or ()),
+                    "cleared": cleared,
+                    "by": actor,
+                },
+            )
+            return self.render(doc)
+
+    def _dispatch_record(self, db, oid: str, req_id: str) -> dict:
         row = db.execute(
             "SELECT body FROM action_dispatch WHERE work_id=? AND request=?",
             (oid, req_id),
         ).fetchone()
         if not row:
-            return None
+            return {}
         try:
             body = json.loads(row[0])
         except ValueError:
-            return None
-        return body.get("reconcile_target") if isinstance(body, dict) else None
+            return {}
+        return body if isinstance(body, dict) else {}
+
+    def _reconcile_target_for(self, db, oid: str, req_id: str):
+        return self._dispatch_record(db, oid, req_id).get("reconcile_target")
 
     def reconcile(self, actor, order_id, step, *, request_id: str | None = None):
         with self.tx(False) as db:
             doc = self.load(db, actor, order_id)
             pack_obj = self.pack_for(doc)
-            handler = pack_obj.actions.get(step)
-            if handler is None:
-                raise Conflict("此步骤不是由工单执行的对外动作")
             pending = doc.get("pending")
+            req_handler_name = None
             if pending and pending.get("step") == step and (not request_id or pending.get("request") == request_id):
                 mode = "pending"
                 target_req = str(pending["request"])
+                req_handler_name = pending.get("handler_name")
             else:
                 unresolved = doc.get("unresolved_receipts") or []
                 entry = next(
@@ -1000,9 +1203,15 @@ class Store(RecordStore):
                     return self.render(doc)
                 mode = "unresolved"
                 target_req = str(entry["request"])
+                req_handler_name = entry.get("handler_name")
+            dispatch_rec = self._dispatch_record(db, doc["order_id"], target_req)
+            req_handler_name = req_handler_name or dispatch_rec.get("handler_name")
+            _, handler = pack_obj.resolve_action(step, req_handler_name)
+            if handler is None:
+                raise Conflict("此步骤不是由工单执行的对外动作")
             expected_files = pack_obj.slot(step).expected_files
             inline_files = self._preload_inline_files(db, doc, handler)
-            reconcile_target = self._reconcile_target_for(db, doc["order_id"], target_req)
+            reconcile_target = dispatch_rec.get("reconcile_target")
         blob_ctx = (
             handler.blob_context(None, inline_files, output=(step, expected_files))
             if hasattr(handler, "blob_context")
@@ -1240,15 +1449,37 @@ class Store(RecordStore):
                 },
             )
             return self.render(doc)
-        value = {"data": receipt, "files": files, "confirmation_mode": mode, **times}
+        keep_open = bool(cur_pending.get("keep_open"))
+        req_handler = cur_pending.get("handler_name")
+        cap_title = cur_pending.get("capability_title") or req_handler or ""
+        prior_slot = doc["slots"].get(step)
+        prior_open = isinstance(prior_slot, dict) and bool(prior_slot.get("_open"))
+        prior_execs = list(prior_slot.get("executions") or ()) if prior_open else []
+        merged_files = self._merge_files(prior_slot.get("files") or [], files) if (prior_open and result.status == "done") else files
+        value = {"data": receipt, "files": merged_files, "confirmation_mode": mode, **times}
         if result.status == "done":
             value["provenance"] = "system_issued"
-        cleared = line.finish(doc, self.labels_for(doc), step, value)
+            if prior_open or keep_open:
+                exec_entry = {
+                    "request_id": request,
+                    "handler": req_handler or self.pack_for(doc).slot(step).handler,
+                    "capability_title": cap_title,
+                    "kind": "action",
+                    "status": "done",
+                    "confirmation_mode": mode,
+                    "by": by or "",
+                    "recorded_at": times.get("recorded_at") or now(),
+                    "files": [{"filename": f["filename"], "sha256": f["sha256"]} for f in files if f.get("filename")],
+                    **({"executed_at": times["executed_at"]} if times.get("executed_at") else {}),
+                }
+                value["executions"] = [*prior_execs, exec_entry]
+        cleared = line.finish(doc, self.labels_for(doc), step, value, keep_open=(result.status == "done" and keep_open))
         approver = by
         if result.status == "done":
             owner, = db.execute("SELECT owner FROM work WHERE id=?", (doc["order_id"],)).fetchone()
             approver = by or owner
-            doc["confirmed"][step] = approver
+            if not keep_open:
+                doc["confirmed"][step] = approver
         if result.status == "done":
             self.remember_success(db, doc, step, request, value=value)
         conflict = None
@@ -1269,7 +1500,11 @@ class Store(RecordStore):
             if conflict:
                 hist_entry["external_conflict"] = conflict
             doc["history"].append(hist_entry)
-            line.redo(doc, self.labels_for(doc), step)
+            if prior_open and prior_slot is not None:
+                # Preserve already-succeeded open-step executions when a subsequent attempt fails.
+                doc["slots"][step] = prior_slot
+            else:
+                line.redo(doc, self.labels_for(doc), step)
         self.save(
             db,
             doc,
@@ -1284,6 +1519,8 @@ class Store(RecordStore):
                 "confirmation_mode": mode,
                 "result": receipt,
                 "cleared": cleared,
+                **({"handler_name": req_handler} if req_handler else {}),
+                **({"keep_open": True} if (result.status == "done" and keep_open) else {}),
                 **({"outcome": "rejected_or_absent"} if result.status == "failed" else {}),
                 **({"external_conflict": conflict} if conflict else {}),
                 **({"by": approver} if approver else {}),

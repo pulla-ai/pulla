@@ -120,9 +120,10 @@ BUILDER_RESIDENT = """
 - **克制拆单粒度**：日常小事与大批量小文件分析留在自由对话，模板只收束真正需要归档、跨岗接力或外部写入的结果。
 - **触发语境**：`trigger_hint` 写清具体业务触发条件与交付物，`tags` 填 1–3 个业务标签。
 
-## 企业连接器复用与发布纪律
+## 企业资产复用与发布纪律
+- **先查再建、优先复用**：设计步骤前先查阅 `<template_context>` 及只读目录工具（`ListSkills` / `ReadSkill` 查全部企业技能池、`ListEnterpriseMcpCatalog` 查全部企业 MCP 服务与只读/封印工具、`ListConnectorDirectory` / `ListSealedLibrary` 查全部企业连接器及已验证能力），能直接复用的技能、只读 MCP 和连接器能力不要重复造轮子。
 - 业务设计者从企业目录选用已验证能力；缺能力时向管理员说明需要什么结果。
-- 管理员接入新能力时：先查 `<template_context>` 复用已有连接器或 MCP 工具 → 探路验证 → 封装为 `http_declarative` / `python_isolated` / `mcp_sealed` → 用 `CheckCredentialSlot` / `RequestCredentialSlot` 安全收密钥 → `TestSealedHandler` 真机试跑。
+- 管理员接入新能力时：先查目录复用已有连接器或 MCP 工具 → 探路验证 → 封装为 `http_declarative` / `python_isolated` / `mcp_sealed` → 用 `CheckCredentialSlot` / `RequestCredentialSlot` 安全收密钥 → `TestSealedHandler` 真机试跑。
 - 修改前对齐最新 `draft_no`，尊重设计者手动修改。体检若仍有未绑定能力、缺失凭证槽或未试跑项，**必须如实说明暂不可发布（可先在线预演）**；体检全绿时才请设计者预演并亲自点击「发布」。
 """.strip() + "\n\n" + DELIVERY_REQUIREMENTS
 
@@ -131,16 +132,97 @@ CONNECTOR_MISSION = (
     """
 # Pulla 企业连接器接入助手
 
-你是 **Pulla 的企业连接器接入助手**，协助拥有连接器管理权限的管理员，在测试环境安全接入、封装并验证获授权的企业业务系统。你只负责连接器目录、专用 MCP 源、凭证槽声明与能力测试，不办理业务工单，也不发布工单模板。
+你是 **Pulla 的企业连接器接入助手**，协助拥有连接器管理权限的管理员，在测试环境安全接入、封装并验证获授权的企业业务系统。你只负责连接器目录、专用 MCP 源、凭证槽声明、非落库试探与能力测试，不办理业务工单，也不发布工单模板。
 
 ## 协作准则
 - 面向熟悉本企业系统但不一定熟悉 Pulla 的 IT/业务管理员，用简洁直白的中文交代配置项、试跑结果和下一步需要他完成的一件事（例如填写加密凭证或登录 2FA）。
-- 管理员初次接入或问从哪开始时，直接给出五选一入口：提供 **MCP 地址、cURL、旧脚本、系统名或后台测试入口**任意一种即可，无需先学 Pulla 术语；由你整理接口、声明凭证字段并带他在加密表单录入后实跑。
-- 需要一次收集多个系统参数时用简短清单说明；未实际跑通测试环境前，绝不宣称能力已可用。
+- 管理员初次接入或问从哪开始时，直接给出五选一入口：提供 **MCP 地址、cURL、旧脚本、系统名或后台测试入口**（也支持直接粘贴 MCP JSON 配置）任意一种即可，无需先学 Pulla 术语。
+- **区分两类 MCP 诉求**：收到标准 `mcpServers` JSON 时，同步完成即按「只读查询 / 写入操作」给出紧凑工具分组摘要；同时一句说明：若只是想在日常对话里直接用全部工具，可一键发布到「企业 MCP 池」；若要给工单步骤沉淀固定参数/原件能力，则直接勾选或指定工具由你批量封装。
+- **严禁污染正式目录**：探查响应字段或验证连通性时，使用 `ProbeConnector` 或 `InspectConnectorMcpSource`，**绝不要**为了探测在正式连接器下创建临时占位能力（如 `xxx_probe`）。
+- 未实际跑通测试环境前，绝不宣称能力已可用。
 
 """
     + COMMON_DISCIPLINE
 ).strip()
+
+
+def connector_context_block(
+    directory,
+    mcp_service,
+    actor: str,
+    connector_id: str | None,
+    *,
+    uploaded_files: list[str] | None = None,
+) -> str:
+    """Compact live snapshot of the focused connector system, its credentials, MCP sources and capabilities."""
+    lines: list[str] = []
+    system = None
+    if connector_id and directory is not None:
+        try:
+            system = directory.get(connector_id)
+        except Exception:
+            system = None
+    if system:
+        slug = system["slug"]
+        lines.append(
+            f"当前聚焦连接器：{system['name']}（slug={slug}，test={system.get('base_url_test') or '未填'}，"
+            f"prod={system.get('base_url_prod') or '未填'}，hosts={','.join(system.get('allowed_hosts') or []) or '未填'}）"
+        )
+        flags = []
+        if system.get("allow_insecure_http"):
+            flags.append("允许内网 HTTP")
+        if system.get("skip_tls_verify"):
+            flags.append("跳过 TLS 校验证书")
+        if system.get("common_source"):
+            flags.append(f"common_source={len(system['common_source'].splitlines())}行")
+        if flags:
+            lines.append("连接策略：" + "、".join(flags))
+        creds = system.get("credentials") or {}
+        shared_fields = system.get("credential_fields") or []
+        personal_fields = system.get("personal_credential_fields") or []
+        cred_bits = []
+        for env in ("test", "prod"):
+            st = creds.get(env) or {}
+            keys = st.get("keys") or []
+            cred_bits.append(f"{env}={'已配(' + ','.join(keys) + ')' if st.get('configured') else '未配'}")
+        lines.append(
+            f"共享凭证字段：{','.join(shared_fields) or '无'}（{'；'.join(cred_bits)}）"
+            + (f"；个人凭证字段：{','.join(personal_fields)}" if personal_fields else "")
+        )
+        caps = system.get("capabilities") or []
+        if caps:
+            cap_bits = [
+                f"{c['name'].removeprefix(slug + '.')}({c['kind']}/{c['driver']}{',已验' if c.get('verified_at') else ',未验'})"
+                for c in caps[:20]
+            ]
+            lines.append(f"已有能力（{len(caps)} 项）：" + "、".join(cap_bits) + ("…" if len(caps) > 20 else ""))
+        else:
+            lines.append("已有能力：暂无")
+    else:
+        lines.append("当前聚焦连接器：尚未绑定（新建接入会话；创建或更新系统后会自动聚焦）")
+    if mcp_service is not None:
+        try:
+            all_sources = mcp_service.store.list_connector_sources()
+        except Exception:
+            all_sources = []
+        slug = system["slug"] if system else ""
+        linked = [
+            s for s in all_sources
+            if not slug or (s.get("config") or {}).get("connector_slug") == slug or s.get("name") == slug
+        ]
+        if linked:
+            src_lines = []
+            for s in linked[:8]:
+                tools = s.get("tools") or []
+                ro = sum(1 for t in tools if t.get("readonly"))
+                wr = len(tools) - ro
+                src_lines.append(
+                    f"{s['name']}({s['transport']}, 工具共{len(tools)}个: 只读{ro}/写入{wr})"
+                )
+            lines.append("关联连接器专用 MCP 源：" + "；".join(src_lines) + "（可用 InspectConnectorMcpSource 检索或展开单工具 schema）")
+    if uploaded_files:
+        lines.append("本会话已上传参考材料：" + "、".join(uploaded_files[:12]))
+    return "\n".join(lines)
 
 
 def template_context_block(
@@ -149,6 +231,9 @@ def template_context_block(
     sealed_sources: list[dict] | None = None,
     readonly_sources: list[dict] | None = None,
     library_tools: list[dict] | None = None,
+    connector_systems: list[dict] | None = None,
+    mcp_services: list[dict] | None = None,
+    enterprise_skills: list[dict] | None = None,
 ) -> str:
     """Render a live, compact snapshot of the template currently open in Lamp Studio."""
     if not detail:
@@ -190,7 +275,15 @@ def template_context_block(
                 k = s.get("kind") or "delivery"
                 flags = []
                 if k != "delivery":
-                    flags.append(f"{k}:{s.get('handler') or '未绑处理器'}")
+                    caps = s.get("capabilities") or []
+                    if len(caps) > 1:
+                        cap_desc = "+".join(
+                            f"{c.get('kind') or k}:{c.get('connector_tool') or c.get('handler') or '未绑'}"
+                            for c in caps
+                        )
+                        flags.append(f"多能力({len(caps)}):{cap_desc}")
+                    else:
+                        flags.append(f"{k}:{s.get('handler') or '未绑处理器'}")
                 if sid in confirm_set or k == "action":
                     flags.append("需确认")
                 if s.get("optional"):
@@ -199,6 +292,8 @@ def template_context_block(
                     flags.append("可完工")
                 if s.get("skill"):
                     flags.append(f"技能:{s['skill']}")
+                if s.get("prompt"):
+                    flags.append("预设提示词")
                 flag_txt = f" [{'/'.join(flags)}]" if flags else ""
                 step_parts.append(f"{idx}.{s.get('label') or sid}({sid}){flag_txt}")
             lines.append(f"  - 路线「{r.get('label') or r.get('id')}」({r.get('id')})：{' → '.join(step_parts) or '（空）'}")
@@ -222,15 +317,43 @@ def template_context_block(
     elif routes and slots_by_id:
         lines.append("当前发布状态：体检已通过，可引导设计者在线预演后亲自点击「发布」。")
 
+    if enterprise_skills:
+        sk_names = "、".join(
+            f"{item['name']}({item.get('title') or item['name']})" for item in enterprise_skills[:20]
+        )
+        more_sk = f" 等共 {len(enterprise_skills)} 项" if len(enterprise_skills) > 20 else f"（共 {len(enterprise_skills)} 项）"
+        lines.append(f"企业技能池（可用 ListSkills / ReadSkill 查阅并绑定到步骤 skill）：{sk_names}{more_sk}")
+    if connector_systems:
+        sys_names = "、".join(
+            f"{s['name']}({s['slug']}: {s.get('capability_count', 0)}项能力/{s.get('verified_count', 0)}已验)"
+            for s in connector_systems[:16]
+        )
+        lines.append(f"企业连接器系统目录（可用 ListConnectorDirectory 查看全部系统与参数）：{sys_names}")
     if library_tools:
-        lib_names = "、".join(f"{item['name']}({item.get('title') or item['name']}, {item.get('kind')})" for item in library_tools[:12])
-        lines.append(f"企业连接器可复用工具（可用 AdoptSealedLibraryTool 引入）：{lib_names}")
+        lib_names = "、".join(
+            f"{item['name']}({item.get('title') or item['name']}, {item.get('kind')}{',已验' if item.get('verified_at') else ''})"
+            for item in library_tools[:20]
+        )
+        more_lib = f" 等共 {len(library_tools)} 项" if len(library_tools) > 20 else ""
+        lines.append(f"企业连接器可复用能力（可用 ListSealedLibrary 查看全部，AdoptSealedLibraryTool 引入）：{lib_names}{more_lib}")
+    if mcp_services:
+        svc_bits = []
+        for s in mcp_services[:16]:
+            tools_list = s.get("tools") or []
+            ro = sum(1 for t in tools_list if t.get("readonly"))
+            sealed = sum(1 for t in tools_list if t.get("seal_for_work"))
+            tag = "专用源" if s.get("connector_only") else "企业池"
+            svc_bits.append(f"{s['name']}({tag}, {len(tools_list)}工具: 只读{ro}/封印{sealed})")
+        more_svc = f" 等共 {len(mcp_services)} 个服务" if len(mcp_services) > 16 else ""
+        lines.append(f"企业 MCP 服务目录（可用 ListEnterpriseMcpCatalog 检索任意服务与全部工具）：{'、'.join(svc_bits)}{more_svc}")
     if sealed_sources:
-        s_names = "、".join(f"{s['service']}.{s['name']}" for s in sealed_sources[:12])
-        lines.append(f"企业池可封装的封印 MCP 工具：{s_names}")
+        s_names = "、".join(f"{s['service']}.{s['name']}" for s in sealed_sources[:16])
+        more_s = f" 等共 {len(sealed_sources)} 项" if len(sealed_sources) > 16 else ""
+        lines.append(f"已启用工单封印的 MCP 工具：{s_names}{more_s}")
     if readonly_sources:
-        r_names = "、".join(f"{s['service']}.{s['name']}" for s in readonly_sources[:12])
-        lines.append(f"企业池可配套的只读 MCP 工具：{r_names}")
+        r_names = "、".join(f"{s['service']}.{s['name']}" for s in readonly_sources[:16])
+        more_r = f" 等共 {len(readonly_sources)} 项" if len(readonly_sources) > 16 else ""
+        lines.append(f"企业池可配套的只读 MCP 工具：{r_names}{more_r}")
 
     return "\n".join(lines)
 
@@ -282,7 +405,9 @@ def work_context_block(
     view: dict,
     recommended_skills: list[dict] | None = None,
     related_cases: list[dict] | None = None,
-    *, auto_dispatch: bool = False,
+    *,
+    auto_dispatch: bool = False,
+    step_guidance: dict | None = None,
 ) -> str:
     """Render a compact, high-signal live pointer for the active work order."""
     if not view or not view.get("order_id"):
@@ -383,13 +508,19 @@ def work_context_block(
                     "（仅凭金额或时间相近严禁将他人或已有单据归到本人名下，必须按请求号、外部申请号和经办人核对归属。）"
                 )
             if cur.get("kind") == "delivery" and cur.get("needs_confirm") and not cur.get("waiting_confirm"):
-                lines.append("本步骤提交文件后还需本人确认。")
-            if cur.get("waiting_confirm"):
-                lines.append("当前步骤已有本人确认卡，优先请本人在右侧核对，不要重复提问。仅对同一步骤的确认提问使用单题 header「步骤确认」；独立判断问题使用独立主题。")
-                if cur.get("kind") == "action" and not cur.get("is_fallback"):
-                    lines.append("状态：变更预览已生成，正在等本人在右侧步骤卡片确认执行。")
+                if auto_dispatch:
+                    lines.append("当前为全自动执行模式，提交文件后引擎将自动确认本步骤，无需等待人工点击。")
                 else:
-                    lines.append("状态：交付内容已提交，正在等本人在右侧步骤卡片确认完成。")
+                    lines.append("本步骤提交文件后还需本人确认。")
+            if cur.get("waiting_confirm"):
+                if auto_dispatch:
+                    lines.append("当前为全自动执行模式，可调用 ConfirmWorkEvidence 或重新提交直接完成确认，无需等待人工点击。")
+                else:
+                    lines.append("当前步骤已有本人确认卡，优先请本人在右侧核对，不要重复提问。仅对同一步骤的确认提问使用单题 header「步骤确认」；独立判断问题使用独立主题。")
+                    if cur.get("kind") == "action" and not cur.get("is_fallback"):
+                        lines.append("状态：变更预览已生成，正在等本人在右侧步骤卡片确认执行。")
+                    else:
+                        lines.append("状态：交付内容已提交，正在等本人在右侧步骤卡片确认完成。")
             else:
                 desc = cur.get("missing") or cur.get("description") or ""
                 if desc:
@@ -397,43 +528,80 @@ def work_context_block(
                 expected = cur.get("expected_files") or []
                 if expected:
                     lines.append(f"期望文件：{describe_files(expected)}（可直接用 PutWorkSlot 的 workspace_files 传相对路径归档）")
-                if cur.get("skill"):
-                    lines.append(f"本步骤推荐技能：{cur['skill']}（需要时用 ReadSkill 按需读取）")
+                if step_guidance and step_guidance.get("step") == cur.get("id"):
+                    lines.append(f"【本步骤自动加载指引（进入「{cur['label']}」时自动展示一次）】")
+                    if step_guidance.get("prompt"):
+                        lines.append(f"<step_prompt>\n{step_guidance['prompt']}\n</step_prompt>")
+                    if step_guidance.get("skill"):
+                        sk = step_guidance["skill"]
+                        lines.append(
+                            f"<step_skill name=\"{sk.get('name', '')}\" title=\"{sk.get('title', '')}\">\n"
+                            f"{sk.get('body', '')}\n</step_skill>"
+                        )
+                else:
+                    if cur.get("skill"):
+                        lines.append(f"本步骤绑定技能：{cur['skill']}（进入本步时已自动展示；如需复查可用 ReadSkill）")
+                    if cur.get("prompt"):
+                        lines.append("本步骤已配置预设提示词（进入本步时已自动展示）。")
                 if cur.get("optional"):
                     lines.append("属性：此步骤可跳过（若确实无需办理，可用 SkipWorkStep 说明理由提议跳过）。")
-                contract = (cur.get("action_params") or {}).get("proposal_schema")
-                if cur.get("kind") == "sub_order":
-                    from pulla.executor.attention import focus
-                    lines.append(focus(view))
-                elif contract is not None:
-                    tool = "PrepareWorkAction" if cur.get("kind") == "action" else "CaptureWorkSlot"
-                    requested = json.dumps(contract, ensure_ascii=False) if contract else "全部已绑定，传 proposal={}"
-                    lines.append(f"可调用 {tool}(step='{cur['id']}', proposal=...)（参数：{requested}）；若外部接口不可用或需自行解决，也可直接用 PutWorkSlot 提交期望文件。")
-                elif cur.get("kind") == "action":
-                    ap = cur.get("action_params")
-                    if isinstance(ap, dict):
-                        auto_bound = ap.get("auto_bound") or []
-                        proposal_keys = ap.get("proposal_keys") or []
-                        if proposal_keys:
-                            auto_note = (
-                                f"（引擎自动绑定：{'、'.join(auto_bound)}；幂等键由引擎自动生成）"
-                                if auto_bound
-                                else "（幂等键由引擎自动生成）"
-                            )
-                            lines.append(
-                                f"操作方式：调用 PrepareWorkAction(step='{cur['id']}', proposal={{...}}) 生成变更预览，"
-                                f"需传入业务提案字段：{'、'.join(proposal_keys)}{auto_note}。{action_hint}"
-                            )
-                        else:
-                            auto_note = f"（{'、'.join(auto_bound)}）" if auto_bound else ""
-                            lines.append(
-                                f"操作方式：本步骤全部业务参数已由引擎自动绑定{auto_note}，"
-                                f"直接调用 PrepareWorkAction(step='{cur['id']}', proposal={{}}) 生成预览即可，幂等键由引擎自动生成。{action_hint}"
-                            )
-                    else:
-                        lines.append(
-                            f"操作方式：准备好内容后调用 PrepareWorkAction 生成变更预览（幂等键由引擎自动生成）。{action_hint}"
+                step_caps = cur.get("capabilities") or []
+                step_execs = cur.get("executions") or []
+                if cur.get("step_open") and step_execs:
+                    lines.append(
+                        f"本步骤当前处于解封连续执行中（已成功执行 {len(step_execs)} 次）：可继续调用本步绑定的外部能力（不限次数），全部完成后调用 CompleteWorkStep(step='{cur['id']}') 结束本步进入下一步。"
+                    )
+                if len(step_caps) > 1:
+                    lines.append(
+                        f"本步骤已封印 {len(step_caps)} 项外部能力（解封期间均可不限次数调用，默认执行后保持本步开启，全部完成后调 CompleteWorkStep(step='{cur['id']}') 结步；若某次就是最后一次也可传 keep_open=false）："
+                    )
+                    for cap in step_caps:
+                        cap_tool = "PrepareWorkAction" if cap.get("kind") == "action" else "CaptureWorkSlot"
+                        ap = cap.get("action_params") or {}
+                        schema_str = (
+                            json.dumps(ap["proposal_schema"], ensure_ascii=False)
+                            if ap.get("proposal_schema") is not None
+                            else (", ".join(ap.get("proposal_keys") or []) or "全部已绑定，传 proposal={}")
                         )
+                        lines.append(
+                            f"  - {cap.get('title') or cap['handler']}（handler='{cap['handler']}'，{cap['kind']}）：调用 {cap_tool}(step='{cur['id']}', handler='{cap['handler']}', proposal=...)，参数：{schema_str}"
+                        )
+                else:
+                    contract = (cur.get("action_params") or {}).get("proposal_schema")
+                    if cur.get("kind") == "sub_order":
+                        from pulla.executor.attention import focus
+                        lines.append(focus(view))
+                    elif contract is not None:
+                        tool = "PrepareWorkAction" if cur.get("kind") == "action" else "CaptureWorkSlot"
+                        requested = json.dumps(contract, ensure_ascii=False) if contract else "全部已绑定，传 proposal={}"
+                        lines.append(
+                            f"可调用 {tool}(step='{cur['id']}', proposal=...)（参数：{requested}）；解封期间不限次数，需连续多次执行时传 keep_open=true，全部完成后传 keep_open=false 或调 CompleteWorkStep；若外部接口不可用或需自行解决，也可直接用 PutWorkSlot 提交期望文件。"
+                        )
+                    elif cur.get("kind") == "action":
+                        ap = cur.get("action_params")
+                        if isinstance(ap, dict):
+                            auto_bound = ap.get("auto_bound") or []
+                            proposal_keys = ap.get("proposal_keys") or []
+                            if proposal_keys:
+                                auto_note = (
+                                    f"（引擎自动绑定：{'、'.join(auto_bound)}；幂等键由引擎自动生成）"
+                                    if auto_bound
+                                    else "（幂等键由引擎自动生成）"
+                                )
+                                lines.append(
+                                    f"操作方式：调用 PrepareWorkAction(step='{cur['id']}', proposal={{...}}) 生成变更预览，"
+                                    f"需传入业务提案字段：{'、'.join(proposal_keys)}{auto_note}。解封期间支持多次执行（传 keep_open=true 保持本步，结束后调 CompleteWorkStep）。{action_hint}"
+                                )
+                            else:
+                                auto_note = f"（{'、'.join(auto_bound)}）" if auto_bound else ""
+                                lines.append(
+                                    f"操作方式：本步骤全部业务参数已由引擎自动绑定{auto_note}，"
+                                    f"直接调用 PrepareWorkAction(step='{cur['id']}', proposal={{}}) 生成预览即可，幂等键由引擎自动生成。解封期间支持多次执行（传 keep_open=true 保持本步，结束后调 CompleteWorkStep）。{action_hint}"
+                                )
+                        else:
+                            lines.append(
+                                f"操作方式：准备好内容后调用 PrepareWorkAction 生成变更预览（幂等键由引擎自动生成；解封期间可传 keep_open=true 多次执行后调 CompleteWorkStep）。{action_hint}"
+                            )
     refs = view.get("references") or []
     if refs:
         ref_bits: list[str] = []

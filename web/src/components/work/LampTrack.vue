@@ -83,6 +83,23 @@ const editableFields = computed(() => {
 const editStatus = ref("");
 const manualOpen = ref<Record<string, boolean>>({});
 const manualProposal = ref<Record<string, Record<string, any>>>({});
+const selectedHandler = ref<Record<string, string>>({});
+function activeCapability(s: Lamp, kind?: "capture" | "action") {
+  const caps = (s.capabilities || []).filter((c) => !kind || c.kind === kind);
+  if (!caps.length) return null;
+  const picked = selectedHandler.value[s.id];
+  return caps.find((c) => c.handler === picked) || caps[0];
+}
+function activeParamsFor(s: Lamp, kind?: "capture" | "action") {
+  return activeCapability(s, kind)?.action_params || s.action_params || null;
+}
+function selectCapability(s: Lamp, handler: string) {
+  selectedHandler.value[s.id] = handler;
+  const cap = (s.capabilities || []).find((c) => c.handler === handler);
+  if (cap?.action_params) {
+    manualProposal.value[s.id] = initManualProposalDraft({ ...s, action_params: cap.action_params });
+  }
+}
 const rejectOpen = ref<Record<string, boolean>>({});
 const relightOpen = ref<Record<string, boolean>>({});
 const relightReason = ref("");
@@ -251,7 +268,8 @@ function editedActionProposal() {
 function relayTextFor(op: string, s: Lamp, body: Record<string, unknown>): string | undefined {
   const r = String(body.reason || "").trim();
   if (op === "confirm") return t("work.track.relayConfirm", { label: s.label });
-  if (op === "submit") return t("work.track.relaySubmit", { label: s.label });
+  if (op === "submit") return body.keep_open ? undefined : t("work.track.relaySubmit", { label: s.label });
+  if (op === "complete") return t("work.track.relayComplete", { label: s.label });
   if (op === "skip") return t("work.track.relaySkip", { label: s.label });
   if (op === "redo") {
     const target = s.kind === "action" ? t("work.track.relayTargetPreview") : t("work.track.relayTargetFiles");
@@ -836,11 +854,13 @@ async function focusParent(kind: string, oid: string) {
                 </p>
                 <div class="pod-badges">
                   <span v-if="s.kind !== 'delivery'" class="badge seal">{{ kindLabels[s.kind] }}</span>
+                  <span v-if="(s.capabilities?.length || 0) > 1" class="badge seal">{{ t("work.track.badgeCapabilities", { count: s.capabilities!.length }) }}</span>
                   <span v-if="s.sub_order?.has_fallback" class="badge soft">{{ t('work.sub.fallback') }}</span>
                   <span v-if="s.needs_confirm && !['action', 'sub_order'].includes(s.kind)" class="badge confirm">{{ t("work.track.badgeConfirm") }}</span>
                   <span v-if="s.optional" class="badge soft">{{ t("work.track.badgeOptional") }}</span>
                   <span v-if="s.stoppable" class="badge good">{{ t("work.track.badgeStoppable") }}</span>
                   <span v-if="s.skill" class="badge soft">💡 {{ s.skill }}</span>
+                  <span v-if="s.prompt" class="badge soft">📝 {{ t("work.track.badgePrompt") }}</span>
                 </div>
 
                 <!-- Always show active waiting/pending or selected pod details -->
@@ -929,15 +949,25 @@ async function focusParent(kind: string, oid: string) {
                     </p>
                     <template v-if="s.kind === 'action'">
                       <PriorExecutionNotice :prior="displayOrder.preview?.prior_executions" />
+                      <p v-if="displayOrder.preview?.capability_title" class="gate-cap-tag">{{ displayOrder.preview.capability_title }}</p>
                       <p class="gate-lead">{{ t("work.track.gateActionLead") }}</p>
                       <ActionComparison v-if="displayOrder.preview" :preview="displayOrder.preview" />
-                      <div class="trial-btns" style="margin-top: 10px">
+                      <div class="trial-btns" style="margin-top: 10px; flex-wrap: wrap">
                         <button
                           class="btn primary sm"
                           :disabled="busy"
-                          @click="perform('submit', s, { token: displayOrder.preview?.token })"
+                          @click="perform('submit', s, { token: displayOrder.preview?.token, keep_open: false })"
                         >
                           {{ t("work.track.confirmExecute") }}
+                        </button>
+                        <button
+                          v-if="!trial"
+                          class="btn soft sm"
+                          type="button"
+                          :disabled="busy"
+                          @click="perform('submit', s, { token: displayOrder.preview?.token, keep_open: true })"
+                        >
+                          {{ t("work.track.executeAndKeepOpen") }}
                         </button>
                         <button
                           v-if="!trial && (!displayOrder.preview?.prepared?.parameters || editableFields.length)"
@@ -1040,20 +1070,49 @@ async function focusParent(kind: string, oid: string) {
                       </div>
                     </div>
 
+                    <div v-if="s.executions?.length" class="step-exec-log">
+                      <div class="step-exec-head">
+                        <strong>{{ t("work.track.executionsTitle", { count: s.executions.length }) }}</strong>
+                        <button
+                          v-if="s.step_open && !readOnly && !trial"
+                          class="btn primary sm"
+                          type="button"
+                          :disabled="busy"
+                          @click="perform('complete', s)"
+                        >
+                          {{ t("work.track.completeStepBtn") }}
+                        </button>
+                      </div>
+                      <ul class="step-exec-items">
+                        <li v-for="(ex, idx) in s.executions" :key="ex.request_id || idx">
+                          <span>{{ idx + 1 }}. {{ ex.capability_title || ex.handler || s.label }}</span>
+                          <small v-if="ex.recorded_at">{{ formatTime(ex.recorded_at) }}</small>
+                        </li>
+                      </ul>
+                    </div>
+
                     <template v-if="s.kind === 'capture'">
                       <p>{{ t("work.track.captureDesc") }}</p>
-                      <div v-if="s.action_params?.bound_preview?.length" class="bound-preview-box">
+                      <label v-if="(s.capabilities?.length || 0) > 1" class="field" style="margin-bottom: 8px">
+                        {{ t("work.track.selectCapability") }}
+                        <select :value="activeCapability(s, 'capture')?.handler || ''" @change="selectCapability(s, ($event.target as HTMLSelectElement).value)">
+                          <option v-for="c in (s.capabilities || []).filter(x => x.kind === 'capture')" :key="c.handler" :value="c.handler">
+                            {{ c.connector_name ? `${c.connector_name} · ` : '' }}{{ c.title || c.handler }}
+                          </option>
+                        </select>
+                      </label>
+                      <div v-if="activeParamsFor(s, 'capture')?.bound_preview?.length" class="bound-preview-box">
                         <div class="bound-preview-title">{{ t("work.track.boundParamsTitle") }}</div>
                         <dl class="bound-kv">
-                          <template v-for="b in s.action_params.bound_preview" :key="b.name">
+                          <template v-for="b in activeParamsFor(s, 'capture')!.bound_preview" :key="b.name">
                             <dt>{{ b.label }}</dt>
                             <dd>{{ b.value }}<span v-if="b.unit" class="param-unit-inline"> {{ b.unit }}</span></dd>
                           </template>
                         </dl>
                       </div>
-                      <div v-if="s.action_params?.proposal_schema?.length" class="manual-box" style="margin-top: 8px">
+                      <div v-if="activeParamsFor(s, 'capture')?.proposal_schema?.length" class="manual-box" style="margin-top: 8px">
                         <div class="bound-preview-title">{{ t("work.track.captureParamsTitle") }}</div>
-                        <label v-for="f in s.action_params.proposal_schema" :key="f.name" class="field">
+                        <label v-for="f in activeParamsFor(s, 'capture')!.proposal_schema" :key="f.name" class="field">
                           <span class="field-label-row">
                             <span>{{ f.label }}</span>
                             <span v-if="f.unit" class="field-unit-tag">{{ f.unit }}</span>
@@ -1063,13 +1122,22 @@ async function focusParent(kind: string, oid: string) {
                           <ParameterInput v-model="ensureManualProposal(s)[f.name]" :field="f" />
                         </label>
                       </div>
-                      <div class="trial-btns">
+                      <div class="trial-btns" style="flex-wrap: wrap">
                         <button
                           class="btn warm sm"
                           :disabled="busy"
-                          @click="perform('capture', s, s.action_params?.proposal_schema?.length ? proposalFor(s) : {})"
+                          @click="perform('capture', s, { ...(activeParamsFor(s, 'capture')?.proposal_schema?.length ? proposalFor(s) : {}), ...(activeCapability(s, 'capture') ? { handler: activeCapability(s, 'capture')!.handler } : {}), keep_open: false })"
                         >
                           {{ t("work.track.captureNow") }}
+                        </button>
+                        <button
+                          v-if="!trial"
+                          class="btn soft sm"
+                          type="button"
+                          :disabled="busy"
+                          @click="perform('capture', s, { ...(activeParamsFor(s, 'capture')?.proposal_schema?.length ? proposalFor(s) : {}), ...(activeCapability(s, 'capture') ? { handler: activeCapability(s, 'capture')!.handler } : {}), keep_open: true })"
+                        >
+                          {{ t("work.track.captureAndKeepOpen") }}
                         </button>
                         <button
                           v-if="s.optional"
@@ -1143,18 +1211,26 @@ async function focusParent(kind: string, oid: string) {
                         <RouterLink to="/me/settings?tab=model">{{ t("work.opening.configureModelLink") }}</RouterLink>
                       </p>
                       <div v-if="manualOpen[s.id]" class="manual-box">
-                        <div v-if="s.action_params?.bound_preview?.length" class="bound-preview-box">
+                        <label v-if="(s.capabilities?.length || 0) > 1" class="field" style="margin-bottom: 8px">
+                          {{ t("work.track.selectCapability") }}
+                          <select :value="activeCapability(s)?.handler || ''" @change="selectCapability(s, ($event.target as HTMLSelectElement).value)">
+                            <option v-for="c in s.capabilities" :key="c.handler" :value="c.handler">
+                              [{{ c.kind === 'action' ? kindLabels.action : kindLabels.capture }}] {{ c.connector_name ? `${c.connector_name} · ` : '' }}{{ c.title || c.handler }}
+                            </option>
+                          </select>
+                        </label>
+                        <div v-if="activeParamsFor(s)?.bound_preview?.length" class="bound-preview-box">
                           <div class="bound-preview-title">{{ t("work.track.boundParamsTitle") }}</div>
                           <dl class="bound-kv">
-                            <template v-for="b in s.action_params.bound_preview" :key="b.name">
+                            <template v-for="b in activeParamsFor(s)!.bound_preview" :key="b.name">
                               <dt>{{ b.label }}</dt>
                               <dd>{{ b.value }}<span v-if="b.unit" class="param-unit-inline"> {{ b.unit }}</span></dd>
                             </template>
                           </dl>
                         </div>
-                        <template v-if="hasStructuredProposalSchema(s)">
-                          <template v-if="s.action_params?.proposal_schema?.length">
-                            <label v-for="f in s.action_params.proposal_schema" :key="f.name" class="field">
+                        <template v-if="hasStructuredProposalSchema({ ...s, action_params: activeParamsFor(s) })">
+                          <template v-if="activeParamsFor(s)?.proposal_schema?.length">
+                            <label v-for="f in activeParamsFor(s)!.proposal_schema" :key="f.name" class="field">
                               <span class="field-label-row">
                                 <span>{{ f.label }}</span>
                                 <span v-if="f.unit" class="field-unit-tag">{{ f.unit }}</span>
@@ -1176,7 +1252,20 @@ async function focusParent(kind: string, oid: string) {
                             :placeholder="t('work.track.proposalPlaceholder')"
                           />
                         </label>
-                        <button class="btn warm sm" :disabled="busy" @click="perform('prepare', s, proposalFor(s))">
+                        <button
+                          v-if="activeCapability(s)?.kind === 'capture'"
+                          class="btn warm sm"
+                          :disabled="busy"
+                          @click="perform('capture', s, { ...(activeParamsFor(s)?.proposal_schema?.length ? proposalFor(s) : {}), handler: activeCapability(s)!.handler, keep_open: true })"
+                        >
+                          {{ t("work.track.captureAndKeepOpen") }}
+                        </button>
+                        <button
+                          v-else
+                          class="btn warm sm"
+                          :disabled="busy"
+                          @click="perform('prepare', s, { ...proposalFor(s), ...(activeCapability(s) ? { handler: activeCapability(s)!.handler } : {}) })"
+                        >
                           {{ t("work.track.generatePreview") }}
                         </button>
                       </div>
@@ -1949,4 +2038,38 @@ async function focusParent(kind: string, oid: string) {
 .provisional-check input { width:auto; margin:0; }
 .provisional-note { width:100%; margin-bottom:8px; }
 .provisional-text { overflow-wrap:anywhere; color:var(--accent); }
+.gate-cap-tag { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--brand); }
+.step-exec-log {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  font-size: 12px;
+}
+.step-exec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.step-exec-items {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.step-exec-items li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--ink-soft);
+}
+.step-exec-items small {
+  color: var(--muted);
+  flex: none;
+}
 </style>

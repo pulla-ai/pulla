@@ -69,6 +69,19 @@ def host_python_isolated_allowed(environ=None) -> bool:
     return True
 
 
+def _classify_transport_error(exc: Exception, credentials: dict) -> str:
+    import ssl
+    reason = getattr(exc, "reason", exc)
+    if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError):
+        return "请求超时，可检查目标接口是否慢响应或适当调大 timeout_seconds"
+    if isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(reason):
+        return "TLS 证书校验失败（如为内网自签证书，可在系统配置中开启 skip_tls_verify）"
+    if isinstance(reason, ssl.SSLError):
+        return f"TLS 握手失败（{_redact(str(reason), credentials)[:200]}）"
+    detail = _redact(str(reason or exc), credentials)[:240]
+    return detail or "系统对接接口未返回有效回执"
+
+
 def _clean_host_python_env(tmpdir: str) -> dict[str, str]:
     clean = {
         "PYTHONIOENCODING": "utf-8",
@@ -733,7 +746,12 @@ class SealedHandler:
                     if entry is not None:
                         entry["latency_ms"] = round((time.monotonic() - started) * 1000)
                 if isinstance(result, dict) and result.get("isError"):
-                    raise Conflict("企业连接器能力返回执行错误")
+                    parts = []
+                    for block in result.get("content") or []:
+                        if isinstance(block, dict) and block.get("text"):
+                            parts.append(str(block["text"]).strip())
+                    detail = _redact(" ".join(parts), credentials)[:400] if parts else ""
+                    raise Conflict("企业连接器能力返回执行错误" + (f"：{detail}" if detail else ""))
                 step, expected = self._output()
                 result = connector_files.mcp_result(result, expected, step, allow_text=bool(self.spec.get("connector_tool")))
             finally:
@@ -794,10 +812,13 @@ class SealedHandler:
             body = _render_json(body, {}, credentials, request_id)
             data = _render_json(data, {}, credentials, request_id)
             cred_headers = (self.spec.get("transport") or self.spec).get("credential_headers") or {}
-            for header, key in cred_headers.items():
+            from pulla.mcp.client import _apply_header_prefix
+            for header, rule in cred_headers.items():
+                key = rule.get("field") if isinstance(rule, dict) else rule
+                prefix = rule.get("prefix", "") if isinstance(rule, dict) else ""
                 if key not in credentials:
                     raise ValueError("命名凭证槽缺少所需字段")
-                req_headers[header] = str(credentials[key])
+                req_headers[header] = _apply_header_prefix(str(credentials[key]), prefix)
         if request_id:
             req_headers.setdefault("Idempotency-Key", str(request_id))
         target_url = url
@@ -860,7 +881,7 @@ class SealedHandler:
             err_text = _redact(err_text, hidden)
             return {"status": exc.code, "ok": False, "text": err_text, "data": None, "headers": {}}
         except (URLError, TimeoutError) as exc:
-            raise Conflict("系统对接接口未返回有效回执") from exc
+            raise Conflict(_classify_transport_error(exc, credentials)) from exc
         finally:
             if entry is not None:
                 entry["latency_ms"] = round((time.monotonic() - started) * 1000)
@@ -1071,13 +1092,16 @@ class SealedHandler:
             used_params.update(header_params)
             headers[k] = interpolated_header
             explicit_header_names.add(str(k).lower())
-        for header, key in (config.get("credential_headers") or {}).items():
+        from pulla.mcp.client import _apply_header_prefix
+        for header, rule in (config.get("credential_headers") or {}).items():
             # Never silently clobber an explicit header (e.g. Authorization: Bearer ${cred.token}).
             if str(header).lower() in explicit_header_names:
                 continue
+            key = rule.get("field") if isinstance(rule, dict) else rule
+            prefix = rule.get("prefix", "") if isinstance(rule, dict) else ""
             if key not in credentials:
                 raise ValueError("命名凭证槽缺少所需字段")
-            headers[header] = str(credentials[key])
+            headers[header] = _apply_header_prefix(str(credentials[key]), prefix)
         if request_id:
             headers["Idempotency-Key"] = str(request_id)
         method = self.http_method(config, phase)
@@ -1129,7 +1153,8 @@ class SealedHandler:
                 + (f"：{safe_detail}" if safe_detail else "")
             ) from exc
         except (URLError, TimeoutError) as exc:
-            raise Conflict(f"系统对接接口连接失败或超时（{phase}{req_tag}）") from exc
+            detail = _classify_transport_error(exc, credentials)
+            raise Conflict(f"系统对接接口连接失败或超时（{phase}{req_tag}）：{detail}") from exc
         finally:
             if entry is not None:
                 entry["latency_ms"] = round((time.monotonic() - started) * 1000)

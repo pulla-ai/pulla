@@ -123,6 +123,18 @@ class ExecutionSettings:
         return min(initial["effective_permission_level"], mode, key=MODES.index)
 
     @contextmanager
+    def authorize_session_auto(self, actor, sid, turn_id, accepted_at):
+        with self.store.tx() as db:
+            active = db.execute(
+                """SELECT 1 FROM chat_session s JOIN chat_turn t ON t.session_id=s.id AND t.actor=s.actor
+                   JOIN chat_execution_policy p ON p.id=1
+                   WHERE s.actor=? AND s.id=? AND t.id=? AND t.status='running'
+                     AND s.permission_level='full_auto' AND s.full_auto_accepted_at=? AND p.allow_full_auto=1""",
+                (actor, sid, turn_id, accepted_at),
+            ).fetchone()
+            yield bool(active and accepted_at)
+
+    @contextmanager
     def authorize_dispatch(self, actor, sid, turn_id, kind, order_id, accepted_at):
         # Serialize revocation with the durable dispatch claim, never with external I/O.
         with self.store.tx() as db:

@@ -4,7 +4,7 @@ import { onBeforeRouteLeave, useRoute } from "vue-router";
 import RequestPreview from "./RequestPreview.vue";
 import { request } from "../../api";
 import { post } from "../../workApi";
-import { defaultValues, drivers, path, type Capability, type Directory, type System } from "../../connectors";
+import { capabilityForTool, defaultValues, drivers, path, type Capability, type ConnectorSource, type Directory, type SourceTool, type System } from "../../connectors";
 import { t } from "../../i18n";
 import DetailDrawer from "../DetailDrawer.vue";
 import ConfirmButton from "../ConfirmButton.vue";
@@ -16,8 +16,136 @@ const props = defineProps<{ embedded?: boolean; focusId?: string | null; revisio
 const emit = defineEmits<{ focus: [id: string] }>();
 
 const sourcesOpen = ref(false);
+const allSources = ref<ConnectorSource[]>([]);
+const sourceSearch = ref("");
+const sourceFilter = ref<"" | "ro" | "wr">("");
+const selectedTools = ref<Record<string, string[]>>({});
+const sourceBusy = ref(false);
+const sourceNotice = ref("");
 const seed = ref<Capability>();
 const hostsEdited = ref(false);
+
+async function loadLinkedSources() {
+  try {
+    const res = await request<{ sources: ConnectorSource[] }>("/api/connectors/sources");
+    allSources.value = res.sources || [];
+  } catch {
+    allSources.value = [];
+  }
+}
+
+const linkedSources = computed(() => {
+  const slug = system.value?.slug;
+  if (!slug) return [];
+  return allSources.value.filter(
+    (s) => s.config?.connector_slug === slug || s.name === slug,
+  );
+});
+
+function filteredSourceTools(source: ConnectorSource): SourceTool[] {
+  const q = sourceSearch.value.trim().toLowerCase();
+  return (source.tools || []).filter((tool) => {
+    if (sourceFilter.value === "ro" && !tool.readonly) return false;
+    if (sourceFilter.value === "wr" && tool.readonly) return false;
+    if (!q) return true;
+    return `${tool.name} ${tool.description || ""}`.toLowerCase().includes(q);
+  });
+}
+
+function isToolSelected(sourceName: string, toolName: string): boolean {
+  return (selectedTools.value[sourceName] || []).includes(toolName);
+}
+
+function toggleToolSelect(sourceName: string, toolName: string) {
+  const list = [...(selectedTools.value[sourceName] || [])];
+  const idx = list.indexOf(toolName);
+  if (idx >= 0) list.splice(idx, 1);
+  else list.push(toolName);
+  selectedTools.value = { ...selectedTools.value, [sourceName]: list };
+}
+
+async function toggleToolReadonly(source: ConnectorSource, tool: SourceTool) {
+  if (sourceBusy.value) return;
+  sourceBusy.value = true;
+  sourceNotice.value = "";
+  error.value = "";
+  try {
+    const body = tool.readonly
+      ? { write_tools: [tool.name], sync: false }
+      : { readonly_tools: [tool.name], sync: false };
+    await request("/api/connectors/sources/" + encodeURIComponent(source.name), {
+      method: "PUT",
+      body: JSON.stringify(body),
+    });
+    await loadLinkedSources();
+  } catch (e) {
+    error.value = formatErr(e);
+  } finally {
+    sourceBusy.value = false;
+  }
+}
+
+async function resyncSource(name: string) {
+  if (sourceBusy.value) return;
+  sourceBusy.value = true;
+  sourceNotice.value = "";
+  error.value = "";
+  try {
+    await request("/api/connectors/sources/" + encodeURIComponent(name), { method: "PUT", body: "{}" });
+    await loadLinkedSources();
+    sourceNotice.value = t("connector.author.syncDone");
+  } catch (e) {
+    error.value = formatErr(e);
+  } finally {
+    sourceBusy.value = false;
+  }
+}
+
+async function publishSourceToPool(source: ConnectorSource) {
+  if (sourceBusy.value) return;
+  sourceBusy.value = true;
+  sourceNotice.value = "";
+  error.value = "";
+  try {
+    const published = await request<{ name: string }>("/api/connectors/sources/" + encodeURIComponent(source.name) + "/publish-pool", {
+      method: "POST",
+      body: "{}",
+    });
+    sourceNotice.value = t("connector.author.publishedToPool", { name: published.name });
+  } catch (e) {
+    error.value = formatErr(e);
+  } finally {
+    sourceBusy.value = false;
+  }
+}
+
+async function batchWrapSelected(source: ConnectorSource) {
+  if (!system.value || sourceBusy.value) return;
+  const picked = new Set(selectedTools.value[source.name] || []);
+  const caps = (source.tools || [])
+    .filter((tool) => picked.has(tool.name))
+    .map((tool) => capabilityForTool(source.name, tool));
+  if (!caps.length) return;
+  sourceBusy.value = true;
+  sourceNotice.value = "";
+  error.value = "";
+  try {
+    const res = await request<{ saved_count: number; failed_count: number }>(
+      path(system.value.id) + "/capabilities/batch",
+      {
+        method: "POST",
+        body: JSON.stringify({ capabilities: caps, test_readonly: false }),
+      },
+    );
+    selectedTools.value = { ...selectedTools.value, [source.name]: [] };
+    await refresh(system.value.id);
+    sourceNotice.value = t("connector.author.batchWrapped", { saved: res.saved_count, failed: res.failed_count });
+  } catch (e) {
+    error.value = formatErr(e);
+  } finally {
+    sourceBusy.value = false;
+  }
+}
 
 function formatErr(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -151,6 +279,7 @@ async function refresh(id?: string) {
       ? (id ?? props.focusId ?? "")
       : id || list.connectors[0]?.id || (list.ungrouped.length ? "_ungrouped" : ""),
   );
+  await loadLinkedSources();
 }
 
 onMounted(async () => {
@@ -495,6 +624,90 @@ function credentialText(s: System, env: string) {
           </div>
         </details>
 
+        <section v-if="linkedSources.length" class="linked-sources">
+          <div v-for="src in linkedSources" :key="src.name" class="linked-source-card">
+            <div class="linked-source-head">
+              <div>
+                <strong>{{ t("connector.author.inlineSourceTitle", { name: src.title || src.name }) }}</strong>
+                <span class="tag">{{ src.transport.toUpperCase() }}</span>
+                <small class="muted">
+                  {{
+                    t("connector.author.inlineSourceCounts", {
+                      total: src.tools.length,
+                      ro: src.tools.filter((x) => x.readonly).length,
+                      wr: src.tools.filter((x) => !x.readonly).length,
+                    })
+                  }}
+                </small>
+              </div>
+              <div class="toolbar">
+                <button class="btn soft compact" type="button" :disabled="sourceBusy" @click="resyncSource(src.name)">
+                  {{ t("connector.author.sync") }}
+                </button>
+                <button class="btn ghost compact" type="button" :disabled="sourceBusy" @click="publishSourceToPool(src)">
+                  {{ t("connector.author.publishPoolBtn") }}
+                </button>
+              </div>
+            </div>
+            <p v-if="sourceNotice" class="linked-source-notice">{{ sourceNotice }}</p>
+            <details class="linked-source-tools" :open="src.tools.length > 0 && !capabilities.length">
+              <summary>{{ t("connector.author.browseTools", { count: src.tools.length }) }}</summary>
+              <div class="source-filter-bar">
+                <input
+                  v-model="sourceSearch"
+                  type="search"
+                  class="source-search"
+                  :placeholder="t('connector.author.searchToolsPlaceholder')"
+                />
+                <div class="tabs compact-tabs">
+                  <button type="button" class="tab" :class="{ active: sourceFilter === '' }" @click="sourceFilter = ''">{{ t("admin.all") }}</button>
+                  <button type="button" class="tab" :class="{ active: sourceFilter === 'ro' }" @click="sourceFilter = 'ro'">{{ t("connector.kindCapture") }}</button>
+                  <button type="button" class="tab" :class="{ active: sourceFilter === 'wr' }" @click="sourceFilter = 'wr'">{{ t("connector.kindAction") }}</button>
+                </div>
+                <button
+                  v-if="(selectedTools[src.name] || []).length"
+                  class="btn primary compact"
+                  type="button"
+                  :disabled="sourceBusy"
+                  @click="batchWrapSelected(src)"
+                >
+                  {{ t("connector.author.batchWrapBtn", { count: (selectedTools[src.name] || []).length }) }}
+                </button>
+              </div>
+              <div class="inline-tool-list">
+                <div v-for="tool in filteredSourceTools(src)" :key="tool.name" class="inline-tool-row">
+                  <label class="inline-tool-check">
+                    <input
+                      type="checkbox"
+                      :checked="isToolSelected(src.name, tool.name)"
+                      @change="toggleToolSelect(src.name, tool.name)"
+                    />
+                    <span class="inline-tool-meta">
+                      <code>{{ tool.name }}</code>
+                      <small v-if="tool.description" class="muted">{{ tool.description }}</small>
+                    </span>
+                  </label>
+                  <div class="inline-tool-actions">
+                    <button
+                      type="button"
+                      class="pill-toggle"
+                      :class="{ ro: tool.readonly }"
+                      :disabled="sourceBusy"
+                      :title="t('connector.author.toggleReadonlyTitle')"
+                      @click="toggleToolReadonly(src, tool)"
+                    >
+                      {{ tool.readonly ? t("connector.kindCapture") : t("connector.kindAction") }}
+                    </button>
+                    <button type="button" class="btn ghost compact" @click="wrap(capabilityForTool(src.name, tool))">
+                      {{ t("connector.author.wrap") }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
+        </section>
+
         <div class="heading">
           <div class="tabs">
             <button
@@ -648,7 +861,7 @@ function credentialText(s: System, env: string) {
       </template>
     </DetailDrawer>
 
-    <ConnectorSources v-if="sourcesOpen" :system="system" :revision="revision" @close="sourcesOpen = false" @wrap="wrap" />
+    <ConnectorSources v-if="sourcesOpen" :system="system" :revision="revision" @close="sourcesOpen = false; void loadLinkedSources()" @wrap="wrap" />
 
     <CapabilityEditor
       v-if="drawer === 'cap' && system"
@@ -1046,6 +1259,117 @@ fieldset {
   margin: 14px 0;
   border: 1px solid var(--line);
   border-radius: 10px;
+}
+.linked-sources {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0;
+}
+.linked-source-card {
+  padding: 12px 14px;
+  border: 1px solid #e2d5c1;
+  border-radius: 10px;
+  background: #fcfaf5;
+}
+.linked-source-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.linked-source-head > div:first-child {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.linked-source-notice {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  color: #2f6c43;
+}
+.linked-source-tools {
+  margin-top: 8px;
+}
+.linked-source-tools summary {
+  font-size: 12.5px;
+  color: #75481f;
+  font-weight: 500;
+}
+.source-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+.source-search {
+  flex: 1 1 160px;
+  min-width: 140px;
+  padding: 5px 9px;
+  font-size: 12.5px;
+}
+.inline-tool-list {
+  display: grid;
+  gap: 6px;
+  max-height: 280px;
+  overflow: auto;
+  padding-right: 2px;
+}
+.inline-tool-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid #ece3d4;
+  border-radius: 8px;
+  background: #fff;
+}
+.inline-tool-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+}
+.inline-tool-meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.inline-tool-meta code {
+  font-size: 12.5px;
+  word-break: break-all;
+}
+.inline-tool-meta small {
+  font-size: 11.5px;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.inline-tool-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.pill-toggle {
+  border: 1px solid #dfd2be;
+  background: #f6efe4;
+  color: #7c4d12;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.pill-toggle.ro {
+  border-color: #c8dfc9;
+  background: #eef6ef;
+  color: #2f6c43;
 }
 @media (max-width: 800px) {
   .directory {

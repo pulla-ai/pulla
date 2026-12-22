@@ -15,7 +15,7 @@ from typing import Any
 from pulla.work.errors import Conflict, Missing
 from pulla.work.file_contract import require_files
 from pulla.work.handlers import HandlerRegistry
-from pulla.work.pack import BusinessPack, Route, SlotSpec
+from pulla.work.pack import BoundCapability, BusinessPack, Route, SlotSpec
 
 KIND_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 SLOT_KINDS = {"delivery", "capture", "action", "sub_order"}
@@ -97,7 +97,7 @@ def load_pack(
     if not route_labels:
         route_labels = {item.id: item.label for item in routes}
 
-    captures, actions, missing = _bind_handlers(slots, handlers)
+    captures, actions, step_captures, step_actions, missing = _bind_handlers(slots, handlers)
     if require_handlers and missing:
         raise ValueError("缺少处理器：" + "、".join(missing))
 
@@ -125,6 +125,7 @@ def load_pack(
         opening_fields=tuple(fields),
         tags=tuple(data.get("tags") or []),
         connector_names=(data.get("audit_summary") or {}).get("connector_names", {}),
+        capability_titles=(data.get("audit_summary") or {}).get("capability_titles", {}),
         readonly_tools=tuple(_string_list(data.get("readonly_tools") or [], "readonly_tools")),
         starter_skills=tuple(_string_list(data.get("starter_skills") or [], "starter_skills")),
         visibility=visibility, starter_skill_draft=dict(data.get("starter_skill_draft") or {}),
@@ -137,6 +138,8 @@ def load_pack(
         normalize=normalize,
         captures=captures,
         actions=actions,
+        step_captures=step_captures,
+        step_actions=step_actions,
         available=available_hook or compiled_available,
         select_route=select_hook or compiled_select,
         version=pack_version,
@@ -166,6 +169,49 @@ def structural_fingerprint(pack: BusinessPack) -> dict:
     return data
 
 
+def slot_capabilities(raw: dict) -> list[dict]:
+    """Return normalized capability dicts declared on a slot (supports multi-capability & legacy single handler)."""
+    kind = str(raw.get("kind") or "delivery")
+    raw_caps = raw.get("capabilities")
+    out: list[dict] = []
+    if isinstance(raw_caps, list) and raw_caps:
+        for item in raw_caps:
+            if isinstance(item, str) and item.strip():
+                cap_kind = kind if kind in {"capture", "action"} else "action"
+                out.append({"handler": item.strip(), "kind": cap_kind})
+                continue
+            if not isinstance(item, dict):
+                continue
+            h = str(item.get("handler") or item.get("name") or "").strip()
+            ref = str(item.get("connector_tool") or "").strip()
+            cap_kind = str(item.get("kind") or (kind if kind in {"capture", "action"} else "action"))
+            if not h and not ref:
+                continue
+            entry = {
+                "handler": h,
+                "kind": cap_kind,
+                **({"connector_tool": ref} if ref else {}),
+                **({"input_bindings": item["input_bindings"]} if isinstance(item.get("input_bindings"), dict) else {}),
+                **({"credential_slot": str(item.get("credential_slot") or "").strip()} if item.get("credential_slot") else {}),
+                **({"compare_step": str(item.get("compare_step") or "").strip()} if item.get("compare_step") else {}),
+                **({"title": str(item.get("title") or "").strip()} if item.get("title") else {}),
+            }
+            out.append(entry)
+    if not out and kind in {"capture", "action"}:
+        h = str(raw.get("handler") or "").strip()
+        ref = str(raw.get("connector_tool") or "").strip()
+        if h or ref:
+            out.append({
+                "handler": h,
+                "kind": kind,
+                **({"connector_tool": ref} if ref else {}),
+                **({"input_bindings": raw["input_bindings"]} if isinstance(raw.get("input_bindings"), dict) else {}),
+                **({"credential_slot": str(raw.get("credential_slot") or "").strip()} if raw.get("credential_slot") else {}),
+                **({"compare_step": str(raw.get("compare_step") or "").strip()} if raw.get("compare_step") else {}),
+            })
+    return out
+
+
 def missing_handlers(data: dict, handlers: HandlerRegistry | None) -> list[dict[str, str]]:
     """Return unbound capture/action slots. Used to decide whether a draft may be published."""
     found = []
@@ -176,23 +222,29 @@ def missing_handlers(data: dict, handlers: HandlerRegistry | None) -> list[dict[
         if kind not in {"capture", "action"}:
             continue
         slot_id = str(raw.get("id") or "")
-        name = str(raw.get("handler") or "")
         label = str(raw.get("label") or slot_id)
-        if not name:
+        caps = slot_capabilities(raw)
+        if not caps:
             found.append({"id": slot_id, "label": label, "reason": "未绑定处理器"})
             continue
-        if handlers is None or name not in handlers:
-            found.append({"id": slot_id, "label": label, "reason": f"缺少处理器「{name}」"})
-            continue
-        spec = handlers.get(name)
-        if spec.kind != kind:
-            found.append(
-                {
-                    "id": slot_id,
-                    "label": label,
-                    "reason": f"处理器「{name}」是{spec.kind}，与槽位类型{kind}不符",
-                }
-            )
+        for cap in caps:
+            name = str(cap.get("handler") or "")
+            cap_kind = str(cap.get("kind") or kind)
+            if not name:
+                found.append({"id": slot_id, "label": label, "reason": "未绑定处理器"})
+                continue
+            if handlers is None or name not in handlers:
+                found.append({"id": slot_id, "label": label, "reason": f"缺少处理器「{name}」"})
+                continue
+            spec = handlers.get(name)
+            if spec.kind != cap_kind:
+                found.append(
+                    {
+                        "id": slot_id,
+                        "label": label,
+                        "reason": f"处理器「{name}」是{spec.kind}，与能力类型{cap_kind}不符",
+                    }
+                )
     return found
 
 
@@ -237,25 +289,38 @@ def condition_holds(condition: dict | None, scope: dict) -> bool:
 def _bind_handlers(slots: tuple[SlotSpec, ...], handlers: HandlerRegistry | None):
     captures: dict = {}
     actions: dict = {}
+    step_captures: dict[str, dict] = {}
+    step_actions: dict[str, dict] = {}
     missing: list[str] = []
     for slot in slots:
         if slot.kind not in {"capture", "action"}:
             continue
-        if not slot.handler or handlers is None or slot.handler not in handlers:
-            missing.append(f"{slot.id}（{slot.handler or '未指定'}）")
+        caps = slot.bound_capabilities()
+        if not caps:
+            missing.append(f"{slot.id}（未指定）")
             continue
-        try:
-            spec = handlers.get(slot.handler)
-            if spec.kind != slot.kind:
-                missing.append(f"{slot.id}（{slot.handler} 类型不符）")
+        for cap in caps:
+            if not cap.name or handlers is None or cap.name not in handlers:
+                missing.append(f"{slot.id}（{cap.name or '未指定'}）")
                 continue
-            if slot.kind == "capture":
-                captures[slot.id] = handlers.capture(slot.handler)
-            else:
-                actions[slot.id] = handlers.action(slot.handler)
-        except Missing:
-            missing.append(f"{slot.id}（{slot.handler}）")
-    return captures, actions, missing
+            try:
+                spec = handlers.get(cap.name)
+                if spec.kind != cap.kind:
+                    missing.append(f"{slot.id}（{cap.name} 类型不符）")
+                    continue
+                if cap.kind == "capture":
+                    h_obj = handlers.capture(cap.name)
+                    step_captures.setdefault(slot.id, {})[cap.name] = h_obj
+                    if slot.id not in captures or cap.name == slot.handler:
+                        captures[slot.id] = h_obj
+                else:
+                    h_obj = handlers.action(cap.name)
+                    step_actions.setdefault(slot.id, {})[cap.name] = h_obj
+                    if slot.id not in actions or cap.name == slot.handler:
+                        actions[slot.id] = h_obj
+            except Missing:
+                missing.append(f"{slot.id}（{cap.name}）")
+    return captures, actions, step_captures, step_actions, missing
 
 
 def _resolve_hook(hooks: dict, key: str, handlers: HandlerRegistry | None):
@@ -316,8 +381,37 @@ def _slot(raw) -> SlotSpec:
     if kind not in SLOT_KINDS:
         raise ValueError(f"槽位「{slot_id}」的 kind 只能是 delivery、capture、action 或 sub_order")
     handler = str(raw.get("handler") or "")
-    if kind in {"delivery", "sub_order"} and handler:
+    raw_caps = slot_capabilities(raw)
+    if kind in {"delivery", "sub_order"} and (handler or raw_caps):
         raise ValueError(f"槽位「{slot_id}」是常规交付步骤，不应绑定处理器")
+    bound_caps: list[BoundCapability] = []
+    seen_cap_names: set[str] = set()
+    for cap in raw_caps:
+        ckind = cap.get("kind") or kind
+        if ckind not in {"capture", "action"}:
+            raise ValueError(f"槽位「{slot_id}」绑定的能力类型只能是 capture 或 action")
+        cname = str(cap.get("handler") or "")
+        if cname and cname in seen_cap_names:
+            continue
+        if cname:
+            seen_cap_names.add(cname)
+        bound_caps.append(
+            BoundCapability(
+                name=cname,
+                kind=ckind,
+                connector_tool=str(cap.get("connector_tool") or "").strip(),
+                credential_slot=str(cap.get("credential_slot") or "").strip(),
+                compare_step=str(cap.get("compare_step") or "").strip(),
+                title=str(cap.get("title") or "").strip(),
+            )
+        )
+    if not handler and bound_caps:
+        primary = next((c for c in bound_caps if c.kind == kind), bound_caps[0])
+        handler = primary.name
+    connector_tool = str(raw.get("connector_tool") or "").strip()
+    if not connector_tool and bound_caps:
+        primary = next((c for c in bound_caps if c.name == handler), bound_caps[0])
+        connector_tool = primary.connector_tool
     tool = raw.get("tool")
     if not tool:
         tool = {"delivery": "PutWorkSlot", "sub_order": "OpenSubOrder"}.get(kind, "")
@@ -346,9 +440,11 @@ def _slot(raw) -> SlotSpec:
         sub_route=str(raw.get("sub_route") or "") if kind == "sub_order" else "",
         sub_scope_map=tuple(mapping.items()) if kind == "sub_order" else (),
         skill=str(raw.get("skill") or "").strip(),
+        prompt=str(raw.get("prompt") or "").strip(),
         compare_step=str(raw.get("compare_step") or "").strip(),
-        connector_tool=str(raw.get("connector_tool") or "").strip(),
+        connector_tool=connector_tool,
         credential_slot=str(raw.get("credential_slot") or "").strip(),
+        capabilities=tuple(bound_caps),
     )
 
 
@@ -385,13 +481,25 @@ def _dump_slot(item: SlotSpec) -> dict:
     }
     if item.handler:
         data["handler"] = item.handler
+    if len(item.capabilities) > 1 or any(c.kind != item.kind or c.title for c in item.capabilities):
+        data["capabilities"] = [
+            {
+                "handler": c.name,
+                "kind": c.kind,
+                **({"connector_tool": c.connector_tool} if c.connector_tool else {}),
+                **({"credential_slot": c.credential_slot} if c.credential_slot else {}),
+                **({"compare_step": c.compare_step} if c.compare_step else {}),
+                **({"title": c.title} if c.title else {}),
+            }
+            for c in item.capabilities
+        ]
     if item.kind == "sub_order":
         data["sub_kind"] = item.sub_kind
         if item.sub_route:
             data["sub_route"] = item.sub_route
         if item.sub_scope_map:
             data["sub_scope_map"] = dict(item.sub_scope_map)
-    for key in ("skill", "compare_step", "connector_tool", "credential_slot"):
+    for key in ("skill", "prompt", "compare_step", "connector_tool", "credential_slot"):
         if value := getattr(item, key):
             data[key] = value
     return data

@@ -63,13 +63,20 @@ async function submit() {
 }
 
 async function dismiss() {
+  if (busy.value) return;
+  busy.value = true;
+  error.value = "";
   try {
-    await request(`/api/work/open/dismiss`, {
+    await request(`/api/work/open/cancel`, {
       method: "POST",
       body: JSON.stringify({ session_id: props.sessionId }),
     });
-  } catch {}
-  emit("dismiss");
+    emit("dismiss");
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : t("work.operationFailed");
+  } finally {
+    busy.value = false;
+  }
 }
 </script>
 

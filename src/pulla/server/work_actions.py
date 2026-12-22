@@ -40,7 +40,7 @@ def available(board, actor, sid):
                         "调整终点用 finish，均由本人点击确认。只可报告实际状态，通知不代表同事已受理。"}
 
 
-def propose(board, actor, sid, args):
+def propose(board, actor, sid, args, *, auto_execute=None):
     session = board.sessions.store.get(actor, sid, message_limit=0)
     action = args.get("action")
     kind = args.get("kind") or session.get("work_kind")
@@ -68,6 +68,33 @@ def propose(board, actor, sid, args):
     if args.get("revision") is not None and args["revision"] != view["revision"]:
         raise Conflict("修订已变化，请重新核对")
     card.update(revision=view["revision"], subject=view["subject"])
+    if auto_execute is not None:
+        with auto_execute() as authorized:
+            can_auto = bool(authorized)
+        if can_auto:
+            if action == "finish":
+                closed = board.work.close_step(
+                    actor,
+                    kind,
+                    oid,
+                    card["remove_from"],
+                    card["reason"] or "全自动模式按目标提前结束",
+                    revision=card["revision"],
+                )
+                refreshed = board.refresh(actor, kind, oid, session_id=sid)
+                return {
+                    "executed": True,
+                    "action": "finish",
+                    "order": refreshed or closed,
+                    "message": "全自动模式已直接完成提前结束并归档。",
+                }
+            sent = board.handoff(actor, kind, oid, {"recipient": card["recipient"], "revision": card["revision"]})
+            return {
+                "executed": True,
+                "action": "handoff",
+                "handoff": sent,
+                "message": f"全自动模式已将归档链接发送给 {card['recipient']}。",
+            }
     previous = suggestion_status(board, actor, session)
     with board.sessions.store.tx() as db:
         row, _, _ = board._inbox(db, actor, sid)

@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from pulla.work import line
 from pulla.work.file_contract import alternatives, sample_names
-from pulla.work.declaration import load_pack
+from pulla.work.declaration import load_pack, slot_capabilities
 from pulla.work.errors import Conflict, Missing
 from pulla.work.hashing import fingerprint, pack
 from pulla.work.sealed_runner import SealedHandler
@@ -44,14 +44,21 @@ class Forge:
             for phase in phases:
                 if phase == "reconcile" and not spec.get(phase):
                     continue
-                tool = next((t for t in service["tools"] if t["name"] == spec.get(phase)), {})
-                if (
-                    service["status"] != "published"
-                    or not tool
-                    or not (tool.get("seal_for_work") or spec.get("connector_tool"))
-                    or (phase != "execute" and not tool.get("readonly"))
-                ):
-                    raise Conflict("请为 " + name + " 启用对应封印，读取和对账需标记只读")
+                target_tool = spec.get(phase)
+                if service["status"] != "published":
+                    raise Conflict(f"MCP 服务「{name}」尚未启用，请先启用后再试")
+                tool = next((t for t in service["tools"] if t["name"] == target_tool), None)
+                if not tool:
+                    avail = [t["name"] for t in service["tools"][:8]]
+                    sample_hint = f"（已同步 {len(service['tools'])} 个工具，如：{', '.join(avail)}；请用 InspectConnectorMcpSource 检索真实工具名）" if avail else "（当前已同步 0 个工具，请先同步该 MCP 源）"
+                    raise Conflict(f"MCP 源「{name}」中找不到工具「{target_tool}」{sample_hint}")
+                if not (tool.get("seal_for_work") or spec.get("connector_tool")):
+                    raise Conflict(f"请为 {name}.{target_tool} 启用对应封印，读取和对账需标记只读")
+                if phase != "execute" and not tool.get("readonly"):
+                    raise Conflict(
+                        f"工具「{name}.{target_tool}」当前未标记为只读（readonly=true），读取或对账能力须先将其标记为只读"
+                        f"（可调用 RegisterConnectorMcpSource(name='{name}', readonly_tools=['{target_tool}'], sync=false) 标记后再试）"
+                    )
             snapshots[env] = {k: service[k] for k in ("name", "config", "transport", "auth_schema")}
         return snapshots
 
@@ -66,8 +73,17 @@ class Forge:
 
     @staticmethod
     def output_spec(body, name, spec):
-        files = [alternatives(f)[0] for slot in body.get("slots", []) if slot.get("handler") == name
-                 for f in (slot.get("expected_files") or []) if isinstance(f, str)]
+        files = [
+            alternatives(f)[0]
+            for slot in body.get("slots", [])
+            if isinstance(slot, dict)
+            and (
+                slot.get("handler") == name
+                or any(c.get("handler") == name for c in slot_capabilities(slot))
+            )
+            for f in (slot.get("expected_files") or [])
+            if isinstance(f, str)
+        ]
         if not files:
             return spec
         spec = {**spec, "output_file": next((f for f in files if f.lower().endswith(".json")), files[0])}
@@ -238,36 +254,41 @@ class Forge:
         connector_names = {}
         capability_titles = {}
         for slot in body.get("slots", []):
-            reference = slot.get("connector_tool")
-            if not reference:
+            if not isinstance(slot, dict):
                 continue
-            try:
-                tool = self.store.get_library_tool(db, reference)
-                system = Connectors._system(db, tool["connector_id"])
-                connector_names[reference] = system["name"]
-                capability_titles[reference] = tool["title"]
-                latest = compile_spec(system, tool, slot.get("input_bindings"))
-                bound = (body.get("forged_handlers") or {}).get(slot.get("handler")) or {}
-                # An address used only in production does not change what the test exercised.
-                latest_test = self.test_definition(latest)
-                bound_test = self.test_definition(bound)
-                # Declarations saved before output_file was recorded inherit the slot's file contract.
-                bound_test.setdefault("output_file", latest_test.get("output_file"))
-                if latest_test != bound_test:
-                    raise ValueError("请同步连接器最新定义并重新试跑")
-                phases = ["capture"] if latest["kind"] == "capture" else (
-                    ["execute"] if latest.get("sync_receipt") else ["execute", "reconcile"])
-                if latest["driver"] == "http_declarative" and any(not latest.get("prod", {}).get(p) for p in phases):
-                    prod_issues.append({"code":"prod_address","connector_id":system["id"],"message":system["name"] + " 尚未配置生产地址"})
-                if seal:
-                    body["forged_handlers"][slot["handler"]] = latest
-                expected_json = any(all(p.lower().endswith(".json") for p in alternatives(group))
-                                    for group in slot.get("expected_files", []) if isinstance(group, str))
-                checked_json = tool["default_output_file"].lower().endswith(".json")
-                if self.verified_connector(tool) and (not expected_json or checked_json):
-                    verified.add(slot["handler"])
-            except (ValueError, Missing) as exc:
-                issues.append({"code": "connector", "connector_id": tool["connector_id"] if reference in connector_names else None, "handler": slot.get("handler"), "message": f"{slot.get('label') or reference} · {exc}"})
+            for cap in slot_capabilities(slot):
+                reference = cap.get("connector_tool")
+                hname = cap.get("handler")
+                if not reference:
+                    continue
+                tool = None
+                try:
+                    tool = self.store.get_library_tool(db, reference)
+                    system = Connectors._system(db, tool["connector_id"])
+                    connector_names[reference] = system["name"]
+                    capability_titles[reference] = tool["title"]
+                    latest = compile_spec(system, tool, cap.get("input_bindings"))
+                    bound = (body.get("forged_handlers") or {}).get(hname) or {}
+                    # An address used only in production does not change what the test exercised.
+                    latest_test = self.test_definition(latest)
+                    bound_test = self.test_definition(bound)
+                    # Declarations saved before output_file was recorded inherit the slot's file contract.
+                    bound_test.setdefault("output_file", latest_test.get("output_file"))
+                    if latest_test != bound_test:
+                        raise ValueError("请同步连接器最新定义并重新试跑")
+                    phases = ["capture"] if latest["kind"] == "capture" else (
+                        ["execute"] if latest.get("sync_receipt") else ["execute", "reconcile"])
+                    if latest["driver"] == "http_declarative" and any(not latest.get("prod", {}).get(p) for p in phases):
+                        prod_issues.append({"code":"prod_address","connector_id":system["id"],"message":system["name"] + " 尚未配置生产地址"})
+                    if seal and hname:
+                        body["forged_handlers"][hname] = latest
+                    expected_json = any(all(p.lower().endswith(".json") for p in alternatives(group))
+                                        for group in slot.get("expected_files", []) if isinstance(group, str))
+                    checked_json = tool["default_output_file"].lower().endswith(".json")
+                    if self.verified_connector(tool) and (not expected_json or checked_json) and hname:
+                        verified.add(hname)
+                except (ValueError, Missing) as exc:
+                    issues.append({"code": "connector", "connector_id": tool["connector_id"] if tool and reference in connector_names else None, "handler": hname, "message": f"{slot.get('label') or reference} · {exc}"})
         manifest = {}
         credential_slots: dict[str, dict[str, bool]] = {}
         for name, spec in (body.get("forged_handlers") or {}).items():

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from pulla.work.declaration import KIND_RE, missing_handlers
+from pulla.work.declaration import KIND_RE, missing_handlers, slot_capabilities
 from pulla.work.handlers import HandlerRegistry
 from pulla.work.file_contract import require_files
 
@@ -78,7 +78,7 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None) -> 
             issues.append({"code": f"slot:{slot_id}:confirm", "message": f"子工单节点「{slot_id}」不支持额外人工确认，请在子模板内部设置确认边界"})
         if kind_name not in {"delivery", "capture", "action", "sub_order"}:
             issues.append({"code": f"slot:{slot_id}", "message": f"「{slot_id}」的类型只能是由人提交、自动读取或自动执行"})
-        if kind_name in {"delivery", "sub_order"} and slot.get("handler"):
+        if kind_name in {"delivery", "sub_order"} and (slot.get("handler") or slot.get("capabilities")):
             issues.append({"code": f"slot:{slot_id}", "message": f"「{slot_id}」由人提交，不需要对接系统"})
         try:
             if kind_name != "sub_order":
@@ -136,26 +136,28 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None) -> 
         if not isinstance(slot, dict) or slot.get("kind") not in {"capture", "action"}:
             continue
         sid = slot.get("id")
-        spec = handlers_by_name.get(slot.get("handler")) or {}
-        for param, rule in (spec.get("input_bindings") or slot.get("input_bindings") or {}).items():
-            if not isinstance(rule, dict):
-                continue
-            source = rule.get("from")
-            problem = ""
-            if source == "scope" and (key := rule.get("key") or param) not in fields:
-                problem = f"绑定了不存在的开单字段「{key}」"
-            if source in {"slot_files", "slot_data"}:
-                ref = rule.get("slot")
-                if ref not in known:
-                    problem = f"引用了不存在的节点「{ref}」"
-                else:
-                    for route in routes:
-                        steps = route.get("steps", []) if isinstance(route, dict) else []
-                        if sid in steps and ref not in steps[:steps.index(sid)]:
-                            problem = f"引用的「{ref}」必须在路线「{route.get('id')}」的当前节点之前"
-                            break
-            if problem:
-                issues.append({"code": f"binding:{sid}:{param}", "message": f"节点「{slot.get('label') or sid}」的入参「{param}」{problem}"})
+        caps = slot_capabilities(slot) or [{"handler": slot.get("handler"), "input_bindings": slot.get("input_bindings")}]
+        for cap in caps:
+            spec = handlers_by_name.get(cap.get("handler")) or {}
+            for param, rule in (spec.get("input_bindings") or cap.get("input_bindings") or {}).items():
+                if not isinstance(rule, dict):
+                    continue
+                source = rule.get("from")
+                problem = ""
+                if source == "scope" and (key := rule.get("key") or param) not in fields:
+                    problem = f"绑定了不存在的开单字段「{key}」"
+                if source in {"slot_files", "slot_data"}:
+                    ref = rule.get("slot")
+                    if ref not in known:
+                        problem = f"引用了不存在的节点「{ref}」"
+                    else:
+                        for route in routes:
+                            steps = route.get("steps", []) if isinstance(route, dict) else []
+                            if sid in steps and ref not in steps[:steps.index(sid)]:
+                                problem = f"引用的「{ref}」必须在路线「{route.get('id')}」的当前节点之前"
+                                break
+                if problem:
+                    issues.append({"code": f"binding:{sid}:{param}", "message": f"节点「{slot.get('label') or sid}」的入参「{param}」{problem}"})
 
     goals = draft.get("goals") or {}
     if slots and routes and not goals:

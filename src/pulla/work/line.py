@@ -51,7 +51,8 @@ def new_order(line, needs_confirm, actions=(), *, plan=None, optional=()):
 def is_done(doc, step):
     if step in doc.get("skipped", {}):
         return True
-    if not doc["slots"].get(step):
+    slot = doc["slots"].get(step)
+    if not slot or slot.get("_open"):
         return False
     return step not in doc["needs_confirm"] or step in doc["confirmed"]
 
@@ -129,12 +130,14 @@ def put(doc, labels, step, value):
 
 def _is_external_executed(doc, step):
     """Legacy completed actions stay protected; explicit file substitutes do not."""
-    return (
-        step in doc["actions"]
-        and step not in doc.get("skipped", {})
-        and is_done(doc, step)
-        and doc["slots"][step].get("provenance") != "self_reported"
-    )
+    if step not in doc["actions"] or step in doc.get("skipped", {}):
+        return False
+    slot = doc["slots"].get(step) or {}
+    if slot.get("provenance") == "self_reported":
+        return False
+    if is_done(doc, step):
+        return True
+    return bool(slot.get("_open") and slot.get("executions"))
 
 
 def protect_downstream(doc, labels, step):
@@ -256,13 +259,28 @@ def begin(doc, labels, step, request, *, sent_at: str | None = None):
     doc["pending"] = {"step": step, "request": request, **({"sent_at": sent_at} if sent_at else {})}
 
 
-def finish(doc, labels, step, value):
+def finish(doc, labels, step, value, *, keep_open: bool = False):
     """The outside system answered. The result becomes this step's content."""
     if not doc.get("pending") or doc["pending"]["step"] != step:
         raise Blocked(step, [], "没有等待回执的动作")
     doc["pending"] = None
     doc.get("skipped", {}).pop(step, None)
     old = doc["slots"].get(step)
+    if keep_open:
+        value = {**value, "_open": True}
+    else:
+        value = {k: v for k, v in value.items() if k != "_open"}
     doc["slots"][step] = value
     doc["confirmed"].pop(step, None)
     return [] if old == value else clear_after(doc, step)
+
+
+def complete_open(doc, labels, step):
+    """Seal an open unsealed step that already recorded one or more executions."""
+    require(doc, labels, step)
+    slot = doc["slots"].get(step)
+    if not isinstance(slot, dict) or not slot.get("_open"):
+        raise Conflict(f"「{labels[step]}」当前没有待结束的多步执行记录")
+    sealed = {k: v for k, v in slot.items() if k != "_open"}
+    doc["slots"][step] = sealed
+    return clear_after(doc, step)

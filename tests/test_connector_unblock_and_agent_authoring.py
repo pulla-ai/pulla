@@ -64,8 +64,12 @@ def test_authoring_roles_sessions_and_binding(site, external, backend):
     assert clients["chief"].get(ROOT + "/studio/" + sid).status_code == 404
     for actor in ("chief", "connector"):
         own = sid if actor == "connector" else good(clients[actor].post(ROOT + "/studio", json={}))["id"]
-        assert set(mounted(h, actor, own, connector_studio=True)) == (
-            CONNECTOR_TOOLS.keys() - {"BindConnectorCapability"} | {"CheckCredentialSlot", "RequestCredentialSlot"})
+        expected = CONNECTOR_TOOLS.keys() - {"BindConnectorCapability"} | {"CheckCredentialSlot", "RequestCredentialSlot"}
+        actual = set(mounted(h, actor, own, connector_studio=True))
+        assert expected <= actual
+        assert actual - expected <= {"SearchWeb", "FetchWeb"}
+    # New studio sessions enable builder_sandbox by default so engineering files/browser work out of the box.
+    assert good(c.get(ROOT + "/studio/" + sid))["builder_sandbox"] is True
     tools = mounted(h, "connector", sid, connector_studio=True)
     assert {"Browser", "BrowserExecute"} <= mounted(h, "connector", sid, connector_studio=True, builder_sandbox=True).keys()
     system = tools["UpsertEnterpriseConnector"]({"slug": "demo", "name": "Reference system", "base_url_test": base,
@@ -128,6 +132,190 @@ def test_authoring_roles_sessions_and_binding(site, external, backend):
     assert c.get("/api/sessions/" + sid).status_code == 403
     with pytest.raises(Forbidden):
         tools["ListEnterpriseConnectors"]({})
+
+
+def test_connector_studio_p0_p1_mcp_inspect_prefix_probe_batch_and_pool(site, external):
+    h, clients = site
+    base, observed = external
+    chief = clients["chief"]
+    sid = good(chief.post(ROOT + "/studio", json={}))["id"]
+    turn = chat_request(
+        session_id=sid,
+        actor="chief",
+        text="帮我接入这个系统",
+        workspace=h.sessions.workspace("chief", sid),
+        skills=h.sessions.skills,
+        frozen_mcp={},
+        mcp_service=h.mcp,
+        session_store=h.sessions.store,
+        board=h.sessions.workbench,
+        work_service=h.sessions.work,
+        browser=FakeBrowser(),
+        connector_studio=True,
+    )
+    assert "<connector_context>" in turn.system_prompt
+    tools = {t.name: t.handler for t in turn.tools}
+    system = tools["UpsertEnterpriseConnector"]({
+        "slug": "srm",
+        "name": "SRM 供应商协同",
+        "base_url_test": base,
+        "credential_fields": ["access_token"],
+    })
+    cid = system["id"]
+    raw_token = "tok-p0p1-987654"
+    # Save bare token without Bearer prefix; auth_schema prefix='Bearer ' must auto-prepend idempotently.
+    good(chief.put("/api/work/credentials/test/srm", json={"access_token": raw_token}))
+
+    # Register connector MCP source with prefix='Bearer ' and verify compact output (no bloated input_schema).
+    summary = tools["RegisterConnectorMcpSource"]({
+        "name": "srm-mcp",
+        "transport": "http",
+        "url": base + "/source",
+        "connector_slug": "srm",
+        "headers": {"X-Application": "registered-app"},
+        "auth_schema": [{"key": "access_token", "header": "X-Token", "prefix": "Bearer "}],
+    })
+    assert summary["tool_count"] >= 1 and summary["readonly_count"] >= 1
+    assert "input_schema" not in summary["tools"][0]
+    assert observed[-1][2] == f"Bearer {raw_token}"
+
+    # If user pastes 'Bearer <token>', prefix must NOT double-prepend 'Bearer Bearer ...'.
+    good(chief.put("/api/work/credentials/test/srm", json={"access_token": f"Bearer {raw_token}"}))
+    tools["RegisterConnectorMcpSource"]({"name": "srm-mcp", "sync": True})
+    assert observed[-1][2] == f"Bearer {raw_token}"
+
+    # InspectConnectorMcpSource returns full input_schema for a single tool and helpful error for missing tool.
+    inspected = tools["InspectConnectorMcpSource"]({"name": "srm-mcp", "tool_name": "inspect"})
+    assert inspected["tool"]["name"] == "inspect" and "input_schema" in inspected["tool"]
+    with pytest.raises(Exception, match="找不到工具"):
+        tools["InspectConnectorMcpSource"]({"name": "srm-mcp", "tool_name": "__probe__"})
+
+    # Toggle write_tools -> capture validation gives precise readonly guidance; toggle readonly_tools back -> passes.
+    marked_write = tools["RegisterConnectorMcpSource"]({"name": "srm-mcp", "write_tools": ["inspect"], "sync": False})
+    assert marked_write["tools"][0]["readonly"] is False
+    tools["SaveConnectorCapability"]({
+        "connector_slug": "srm",
+        "name": "bad_probe",
+        "title": "Bad",
+        "kind": "capture",
+        "driver": "mcp_sealed",
+        "default_output_file": "out.json",
+        "spec": {"service": "srm-mcp", "capture": "__nonexistent__"},
+    })
+    miss_res = tools["TestConnectorCapability"]({"connector_slug": "srm", "name": "bad_probe", "parameters": {}})
+    assert miss_res["ok"] is False and "找不到工具「__nonexistent__」" in miss_res["error"]
+
+    tools["SaveConnectorCapability"]({
+        "connector_slug": "srm",
+        "name": "ro_check",
+        "title": "RO",
+        "kind": "capture",
+        "driver": "mcp_sealed",
+        "default_output_file": "out.json",
+        "spec": {"service": "srm-mcp", "capture": "inspect"},
+    })
+    ro_err = tools["TestConnectorCapability"]({"connector_slug": "srm", "name": "ro_check", "parameters": {"record": "1"}})
+    assert ro_err["ok"] is False and "readonly_tools" in ro_err["error"]
+
+    marked_ro = tools["RegisterConnectorMcpSource"]({"name": "srm-mcp", "readonly_tools": ["inspect"], "sync": False})
+    assert marked_ro["tools"][0]["readonly"] is True
+
+    # ProbeConnector runs ephemeral test-env MCP probe without adding a capability to sealed_library.
+    before_caps = len(good(chief.get(f"{ROOT}/{cid}"))["capabilities"])
+    probed = tools["ProbeConnector"]({
+        "connector_slug": "srm",
+        "mode": "mcp",
+        "service": "srm-mcp",
+        "tool": "inspect",
+        "arguments": {"record": "ephemeral-1"},
+    })
+    assert probed["ok"] is True and probed["ephemeral"] is True and raw_token not in str(probed)
+    assert len(good(chief.get(f"{ROOT}/{cid}"))["capabilities"]) == before_caps
+
+    # BatchSaveConnectorCapabilities saves multiple capabilities in one call.
+    batch = tools["BatchSaveConnectorCapabilities"]({
+        "connector_slug": "srm",
+        "capabilities": [
+            {
+                "name": "cap_one",
+                "title": "Cap One",
+                "kind": "capture",
+                "driver": "mcp_sealed",
+                "default_output_file": "one.json",
+                "param_schema": [{"name": "record", "type": "string", "label": "Record", "required": True}],
+                "spec": {"service": "srm-mcp", "capture": "inspect"},
+            },
+            {
+                "name": "cap_two",
+                "title": "Cap Two",
+                "kind": "capture",
+                "driver": "mcp_sealed",
+                "default_output_file": "two.json",
+                "spec": {"service": "srm-mcp", "capture": "inspect"},
+            },
+        ],
+        "test_readonly": False,
+    })
+    assert batch["ok"] is True and batch["saved_count"] == 2 and batch["failed_count"] == 0
+
+    # Publish connector MCP source to Enterprise MCP Pool for everyday chat use.
+    published = good(chief.post(f"{ROOT}/sources/srm-mcp/publish-pool", json={}))
+    assert published["name"] == "srm-mcp-chat" and published["status"] == "published"
+    assert any(item["name"] == "srm-mcp-chat" for item in h.mcp.store.list_enterprise())
+
+    # Template Builder Assistant (both pure template_admin and combined admin) can inspect ALL
+    # published enterprise skills, enterprise MCP services/tools, and enterprise connectors (no secrets).
+    h.skills.publish(
+        "chief",
+        name="srm-audit-guide",
+        title="SRM 审查规范",
+        description="核对供应商准入与报价一致性",
+        body="# SRM 审查规范\n\n核对三单一致。",
+    )
+    for actor in ("designer", "both"):
+        tpl = good(clients[actor].post("/api/templates", json={}))
+        tid = tpl["id"]
+        bsid = h.sessions.builder_session(actor, tid)
+        req = chat_request(
+            session_id=bsid,
+            actor=actor,
+            text="帮我设计一个供应商准入工单模板",
+            workspace=h.sessions.workspace(actor, bsid),
+            skills=h.sessions.skills,
+            frozen_mcp={},
+            mcp_service=h.mcp,
+            session_store=h.sessions.store,
+            board=h.sessions.workbench,
+            work_service=h.sessions.work,
+            browser=FakeBrowser(),
+            builder_id=tid,
+        )
+        assert "srm-audit-guide" in req.system_prompt
+        assert "srm-mcp-chat" in req.system_prompt
+        assert "srm" in req.system_prompt
+        assert raw_token not in req.system_prompt
+        btools = {t.name: t.handler for t in req.tools}
+        # 1. Enterprise Skills visible even without personal installation
+        sk_list = btools["ListSkills"]({})
+        assert any(s["name"] == "srm-audit-guide" and s["source"] == "enterprise" for s in sk_list["skills"])
+        sk_body = btools["ReadSkill"]({"name": "srm-audit-guide"})
+        assert "核对三单一致" in sk_body["body"]
+        # 2. Enterprise MCP catalog visible (and connector_only source visible for connector_admin)
+        mcp_cat = btools["ListEnterpriseMcpCatalog"]({})
+        svc_names = {s["name"] for s in mcp_cat["services"]}
+        assert "srm-mcp-chat" in svc_names
+        if actor == "both":
+            assert "srm-mcp" in svc_names
+        else:
+            assert "srm-mcp" not in svc_names
+        mcp_detail = btools["ListEnterpriseMcpCatalog"]({"service": "srm-mcp-chat"})
+        assert any(t["name"] == "inspect" for t in mcp_detail["tools"])
+        # 3. Enterprise Connector directory visible read-only with zero secret leakage
+        conn_dir = btools["ListConnectorDirectory"]({})
+        assert any(item["slug"] == "srm" and item["capability_count"] >= 2 for item in conn_dir["connectors"])
+        conn_detail = btools["ListConnectorDirectory"]({"slug": "srm"})
+        assert any(cap["name"] == "srm.cap_one" for cap in conn_detail["capabilities"])
+        assert raw_token not in str(conn_dir) and raw_token not in str(conn_detail)
 
 
 def test_private_source_migration_preserves_catalogues_and_subscriptions(site):

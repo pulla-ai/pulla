@@ -390,3 +390,107 @@
 .visibility-callout.is-private { background: rgba(182, 124, 52, 0.12); color: #7a4814; }
 .file-declaration-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 6px; }
 .file-declaration-row .field { margin: 0; }
+
+/* Wrapped sealed capabilities block in Lamp Inspector (fixes horizontal overflow on long names) */
+.bound-caps-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.bound-caps-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.bound-caps-head strong {
+  font-size: 13px;
+  color: var(--ink);
+}
+.bound-caps-head small {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.bound-cap-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.bound-cap-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--brand-soft);
+  border: 1px solid #e6cca8;
+  color: #77400d;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.bound-cap-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.bound-cap-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.bound-cap-kind {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(255, 255, 255, 0.72);
+  color: #6e3b0e;
+  border: 1px solid rgba(138, 75, 18, 0.2);
+}
+.bound-cap-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.bound-cap-add {
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  min-height: 34px;
+  padding: 7px 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+.step-guidance-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+}
+.step-guidance-box textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+}

@@ -3,24 +3,32 @@
 from pulla.work import line
 
 
-def _source(pack, slot):
-    handler = (pack.actions if slot.kind == "action" else pack.captures).get(slot.id)
+def _source(pack, slot, handler_name=None):
+    handler = None
+    if handler_name:
+        handler = pack.action_handlers(slot.id).get(handler_name) or pack.capture_handlers(slot.id).get(handler_name)
+    if handler is None:
+        handler = (pack.actions if slot.kind == "action" else pack.captures).get(slot.id)
     spec = getattr(handler, "spec", {})
-    reference = spec.get("connector_tool") or slot.connector_tool
-    namespace, separator, _ = slot.handler.partition(".")
+    cap = next((c for c in slot.bound_capabilities() if c.name == handler_name), None) if handler_name else None
+    reference = spec.get("connector_tool") or (cap.connector_tool if cap else "") or slot.connector_tool
+    eff_handler = handler_name or slot.handler
+    namespace, separator, _ = eff_handler.partition(".")
     # Generated handler names (e.g. connector.step) describe local bindings, not systems.
     builtin = namespace if separator and not spec and namespace != "connector" else ""
-    return reference, spec.get("credential_slot") or slot.credential_slot, builtin
+    return reference, spec.get("credential_slot") or (cap.credential_slot if cap else "") or slot.credential_slot, builtin
 
 
-def current_snapshot(pack, doc, step):
-    return (snapshot_slot(pack, doc, step) or {}).get("data")
+def current_snapshot(pack, doc, step, handler_name=None):
+    return (snapshot_slot(pack, doc, step, handler_name=handler_name) or {}).get("data")
 
 
-def snapshot_slot(pack, doc, step):
+def snapshot_slot(pack, doc, step, handler_name=None):
     action = pack.slot(step)
-    reference, credential, namespace = _source(pack, action)
-    explicit = action.compare_step or getattr(pack.actions.get(step), "spec", {}).get("compare_step")
+    reference, credential, namespace = _source(pack, action, handler_name=handler_name)
+    cap = next((c for c in action.bound_capabilities() if c.name == handler_name), None) if handler_name else None
+    handler = (pack.action_handlers(step).get(handler_name) if handler_name else None) or pack.actions.get(step)
+    explicit = (cap.compare_step if cap else "") or action.compare_step or getattr(handler, "spec", {}).get("compare_step")
     best, best_rank = None, 0
     states = line.states(doc)
     route = doc["line"]
@@ -51,8 +59,8 @@ def snapshot_slot(pack, doc, step):
     return best
 
 
-def action_target(pack, step, prepared):
-    reference, credential, namespace = _source(pack, pack.slot(step))
+def action_target(pack, step, prepared, handler_name=None):
+    reference, credential, namespace = _source(pack, pack.slot(step), handler_name=handler_name)
     system = pack.connector_names.get(reference) or reference.split(".", 1)[0] or credential or namespace
     identifiers = ("ticketid", "ticketkey", "issuekey", "issueid", "orderid", "orderno", "ordernumber",
                    "sku", "skuid", "ticketno", "workorderno", "businessid", "billno", "documentid",

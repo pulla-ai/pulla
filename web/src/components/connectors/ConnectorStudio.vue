@@ -4,10 +4,12 @@ import { useRoute, useRouter } from "vue-router";
 import { api, request, type ChatSessionDetail } from "../../api";
 import { t } from "../../i18n";
 import BrowserPane from "../BrowserPane.vue";
+import DetailDrawer from "../DetailDrawer.vue";
 import SessionPane from "../SessionPane.vue";
 import EnterpriseConnectors from "./EnterpriseConnectors.vue";
 import type { System } from "../../connectors";
 import { resolveStudioEntry, type StudioSessionItem } from "../../utils/connectorStudioEntry";
+import { parseConnectorImport, type ParsedConnectorImport } from "../../utils/connectorImport";
 
 const route = useRoute();
 const router = useRouter();
@@ -26,6 +28,96 @@ const mobileWorkspace = ref(false);
 const revision = ref(0);
 const highlight = ref("");
 const chatWidth = ref(Number(localStorage.getItem("pulla.connectorStudio.chatWidth")) || 0);
+const importOpen = ref(false);
+const importRaw = ref("");
+const importBusy = ref(false);
+const importError = ref("");
+
+const parsedImport = computed<{ data?: ParsedConnectorImport; error?: string }>(() => {
+  if (!importRaw.value.trim()) return {};
+  try {
+    return { data: parseConnectorImport(importRaw.value) };
+  } catch (e) {
+    return { error: formatErr(e) };
+  }
+});
+
+async function submitSafeImport() {
+  const parsed = parsedImport.value.data;
+  if (!parsed || importBusy.value) return;
+  importBusy.value = true;
+  importError.value = "";
+  try {
+    // 1. Reuse existing system by slug or create a new one, sending extracted secrets straight to the encrypted test slot.
+    const catalog = await request<{ connectors: (Pick<System, "id" | "name"> & { slug?: string })[] }>("/api/connectors?catalog=1");
+    const existing = catalog.connectors.find((s) => s.slug === parsed.slug);
+    const sysPayload: Record<string, unknown> = {
+      slug: parsed.slug,
+      name: parsed.name,
+      base_url_test: parsed.baseUrl,
+      base_url_prod: parsed.baseUrl,
+      allowed_hosts: parsed.host ? [parsed.host] : [],
+      allow_insecure_http: parsed.allowInsecureHttp,
+      credential_fields: parsed.credentialFields,
+      credentials: Object.keys(parsed.testCredentials).length ? { test: parsed.testCredentials } : {},
+    };
+    const savedSystem = existing
+      ? await request<System>("/api/connectors/" + encodeURIComponent(existing.id), {
+          method: "PUT",
+          body: JSON.stringify(sysPayload),
+        })
+      : await request<System>("/api/connectors", {
+          method: "POST",
+          body: JSON.stringify(sysPayload),
+        });
+
+    let relayMsg = "";
+    if (parsed.kind === "mcp") {
+      const src = await request<{ name: string; tools: { name: string; readonly: boolean }[] }>("/api/connectors/sources", {
+        method: "POST",
+        body: JSON.stringify({
+          name: parsed.slug,
+          title: parsed.name,
+          transport: parsed.transport,
+          url: parsed.url,
+          command: parsed.command,
+          args: parsed.args,
+          allow_insecure_http: parsed.allowInsecureHttp,
+          headers: parsed.safeHeaders,
+          auth_schema: parsed.authSchema,
+          connector_slug: parsed.slug,
+          sync: true,
+        }),
+      });
+      const ro = (src.tools || []).filter((x) => x.readonly).length;
+      const wr = (src.tools || []).length - ro;
+      relayMsg = t("connector.author.importMcpRelay", {
+        slug: parsed.slug,
+        total: (src.tools || []).length,
+        ro,
+        wr,
+      });
+    } else {
+      relayMsg = t("connector.author.importCurlRelay", {
+        slug: parsed.slug,
+        method: parsed.method,
+        endpoint: parsed.endpoint,
+        fields: parsed.credentialFields.join(", ") || "-",
+        body: parsed.bodyPreview ? `\n${parsed.bodyPreview}` : "",
+      });
+    }
+
+    await focus(savedSystem.id);
+    revision.value++;
+    importOpen.value = false;
+    importRaw.value = "";
+    void pane.value?.relayWork(relayMsg);
+  } catch (e) {
+    importError.value = formatErr(e);
+  } finally {
+    importBusy.value = false;
+  }
+}
 
 const quick = [
   ["startMcp", "promptMcp"],
@@ -221,6 +313,14 @@ async function openBrowser() {
           <RouterLink class="back-link" to="/admin/connectors">← {{ t("connector.author.back") }}</RouterLink>
           <div class="studio-head-actions">
             <button
+              class="btn soft compact"
+              type="button"
+              :disabled="busy"
+              @click="importOpen = true; importError = ''"
+            >
+              {{ t("connector.author.quickImportBtn") }}
+            </button>
+            <button
               class="btn ghost compact"
               type="button"
               :class="{ on: sandboxOn }"
@@ -269,6 +369,9 @@ async function openBrowser() {
 
       <template #quick-prompts="{ busy: running }">
         <div v-if="!session.messages?.some((m) => m.role === 'user')" class="quick-prompts">
+          <button type="button" :disabled="running" @click="importOpen = true; importError = ''">
+            ⚡ {{ t("connector.author.quickImportBtn") }}
+          </button>
           <button
             v-for="[k, p] in quick"
             :key="k"
@@ -321,6 +424,51 @@ async function openBrowser() {
     <p v-else class="muted">{{ t("connector.author.openingStudio") }}</p>
     <RouterLink v-if="error" class="btn ghost" to="/admin/connectors">← {{ t("connector.author.back") }}</RouterLink>
   </div>
+
+  <DetailDrawer
+    v-if="importOpen"
+    :title="t('connector.author.quickImportTitle')"
+    :subtitle="t('connector.author.quickImportSub')"
+    @close="!importBusy && (importOpen = false)"
+  >
+    <p class="muted import-hint">{{ t("connector.author.quickImportHint") }}</p>
+    <label class="field">
+      {{ t("connector.author.quickImportInput") }}
+      <textarea
+        v-model="importRaw"
+        class="import-area"
+        rows="9"
+        spellcheck="false"
+        :placeholder="t('connector.author.quickImportPlaceholder')"
+      />
+    </label>
+    <p v-if="parsedImport.error" class="error" role="alert">{{ parsedImport.error }}</p>
+    <div v-if="parsedImport.data" class="import-preview">
+      <div class="import-preview-head">
+        <strong>{{ parsedImport.data.kind === "mcp" ? t("connector.author.importKindMcp") : t("connector.author.importKindCurl") }}</strong>
+        <code>{{ parsedImport.data.slug }}</code>
+      </div>
+      <p v-if="parsedImport.data.url" class="import-url"><code>{{ parsedImport.data.url }}</code></p>
+      <p v-if="parsedImport.data.credentialFields.length" class="import-secret-note">
+        🔒 {{ t("connector.author.importSecretVault", { fields: parsedImport.data.credentialFields.join(", ") }) }}
+      </p>
+      <p v-if="parsedImport.data.kind === 'mcp' && parsedImport.data.authSchema.some((a) => a.prefix)" class="muted import-prefix-note">
+        {{ t("connector.author.importPrefixDetected") }}
+      </p>
+    </div>
+    <template #footer>
+      <p v-if="importError" class="error" role="alert">{{ importError }}</p>
+      <button class="btn ghost" type="button" :disabled="importBusy" @click="importOpen = false">{{ t("admin.cancel") }}</button>
+      <button
+        class="btn primary"
+        type="button"
+        :disabled="importBusy || !parsedImport.data"
+        @click="submitSafeImport"
+      >
+        {{ importBusy ? t("connector.author.importing") : t("connector.author.importSubmit") }}
+      </button>
+    </template>
+  </DetailDrawer>
 </template>
 
 <style scoped>
@@ -454,6 +602,46 @@ async function openBrowser() {
   gap: 12px;
   height: 100%;
   padding: 32px;
+}
+.import-hint {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.import-area {
+  width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+}
+.import-preview {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid #e2d4be;
+  background: #faf6ee;
+  display: grid;
+  gap: 6px;
+}
+.import-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.import-url {
+  margin: 0;
+  word-break: break-all;
+  font-size: 12px;
+}
+.import-secret-note {
+  margin: 0;
+  font-size: 12.5px;
+  color: #7c4d12;
+  font-weight: 500;
+}
+.import-prefix-note {
+  margin: 0;
+  font-size: 12px;
 }
 .mobile-switch {
   display: none;

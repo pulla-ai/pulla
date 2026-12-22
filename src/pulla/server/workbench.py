@@ -302,7 +302,7 @@ class Workbench:
                 "note": "card_id 用于确认开单草稿，并非正式工单号。本人确认后才会生成 order_id。",
                 **({"continues": parent} if parent else {})}
 
-    def open(self, actor, sid, card_id, *, relay=None):
+    def open(self, actor, sid, card_id, *, relay=None, skip_idle_check=False):
         self.sessions.store.require_session(actor, sid)
         if not card_id:
             raise ValueError("缺少开单卡标识")
@@ -317,7 +317,8 @@ class Workbench:
             else:
                 if not card or card.get("type") != "opening":
                     raise Conflict("开单卡已改变，请重新预览")
-                self._check_idle(db, sid)
+                if not skip_idle_check:
+                    self._check_idle(db, sid)
                 kind = card["kind"]
                 if self.work.pack(kind).version != card["version"]:
                     raise Conflict("模板已更新，请重新预览")
@@ -610,11 +611,11 @@ class Workbench:
             "message": f"已在对话界面弹出安全凭证录入卡（{environment}/{status['slot']}），请等待管理员填写保存后再试跑。",
         }
 
-    def card(self, actor, sid, name, args, *, turn_id=None, intended_kind=None):
+    def card(self, actor, sid, name, args, *, turn_id=None, intended_kind=None, auto_open=None):
         if name == "ListAvailableActions":
             return work_actions.available(self, actor, sid)
         if name == "ProposeWorkAction":
-            return work_actions.propose(self, actor, sid, args)
+            return work_actions.propose(self, actor, sid, args, auto_execute=auto_open)
         if name == "ProposeTemplateDesign":
             self.templates.require_designer(actor)
             title = str(args.get("title") or "新建工单模板").strip()[:60] or "新建工单模板"
@@ -648,6 +649,20 @@ class Workbench:
             except ActiveOrderConflict as exc:
                 raise Conflict(f"{exc}仅当用户明确要求另开关联单时，才传 allow_new_from_active=true。") from None
             labels = "、".join(f["label"] for f in card["missing_fields"])
+            if auto_open and card.get("ready"):
+                with auto_open() as authorized:
+                    can_auto = bool(authorized)
+                if can_auto:
+                    opened = self.open(actor, sid, card["id"], skip_idle_check=True)
+                    if turn_id:
+                        with self.sessions.store.tx() as db:
+                            self.sessions.store.record_event(db, turn_id, "work", {"work": opened})
+                        self.sessions.store.notify_events(turn_id)
+                    return {
+                        **opened,
+                        "auto_opened": True,
+                        "hint": "全自动模式已直接开出工单并绑定到本会话，请立即继续推进办理，无需等待用户点击确认。",
+                    }
             count = sum(not c.get("order_id") for c in card["queue"])
             return {**card, "hint": f"当前共 {count} 张待开办草稿。"
                     + (f"本笔还缺少{labels}，补充时传本笔 card_id。" if labels else
@@ -907,22 +922,38 @@ def work_routes(board):
             method = {"close": work.close_step, "restore": work.restore_step}[op]
             await run_in_threadpool(method, actor, kind, oid, step, body.get("reason"), revision=body.get("revision"))
         elif op == "capture":
-            accepted = await run_in_threadpool(work.capture, actor, kind, oid, step, body.get("proposal"), revision=body.get("revision"))
+            accepted = await run_in_threadpool(
+                work.capture, actor, kind, oid, step, body.get("proposal"),
+                revision=body.get("revision"), handler_name=body.get("handler"),
+                keep_open=body.get("keep_open"),
+            )
         elif op == "prepare":
             return JSONResponse(
-                await run_in_threadpool(work.prepare_action, actor, kind, oid, step, body.get("proposal"), revision=body.get("revision"))
+                await run_in_threadpool(
+                    work.prepare_action, actor, kind, oid, step, body.get("proposal"),
+                    revision=body.get("revision"), handler_name=body.get("handler"),
+                    keep_open=body.get("keep_open"), allow_repeat=bool(body.get("allow_repeat")),
+                )
             )
         elif op == "submit":
             if isinstance(body.get("proposal"), dict):
                 prepared = await run_in_threadpool(
                     work.prepare_action, actor, kind, oid, step, body["proposal"],
                     editing_token=body.get("token") or "", revision=body.get("revision"),
+                    handler_name=body.get("handler"), keep_open=body.get("keep_open"),
+                    allow_repeat=bool(body.get("allow_repeat")),
                 )
                 token = prepared["token"]
             else:
                 token = body.get("token")
             await run_in_threadpool(
-                work.submit_action, actor, kind, oid, step, token=token, user_confirmed=True
+                work.submit_action, actor, kind, oid, step, token=token, user_confirmed=True,
+                keep_open=body.get("keep_open"),
+            )
+        elif op == "complete":
+            await run_in_threadpool(
+                work.complete_step, actor, kind, oid, step,
+                summary=body.get("summary"), revision=body.get("revision"),
             )
         elif op == "reconcile":
             await run_in_threadpool(work.reconcile, actor, kind, oid, step, request_id=body.get("request") or body.get("request_id"))

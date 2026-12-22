@@ -55,6 +55,108 @@ class McpService:
         return {k: source[k] for k in ("name", "title", "description", "transport", "auth_schema", "tools", "updated_at")} | {
             "config": config, "connector_only": True}
 
+    def summarize_connector_source(
+        self,
+        source: dict,
+        *,
+        query: str = "",
+        tool_name: str = "",
+        readonly_only: bool = False,
+        offset: int = 0,
+        limit: int = 30,
+    ) -> dict:
+        """Compact bounded representation for agent tools; full schema only when inspecting a single tool."""
+        pub = self.public_source(source)
+        all_tools = list(pub.get("tools") or [])
+        readonly_count = sum(1 for t in all_tools if t.get("readonly"))
+        write_count = len(all_tools) - readonly_count
+        base = {
+            **{k: pub[k] for k in ("name", "title", "description", "transport", "auth_schema", "updated_at", "config", "connector_only")},
+            "tool_count": len(all_tools),
+            "readonly_count": readonly_count,
+            "write_count": write_count,
+        }
+        target_name = str(tool_name or "").strip()
+        if target_name:
+            found = next((t for t in all_tools if t.get("name") == target_name), None)
+            if not found:
+                near = [t["name"] for t in all_tools if target_name.casefold() in str(t.get("name") or "").casefold()][:10]
+                raise Missing(
+                    f"MCP 源「{pub['name']}」中找不到工具「{target_name}」"
+                    + (f"；相近工具：{', '.join(near)}" if near else "")
+                )
+            return {**base, "tool": found}
+        q = str(query or "").strip().casefold()
+        filtered = []
+        for t in all_tools:
+            if readonly_only and not t.get("readonly"):
+                continue
+            if q:
+                hay = f"{t.get('name', '')} {t.get('title', '')} {t.get('description', '')}".casefold()
+                if not all(term in hay for term in q.split()):
+                    continue
+            filtered.append(t)
+        start = max(0, int(offset or 0))
+        size = max(1, min(60, int(limit or 30)))
+        page = filtered[start : start + size]
+        compact_tools = []
+        for t in page:
+            schema = t.get("input_schema") if isinstance(t.get("input_schema"), dict) else {}
+            props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+            req = [str(x) for x in (schema.get("required") or []) if isinstance(x, str)]
+            desc = str(t.get("description") or "").strip().replace("\n", " ")
+            if len(desc) > 120:
+                desc = desc[:119] + "…"
+            entry = {
+                "name": t.get("name"),
+                "readonly": bool(t.get("readonly")),
+                "readonly_source": t.get("readonly_source") or "default",
+                "required_params": req[:12],
+                "param_names": list(props.keys())[:16],
+            }
+            if t.get("title"):
+                entry["title"] = t["title"]
+            if desc:
+                entry["description"] = desc
+            compact_tools.append(entry)
+        return {
+            **base,
+            "matched_count": len(filtered),
+            "offset": start,
+            "has_more": start + len(compact_tools) < len(filtered),
+            "tools": compact_tools,
+        }
+
+    def publish_connector_source_to_pool(
+        self,
+        actor: str,
+        name: str,
+        *,
+        pool_name: str = "",
+        directory=None,
+    ) -> dict:
+        """Publish a connector MCP source into the Enterprise MCP Pool for direct everyday chat use."""
+        self.access.require_connector_admin(actor)
+        self.require_admin(actor)
+        source = self.store.get_connector_source(name)
+        target_name = require_name(pool_name or f"{source['name']}-chat", label="企业池服务名")
+        if source["transport"] == "sse":
+            raise Conflict("企业 MCP 池当前仅支持 streamable HTTP 或 stdio，暂不支持旧版 SSE")
+        cfg = {k: v for k, v in (source.get("config") or {}).items()
+               if k not in {"source_credential_ref", "connector_slug", "connector_transport"}}
+        record = {
+            "name": target_name,
+            "title": source.get("title") or source["name"],
+            "description": source.get("description") or f"从连接器专用 MCP 源「{source['name']}」同步，可在日常对话直接订阅调用。",
+            "transport": source["transport"],
+            "config": cfg,
+            "auth_schema": list(source.get("auth_schema") or []),
+            "tools": _normalize_tools(source.get("tools") or []),
+            "status": "published",
+        }
+        saved = self.store.upsert_enterprise(actor, record, connector_only=False)
+        return self._public_enterprise(saved, show_sealed=True)
+
     def connector_sources(self, actor):
         self.access.require_connector_admin(actor)
         return [self.public_source(s) for s in self.store.list_connector_sources()]
@@ -94,14 +196,19 @@ class McpService:
             raise ValueError("不可覆盖连接级请求头")
         cfg_new["headers"] = headers
         for field in service["auth_schema"]:
-            if not isinstance(field, dict) or not field.get("key") or set(field) - {"key", "header", "label", "required", "env"}:
-                raise ValueError("auth_schema 仅声明字段名及请求头映射")
+            if not isinstance(field, dict) or not field.get("key") or set(field) - {"key", "header", "prefix", "label", "required", "env"}:
+                raise ValueError("auth_schema 仅声明字段名、请求头映射及可选前缀 prefix")
             key, header = field["key"], field.get("header", "")
+            prefix = field.get("prefix", "")
             legacy = field in prev.get("auth_schema", []) and isinstance(key, str) and key.startswith("header:")
             if not isinstance(key, str) or (not legacy and not re.fullmatch(r"[\w.-]{1,64}", key)):
                 raise ValueError("无效的凭证字段名")
             if not isinstance(header, str) or (header and not header_name.fullmatch(header)) or header.lower() in reserved:
                 raise ValueError("无效或保留的请求头名称")
+            if not isinstance(prefix, str) or len(prefix) > 64 or any(c in prefix for c in "\r\n"):
+                raise ValueError("auth_schema.prefix 应为不超过 64 字符的单行字符串（例如 'Bearer '）")
+            if prefix:
+                reject_literals({"prefix": prefix})
         target = cfg_new.get("url")
         if target:
             reject_literals({"url": target})
@@ -140,7 +247,30 @@ class McpService:
             shared = self.secrets.get_json(slot_key("test", system["credential_slot"]))
             personal = self.secrets.get_json(slot_key("test", system["credential_slot"], actor=actor))
             values.update({k: v for k, v in {**shared, **personal}.items() if k in fields})
-        choices = payload.get("tools") or prev.get("tools", [])
+        ro_names = payload.get("readonly_tools")
+        wr_names = payload.get("write_tools")
+        if ro_names is not None and (not isinstance(ro_names, list) or not all(isinstance(x, str) and x.strip() for x in ro_names)):
+            raise ValueError("readonly_tools 应为工具名字符串列表")
+        if wr_names is not None and (not isinstance(wr_names, list) or not all(isinstance(x, str) and x.strip() for x in wr_names)):
+            raise ValueError("write_tools 应为工具名字符串列表")
+        ro_set = {x.strip() for x in (ro_names or [])}
+        wr_set = {x.strip() for x in (wr_names or [])}
+        base_choices = [dict(t) for t in _normalize_tools(payload.get("tools") or prev.get("tools", []))]
+        if ro_set or wr_set:
+            by_name = {t["name"]: t for t in base_choices}
+            for tname in ro_set:
+                entry = by_name.get(tname) or {"name": tname}
+                entry["readonly"] = True
+                entry["readonly_source"] = "admin"
+                entry["destructive"] = False
+                by_name[tname] = entry
+            for tname in wr_set:
+                entry = by_name.get(tname) or {"name": tname}
+                entry["readonly"] = False
+                entry["readonly_source"] = "admin"
+                entry["destructive"] = True
+                by_name[tname] = entry
+            base_choices = list(by_name.values())
         if sync:
             if service["transport"] == "stdio":
                 result = probe(self.hub.open_sealed_stdio, service, values)
@@ -148,9 +278,13 @@ class McpService:
                 result = self._probe(actor, service, values)
             if not result["ok"]:
                 raise Conflict("MCP 源连接失败：" + result["error"])
-            service["tools"] = merge_tools(result["tools"], choices)
+            service["tools"] = merge_tools(result["tools"], base_choices)
         else:
-            service["tools"] = prev.get("tools", []) if same_target and cfg_new == previous else []
+            existing_tools = prev.get("tools", []) if same_target and cfg_new == previous else []
+            if existing_tools and (ro_set or wr_set or payload.get("tools")):
+                service["tools"] = merge_tools(existing_tools, base_choices)
+            else:
+                service["tools"] = existing_tools
         saved = self.store.upsert_enterprise(actor, service, connector_only=True, expected_version=prev.get("updated_at", ""))
         return self.public_source(saved)
 

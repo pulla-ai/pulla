@@ -138,16 +138,29 @@ def _env_from_schema(service: dict, credentials: dict) -> dict[str, str]:
     return env
 
 
+def _apply_header_prefix(value: str, prefix: str = "") -> str:
+    val = str(value).strip()
+    pre = str(prefix or "")
+    if not pre:
+        return val
+    if val.lower().startswith(pre.lower()):
+        return val
+    if pre.endswith(" ") and val.lower().startswith(pre.strip().lower() + " "):
+        return val
+    return pre + val
+
+
 def _headers_from_schema(service: dict, credentials: dict) -> dict[str, str]:
     headers = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
     headers.update({k.lower(): v for k, v in service.get("config", {}).get("headers", {}).items()})
     for item in service.get("auth_schema") or []:
         key = item.get("key")
         header = item.get("header")
+        prefix = item.get("prefix") or ""
         if key and header and key in credentials and credentials[key] not in (None, ""):
-            headers[str(header).lower()] = str(credentials[key])
+            headers[str(header).lower()] = _apply_header_prefix(str(credentials[key]), prefix)
         elif key == "token" and "authorization" not in {k.lower() for k in headers} and credentials.get(key):
-            headers["authorization"] = f"Bearer {credentials[key]}"
+            headers["authorization"] = _apply_header_prefix(str(credentials[key]), prefix or "Bearer ")
     return headers
 
 

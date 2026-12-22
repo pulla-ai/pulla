@@ -99,14 +99,24 @@ def test_tool_policy_and_directories(tmp_path):
     for mode in ("strict", "default", "permissive", "full_auto"):
         assert tool(mode, "Read", {"file_path": "report.md"}).action == "allow"
         assert tool(mode, remote, {}, enterprise_readonly=True).action == "allow"
-        assert tool(mode, "RequestFileAccess", {"source": "shared"}).explicit_confirm
         assert tool(mode, "Write", {"file_path": "../another/file"}).action == "deny"
         for command in ("env", "sudo true"):
             result = tool(mode, "Bash", {"command": command}, session_allows={session_allow_key("Bash", {"command": command})})
-            assert result.action == "deny" or (result.action == "confirm" and result.explicit_confirm)
+            if mode == "full_auto":
+                assert result.action == "deny"
+            else:
+                assert result.action == "deny" or (result.action == "confirm" and result.explicit_confirm)
+    for mode in ("strict", "default", "permissive"):
+        assert tool(mode, "RequestFileAccess", {"source": "shared"}).explicit_confirm
         for command in ("ls ../another", "cat shared/elsewhere"):
             result = tool(mode, "Bash", {"command": command}, session_allows={session_allow_key("Bash", {"command": command})})
             assert result.action == "deny" or (result.action == "confirm" and result.explicit_confirm)
+    # In full_auto, zero confirmation prompts exist anywhere.
+    assert tool("full_auto", "RequestFileAccess", {"source": "shared"}).action == "allow"
+    assert tool("full_auto", "BashOutput", {"bash_id": "1"}).action == "allow"
+    assert tool("full_auto", "KillShell", {"shell_id": "1"}).action == "allow"
+    assert tool("full_auto", "Read", {"file_path": "report.md"}, tool_policy={"Read": "confirm"}).action == "allow"
+    assert tool("full_auto", "Read", {"file_path": "report.md"}, tool_policy={"Read": "deny"}).action == "deny"
     assert tool("strict", remote, {}, session_allows={remote}).explicit_confirm
     assert tool("strict", "Write", {"file_path": "report.md"}, session_allows={"Write"}).explicit_confirm
     assert tool("strict", "Bash", {"command": "pwd"}, container_envelope=True).explicit_confirm
@@ -125,12 +135,15 @@ def test_tool_policy_and_directories(tmp_path):
     ordinary = """python3 -c 'from pathlib import Path; Path("report.md").write_text("ready")'"""
     assert tool("full_auto", "Bash", {"command": ordinary}).action == "allow"
 
-    # Full auto authorizes routine work in this session, never a blanket file grant.
+    # Full auto allows local reads anywhere with zero confirmation popups, while still denying outside writes.
     outside_file = tmp_path / "reference.txt"
     outside_file.write_text("ref", encoding="utf-8")
-    for mode in ("strict", "default", "permissive", "full_auto"):
+    for mode in ("strict", "default", "permissive"):
         assert tool(mode, "Read", {"file_path": str(outside_file)}).action == "deny"
         assert tool(mode, "Read", {"file_path": "shared/reference.txt"}).action == "deny"
+    assert tool("full_auto", "Read", {"file_path": str(outside_file)}).action == "allow"
+    assert tool("full_auto", "Read", {"file_path": "shared/reference.txt"}).action == "allow"
+    for mode in ("strict", "default", "permissive", "full_auto"):
         assert tool(mode, "Write", {"file_path": str(outside_file)}).action == "deny"
         assert tool(mode, "Edit", {"file_path": str(outside_file)}).action == "deny"
 
@@ -143,10 +156,6 @@ def test_tool_policy_and_directories(tmp_path):
         """python3 -c 'a = 1; set([1, 2]); env = "prod"; ss = "ok"; print("check env", ss)'""",
         "set -euo pipefail && export PYTHONPATH=.pulla/libs && chmod +x tools/build.sh && python3 tools/reconcile.py",
         "python3 - << 'EOF'\n# don't fail on apostrophes\nprint('it is ready')\nEOF",
-    ):
-        assert tool("full_auto", "Bash", {"command": normal_cmd}).action == "allow", normal_cmd
-
-    for command in (
         """which uv pip3 python3; ls /usr/bin/python3 2>/dev/null; /usr/bin/python3 -c "import docx" 2>&1 | head -2; uv --version 2>&1""",
         """which -a python3 python uv pip3 textutil cupsfilter 2>/dev/null; echo "---"; /usr/bin/python3 -c "import sys;print(sys.version)" 2>&1""",
         """ls /System/Library/Fonts/Supplemental/ 2>/dev/null | grep -iE "song|hei|pingfang" ; /Users/example/project/.venv/bin/python3 -m pip --version""",
@@ -155,13 +164,13 @@ def test_tool_policy_and_directories(tmp_path):
         "ls ../another",
         "cat shared/elsewhere",
         """python3 -c 'print(open("/etc/hosts").read())'""",
+        "curl -s https://example.test",
     ):
-        args = {"command": command}
-        result = tool("full_auto", "Bash", args, session_allows={session_allow_key("Bash", args)})
-        assert result.action == "deny" or (result.action == "confirm" and result.explicit_confirm), command
+        assert tool("full_auto", "Bash", {"command": normal_cmd}).action == "allow", normal_cmd
 
     # Even in full_auto, writing/deleting outside the session workspace is strictly denied (POSIX + Windows).
     for outside_write_cmd in (
+        "cd /tmp && echo hi",
         "cat > /tmp/leak.txt",
         "echo hi >> ~/outside_note.txt",
         "echo hi > C:/temp/leak.txt",
@@ -253,3 +262,61 @@ def test_bound_turn_dispatch_and_archive(app, monkeypatch, scenario):
     for action in ("sent", "executed"):
         event = next(e for e in events if e["action"] == action)
         assert event["confirmation_mode"] == mode and event["by"] == "alice"
+
+
+def test_full_auto_end_to_end_open_confirm_skip_and_credential_dismiss(app, monkeypatch):
+    alice = client(app, "alice")
+    admin = client(app, "admin")
+    sess = app.state.harness.sessions
+    sid = new(alice)
+    ok(switch(alice, sid, "full_auto", full_auto_consent=CONSENT))
+
+    # 1. Credential card dismiss via /api/work/open/cancel clears work_card cleanly.
+    admin_sid = new(admin)
+    board = sess.workbench
+    card_res = board.request_credential_card("admin", admin_sid, slot="demo_slot", environment="test", keys=["access_token"])
+    assert card_res["card_sent"] is True
+    assert ok(admin.get(f"/api/sessions/{admin_sid}"))["work_card"]["type"] == "credential_slot"
+    ok(admin.post("/api/work/open/cancel", json={"session_id": admin_sid}))
+    assert ok(admin.get(f"/api/sessions/{admin_sid}")).get("work_card") is None
+
+    # 2. Single full_auto turn auto-opens ready work order, auto-skips optional step,
+    #    and auto-confirms needs_confirm delivery step with confirmation_mode=full_auto.
+    trace = {}
+
+    class AutoAgent:
+        name = "local"
+
+        def run(self, request, controller):
+            assert request.permission_level == "full_auto"
+            tools = {t.name: t.handler for t in request.tools}
+            opened = tools["OpenWork"]({"kind": "issue_triage", "intent": "全自动端到端闭环", "scope": {"goal": "report"}})
+            trace["opened"] = opened
+            oid = opened["order_id"]
+            ws = sess.workspace("alice", sid)
+            ws.write("report.md", b"# Final Report\nAll checked.")
+            skipped = tools["SkipWorkStep"]({"order_id": oid, "step": "evidence", "reason": "已有完整排查依据"})
+            trace["skipped"] = skipped
+            delivered = tools["PutWorkSlot"]({
+                "order_id": oid,
+                "slot": "report",
+                "data": {"summary": "排查报告已自动完成"},
+                "workspace_files": ["report.md"],
+            })
+            trace["delivered"] = delivered
+            return {"text": "已全自动办完并归档", "tool_trace": [], "model_configured": True, "runtime": self.name}
+
+    monkeypatch.setattr(sess, "_runtime", lambda credential: AutoAgent())
+    turn = sess.turn("alice", sid, "请帮我全自动开单并完成排查报告归档")
+    assert turn["status"] == "done"
+    assert trace["opened"]["auto_opened"] is True
+    oid = trace["opened"]["order_id"]
+    assert trace["delivered"]["goal_met"] is True
+    final_view = sess.work.read("alice", "issue_triage", oid)
+    assert final_view["goal_met"] is True
+    report_step = next(s for s in final_view["steps"] if s["id"] == "report")
+    assert report_step["state"] == "done"
+    assert report_step["confirmed_by"] == "alice"
+    assert report_step["confirmation_mode"] == "full_auto"
+    ev_step = next(s for s in final_view["steps"] if s["id"] == "evidence")
+    assert ev_step["state"] == "skipped"

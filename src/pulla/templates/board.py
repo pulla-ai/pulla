@@ -1,6 +1,51 @@
 """Shared draft operations for the lamp editor and assistant tools."""
 
+from pulla.work.declaration import slot_capabilities
 from pulla.work.errors import Conflict
+
+
+def _sync_slot_capabilities(node: dict, caps: list[dict]) -> None:
+    """Keep legacy handler/connector_tool/input_bindings synchronized with multi-capability list."""
+    clean = [dict(c) for c in caps if isinstance(c, dict) and (c.get("handler") or c.get("connector_tool"))]
+    if not clean:
+        node.pop("capabilities", None)
+        node.pop("handler", None)
+        node.pop("connector_tool", None)
+        node.pop("input_bindings", None)
+        return
+    has_action = any(c.get("kind") == "action" for c in clean)
+    node["kind"] = "action" if has_action else "capture"
+    primary = next((c for c in clean if c.get("kind") == node["kind"]), clean[0])
+    if primary.get("handler"):
+        node["handler"] = primary["handler"]
+    else:
+        node.pop("handler", None)
+    if primary.get("connector_tool"):
+        node["connector_tool"] = primary["connector_tool"]
+    else:
+        node.pop("connector_tool", None)
+    if isinstance(primary.get("input_bindings"), dict):
+        node["input_bindings"] = primary["input_bindings"]
+    else:
+        node.pop("input_bindings", None)
+    if len(clean) > 1 or any(c.get("kind") != node["kind"] for c in clean):
+        node["capabilities"] = clean
+    else:
+        node["capabilities"] = clean
+
+
+def _cap_handler_name(sid: str, lib_name: str, existing_caps: list[dict], *, replace: bool = False) -> str:
+    if replace or not existing_caps:
+        return "connector." + sid
+    short = lib_name.split(".", 1)[-1] if "." in lib_name else lib_name
+    base = f"connector.{sid}.{short}"
+    used = {str(c.get("handler") or "") for c in existing_caps}
+    if base not in used:
+        return base
+    idx = 2
+    while f"{base}_{idx}" in used:
+        idx += 1
+    return f"{base}_{idx}"
 
 
 def _validate_slot_expected_files(slot: dict) -> None:
@@ -241,31 +286,79 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
                 raise ValueError("请用 ListSealedLibrary 查找可选的企业连接器能力名称")
         sid = args.get("step")
         node = next((s for s in body["slots"] if s["id"] == sid), None)
+        replace = bool(args.get("replace")) or str(args.get("mode") or "").lower() == "replace"
         try:
             if not node and (sid or not admin or name == "BindConnectorCapability"):
                 raise ValueError("找不到要绑定的步骤")
             bindings = args.get("input_bindings", {})
             if not isinstance(bindings, dict):
                 raise ValueError("input_bindings 需要按参数名映射的对象")
+            existing_caps = slot_capabilities(node) if node else []
             if not admin:
-                if node["kind"] != tool["kind"]:
+                if not existing_caps and node.get("kind") in {"capture", "action"} and node["kind"] != tool["kind"]:
                     raise ValueError("请选择目标节点和同类型的企业连接器能力")
-                node.update(connector_tool=lib_name, input_bindings=bindings,
-                            expected_files=[tool["default_output_file"]])
+                new_cap = {
+                    "kind": tool["kind"],
+                    "connector_tool": lib_name,
+                    "input_bindings": bindings,
+                    **({"title": tool["title"]} if tool.get("title") else {}),
+                }
+                if replace:
+                    updated_caps = [new_cap]
+                else:
+                    match_idx = next((i for i, c in enumerate(existing_caps) if c.get("connector_tool") == lib_name), -1)
+                    updated_caps = list(existing_caps)
+                    if match_idx >= 0:
+                        updated_caps[match_idx] = {**updated_caps[match_idx], **new_cap}
+                    else:
+                        updated_caps.append(new_cap)
+                _sync_slot_capabilities(node, updated_caps)
+                if not node.get("expected_files") or replace:
+                    node["expected_files"] = [tool["default_output_file"]]
             else:
-                default_name = "connector." + sid if tool.get("connector_id") and sid else lib_name
-                target_name = str(args.get("as_name") or default_name).strip()
+                match_idx = (
+                    next(
+                        (
+                            i
+                            for i, c in enumerate(existing_caps)
+                            if (args.get("as_name") and c.get("handler") == args["as_name"])
+                            or (tool.get("connector_id") and c.get("connector_tool") == tool["name"])
+                        ),
+                        -1,
+                    )
+                    if node
+                    else -1
+                )
+                if args.get("as_name"):
+                    target_name = str(args["as_name"]).strip()
+                elif match_idx >= 0 and existing_caps[match_idx].get("handler"):
+                    target_name = str(existing_caps[match_idx]["handler"])
+                elif tool.get("connector_id") and sid:
+                    target_name = _cap_handler_name(sid, tool["name"], existing_caps, replace=replace)
+                else:
+                    target_name = lib_name
                 spec = dict(tool["spec"])
                 if tool.get("connector_id"):
                     spec = templates.connectors.binding(tool["connector_id"], lib_name, bindings)["spec"]
                 body.setdefault("forged_handlers", {})[target_name] = spec
                 if node:
-                    if name == "BindConnectorCapability":
-                        node["kind"] = tool["kind"]
-                    node["handler"] = target_name
-                    if tool.get("connector_id"):
-                        node.update(connector_tool=tool["name"], input_bindings=spec["input_bindings"],
-                                    expected_files=[tool["default_output_file"]])
+                    new_cap = {
+                        "handler": target_name,
+                        "kind": tool["kind"],
+                        **({"connector_tool": tool["name"], "input_bindings": spec["input_bindings"]} if tool.get("connector_id") else {}),
+                        **({"title": tool["title"]} if tool.get("title") else {}),
+                    }
+                    if replace:
+                        updated_caps = [new_cap]
+                    else:
+                        updated_caps = list(existing_caps)
+                        if match_idx >= 0:
+                            updated_caps[match_idx] = new_cap
+                        else:
+                            updated_caps.append(new_cap)
+                    _sync_slot_capabilities(node, updated_caps)
+                    if tool.get("connector_id") and (not node.get("expected_files") or replace or not existing_caps):
+                        node["expected_files"] = [tool["default_output_file"]]
             result = templates.save_draft(actor, tid, body, base_revision=draft["draft_no"], editor=editor)
         except ValueError as exc:
             raise ValueError(f"{exc}。{_binding_help(body, tool)}") from exc
@@ -273,6 +366,34 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
         if any(issue.get("code", "").startswith(f"binding:{sid}:") for issue in result.get("issues", [])):
             result["binding_help"] = _binding_help(body, tool)
         return result
+    elif name == "UnbindConnectorCapability":
+        sid = str(args.get("step") or "").strip()
+        node = next((s for s in body["slots"] if s["id"] == sid), None)
+        if not node:
+            raise ValueError("找不到要解绑的步骤")
+        target_h = str(args.get("handler") or "").strip()
+        target_ref = str(args.get("connector_tool") or args.get("capability_name") or "").strip()
+        existing_caps = slot_capabilities(node)
+        kept = [
+            c for c in existing_caps
+            if not (
+                (target_h and c.get("handler") == target_h)
+                or (target_ref and (c.get("connector_tool") == target_ref or c.get("connector_tool", "").endswith("." + target_ref)))
+            )
+        ]
+        if len(kept) == len(existing_caps):
+            raise ValueError("该步骤上找不到指定的绑定能力")
+        removed_handlers = {c.get("handler") for c in existing_caps} - {c.get("handler") for c in kept}
+        _sync_slot_capabilities(node, kept)
+        if not kept:
+            node["kind"] = "delivery"
+        for h in removed_handlers:
+            if h and not any(
+                c.get("handler") == h
+                for s in body.get("slots", [])
+                for c in slot_capabilities(s)
+            ):
+                (body.get("forged_handlers") or {}).pop(h, None)
     elif name == "DraftStarterSkill":
         body["starter_skill_draft"] = {"name": args["name"], "body": args["body"]}
         body["starter_skills"] = list(dict.fromkeys([*body.get("starter_skills", []), args["name"]]))

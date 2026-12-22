@@ -24,6 +24,16 @@ SlotKind = Literal["delivery", "capture", "action", "sub_order"]
 
 
 @dataclass(frozen=True)
+class BoundCapability:
+    name: str
+    kind: Literal["capture", "action"]
+    connector_tool: str = ""
+    credential_slot: str = ""
+    compare_step: str = ""
+    title: str = ""
+
+
+@dataclass(frozen=True)
 class SlotSpec:
     id: str
     label: str
@@ -35,14 +45,31 @@ class SlotSpec:
     optional: bool = False
     stoppable: bool = False
     expected_files: tuple[str, ...] = ()
-    # Optional per-lamp skill name attached just-in-time when this lamp is active.
+    # Optional per-lamp skill name and preset prompt attached just-in-time when this lamp is active.
     skill: str = ""
+    prompt: str = ""
     compare_step: str = ""
     connector_tool: str = ""
     credential_slot: str = ""
+    capabilities: tuple[BoundCapability, ...] = ()
     sub_kind: str = ""
     sub_route: str = ""
     sub_scope_map: tuple[tuple[str, str], ...] = ()
+
+    def bound_capabilities(self) -> tuple[BoundCapability, ...]:
+        if self.capabilities:
+            return self.capabilities
+        if self.handler and self.kind in {"capture", "action"}:
+            return (
+                BoundCapability(
+                    name=self.handler,
+                    kind=self.kind,
+                    connector_tool=self.connector_tool,
+                    credential_slot=self.credential_slot,
+                    compare_step=self.compare_step,
+                ),
+            )
+        return ()
 
 
 @dataclass(frozen=True)
@@ -95,6 +122,8 @@ class BusinessPack:
     normalize: Callable[..., dict] | None = None
     captures: dict[str, CaptureHandler] = field(default_factory=dict)
     actions: dict[str, ActionHandler] = field(default_factory=dict)
+    step_captures: dict[str, dict[str, CaptureHandler]] = field(default_factory=dict)
+    step_actions: dict[str, dict[str, ActionHandler]] = field(default_factory=dict)
     # Optional: narrow the catalogue for a given opening scope (e.g. no ticket key).
     available: Callable[[dict], tuple[Route, ...]] | None = None
     # Optional: choose a route id from the opening scope.
@@ -112,6 +141,7 @@ class BusinessPack:
 
     tags: tuple[str, ...] = ()
     connector_names: dict[str, str] = field(default_factory=dict)
+    capability_titles: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self):
         sub_orders = {s.id for s in self.slots if s.kind == "sub_order"}
@@ -141,6 +171,70 @@ class BusinessPack:
 
     def action_ids(self) -> frozenset[str]:
         return frozenset(item.id for item in self.slots if item.kind == "action")
+
+    def capture_handlers(self, step: str) -> dict[str, CaptureHandler]:
+        found = dict(self.step_captures.get(step) or {})
+        if not found and step in self.captures:
+            spec = self.slot(step)
+            found[spec.handler or step] = self.captures[step]
+        return found
+
+    def action_handlers(self, step: str) -> dict[str, ActionHandler]:
+        found = dict(self.step_actions.get(step) or {})
+        if not found and step in self.actions:
+            spec = self.slot(step)
+            found[spec.handler or step] = self.actions[step]
+        return found
+
+    def _match_handler(self, step: str, handlers_map: dict[str, Any], requested: str | None, kind_label: str):
+        if not handlers_map:
+            return None, None
+        req = str(requested or "").strip()
+        if not req:
+            if len(handlers_map) == 1:
+                name, handler = next(iter(handlers_map.items()))
+                return name, handler
+            spec = self.slot(step)
+            if spec.handler and spec.handler in handlers_map:
+                return spec.handler, handlers_map[spec.handler]
+            names = ", ".join(handlers_map.keys())
+            raise Conflict(f"此步骤绑定了多个{kind_label}能力，请传 handler 指定要执行的能力（可选：{names}）")
+        if req in handlers_map:
+            return req, handlers_map[req]
+        # Match by connector_tool ref or short capability suffix for ergonomic calling.
+        matches: list[tuple[str, Any]] = []
+        caps = {c.name: c for c in self.slot(step).bound_capabilities()}
+        for name, handler in handlers_map.items():
+            cap = caps.get(name)
+            ref = (getattr(handler, "spec", {}) or {}).get("connector_tool") or (cap.connector_tool if cap else "")
+            short_ref = ref.split(".", 1)[1] if "." in ref else ref
+            short_name = name.rsplit(".", 1)[-1] if "." in name else name
+            if req in {ref, short_ref, short_name}:
+                matches.append((name, handler))
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            names = ", ".join(n for n, _ in matches)
+            raise Conflict(f"能力名「{req}」匹配到多个绑定，请传完整 handler 名（可选：{names}）")
+        names = ", ".join(handlers_map.keys())
+        raise Conflict(f"此步骤未绑定名为「{req}」的{kind_label}能力（可选：{names}）")
+
+    def resolve_capture(self, step: str, handler_name: str | None = None) -> tuple[str | None, CaptureHandler | None]:
+        return self._match_handler(step, self.capture_handlers(step), handler_name, "读取")
+
+    def resolve_action(self, step: str, handler_name: str | None = None) -> tuple[str | None, ActionHandler | None]:
+        return self._match_handler(step, self.action_handlers(step), handler_name, "执行")
+
+    def capability_title(self, step: str, handler_name: str, handler: Any = None) -> str:
+        cap = next((c for c in self.slot(step).bound_capabilities() if c.name == handler_name), None)
+        ref = (getattr(handler, "spec", {}) or {}).get("connector_tool") or (cap.connector_tool if cap else "")
+        if cap and cap.title:
+            return cap.title
+        if ref and self.capability_titles.get(ref):
+            return self.capability_titles[ref]
+        if ref:
+            return ref
+        return handler_name
 
     def route(self, route_id: str) -> Route:
         for item in self.routes:
@@ -220,7 +314,17 @@ class BusinessPack:
                     "optional": item.optional, "stoppable": item.stoppable,
                     "expected_files": list(item.expected_files),
                     **({"handler": item.handler} if item.handler else {}),
+                    **({"capabilities": [
+                        {
+                            "handler": c.name,
+                            "kind": c.kind,
+                            **({"connector_tool": c.connector_tool} if c.connector_tool else {}),
+                            **({"title": c.title} if c.title else {}),
+                        }
+                        for c in item.capabilities
+                    ]} if item.capabilities else {}),
                     **({"skill": item.skill} if item.skill else {}),
+                    **({"prompt": item.prompt} if item.prompt else {}),
                     **({"sub_kind": item.sub_kind, "sub_route": item.sub_route,
                         "sub_scope_map": dict(item.sub_scope_map)} if item.kind == "sub_order" else {}),
                 }

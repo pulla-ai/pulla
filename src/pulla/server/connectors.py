@@ -41,6 +41,21 @@ def connector_routes(board):
                                          directory=directory, sync=data.get("sync", True) is True)
         return JSONResponse(result)
 
+    async def publish_source_to_pool(req, actor):
+        name = req.path_params["name"]
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        result = await run_in_threadpool(
+            app.mcp.publish_connector_source_to_pool,
+            actor,
+            name,
+            pool_name=str((body or {}).get("pool_name") or "").strip(),
+            directory=directory,
+        )
+        return JSONResponse(result, status_code=201)
+
     async def studio(req, actor):
         sessions = board.sessions
         sid = req.path_params.get("sid")
@@ -60,6 +75,8 @@ def connector_routes(board):
         data = await req.json()
         system = directory.get(directory.resolve(cid=data["connector"])) if data.get("connector") else {}
         item = sessions.create(actor, title=system.get("name") or "Connector Studio", source="connector_studio")
+        sessions.store.set_flags(actor, item["id"], builder_sandbox=True)
+        item["builder_sandbox"] = True
         if system:
             sessions.store.focus_connector(actor, item["id"], system["id"])
             item["connector_id"] = system["id"]
@@ -85,6 +102,26 @@ def connector_routes(board):
 
     async def save(req, actor):
         return JSONResponse(directory.save_cap(actor, req.path_params["cid"], await req.json()), status_code=201)
+
+    async def batch_save(req, actor):
+        body = await req.json()
+        result = await run_in_threadpool(
+            directory.batch_save_caps,
+            actor,
+            req.path_params["cid"],
+            body.get("capabilities") or [],
+            test_readonly=body.get("test_readonly") is True,
+        )
+        return JSONResponse(result, status_code=201 if result["saved_count"] else 400)
+
+    async def probe(req, actor):
+        body = await req.json()
+        try:
+            result = await run_in_threadpool(directory.probe, actor, req.path_params["cid"], body)
+        except ValueError as exc:
+            from pulla.work.errors import Conflict
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409 if isinstance(exc, Conflict) else 400)
+        return JSONResponse(result)
 
     async def remove(req, actor):
         directory.delete(**req.path_params)
@@ -131,7 +168,7 @@ def connector_routes(board):
     def route(path, handler, methods):
         async def admin(request):
             actor = app._actor(request)
-            if handler in (sources, studio):
+            if handler in (sources, studio, publish_source_to_pool):
                 templates.access.require_connector_admin(actor)
             if not templates.access.can_manage_connectors(actor):
                 templates.require_designer(actor)
@@ -151,9 +188,12 @@ def connector_routes(board):
         Route("/api/me/connector-credentials/{cid}", app._catch(personal), methods=["PUT", "DELETE"]),
         route("", systems, ["GET", "POST"]), route("/import", load, ["POST"]),
         route("/sources", sources, ["GET", "POST"]), route("/sources/{name}", sources, ["PUT", "DELETE"]),
+        route("/sources/{name}/publish-pool", publish_source_to_pool, ["POST"]),
         route("/studio", studio, ["GET", "POST"]), route("/studio/{sid}", studio, ["GET", "PATCH"]),
         route("/{cid}", system, ["GET", "PUT", "DELETE"]), route("/{cid}/export", export, ["GET"]),
         route("/{cid}/capabilities", save, ["POST"]),
+        route("/{cid}/capabilities/batch", batch_save, ["POST"]),
+        route("/{cid}/probe", probe, ["POST"]),
         route("/{cid}/capabilities/{name}", remove, ["DELETE"]),
         route("/{cid}/capabilities/{name}/test", trial, ["POST"]),
         route("/{cid}/capabilities/{name}/binding", binding, ["POST"]),

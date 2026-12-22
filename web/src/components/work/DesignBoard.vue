@@ -38,6 +38,7 @@ const draft = ref<Config>({ slots: [], routes: [], goals: {} });
 const selected = ref("");
 const routeId = ref("");
 const drawer = ref("");
+const editingCapIndex = ref<number | null>(null);
 const bindingBusy = ref(false);
 const accessOpen = ref(false);
 const error = ref("");
@@ -86,16 +87,41 @@ const visibleSkills = computed(() => {
   const current = lamp.value?.skill;
   return current && !list.some(s => s.name === current) ? [{name: current, title: t("studio.board.skillDraftSelected")}, ...list] : list;
 });
+function lampCapabilities(slot?: Config): Config[] {
+  if (!slot) return [];
+  if (Array.isArray(slot.capabilities) && slot.capabilities.length) return slot.capabilities;
+  if (slot.handler || slot.connector_tool) {
+    return [{
+      handler: slot.handler || "",
+      kind: slot.kind === "action" ? "action" : "capture",
+      connector_tool: slot.connector_tool || "",
+      input_bindings: slot.input_bindings,
+    }];
+  }
+  return [];
+}
+function capabilityEntryName(cap?: Config) {
+  if (!cap) return "";
+  const ref = cap.connector_tool;
+  const resolved = [audit.value?.connector_names?.[ref], audit.value?.capability_titles?.[ref] || cap.title].filter(Boolean).join(" · ");
+  if (resolved) return resolved;
+  if (ref) return ref;
+  return cap.handler || (cap.kind === "action" ? t("studio.board.capAction") : t("studio.board.capCapture"));
+}
 function capabilityName(slot?: Config) {
   if (!slot) return "";
-  const ref = slot.connector_tool;
-  return [audit.value?.connector_names?.[ref], audit.value?.capability_titles?.[ref]].filter(Boolean).join(" · ")
-    || (slot.handler ? (slot.kind === "action" ? t("studio.board.capAction") : t("studio.board.capCapture")) : t("studio.board.capUnselected"));
+  const caps = lampCapabilities(slot);
+  if (caps.length) return capabilityEntryName(caps[0]);
+  return t("studio.board.capUnselected");
 }
 function auditLabel(name: string) {
-  const steps = draft.value.slots.filter((s: Config) => s.handler === name);
+  const steps = draft.value.slots.filter((s: Config) => s.handler === name || lampCapabilities(s).some((c: Config) => c.handler === name));
   return [...steps.map((s: Config) => s.label), capabilityName(steps[0])].filter(Boolean).join(" · ") || t("studio.board.capExternal");
 }
+const editingCap = computed<Config | null>(() => {
+  if (!lamp.value || editingCapIndex.value === null) return null;
+  return lampCapabilities(lamp.value)[editingCapIndex.value] || null;
+});
 
 const previewDraft = ref<{ template: CatalogueItem; url: string; revision: number }>();
 const meta = ref("");
@@ -565,13 +591,54 @@ function changeKind(kind: string) {
 
 function changeHandler(name: string) {
   const node = lamp.value;
-  const previous = node.handler;
-  const wasConnector = !!node.connector_tool;
+  const oldHandlers = new Set(
+    [node.handler, ...lampCapabilities(node).map((c: Config) => c.handler)].filter(Boolean),
+  );
   if (name) node.handler = name; else delete node.handler;
   delete node.connector_tool;
   delete node.input_bindings;
-  if (wasConnector && previous !== name && !draft.value.slots.some((s: Config) => s.handler === previous)) {
-    delete draft.value.forged_handlers?.[previous];
+  delete node.capabilities;
+  for (const previous of oldHandlers) {
+    if (previous !== name && !draft.value.slots.some((s: Config) => s.id !== node.id && (s.handler === previous || lampCapabilities(s).some((c: Config) => c.handler === previous)))) {
+      delete draft.value.forged_handlers?.[previous];
+    }
+  }
+}
+
+function syncNodeCapabilities(node: Config, caps: Config[]) {
+  const clean = caps.filter((c) => c && (c.handler || c.connector_tool));
+  if (!clean.length) {
+    delete node.capabilities;
+    delete node.handler;
+    delete node.connector_tool;
+    delete node.input_bindings;
+    return;
+  }
+  const hasAction = clean.some((c) => c.kind === "action");
+  node.kind = hasAction ? "action" : "capture";
+  const primary = clean.find((c) => c.kind === node.kind) || clean[0];
+  node.capabilities = clean;
+  if (primary.handler) node.handler = primary.handler;
+  else delete node.handler;
+  if (primary.connector_tool) node.connector_tool = primary.connector_tool;
+  else delete node.connector_tool;
+  if (primary.input_bindings) node.input_bindings = primary.input_bindings;
+  else delete node.input_bindings;
+}
+
+function removeCapability(index: number) {
+  const node = lamp.value;
+  if (!node) return;
+  const caps = [...lampCapabilities(node)];
+  const [removed] = caps.splice(index, 1);
+  syncNodeCapabilities(node, caps);
+  if (!caps.length) node.kind = "delivery";
+  const prevHandler = removed?.handler;
+  if (
+    prevHandler &&
+    !draft.value.slots.some((s: Config) => s.handler === prevHandler || lampCapabilities(s).some((c: Config) => c.handler === prevHandler))
+  ) {
+    delete draft.value.forged_handlers?.[prevHandler];
   }
 }
 
@@ -651,34 +718,63 @@ function endTrial() {
   void refresh();
 }
 
-async function saveForgedTool(payload: { name: string; spec: Config; output?: string }) {
+async function saveForgedTool(payload: { name: string; spec: Config; output?: string; title?: string }) {
   const node = lamp.value;
   if (!node) return false;
-  const same = node.connector_tool && node.connector_tool === payload.spec.connector_tool;
-  const previous = node.handler;
+  const existing = lampCapabilities(node).map((c) => ({ ...c }));
+  const editIdx = editingCapIndex.value;
+  const targetIdx =
+    editIdx !== null && editIdx >= 0 && editIdx < existing.length
+      ? editIdx
+      : existing.findIndex(
+          (c) =>
+            (payload.spec.connector_tool && c.connector_tool === payload.spec.connector_tool) ||
+            (payload.name && c.handler === payload.name),
+        );
+  const previous = targetIdx >= 0 ? existing[targetIdx]?.handler : undefined;
+  let handlerName = payload.name;
+  if (targetIdx < 0 && existing.length > 0 && existing.some((c) => c.handler === handlerName)) {
+    const short = String(payload.spec.connector_tool || "cap").split(".").pop() || "cap";
+    handlerName = `connector.${node.id}.${short}`;
+    let seq = 2;
+    while (existing.some((c) => c.handler === handlerName) || draft.value.forged_handlers?.[handlerName]) {
+      handlerName = `connector.${node.id}.${short}_${seq++}`;
+    }
+  }
   if (detail.value.manage_connectors) {
     draft.value.forged_handlers ||= {};
-    draft.value.forged_handlers[payload.name] = payload.spec;
+    draft.value.forged_handlers[handlerName] = payload.spec;
   }
-  node.kind = payload.spec.kind;
   delete node.tool;
-  delete node.skill;
-  node.handler = payload.name;
-  if (payload.spec.connector_tool) {
-    node.connector_tool = payload.spec.connector_tool;
-    node.input_bindings = payload.spec.input_bindings;
-    if (payload.output && (!same || !node.expected_files?.length)) node.expected_files = [payload.output];
+  const entry: Config = {
+    handler: handlerName,
+    kind: payload.spec.kind,
+    ...(payload.spec.connector_tool ? { connector_tool: payload.spec.connector_tool, input_bindings: payload.spec.input_bindings } : {}),
+    ...(payload.title ? { title: payload.title } : {}),
+  };
+  if (targetIdx >= 0) {
+    existing[targetIdx] = entry;
   } else {
-    delete node.connector_tool;
-    delete node.input_bindings;
+    existing.push(entry);
   }
-  if (previous && previous !== payload.name && !draft.value.slots.some((s: Config) => s.handler === previous)) {
+  const same = existing.length === 1 && targetIdx === 0 && node.connector_tool === payload.spec.connector_tool;
+  syncNodeCapabilities(node, existing);
+  if (payload.spec.connector_tool && payload.output && (!same || !node.expected_files?.length)) {
+    if (!node.expected_files?.length) node.expected_files = [payload.output];
+  }
+  if (
+    previous &&
+    previous !== handlerName &&
+    !draft.value.slots.some((s: Config) => s.handler === previous || lampCapabilities(s).some((c: Config) => c.handler === previous))
+  ) {
     delete draft.value.forged_handlers?.[previous];
   }
+  editingCapIndex.value = null;
   return save();
 }
 
-function forge() {
+function forge(index: number | null = null) {
+  editingCapIndex.value = typeof index === "number" ? index : null;
   drawer.value = "forge";
   note.value = error.value = "";
 }
@@ -898,10 +994,10 @@ const switchOptions = computed<Record<string, string>>(() => ({
           <button class="btn ghost icon-btn" type="button" :aria-label="t('studio.common.close')" :disabled="bindingBusy" @click="drawer = ''">✕</button>
         </header>
 
-        <SealedToolModal v-if="drawer === 'forge' && lamp" :manage="detail.manage_connectors" :tid="tid" :lamp="lamp"
+        <SealedToolModal v-if="drawer === 'forge' && lamp" :manage="detail.manage_connectors" :tid="tid" :lamp="lamp" :editing-cap="editingCap"
           :prior-slots="priorSlots" :opening-fields="draft.opening_fields || []" :persist="saveForgedTool"
-          @busy="bindingBusy = $event" @tested="refresh(true)" @mention="drawer = ''; emit('mention', $event)" @close="drawer = 'lamp'"
-          @finished="drawer = ''; note = $event" />
+          @busy="bindingBusy = $event" @tested="refresh(true)" @mention="drawer = ''; emit('mention', $event)" @close="editingCapIndex = null; drawer = 'lamp'"
+          @finished="editingCapIndex = null; drawer = 'lamp'; note = $event" />
         <div v-else class="modal-body">
         <fieldset class="board-fieldset" :disabled="busy">
           <p v-if="error" class="error">{{ error }}</p>
@@ -913,7 +1009,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
             <label class="field">{{ t("studio.board.stepDescLabel") }}<textarea v-model="lamp.description" rows="3" :placeholder="t('studio.board.stepDescPlaceholder')" /></label>
             <div class="kind-grid" :aria-label="t('studio.board.stepKindAria')">
               <button type="button" class="kind-opt" :class="{active: lamp.kind === 'delivery'}" :aria-pressed="lamp.kind === 'delivery'" @click="changeKind('delivery')">{{ t("studio.board.kindDelivery") }}</button>
-              <button type="button" class="kind-opt" :class="{active: ['capture', 'action'].includes(lamp.kind)}" :aria-pressed="['capture', 'action'].includes(lamp.kind)" @click="forge">{{ t("studio.board.kindExternal") }}</button>
+              <button type="button" class="kind-opt" :class="{active: ['capture', 'action'].includes(lamp.kind)}" :aria-pressed="['capture', 'action'].includes(lamp.kind)" @click="forge(null)">{{ t("studio.board.kindExternal") }}</button>
               <button type="button" class="kind-opt" :class="{active: lamp.kind === 'sub_order'}" :aria-pressed="lamp.kind === 'sub_order'" @click="changeKind('sub_order')">▧ {{ t('work.sub.kind') }}</button>
             </div>
             <section v-if="lamp.kind === 'sub_order'" class="sub-template-fields">
@@ -969,9 +1065,28 @@ const switchOptions = computed<Record<string, string>>(() => ({
                 />
               </button>
             </div>
-            <button v-if="['capture', 'action'].includes(lamp.kind)" class="btn soft" type="button" @click="forge">
-              {{ t("studio.board.changeCapability", { name: capabilityName(lamp) }) }}
-            </button>
+            <section v-if="['capture', 'action'].includes(lamp.kind)" class="bound-caps-box">
+              <div class="bound-caps-head">
+                <strong>{{ t("studio.board.boundCapsTitle", { count: lampCapabilities(lamp).length }) }}</strong>
+                <small>{{ t("studio.board.boundCapsHint") }}</small>
+              </div>
+              <div v-if="lampCapabilities(lamp).length" class="bound-cap-list">
+                <div v-for="(cap, idx) in lampCapabilities(lamp)" :key="cap.handler || cap.connector_tool || idx" class="bound-cap-card">
+                  <div class="bound-cap-info">
+                    <span class="bound-cap-kind">{{ cap.kind === "action" ? t("studio.board.capAction") : t("studio.board.capCapture") }}</span>
+                    <span class="bound-cap-name">{{ capabilityEntryName(cap) }}</span>
+                  </div>
+                  <div class="bound-cap-actions">
+                    <button class="btn ghost compact" type="button" @click="forge(idx)">{{ t("studio.board.editCapabilityBtn") }}</button>
+                    <button class="btn ghost danger compact" type="button" @click="removeCapability(idx)">{{ t("studio.board.removeCapabilityBtn") }}</button>
+                  </div>
+                </div>
+              </div>
+              <p v-else class="hint" style="margin: 0">{{ t("studio.board.noCapabilityBound") }}</p>
+              <button class="btn soft bound-cap-add" type="button" @click="forge(null)">
+                {{ t("studio.board.addCapabilityBtn") }}
+              </button>
+            </section>
             <section v-if="lamp.kind !== 'sub_order'" class="required-files" :class="{ invalid: !validFiles(lamp.expected_files) }">
               <strong>{{ t("studio.board.requiredFilesTitle") }} <span class="required-mark">*</span></strong>
               <p class="hint">{{ t("studio.board.requiredFilesHint") }}</p>
@@ -999,12 +1114,19 @@ const switchOptions = computed<Record<string, string>>(() => ({
               </template>
               <p v-if="!validFiles(lamp.expected_files)" class="error">{{ t("studio.board.invalidFilesError") }}</p>
             </section>
-            <div v-if="lamp.kind === 'delivery'" class="skill-choice">
-              <label class="field">{{ t("studio.board.recommendedSkillLabel") }}
-                <select v-model="lamp.skill"><option :value="undefined">{{ t("studio.board.skillNone") }}</option><option v-for="s in visibleSkills" :key="s.name" :value="s.name">{{ s.title }} · {{ s.name }}</option></select>
+            <section v-if="lamp.kind !== 'sub_order'" class="step-guidance-box">
+              <div class="skill-choice">
+                <label class="field">{{ t("studio.board.recommendedSkillLabel") }}
+                  <select v-model="lamp.skill"><option :value="undefined">{{ t("studio.board.skillNone") }}</option><option v-for="s in visibleSkills" :key="s.name" :value="s.name">{{ s.title }} · {{ s.name }}</option></select>
+                </label>
+                <input v-model="skillSearch" :aria-label="t('studio.board.filterSkillAria')" :placeholder="t('studio.board.filterSkillPlaceholder')" type="search" />
+              </div>
+              <label class="field">
+                {{ t("studio.board.stepPromptLabel") }}
+                <textarea v-model="lamp.prompt" rows="3" :placeholder="t('studio.board.stepPromptPlaceholder')" />
               </label>
-              <input v-model="skillSearch" :aria-label="t('studio.board.filterSkillAria')" :placeholder="t('studio.board.filterSkillPlaceholder')" type="search" />
-            </div>
+              <p class="hint" style="margin: 0">{{ t("studio.board.stepPromptHint") }}</p>
+            </section>
 
             <div class="toolbar">
               <button
