@@ -380,6 +380,28 @@ class SdkRuntime:
                     last_activity = time.monotonic()
                 if isinstance(answers, WorkQuestionClosed):
                     return "deny", answers.message + " 未代用户回答或授权。请重新 ReadWork 对齐，不要重复操作。", None
+                if isinstance(answers, dict) and answers.get("_mode") == "prefer_free_text":
+                    if emit_denial:
+                        emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error="用户选择直接文字回复")
+                    return (
+                        "deny",
+                        "用户关闭了提问卡，准备直接在对话框用自然语言提供信息。请简短回应一句「好的，请直接发给我」并立即结束本轮等待用户输入，不要再次弹出提问卡。",
+                        None,
+                    )
+                if isinstance(answers, dict) and answers.get("_mode") == "free_text":
+                    free_reply = str(answers.get("free_text") or "").strip()
+                    mapped = {
+                        q["question"]: (
+                            "[用户选择不逐项勾选，直接以自由文本回复；请据此自行提取信息继续推进，不要再弹出同一张提问卡]\n"
+                            + free_reply
+                        )[:2000]
+                        for q in questions
+                    }
+                    updated = {"questions": args_dict["questions"], "answers": mapped}
+                    for key in ("annotations", "metadata"):
+                        if isinstance(args_dict.get(key), dict):
+                            updated[key] = args_dict[key]
+                    return "allow", "用户已通过自由文本回复", updated
                 if not answers:
                     if emit_denial:
                         emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error="已跳过")
@@ -390,7 +412,7 @@ class SdkRuntime:
             if short == "RequestUserInteraction":
                 from pulla.sdkhost.interaction import interaction_updated_input, parse_interaction_form
 
-                if isinstance(args_dict.get("_submitted_values"), dict):
+                if isinstance(args_dict.get("_submitted_values"), dict) or isinstance(args_dict.get("_submitted_free_text"), str):
                     return "allow", "已携带用户表单结果", args_dict if not emit_denial else None
                 if getattr(request, "non_interactive", False):
                     msg = "当前为无人值守定时任务，不支持弹出人工交互表单；请基于现有信息继续或记录待确认事项。"
@@ -423,6 +445,17 @@ class SdkRuntime:
                     last_activity = time.monotonic()
                 if isinstance(values, WorkQuestionClosed):
                     return "deny", values.message + " 未代用户填写表单。请重新 ReadWork 对齐，不要重复操作。", None
+                if isinstance(values, dict) and values.get("_mode") == "prefer_free_text":
+                    if emit_denial:
+                        emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error="用户选择直接发文字")
+                    return (
+                        "deny",
+                        "用户关闭了表单，准备直接在对话框用自然语言提供信息。请简短回应一句「好的，请直接发给我」并立即结束本轮等待用户输入，不要再次弹出表单。",
+                        None,
+                    )
+                if isinstance(values, dict) and values.get("_mode") == "free_text":
+                    free_reply = str(values.get("free_text") or "").strip()
+                    return "allow", "用户已通过自由文本提交", {**args_dict, "_submitted_free_text": free_reply}
                 if values is None:
                     if emit_denial:
                         emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error="已取消")

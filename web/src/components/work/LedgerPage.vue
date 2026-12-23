@@ -221,7 +221,16 @@ function stepStateBadge(s: Lamp, d: Order): { cls: string; text: string } {
     }
     return {
       cls: "done",
-      text: s.confirmed_by ? t(s.confirmation_mode === "full_auto" ? "ledger.stepBadge.autoBy" : "ledger.stepBadge.confirmedBy", { by: s.confirmed_by }) : t("ledger.stepBadge.done"),
+      text: s.confirmed_by
+        ? t(
+            s.confirmation_mode === "full_auto"
+              ? "ledger.stepBadge.autoBy"
+              : s.confirmation_mode === "step_authorized"
+                ? "ledger.stepBadge.stepAuthBy"
+                : "ledger.stepBadge.confirmedBy",
+            { by: s.confirmed_by },
+          )
+        : t("ledger.stepBadge.done"),
     };
   }
   if (s.waiting_confirm || d.preview?.step === s.id) return { cls: "waiting", text: t("ledger.stepBadge.waiting") };
@@ -856,7 +865,7 @@ function closeDetail() {
                 <span class="dot-sep">·</span>
                 <span>{{ domainText(r.domain) }}</span>
                 <span class="dot-sep">·</span>
-                <span>{{ r.confirmed_by ? t(r.confirmation_mode === "full_auto" ? (r.confirmation_event === "sent" ? "ledger.stepBadge.autoDispatched" : "ledger.stepBadge.autoBy") : "ledger.stepBadge.confirmedBy", { by: r.confirmed_by }) : t("ledger.ownerMeta", { name: r.owner }) }}</span>
+                <span>{{ r.confirmed_by ? t(r.confirmation_mode === "full_auto" ? (r.confirmation_event === "sent" ? "ledger.stepBadge.autoDispatched" : "ledger.stepBadge.autoBy") : r.confirmation_mode === "step_authorized" ? "ledger.stepBadge.stepAuthBy" : "ledger.stepBadge.confirmedBy", { by: r.confirmed_by }) : t("ledger.ownerMeta", { name: r.owner }) }}</span>
               </div>
             </div>
             <span class="status-chip" :class="'st-' + cardBadge(r).cls">

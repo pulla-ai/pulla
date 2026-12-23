@@ -6,7 +6,7 @@ import re
 from pulla.work import line
 from pulla.work.outcome import actual_endpoint, summarize
 from pulla.work.pack import BusinessPack
-from pulla.work.parameters import proposal_fields
+from pulla.work.parameters import is_locked_binding, proposal_fields
 
 _SECRET_FIELD_RE = re.compile(r"auth|cookie|token|secret|passw|api.?key|cred|private.?key", re.I)
 _SECRET_VALUE_RE = re.compile(
@@ -351,10 +351,17 @@ def _handler_action_params(doc, handler, slot_kind: str):
     spec = getattr(handler, "spec", None)
     if isinstance(spec, dict) and "param_schema" in spec:
         fields = proposal_fields(spec)
+        bindings = spec.get("input_bindings") or {}
+        auto_bound = [
+            f["name"]
+            for f in spec.get("param_schema", [])
+            if is_locked_binding(bindings.get(f["name"]))
+        ]
         bound = _bound_preview(doc, spec)
         return {
             "proposal_schema": fields,
             "proposal_keys": [f["name"] for f in fields],
+            "auto_bound": auto_bound,
             "bound_preview": bound,
         }
     if slot_kind == "action" and isinstance(spec, dict):
@@ -365,13 +372,12 @@ def _handler_action_params(doc, handler, slot_kind: str):
         for p_name, rule in bindings.items():
             if not isinstance(rule, dict):
                 continue
-            src = rule.get("from")
-            if src == "proposal":
-                if p_name not in proposal_keys:
-                    proposal_keys.append(p_name)
-            elif src in {"scope", "slot_data", "slot_files", "const"}:
+            if is_locked_binding(rule):
                 if p_name not in auto_bound:
                     auto_bound.append(p_name)
+            else:
+                if p_name not in proposal_keys:
+                    proposal_keys.append(p_name)
         for p_name in declared_params:
             if p_name not in bindings and p_name not in proposal_keys:
                 proposal_keys.append(p_name)
@@ -475,6 +481,8 @@ def view(doc, pack: BusinessPack):
         handler = pack.actions.get(step) or pack.captures.get(step)
         action_params = _handler_action_params(doc, handler, slot_kind)
         executions = [dict(e) for e in (value.get("executions") or ()) if isinstance(e, dict)]
+        sa = doc.get("step_auto") if isinstance(doc.get("step_auto"), dict) else None
+        step_auto_active = bool(sa and sa.get("step") == step and state == line.TODO and not pending)
         row_data = dict(
             id=step,
             label=labels[step],
@@ -489,6 +497,8 @@ def view(doc, pack: BusinessPack):
             prompt=slot_spec.prompt,
             step_epoch=_step_entry_epoch(doc, step),
             step_open=step_open,
+            step_auto_active=step_auto_active,
+            step_auto_by=str(sa.get("by") or "") if step_auto_active else "",
             executions=executions,
             waiting_confirm=waiting,
             skip_reason=doc.get("skipped", {}).get(step), confirmed_by=doc["confirmed"].get(step),

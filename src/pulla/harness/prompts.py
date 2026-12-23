@@ -34,6 +34,7 @@ RESIDENT = """
 ## 先分清交付方式
 - **会话结果**：结论、草稿或文件仅留在本会话，适合咨询、解释、查状态与临时试做。
 - **企业留档 / 正式办理**：需要团队查阅续办、复核或写回外部系统时，按意图匹配企业已发布模板，预填开单信息发起开单卡，由同事确认路线与终点。同事选择「先不开单」，立刻回到会话继续协助。
+- **先查工单封印，再判无权限**：企业敏感写入能力通常被封印在对应工单模板内（不会出现在自由对话的 MCP 工具列表里）。当用户要求执行外部系统写入或完整业务流程、而当前 MCP 列表只有只读工具或缺少对应写工具时，**先核对已发布企业工单目录（必要时调 `ListWorkTemplates` 按系统名或动作名检索）**；若匹配到含对应封印能力的模板，主动发起开单卡由用户确认开单解封，不要直接回复「没有写入权限 / 工具未接入」。
 - 聊到一半才开单时，直接把本会话已准备好的成果归档进对应交付步骤，避免重复劳动。
 
 ## 跨单参考、技能与边界
@@ -51,6 +52,7 @@ RESIDENT = """
 
 DISCOVERY_GUIDE = """
 ## 查找、开单与交接
+- **先查工单封印，再判无权限**：外部写入操作通常封印在已发布工单模板中而非自由对话 MCP 池；当用户需要向外部系统写入（如建档、建品、询价、过账）时，先查已发布模板目录或调 `ListWorkTemplates(query=系统名或动作词)`，命中即发起 `OpenWork` 开单解封。
 - 续办或查找本人未提交/在办单，先用 SearchWorkLedger(scope='mine', query=短关键词)，按返回引导用户点击站内入口回到原单，不自拼网址。
 - 批量多笔独立开单时，逐笔用 workspace_files 关联用户指明的本会话文件，按 ListAvailableActions 返回的清单汇报。
 - 查一张归档用 ReadArchivedWork（需原件传 copy_files=true）；汇总多张用 ImportArchivedFiles，先核对未导入项、暂用和替代标记，不把部分成功说成全部导入。
@@ -106,6 +108,7 @@ BUILDER_RESIDENT = """
 - **子工单步骤（`sub_order`）**：仅在确需独立子单时复用已发布模板，声明 `sub_kind`（可选 `sub_route`、`sub_scope_map`）；不填 `expected_files`、`handler`、`confirm`，人工确认放在子模板内部。不要为调研或思考过程造 Workflow。
 - **多起点 × 多终点**：存在不同前置条件或交付深度时，在同一模板下拆出多条路线（`routes` + `select`）并标记可完工终点（`stoppable: true`），开单字段控制在 0–3 项。
 - **人工确认与外部能力**：凡提到「人工确认 / 审核确认」必须开启 `confirm`（子工单设在子模板内）；凡提到「自动读取 / 回登 / 写回 / 打款 / 发通知」必须建为 `capture` 或 `action`；尚未绑定处理器时诚实保留为「待绑定外部能力」，**绝不暗中改成普通文档交付步骤**凑成可发布假象。
+- **开单预填与锁定边界**：把开单字段通过 `input_bindings`（`from: "scope"`）绑定到接口参数时，默认仅作可覆盖的预填默认值；**仅当业务强管控禁止后续修改**（如锁定金额、锁定单据编号）才显式设 `locked: true`，不要把需要从正式材料核对提取的供应商全称、SKU 名称等硬锁在开单简称上。
 - **读回核验建议**：涉及金额、改价或状态写回时，主动建议增加读回核验步骤，由设计者决定。
 
 ## 条件分支坍缩原则
@@ -378,9 +381,9 @@ def format_catalogue(catalogue: list[dict]) -> str:
         from collections import Counter
         counts = Counter(t.get("domain") or "general" for t in catalogue)
         domains = "、".join(f"{name} {count}" for name, count in counts.most_common(20))
-        return (f"可用模板 {len(catalogue)} 个，主要领域 {domains}。按需求调用 ListWorkTemplates(query=业务关键词)，"
+        return (f"可用模板 {len(catalogue)} 个，主要领域 {domains}。可按业务词、系统名或动作名（如 SRM、询价、建档）调用 ListWorkTemplates(query=...) 检索工单内封印的能力，"
                 "无匹配时改用短词，可用 offset 翻页，不要猜测模板标识。")
-    lines = ["## 已发布企业工单目录（按意图自然匹配，用户不必提「工单」二字）"]
+    lines = ["## 已发布企业工单目录（按意图自然匹配，用户不必提「工单」二字；外部写入能力封印在对应模板内）"]
     for item in catalogue:
         kind = item.get("kind") or ""
         title = item.get("title") or kind
@@ -397,6 +400,16 @@ def format_catalogue(catalogue: list[dict]) -> str:
             parts.append(f"适用：{hint}")
         if field_desc:
             parts.append(f"开单字段：{field_desc}")
+        sys_names = [str(s) for s in (item.get("connector_names") or []) if str(s).strip()]
+        cap_labels = [str(c) for c in (item.get("sealed_capabilities") or []) if str(c).strip()]
+        if sys_names or cap_labels:
+            cap_str = "、".join(cap_labels[:6]) + (f" 等 {len(cap_labels)} 项" if len(cap_labels) > 6 else "")
+            if sys_names and cap_str:
+                parts.append(f"封印外部能力：{' / '.join(sys_names)}（{cap_str}）")
+            elif sys_names:
+                parts.append(f"封印外部能力：{' / '.join(sys_names)}")
+            else:
+                parts.append(f"封印外部能力：{cap_str}")
         lines.append(" | ".join(parts))
     return "\n".join(lines)
 
@@ -476,6 +489,8 @@ def work_context_block(
             )
         if s.get("confirmation_mode") == "full_auto":
             bits.append(f"由 {s.get('confirmed_by') or '办理人'} 授权全自动执行")
+        elif s.get("confirmation_mode") == "step_authorized":
+            bits.append(f"由 {s.get('confirmed_by') or '办理人'} 授权本步批量自动执行")
         elif s.get("confirmed_by"):
             bits.append(f"由 {s['confirmed_by']} 确认")
         if bits:
@@ -547,6 +562,11 @@ def work_context_block(
                     lines.append("属性：此步骤可跳过（若确实无需办理，可用 SkipWorkStep 说明理由提议跳过）。")
                 step_caps = cur.get("capabilities") or []
                 step_execs = cur.get("executions") or []
+                if cur.get("step_auto_active"):
+                    lines.append(
+                        f"【本步骤已获单步批量授权】本步骤后续外部动作已获「{cur.get('step_auto_by') or '本人'}」授权自动执行，"
+                        f"请直接连续调用 PrepareWorkAction 批量完成剩余项，全部完成后调用 CompleteWorkStep(step='{cur['id']}') 结步（若任一请求回执未知导致冻结，立即停止并只读对账）。"
+                    )
                 if cur.get("step_open") and step_execs:
                     lines.append(
                         f"本步骤当前处于解封连续执行中（已成功执行 {len(step_execs)} 次）：可继续调用本步绑定的外部能力（不限次数），全部完成后调用 CompleteWorkStep(step='{cur['id']}') 结束本步进入下一步。"
@@ -555,9 +575,13 @@ def work_context_block(
                     lines.append(
                         f"本步骤已封印 {len(step_caps)} 项外部能力（解封期间均可不限次数调用，默认执行后保持本步开启，全部完成后调 CompleteWorkStep(step='{cur['id']}') 结步；若某次就是最后一次也可传 keep_open=false）："
                     )
+                    prefill_names: list[str] = []
                     for cap in step_caps:
                         cap_tool = "PrepareWorkAction" if cap.get("kind") == "action" else "CaptureWorkSlot"
                         ap = cap.get("action_params") or {}
+                        for f in ap.get("proposal_schema") or ():
+                            if f.get("default_from_scope") and f["name"] not in prefill_names:
+                                prefill_names.append(f["name"])
                         schema_str = (
                             json.dumps(ap["proposal_schema"], ensure_ascii=False)
                             if ap.get("proposal_schema") is not None
@@ -565,6 +589,10 @@ def work_context_block(
                         )
                         lines.append(
                             f"  - {cap.get('title') or cap['handler']}（handler='{cap['handler']}'，{cap['kind']}）：调用 {cap_tool}(step='{cur['id']}', handler='{cap['handler']}', proposal=...)，参数：{schema_str}"
+                        )
+                    if prefill_names:
+                        lines.append(
+                            f"提示：开单预填字段（{'、'.join(prefill_names[:8])}）仅为默认值，若正式材料中有更准确的全称或编码，可直接写入 proposal 覆盖。"
                         )
                 else:
                     contract = (cur.get("action_params") or {}).get("proposal_schema")
@@ -577,6 +605,11 @@ def work_context_block(
                         lines.append(
                             f"可调用 {tool}(step='{cur['id']}', proposal=...)（参数：{requested}）；解封期间不限次数，需连续多次执行时传 keep_open=true，全部完成后传 keep_open=false 或调 CompleteWorkStep；若外部接口不可用或需自行解决，也可直接用 PutWorkSlot 提交期望文件。"
                         )
+                        prefill_names = [f["name"] for f in contract if f.get("default_from_scope")]
+                        if prefill_names:
+                            lines.append(
+                                f"提示：开单预填字段（{'、'.join(prefill_names[:8])}）仅为默认值，若正式材料中有更准确的全称或编码，可直接写入 proposal 覆盖。"
+                            )
                     elif cur.get("kind") == "action":
                         ap = cur.get("action_params")
                         if isinstance(ap, dict):

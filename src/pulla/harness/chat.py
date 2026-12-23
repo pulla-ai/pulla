@@ -374,6 +374,14 @@ class ChatHandler:
                     path=str(arguments.get("path") or ""),
                 )
             if name == "RequestUserInteraction":
+                submitted_free = arguments.get("_submitted_free_text")
+                if isinstance(submitted_free, str) and submitted_free.strip():
+                    return {
+                        "submitted": True,
+                        "mode": "free_text",
+                        "free_text": submitted_free,
+                        "note": "用户选择不按表单逐项填写，而是直接提供了自由文本/材料；请据此自行提取所需字段继续推进，不要再弹出同一张表单。",
+                    }
                 submitted = arguments.get("_submitted_values")
                 if isinstance(submitted, dict):
                     return {"submitted": True, "values": submitted}

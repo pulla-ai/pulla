@@ -445,6 +445,7 @@ class Store(RecordStore):
                     raise Conflict("该步骤已有交付或预览，请先读取工单，核对后传入当前 revision 再修改")
                 value.update(recorded_at=now(), recorded_revision=doc["revision"] + 1)
             prev_rev = doc["revision"]
+            self._clear_step_auto(doc)
             cleared = line.put(doc, labels, slot, value)
             detached = self.detach_sub_orders(doc, cleared)
             if cleared:
@@ -501,6 +502,7 @@ class Store(RecordStore):
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
             self._check_revision(doc, revision)
+            self._clear_step_auto(doc)
             line.skip(doc, self.labels_for(doc), step, reason)
             detached = self.detach_sub_orders(doc, [step])
             self.save(db, doc, "skipped", {"stage": step, "reason": reason, "by": actor})
@@ -510,6 +512,7 @@ class Store(RecordStore):
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
             self._check_revision(doc, revision)
+            cleared_auto = self._clear_step_auto(doc)
             waiting = doc["pending"]
             prev_rev = doc["revision"]
             cleared = line.redo(doc, self.labels_for(doc), step, rehearsal=rehearsal)
@@ -525,7 +528,7 @@ class Store(RecordStore):
                 }
             review = db.execute("DELETE FROM line_review WHERE work_id=? AND step=? AND revision=?",
                                 (order_id,step,doc["revision"]))
-            if cleared or detached or waiting != doc["pending"] or review.rowcount:
+            if cleared or detached or waiting != doc["pending"] or review.rowcount or cleared_auto:
                 self.save(
                     db, doc, "redo", {"stage": step, "reason": reason, "cleared": cleared, "by": actor, "detached_sub_orders": detached}
                 )
@@ -536,6 +539,7 @@ class Store(RecordStore):
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
             self._check_revision(doc, revision)
+            self._clear_step_auto(doc)
             left = line.close_step(doc, self.labels_for(doc), step)
             detached = self.detach_sub_orders(doc, left)
             self.save(db, doc, "step_closed", {"stage": step, "reason": reason, "left": left})
@@ -908,7 +912,7 @@ class Store(RecordStore):
                     or line.states(doc).get(step) != line.DONE):
                 raise Conflict("只能复查本单已完成的系统读取步骤，请用 ReadWork 核对 step")
             spec = getattr(handler, "spec", {})
-            if "param_schema" in spec and policy.proposal_fields(spec):
+            if "param_schema" in spec and any(not f.get("default_from_scope") for f in policy.proposal_fields(spec)):
                 raise Conflict("该读取依赖手填参数，无法自动重现原查询。请另用授权只读来源核实。")
             ctx = handler.blob_context(lambda sha: self.blob(db, doc, sha),
                                        output=(step, pack_obj.slot(step).expected_files)) if hasattr(handler, "blob_context") else nullcontext()
@@ -1012,9 +1016,17 @@ class Store(RecordStore):
                 prepared = handler.prepare(doc, dict(proposal or {}))
             dispatch_fp = handler.dispatch_fingerprint(doc, prepared) if hasattr(handler, "dispatch_fingerprint") else None
             multi_cap = len(slot_spec.bound_capabilities()) > 1
-            stay_open = multi_cap if keep_open is None else bool(keep_open)
+            sa = doc.get("step_auto")
+            step_auto_on = isinstance(sa, dict) and sa.get("step") == step and sa.get("by") == actor
+            stay_open = (multi_cap or step_auto_on) if keep_open is None else bool(keep_open)
             details = self.action_details(handler, doc, step, prepared, handler_name=resolved_name, multi_cap=multi_cap)
-            self.check_repeated_action(doc, step, details, allow_repeat=allow_repeat)
+            try:
+                self.check_repeated_action(doc, step, details, allow_repeat=allow_repeat)
+            except Conflict:
+                if self._clear_step_auto(doc, step):
+                    self.save(db, doc, "step_auto_revoked", {"stage": step, "by": actor, "reason": "repeated_action_conflict"})
+                    db.commit()
+                raise
             self.save(db, doc, "action_prepared", {"stage": step, **({"handler_name": resolved_name} if multi_cap and resolved_name else {})})
             self.remember_review(
                 db,
@@ -1032,6 +1044,36 @@ class Store(RecordStore):
                 **self.action_preview(doc, step, prepared, dispatch_fp=dispatch_fp, handler_name=resolved_name, keep_open=stay_open),
             }
 
+    @staticmethod
+    def _clear_step_auto(doc: dict, step: str | None = None) -> bool:
+        sa = doc.get("step_auto")
+        if not isinstance(sa, dict):
+            doc.pop("step_auto", None)
+            return False
+        if step is not None and sa.get("step") != step:
+            return False
+        doc.pop("step_auto", None)
+        return True
+
+    def is_step_auto(self, actor, order_id, step) -> bool:
+        with self.tx(False) as db:
+            doc = self.load(db, actor, order_id, access="read")
+            sa = doc.get("step_auto")
+            return bool(
+                isinstance(sa, dict)
+                and sa.get("step") == step
+                and sa.get("by") == actor
+                and line.current(doc) == step
+                and not doc.get("pending")
+            )
+
+    def revoke_step_auto(self, actor, order_id, step):
+        with self.tx() as db:
+            doc = self.load(db, actor, order_id)
+            if self._clear_step_auto(doc, step):
+                self.save(db, doc, "step_auto_revoked", {"stage": step, "by": actor})
+            return self.render(doc)
+
     def submit_action(
         self,
         actor,
@@ -1042,21 +1084,63 @@ class Store(RecordStore):
         user_confirmed=False,
         authorize_dispatch=None,
         keep_open: bool | None = None,
+        auto_step: bool = False,
+        step_auto_authorized: bool = False,
     ):
         """Keep the checked target stable across the transaction and the external call."""
         with ExitStack() as dispatch:
-            return self._dispatch(dispatch, actor, order_id, step, token, user_confirmed, authorize_dispatch, keep_open=keep_open)
+            return self._dispatch(
+                dispatch,
+                actor,
+                order_id,
+                step,
+                token,
+                user_confirmed,
+                authorize_dispatch,
+                keep_open=keep_open,
+                auto_step=auto_step,
+                step_auto_authorized=step_auto_authorized,
+            )
 
-    def _dispatch(self, dispatch, actor, order_id, step, token, user_confirmed, authorize_dispatch, *, keep_open: bool | None = None):
-        if authorize_dispatch is None and not user_confirmed:
+    def _dispatch(
+        self,
+        dispatch,
+        actor,
+        order_id,
+        step,
+        token,
+        user_confirmed,
+        authorize_dispatch,
+        *,
+        keep_open: bool | None = None,
+        auto_step: bool = False,
+        step_auto_authorized: bool = False,
+    ):
+        if authorize_dispatch is None and not user_confirmed and not step_auto_authorized:
             raise Conflict("需要本人在确认卡上提交")
-        mode = "full_auto" if authorize_dispatch else "manual"
+        if auto_step and not user_confirmed:
+            raise Conflict("开启本步批量自动执行必须由本人在确认卡亲自点击确认")
+        mode = (
+            "full_auto"
+            if authorize_dispatch
+            else ("step_authorized" if (step_auto_authorized and not user_confirmed) else "manual")
+        )
         confirmation = {"confirmation_mode": mode, "by": actor}
         grant = authorize_dispatch() if authorize_dispatch else nullcontext(True)
         with grant as authorized, self.tx() as db:
             if not authorized:
                 return None  # The preview is still available for manual submission.
             doc = self.load(db, actor, order_id)
+            if mode == "step_authorized":
+                sa = doc.get("step_auto")
+                if not (
+                    isinstance(sa, dict)
+                    and sa.get("step") == step
+                    and sa.get("by") == actor
+                    and line.current(doc) == step
+                    and not doc.get("pending")
+                ):
+                    return None  # Revoked or left the step; fall back to manual preview card.
             pack_obj = self.pack_for(doc)
             slot_spec = pack_obj.slot(step)
             line.require(doc, pack_obj.labels(), step)
@@ -1068,6 +1152,9 @@ class Store(RecordStore):
                 dispatch.enter_context(handler.pin_dispatch())
             current_fp = handler.dispatch_fingerprint(doc, prepared) if hasattr(handler, "dispatch_fingerprint") else None
             if saved_fp is not None and current_fp is not None and saved_fp != current_fp:
+                if self._clear_step_auto(doc, step):
+                    self.save(db, doc, "step_auto_revoked", {"stage": step, "by": actor, "reason": "dispatch_fingerprint_changed"})
+                    db.commit()
                 raise Conflict("目标系统配置已变更，原预览已失效，请重新生成预览并核对")
             expected = self._preview_token(
                 doc, step, prepared, handler=handler, dispatch_fp=current_fp, handler_name=resolved_name
@@ -1080,10 +1167,23 @@ class Store(RecordStore):
             elif hasattr(handler, "check_environment"):
                 handler.check_environment()
             multi_cap = len(slot_spec.bound_capabilities()) > 1
-            stay_open = review_meta.get("keep_open", False) if keep_open is None else bool(keep_open)
+            if auto_step:
+                stay_open = True
+            elif mode == "step_authorized" and keep_open is None:
+                stay_open = bool(review_meta.get("keep_open", True))
+            else:
+                stay_open = review_meta.get("keep_open", False) if keep_open is None else bool(keep_open)
             allow_repeat = bool(review_meta.get("allow_repeat"))
             details = self.action_details(handler, doc, step, prepared, handler_name=resolved_name, multi_cap=multi_cap)
-            self.check_repeated_action(doc, step, details, allow_repeat=allow_repeat)
+            try:
+                self.check_repeated_action(doc, step, details, allow_repeat=allow_repeat)
+            except Conflict:
+                if self._clear_step_auto(doc, step):
+                    self.save(db, doc, "step_auto_revoked", {"stage": step, "by": actor, "reason": "repeated_action_conflict"})
+                    db.commit()
+                raise
+            if auto_step:
+                doc["step_auto"] = {"step": step, "by": actor, "at": now()}
             request = str(uuid4())
             line.begin(doc, pack_obj.labels(), step, request, sent_at=now())
             doc["pending"].update(confirmation)
@@ -1100,13 +1200,26 @@ class Store(RecordStore):
             dispatch_meta = {"prepared": prepared, **details, **confirmation}
             if stay_open:
                 dispatch_meta["keep_open"] = True
+            if auto_step:
+                dispatch_meta["step_auto_enabled"] = True
             if reconcile_target is not None:
                 dispatch_meta["reconcile_target"] = reconcile_target
             db.execute(
                 "INSERT INTO action_dispatch VALUES(?,?,?)",
                 (doc["order_id"], request, pack(dispatch_meta)),
             )
-            self.save(db, doc, "sent", {"stage": step, "request": request, **confirmation, **({"handler_name": resolved_name} if resolved_name else {})})
+            self.save(
+                db,
+                doc,
+                "sent",
+                {
+                    "stage": step,
+                    "request": request,
+                    **confirmation,
+                    **({"handler_name": resolved_name} if resolved_name else {}),
+                    **({"step_auto_enabled": True} if auto_step else {}),
+                },
+            )
             inline_files = self._preload_inline_files(db, doc, handler)
         # Persist the dispatch before making the external call. A timeout or process
         # failure leaves the original request available for read-only reconciliation.
@@ -1136,6 +1249,7 @@ class Store(RecordStore):
             if not isinstance(slot, dict) or not slot.get("_open"):
                 raise Conflict(f"「{labels[step]}」尚未执行任何外部能力，请先执行后再完成本步骤")
             cleared = line.complete_open(doc, labels, step)
+            self._clear_step_auto(doc, step)
             sealed = doc["slots"][step]
             if summary and isinstance(sealed.get("data"), dict):
                 sealed["data"] = {**sealed["data"], "summary": str(summary).strip()}
@@ -1399,6 +1513,7 @@ class Store(RecordStore):
         if cur_pending.get("step") != step or cur_pending.get("request") != request:
             raise Conflict("该请求已关闭或已核对")
         if result.status == "pending":
+            self._clear_step_auto(doc, step)
             if reconciled_at:
                 cur_pending["reconciled_at"] = reconciled_at
             if doc.get("wait_recorded") != request or reconciled_at:
@@ -1480,6 +1595,7 @@ class Store(RecordStore):
             approver = by or owner
             if not keep_open:
                 doc["confirmed"][step] = approver
+                self._clear_step_auto(doc, step)
         if result.status == "done":
             self.remember_success(db, doc, step, request, value=value)
         conflict = None

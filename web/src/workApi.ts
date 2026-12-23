@@ -215,7 +215,7 @@ export interface StepExecution {
   capability_title?: string;
   kind?: "capture" | "action";
   status?: string;
-  confirmation_mode?: "manual" | "full_auto";
+  confirmation_mode?: "manual" | "full_auto" | "step_authorized";
   by?: string;
   recorded_at?: string;
   executed_at?: string;
@@ -234,6 +234,8 @@ export interface Lamp extends EvidenceTimeFields {
   capabilities?: StepCapability[];
   executions?: StepExecution[];
   step_open?: boolean;
+  step_auto_active?: boolean;
+  step_auto_by?: string;
   sub_order?: SubOrderStepState;
   is_fallback?: boolean;
   optional: boolean;
@@ -247,7 +249,7 @@ export interface Lamp extends EvidenceTimeFields {
   skip_reason?: string;
   expected_files?: string[];
   confirmed_by?: string;
-  confirmation_mode?: "manual" | "full_auto" | null;
+  confirmation_mode?: "manual" | "full_auto" | "step_authorized" | null;
   skill?: string;
   prompt?: string;
   method?: { skill: string; hint: string };
@@ -280,7 +282,7 @@ export interface Order {
   template_version: number;
   goal_met: boolean;
   next: string;
-  frozen?: EvidenceTimeFields & { step: string; request?: string; by?: string; confirmation_mode?: "manual" | "full_auto"; message: string };
+  frozen?: EvidenceTimeFields & { step: string; request?: string; by?: string; confirmation_mode?: "manual" | "full_auto" | "step_authorized"; message: string };
   last_cascade?: {
     revision: number;
     prev_revision: number;
@@ -350,7 +352,7 @@ export interface LedgerRow {
   subject?: string;
   result_summary?: string;
   confirmed_by?: string | null;
-  confirmation_mode?: "manual" | "full_auto" | null;
+  confirmation_mode?: "manual" | "full_auto" | "step_authorized" | null;
   confirmation_event?: string | null;
   continues_summary?: string | null;
   continued_count?: number;
@@ -468,6 +470,7 @@ export function actionPreviewRows(
     assignee: t("work.preview.assignee"),
     summary: t("work.preview.summary"),
     sourceProposal: t("work.compare.sourceProposal"),
+    sourceProposalOverrodeScope: (orig) => t("work.compare.sourceProposalOverrodeScope", { orig }),
     sourceSlotFile: (filename) => t("work.compare.sourceSlotFile", { filename }),
     sourceSlotFileGeneric: t("work.compare.sourceSlotFileGeneric"),
     sourceSlotData: (step) => t("work.compare.sourceSlotData", { step }),

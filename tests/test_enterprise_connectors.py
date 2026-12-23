@@ -133,7 +133,7 @@ def test_bound_inputs_preview_human_dispatch_and_immutable_version(external, tmp
     cap = payment()
     cap["param_schema"][0]["default"] = 123  # Prefill for a trial, never a live payment.
     good(client.post(root + "/capabilities", json=cap))
-    bindings = {"amount": {"from": "proposal"}, "supplier": {"from": "scope", "key": "vendor"},
+    bindings = {"amount": {"from": "proposal"}, "supplier": {"from": "scope", "key": "vendor", "locked": True},
                 "approved": {"from": "const", "value": False}, "proof": {"from": "slot_files", "slot": "material"}}
     api = root + "/capabilities/pay"
     spec = good(client.post(api + "/binding", json={"input_bindings": bindings}))["spec"]
@@ -163,7 +163,7 @@ def test_bound_inputs_preview_human_dispatch_and_immutable_version(external, tmp
         work.prepare_action(*args, "pay", {})
     with pytest.raises(ValueError, match="付款金额"):
         work.prepare_action(*args, "pay", {"amount": "无"})
-    with pytest.raises(ValueError, match="自动绑定"):
+    with pytest.raises(ValueError, match="已锁定.*supplier"):
         work.prepare_action(*args, "pay", {"amount": 5, "supplier": "other"})
     check = work.prepare_action(*args, "pay", {"amount": "-70.60"})
     assert check["prepared"]["after"] == {"amount": -70.6, "supplier": "SUP-2", "approved": False,

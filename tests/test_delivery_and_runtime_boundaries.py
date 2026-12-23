@@ -458,7 +458,7 @@ def test_shannon_snr_raw_friction_readonly_trail_and_action_params(tmp_path):
         "sync_receipt": True,
         "parameters": ["ticket_id", "summary"],
         "input_bindings": {
-            "ticket_id": {"from": "scope", "key": "ticket_id"},
+            "ticket_id": {"from": "scope", "key": "ticket_id", "locked": True},
             "summary": {"from": "slot_data", "slot": "report", "key": "summary"},
         },
     }

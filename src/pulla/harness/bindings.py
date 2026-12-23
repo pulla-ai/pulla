@@ -1257,9 +1257,19 @@ def _work_tools(
                             result["submitted_receipt"] = submitted_receipt
                         if cleared is not None:
                             result["cleared"] = cleared
-            if _name == "PrepareWorkAction" and authorize_dispatch and result.get("token"):
-                dispatched = work_service.submit_action(actor, kind, order_id, args["step"], token=result["token"],
-                                                        authorize_dispatch=authorize_dispatch, keep_open=args.get("keep_open"))
+            if _name == "PrepareWorkAction" and result.get("token"):
+                if authorize_dispatch:
+                    dispatched = work_service.submit_action(
+                        actor, kind, order_id, args["step"], token=result["token"],
+                        authorize_dispatch=authorize_dispatch, keep_open=args.get("keep_open"),
+                    )
+                elif work_service.is_step_auto(actor, kind, order_id, args["step"]):
+                    dispatched = work_service.submit_action(
+                        actor, kind, order_id, args["step"], token=result["token"],
+                        step_auto_authorized=True, keep_open=args.get("keep_open"),
+                    )
+                else:
+                    dispatched = None
                 if dispatched is not None:
                     dispatched = refresh_active(kind, order_id)
                     result = focus_result(dispatched)

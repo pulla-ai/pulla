@@ -21,6 +21,7 @@ const titleDraft = ref("");
 const showArchived = ref(false);
 const menuId = ref("");
 const confirmDeleteId = ref("");
+const deletingId = ref("");
 let timer: ReturnType<typeof setTimeout> | null = null;
 
 const active = computed(() => items.value.filter((item) => !item.archived));
@@ -63,12 +64,14 @@ function onQuery() {
 
 const searchHit = inject(chatSearchKey, ref(null));
 function openHit(item: ChatSessionSummary) {
+  error.value = "";
   const q = query.value.trim();
   searchHit.value = q && item.match ? { id: item.id, q } : null;
   emit('open', item.id);
 }
 
 function compose() {
+  error.value = "";
   emit("compose");
 }
 
@@ -102,6 +105,7 @@ async function saveRename(item: ChatSessionSummary) {
 }
 
 function toggleMenu(id: string) {
+  error.value = "";
   menuId.value = menuId.value === id ? "" : id;
   confirmDeleteId.value = "";
 }
@@ -124,15 +128,26 @@ function onDocClick(event: MouseEvent) {
 }
 
 async function remove(item: ChatSessionSummary) {
+  if (deletingId.value === item.id) return;
+  deletingId.value = item.id;
   menuId.value = "";
   confirmDeleteId.value = "";
   error.value = "";
+  // Invalidate any in-flight listSessions() response so it cannot resurrect the deleted row.
+  ++requestId;
   try {
     await api.deleteSession(item.id);
     items.value = items.value.filter((row) => row.id !== item.id);
     if (props.activeId === item.id) emit("compose");
   } catch (err) {
-    error.value = err instanceof Error ? err.message : t("chat.deleteSessionFailed");
+    if ((err as { status?: number })?.status === 404) {
+      items.value = items.value.filter((row) => row.id !== item.id);
+      if (props.activeId === item.id) emit("compose");
+    } else {
+      error.value = err instanceof Error ? err.message : t("chat.deleteSessionFailed");
+    }
+  } finally {
+    if (deletingId.value === item.id) deletingId.value = "";
   }
 }
 
@@ -211,7 +226,7 @@ defineExpose({ load });
                   <p>{{ t("chat.deleteSessionConfirmMsg", { title: item.title }) }}</p>
                   <div class="menu-confirm-actions">
                     <button type="button" class="btn ghost compact" @click="confirmDeleteId = ''">{{ t("chat.cancel") }}</button>
-                    <button type="button" class="btn danger compact" @click="remove(item)">{{ t("chat.confirmDelete") }}</button>
+                    <button type="button" class="btn danger compact" :disabled="deletingId === item.id" @click="remove(item)">{{ t("chat.confirmDelete") }}</button>
                   </div>
                 </div>
                 <button v-else type="button" role="menuitem" class="danger" @click.stop="confirmDeleteId = item.id">{{ t("chat.delete") }}</button>
@@ -239,7 +254,7 @@ defineExpose({ load });
                   <p>{{ t("chat.deleteSessionConfirmMsg", { title: item.title }) }}</p>
                   <div class="menu-confirm-actions">
                     <button type="button" class="btn ghost compact" @click="confirmDeleteId = ''">{{ t("chat.cancel") }}</button>
-                    <button type="button" class="btn danger compact" @click="remove(item)">{{ t("chat.confirmDelete") }}</button>
+                    <button type="button" class="btn danger compact" :disabled="deletingId === item.id" @click="remove(item)">{{ t("chat.confirmDelete") }}</button>
                   </div>
                 </div>
                 <button v-else type="button" role="menuitem" class="danger" @click.stop="confirmDeleteId = item.id">{{ t("chat.delete") }}</button>

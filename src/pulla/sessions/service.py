@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
+import stat
+import sys
 import threading
 import time
 from pathlib import Path
@@ -23,6 +26,24 @@ PERMISSION_TIMEOUT = CONFIRMATION_WAIT_SECONDS
 PENDING_CONFIRMATION = "本次确认已暂挂，核对完可随时重新发起。"
 LOGGER = logging.getLogger("pulla.sessions")
 USER_ERROR = "这一轮没能完成，模型没有给出回复。可以点「重试」。"
+
+
+def _rmtree_readonly_fallback(func, path, exc_info=None):
+    # Never chmod through symlinks (such as the session's `shared -> ../../shared` mount).
+    if os.path.islink(path):
+        func(path)
+        return
+    try:
+        parent = os.path.dirname(path)
+        if parent and not os.path.islink(parent):
+            os.chmod(parent, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+        if os.path.isdir(path):
+            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+        else:
+            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    except OSError:
+        pass
+    func(path)
 
 
 class StaleContinuation(Conflict):
@@ -735,8 +756,19 @@ class SessionService:
         # Only accounts/<actor>/sessions/<id> (or a legacy sessions/<id>); never shared/.
         if not removable_session_dir(root, self.data_dir, self.workspaces):
             return
-        if root.exists():
-            shutil.rmtree(root)
+        if not root.exists():
+            return
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(root, onexc=_rmtree_readonly_fallback)
+            else:
+                shutil.rmtree(root, onerror=_rmtree_readonly_fallback)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            # The session record is already deleted from the database; log rather than
+            # returning a 500 error that makes the session list show a stale failure banner.
+            LOGGER.warning("could not fully remove deleted session workspace %s: %s", root, exc)
 
     def set_workspace(self, actor: str, session_id: str, path: str, *, allow_host_path: bool = False) -> dict:
         import os
@@ -1290,6 +1322,10 @@ class SessionService:
                     self.store.append(actor, session_id, "system", note)
                     events.emit("work_question_closed", note)
                     return change
+                if event.is_set() and choice == PermissionDecision.DENY:
+                    if isinstance(answers, dict) and answers.get("_mode") == "prefer_free_text":
+                        return answers
+                    return None
                 return answers if event.is_set() and choice != PermissionDecision.DENY else None
 
             def ask(request_id: str, questions: list[dict], arguments: dict) -> dict | WorkQuestionClosed | None:
@@ -1556,10 +1592,20 @@ class SessionService:
         return result
 
     def resolve_permission(
-        self, actor: str, session_id: str, request_id: str, decision: str, *, answers: dict | None = None
+        self,
+        actor: str,
+        session_id: str,
+        request_id: str,
+        decision: str,
+        *,
+        answers: dict | None = None,
+        free_text: str | None = None,
+        reason: str | None = None,
     ) -> dict:
         self.store.get(actor, session_id)
-        if not decision and isinstance(answers, dict):
+        clean_free = str(free_text or "").strip()
+        clean_reason = str(reason or "").strip()
+        if not decision and (isinstance(answers, dict) or clean_free):
             decision = PermissionDecision.ALLOW
         allowed = {
             PermissionDecision.ALLOW,
@@ -1569,10 +1615,14 @@ class SessionService:
         }
         if decision not in allowed:
             raise ValueError("确认结果无效")
+        persisted_msg = None
+        turn_id = ""
         with self._lock:
             meta = self._permission_meta.get(request_id)
             if not meta or meta.get("session_id") != session_id or request_id not in self._permission_events:
                 raise Missing("没有这个待确认请求，或请求已结束")
+            turn_id = str(meta.get("turn_id") or "")
+            card_kind = meta.get("kind")
             if meta.get("explicit_confirm") and decision in (PermissionDecision.ALLOW_SESSION, PermissionDecision.ALLOW_ALWAYS):
                 decision = PermissionDecision.ALLOW
             if decision == PermissionDecision.ALLOW_ALWAYS:
@@ -1580,13 +1630,30 @@ class SessionService:
                     self.settings.add_command_allow(actor, meta.get("tool") or "", meta.get("arguments") or {})
                 decision = PermissionDecision.ALLOW_SESSION
             self._permission_decisions[request_id] = decision
-            if isinstance(answers, dict):
+            if clean_free and card_kind in {"form", "question"}:
+                self._permission_answers[request_id] = {"_mode": "free_text", "free_text": clean_free}
+            elif decision == PermissionDecision.DENY and clean_reason == "prefer_free_text" and card_kind in {"form", "question"}:
+                self._permission_answers[request_id] = {"_mode": "prefer_free_text"}
+            elif isinstance(answers, dict):
                 self._permission_answers[request_id] = answers
             event = self._permission_events.pop(request_id, None)
             self._permission_meta.pop(request_id, None)
+        if clean_free and card_kind in {"form", "question"}:
+            persisted_msg = self.store.append(
+                actor,
+                session_id,
+                "user",
+                {"text": clean_free, "interaction_request_id": request_id},
+            )
+            if turn_id:
+                self.store.append_event(
+                    turn_id,
+                    "interaction_free_text",
+                    {"request_id": request_id, "text": clean_free, "seq": persisted_msg.get("seq")},
+                )
         if event is not None:
             event.set()
-        return {"ok": True, "decision": decision}
+        return {"ok": True, "decision": decision, **({"message": persisted_msg} if persisted_msg else {})}
 
     def turn_events(self, actor: str, session_id: str, turn_id: str, after: int = 0) -> dict:
         self._maybe_close_orphan(actor, session_id)

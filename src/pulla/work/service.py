@@ -236,6 +236,50 @@ class WorkService(SubOrders):
     def catalogue(self, connector_labels=None, *, actor=None, verified_tools=None, summary=False):
         return self.catalogue_page(connector_labels, actor=actor, verified_tools=verified_tools, summary=summary)["templates"]
 
+    @staticmethod
+    def _pack_capability_summary(p: BusinessPack, connector_labels=None) -> tuple[list[str], list[str], set[str], list[str]]:
+        systems: list[str] = []
+        cap_labels: list[str] = []
+        refs: set[str] = set()
+        search_terms: list[str] = []
+        for slot in p.slots:
+            if slot.kind not in {"capture", "action"}:
+                continue
+            caps = slot.bound_capabilities()
+            if caps:
+                for cap in caps:
+                    h_obj = (p.action_handlers(slot.id) if cap.kind == "action" else p.capture_handlers(slot.id)).get(cap.name)
+                    ref = (getattr(h_obj, "spec", {}) or {}).get("connector_tool") or cap.connector_tool
+                    if ref:
+                        refs.add(ref)
+                        slug = ref.split(".", 1)[0]
+                        sys_name = p.connector_names.get(ref) or (connector_labels or {}).get(slug, slug)
+                        if sys_name and sys_name not in systems:
+                            systems.append(sys_name)
+                        search_terms.extend((ref, slug, ref.split(".", 1)[-1]))
+                    title = p.capability_title(slot.id, cap.name, h_obj)
+                    if title == cap.name and slot.label:
+                        title = slot.label
+                    if title and title not in cap_labels:
+                        cap_labels.append(title)
+                    if cap.name:
+                        search_terms.extend((cap.name, cap.name.rsplit(".", 1)[-1]))
+            else:
+                handler = (p.actions if slot.kind == "action" else p.captures).get(slot.id)
+                ref = (getattr(handler, "spec", {}) or {}).get("connector_tool") or slot.connector_tool
+                if ref:
+                    refs.add(ref)
+                    slug = ref.split(".", 1)[0]
+                    sys_name = p.connector_names.get(ref) or (connector_labels or {}).get(slug, slug)
+                    if sys_name and sys_name not in systems:
+                        systems.append(sys_name)
+                    search_terms.extend((ref, slug, ref.split(".", 1)[-1]))
+                if slot.label and slot.label not in cap_labels:
+                    cap_labels.append(slot.label)
+        search_terms.extend(systems)
+        search_terms.extend(cap_labels)
+        return systems, cap_labels, refs, search_terms
+
     def catalogue_page(self, connector_labels=None, *, actor=None, access=None, verified_tools=None,
                        query="", kind=None, offset=0, limit=None, summary=False):
         packs = [p for p in self.registry if not kind or p.kind == kind]
@@ -248,44 +292,28 @@ class WorkService(SubOrders):
                 continue
             rule = scope[p.kind]
             tags = rule.get("tags", list(p.tags))
+            systems, cap_labels, refs, cap_terms = self._pack_capability_summary(p, connector_labels=connector_labels)
             if terms:
-                haystack = " ".join((p.kind, p.domain, p.title, p.trigger_hint, *tags)).casefold()
+                haystack = " ".join((p.kind, p.domain, p.title, p.trigger_hint, *tags, *cap_terms)).casefold()
                 if not all(term in haystack for term in terms):
                     continue
             total += 1
             if total <= offset or (limit is not None and len(items) >= limit):
                 continue
             if summary:
-                items.append(dict(kind=p.kind, title=p.title, version=p.version, domain=p.domain, tags=tags,
-                                  visibility=p.visibility, trigger_hint=p.trigger_hint, opening_fields=list(p.opening_fields)))
+                items.append(dict(
+                    kind=p.kind, title=p.title, version=p.version, domain=p.domain, tags=tags,
+                    visibility=p.visibility, trigger_hint=p.trigger_hint, opening_fields=list(p.opening_fields),
+                    connector_names=systems[:4], sealed_capabilities=cap_labels[:8],
+                ))
                 continue
             routes = list(p.routes or ())
             chosen = self._preview_route(p)
             lamps = self._route_lamps(p, chosen) if chosen else []
-            systems = []
-            refs = set()
-            for slot in p.slots:
-                caps = slot.bound_capabilities()
-                cap_refs = []
-                for cap in caps:
-                    h_obj = (p.action_handlers(slot.id) if cap.kind == "action" else p.capture_handlers(slot.id)).get(cap.name)
-                    ref = getattr(h_obj, "spec", {}).get("connector_tool") or cap.connector_tool
-                    if ref:
-                        cap_refs.append(ref)
-                if not cap_refs:
-                    handler = (p.actions if slot.kind == "action" else p.captures).get(slot.id)
-                    ref = getattr(handler, "spec", {}).get("connector_tool") or slot.connector_tool
-                    if ref:
-                        cap_refs.append(ref)
-                for ref in cap_refs:
-                    refs.add(ref)
-                    slug = ref.split(".", 1)[0]
-                    name = p.connector_names.get(ref) or (connector_labels or {}).get(slug, slug)
-                    if name not in systems:
-                        systems.append(name)
             items.append(
                 dict(
                     connector_names=systems,
+                    sealed_capabilities=cap_labels[:8],
                     connector_unverified=verified_tools is not None and bool(refs - verified_tools),
                     kind=p.kind,
                     title=p.title,
@@ -595,8 +623,42 @@ class WorkService(SubOrders):
     def prepare_action(self, actor, kind, order_id, step, proposal, *, editing_token=None, revision=None, handler_name: str | None = None, keep_open: bool | None = None, allow_repeat: bool = False):
         return self._mutate("prepare_action", actor, kind, order_id, step, proposal, editing_token=editing_token, revision=revision, handler_name=handler_name, keep_open=keep_open, allow_repeat=allow_repeat)
 
-    def submit_action(self, actor, kind, order_id, step, *, token=None, user_confirmed=False, authorize_dispatch=None, keep_open: bool | None = None):
-        return self._mutate("submit_action", actor, kind, order_id, step, token=token, user_confirmed=user_confirmed, authorize_dispatch=authorize_dispatch, keep_open=keep_open)
+    def submit_action(
+        self,
+        actor,
+        kind,
+        order_id,
+        step,
+        *,
+        token=None,
+        user_confirmed=False,
+        authorize_dispatch=None,
+        keep_open: bool | None = None,
+        auto_step: bool = False,
+        step_auto_authorized: bool = False,
+    ):
+        return self._mutate(
+            "submit_action",
+            actor,
+            kind,
+            order_id,
+            step,
+            token=token,
+            user_confirmed=user_confirmed,
+            authorize_dispatch=authorize_dispatch,
+            keep_open=keep_open,
+            auto_step=auto_step,
+            step_auto_authorized=step_auto_authorized,
+        )
+
+    def revoke_step_auto(self, actor, kind, order_id, step):
+        return self._mutate("revoke_step_auto", actor, kind, order_id, step)
+
+    def is_step_auto(self, actor, kind, order_id, step) -> bool:
+        try:
+            return self.store(kind).is_step_auto(actor, order_id, step)
+        except Exception:
+            return False
 
     def complete_step(self, actor, kind, order_id, step, *, summary: str | None = None, revision=None, authorize_dispatch=None):
         return self._mutate("complete_step", actor, kind, order_id, step, summary=summary, revision=revision, authorize_dispatch=authorize_dispatch)

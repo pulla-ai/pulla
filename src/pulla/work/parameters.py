@@ -88,10 +88,40 @@ def normalize(fields, values, *, defaulted: set[str] | None = None):
     return result
 
 
+def is_locked_binding(rule: dict | None) -> bool:
+    if not isinstance(rule, dict):
+        return False
+    src = rule.get("from", "proposal")
+    if src == "proposal":
+        return False
+    if src == "const":
+        return True
+    if src == "scope":
+        return bool(rule.get("locked"))
+    if src in {"slot_data", "slot_files"}:
+        return rule.get("locked") is not False
+    return True
+
+
 def proposal_fields(spec):
     bindings = spec.get("input_bindings") or {}
-    return [
-        {k: v for k, v in field.items() if k != "default" or not field["required"]}
-        for field in spec.get("param_schema", [])
-        if bindings.get(field["name"], {}).get("from", "proposal") == "proposal"
-    ]
+    out = []
+    for field in spec.get("param_schema", []):
+        rule = bindings.get(field["name"])
+        src = rule.get("from", "proposal") if isinstance(rule, dict) else "proposal"
+        if src == "proposal":
+            out.append({k: v for k, v in field.items() if k != "default" or not field["required"]})
+        elif src == "scope" and not is_locked_binding(rule):
+            item = {k: v for k, v in field.items() if k != "default"}
+            if "default" in field:
+                item["default"] = field["default"]
+            item["required"] = False
+            item["default_from_scope"] = str(rule.get("key") or field["name"])
+            out.append(item)
+        elif src in {"slot_data", "slot_files"} and not is_locked_binding(rule):
+            item = {k: v for k, v in field.items() if k != "default"}
+            if "default" in field:
+                item["default"] = field["default"]
+            item["required"] = False
+            out.append(item)
+    return out

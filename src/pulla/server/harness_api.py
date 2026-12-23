@@ -562,6 +562,8 @@ class HarnessApp:
                 payload.get("request_id") or "",
                 payload.get("decision") or "",
                 answers=payload.get("answers") if isinstance(payload.get("answers"), dict) else None,
+                free_text=payload.get("free_text") if isinstance(payload.get("free_text"), str) else None,
+                reason=payload.get("reason") if isinstance(payload.get("reason"), str) else None,
             )
         )
 

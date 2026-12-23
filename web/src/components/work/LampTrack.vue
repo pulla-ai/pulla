@@ -265,10 +265,19 @@ function editedActionProposal() {
   return next;
 }
 
+function stepConfirmLabel(s: Lamp): string {
+  if (s.confirmation_mode === "full_auto") return t("ledger.stepBadge.autoBy", { by: s.confirmed_by || "" });
+  if (s.confirmation_mode === "step_authorized") return t("ledger.stepBadge.stepAuthBy", { by: s.confirmed_by || "" });
+  return t("ledger.stepBadge.confirmedBy", { by: s.confirmed_by || "" });
+}
+
 function relayTextFor(op: string, s: Lamp, body: Record<string, unknown>): string | undefined {
   const r = String(body.reason || "").trim();
   if (op === "confirm") return t("work.track.relayConfirm", { label: s.label });
-  if (op === "submit") return body.keep_open ? undefined : t("work.track.relaySubmit", { label: s.label });
+  if (op === "submit") {
+    if (body.auto_step) return t("work.track.relayAutoStep", { label: s.label });
+    return body.keep_open ? undefined : t("work.track.relaySubmit", { label: s.label });
+  }
   if (op === "complete") return t("work.track.relayComplete", { label: s.label });
   if (op === "skip") return t("work.track.relaySkip", { label: s.label });
   if (op === "redo") {
@@ -363,12 +372,15 @@ async function perform(
       const path =
         op === "confirm"
           ? "/confirm"
-          : ["prepare", "reconcile", "submit", "resolve-pending"].includes(op)
+          : ["prepare", "reconcile", "submit", "resolve-pending", "revoke_auto"].includes(op)
             ? "/actions/" + s.id + "/" + op
             : "/steps/" + s.id + "/" + op;
       const canRelay = props.modelConfigured !== false;
       if (!opts?.silent && props.sid && canRelay) body.relay = relayTextFor(op, s, body);
       const res = await post<Record<string, any>>(root.value + path, body);
+      if (op === "revoke_auto") {
+        notice.value = t("work.track.stepAutoRevokedNotice", { label: s.label });
+      }
       if (op === "reconcile") {
         const checked = res.unresolved_receipts?.find((u: {request:string}) => u.request === payload.request_id);
         notice.value = (checked?.status === "unresolved" || res.frozen)
@@ -846,8 +858,8 @@ async function focusParent(kind: string, oid: string) {
                 <p v-else-if="s.kind !== 'delivery' && s.provenance === 'manual_verified'" class="pod-provenance source-tag">
                   {{ t("work.track.provenanceManual") }}
                 </p>
-                <p v-if="s.confirmed_by && !s.is_fallback" class="pod-provenance" :class="{ auto: s.confirmation_mode === 'full_auto' }">
-                  <span v-if="s.confirmation_mode === 'full_auto'" aria-hidden="true">⚡ </span>{{ t(s.confirmation_mode === "full_auto" ? "ledger.stepBadge.autoBy" : "ledger.stepBadge.confirmedBy", { by: s.confirmed_by }) }}
+                <p v-if="s.confirmed_by && !s.is_fallback" class="pod-provenance" :class="{ auto: s.confirmation_mode === 'full_auto' || s.confirmation_mode === 'step_authorized' }">
+                  <span v-if="s.confirmation_mode === 'full_auto' || s.confirmation_mode === 'step_authorized'" aria-hidden="true">⚡ </span>{{ stepConfirmLabel(s) }}
                 </p>
                 <p v-else-if="displayOrder.frozen?.step === s.id && displayOrder.frozen.confirmation_mode === 'full_auto' && displayOrder.frozen.by" class="pod-provenance auto">
                   <span aria-hidden="true">⚡ </span>{{ t("ledger.stepBadge.autoSent", { by: displayOrder.frozen.by }) }}
@@ -970,6 +982,16 @@ async function focusParent(kind: string, oid: string) {
                           {{ t("work.track.executeAndKeepOpen") }}
                         </button>
                         <button
+                          v-if="!trial"
+                          class="btn warm sm"
+                          type="button"
+                          :disabled="busy"
+                          :title="t('work.track.confirmAutoStepTitle')"
+                          @click="perform('submit', s, { token: displayOrder.preview?.token, keep_open: true, auto_step: true })"
+                        >
+                          {{ t("work.track.confirmAutoStep") }}
+                        </button>
+                        <button
                           v-if="!trial && (!displayOrder.preview?.prepared?.parameters || editableFields.length)"
                           class="btn sm"
                           type="button"
@@ -1070,6 +1092,18 @@ async function focusParent(kind: string, oid: string) {
                       </div>
                     </div>
 
+                    <div v-if="s.step_auto_active && !readOnly && !trial" class="step-auto-bar" role="status">
+                      <span>⚡ {{ t("work.track.stepAutoActiveBar", { by: s.step_auto_by || "" }) }}</span>
+                      <button
+                        class="btn ghost compact"
+                        type="button"
+                        :disabled="busy"
+                        @click="perform('revoke_auto', s, {}, { silent: true })"
+                      >
+                        {{ t("work.track.revokeAutoStep") }}
+                      </button>
+                    </div>
+
                     <div v-if="s.executions?.length" class="step-exec-log">
                       <div class="step-exec-head">
                         <strong>{{ t("work.track.executionsTitle", { count: s.executions.length }) }}</strong>
@@ -1085,7 +1119,10 @@ async function focusParent(kind: string, oid: string) {
                       </div>
                       <ul class="step-exec-items">
                         <li v-for="(ex, idx) in s.executions" :key="ex.request_id || idx">
-                          <span>{{ idx + 1 }}. {{ ex.capability_title || ex.handler || s.label }}</span>
+                          <span>
+                            {{ idx + 1 }}. {{ ex.capability_title || ex.handler || s.label }}
+                            <span v-if="ex.confirmation_mode === 'step_authorized'" class="exec-mode-tag">{{ t("ledger.stepBadge.stepAuthTag") }}</span>
+                          </span>
                           <small v-if="ex.recorded_at">{{ formatTime(ex.recorded_at) }}</small>
                         </li>
                       </ul>
@@ -1446,8 +1483,8 @@ async function focusParent(kind: string, oid: string) {
         <p v-else-if="selectedLamp.kind !== 'delivery' && selectedLamp.provenance === 'manual_verified'" class="pod-provenance source-tag">
           {{ t("work.track.provenanceManual") }}
         </p>
-        <p v-if="selectedLamp.confirmed_by && !selectedLamp.is_fallback" class="pod-provenance" :class="{ auto: selectedLamp.confirmation_mode === 'full_auto' }">
-          <span v-if="selectedLamp.confirmation_mode === 'full_auto'" aria-hidden="true">⚡ </span>{{ t(selectedLamp.confirmation_mode === "full_auto" ? "ledger.stepBadge.autoBy" : "ledger.stepBadge.confirmedBy", { by: selectedLamp.confirmed_by }) }}
+        <p v-if="selectedLamp.confirmed_by && !selectedLamp.is_fallback" class="pod-provenance" :class="{ auto: selectedLamp.confirmation_mode === 'full_auto' || selectedLamp.confirmation_mode === 'step_authorized' }">
+          <span v-if="selectedLamp.confirmation_mode === 'full_auto' || selectedLamp.confirmation_mode === 'step_authorized'" aria-hidden="true">⚡ </span>{{ stepConfirmLabel(selectedLamp) }}
         </p>
         <EvidenceTime :item="selectedLamp" />
         <StepVerificationCard :verification="selectedLamp.verification" />
@@ -1935,6 +1972,31 @@ async function focusParent(kind: string, oid: string) {
   border-radius: 999px;
   background: #fbf1df;
   color: #8a4b12;
+  font-weight: 500;
+}
+.step-auto-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: #e9f6ee;
+  border: 1px solid #b8dec6;
+  color: #1f643a;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.exec-mode-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e9f6ee;
+  color: #1f643a;
+  font-size: 11px;
   font-weight: 500;
 }
 .pod-provenance.source-tag {

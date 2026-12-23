@@ -368,10 +368,17 @@ export const api = {
     requestId: string,
     decision: "allow" | "allow_session" | "allow_always" | "deny",
     answers?: Record<string, unknown>,
+    opts?: { free_text?: string; reason?: string },
   ) =>
-    request<{ ok: boolean }>(`/api/sessions/${sessionId}/permissions`, {
+    request<{ ok: boolean; message?: ChatTurn }>(`/api/sessions/${sessionId}/permissions`, {
       method: "POST",
-      body: JSON.stringify({ request_id: requestId, decision, ...(answers ? { answers } : {}) }),
+      body: JSON.stringify({
+        request_id: requestId,
+        decision,
+        ...(answers ? { answers } : {}),
+        ...(opts?.free_text !== undefined ? { free_text: opts.free_text } : {}),
+        ...(opts?.reason !== undefined ? { reason: opts.reason } : {}),
+      }),
     }),
   bindWork: (sessionId: string, kind: string, orderId: string) =>
     request<ChatSessionDetail>(`/api/sessions/${sessionId}/work`, {

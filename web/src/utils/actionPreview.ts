@@ -5,6 +5,8 @@ export interface ParameterSource {
   filename?: string;
   field?: string;
   key?: string;
+  overrode_scope?: unknown;
+  scope_key?: string;
 }
 
 export interface ActionPreviewRow {
@@ -24,6 +26,7 @@ export interface ActionPreviewLabels {
   assignee: string;
   summary: string;
   sourceProposal: string;
+  sourceProposalOverrodeScope?: (orig: string) => string;
   sourceSlotFile: (filename: string) => string;
   sourceSlotFileGeneric: string;
   sourceSlotData: (step: string) => string;
@@ -40,6 +43,14 @@ export function formatSourceLabel(
   if (!src || !src.origin) return undefined;
   switch (src.origin) {
     case "proposal":
+      if (
+        src.overrode_scope !== undefined &&
+        src.overrode_scope !== null &&
+        String(src.overrode_scope).trim() !== "" &&
+        labels.sourceProposalOverrodeScope
+      ) {
+        return labels.sourceProposalOverrodeScope(String(src.overrode_scope));
+      }
       return labels.sourceProposal;
     case "slot_files":
       return src.filename

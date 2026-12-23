@@ -327,6 +327,8 @@ def validate(spec, *, pending_base=False):
         if not isinstance(rule, dict) or not isinstance(rule.get("from"), str) or rule["from"] not in BINDING_SOURCES:
             allowed = BINDING_SOURCES - {"slot_data"} if "param_schema" in spec else BINDING_SOURCES
             raise ValueError(f"参数 {param_name} 的来源类型无效（支持：{', '.join(sorted(allowed))}）")
+        if "locked" in rule and type(rule["locked"]) is not bool:
+            raise ValueError(f"参数 {param_name} 的 locked 开关应为布尔值")
         if rule["from"] in {"scope", "proposal"} and "key" in rule and not isinstance(rule["key"], str):
             raise ValueError(f"参数 {param_name} 的来源字段 key 应为字符串")
         if rule["from"] in {"slot_data", "slot_files"}:
@@ -1283,30 +1285,63 @@ class SealedHandler:
         return _redact_result(result, hidden)
 
     def _allowed_proposal_keys(self) -> set[str]:
+        bindings = self.spec.get("input_bindings") or {}
+        if "param_schema" in self.spec:
+            keys: set[str] = set()
+            for field in parameters.proposal_fields(self.spec):
+                name = field["name"]
+                keys.add(name)
+                rule = bindings.get(name)
+                if isinstance(rule, dict) and rule.get("from") in {"proposal", "scope"}:
+                    keys.add(str(rule.get("key") or name))
+            return keys
         keys = set(self.spec.get("parameters", []))
-        for param_name, rule in (self.spec.get("input_bindings") or {}).items():
-            if isinstance(rule, dict) and rule.get("from") == "proposal":
+        for param_name, rule in bindings.items():
+            if not isinstance(rule, dict):
+                continue
+            if parameters.is_locked_binding(rule):
+                keys.discard(param_name)
+                continue
+            keys.add(param_name)
+            if rule.get("from") in {"proposal", "scope"}:
                 keys.add(str(rule.get("key") or param_name))
         return keys
 
     def args(self, value):
         return {key: value[key] for key in self.spec.get("parameters", []) if key in value}
 
+    @staticmethod
+    def _has_explicit_value(mapping: dict, key: str) -> bool:
+        if key not in mapping:
+            return False
+        val = mapping[key]
+        if val is None:
+            return False
+        if isinstance(val, str) and not val.strip():
+            return False
+        return True
+
     def resolve_inputs(self, doc: dict, proposal: dict | None = None, *, sources_out: dict[str, dict[str, Any]] | None = None) -> dict:
         scope = doc.get("scope") or {}
         prop = proposal or {}
         fields = {f["name"]: f for f in self.spec.get("param_schema", [])}
+        rules = self.spec.get("input_bindings") or {}
         raw_sources: dict[str, dict[str, Any]] = {}
         if "param_schema" in self.spec:
-            rules = self.spec.get("input_bindings") or {}
-            requested = {f["name"] for f in parameters.proposal_fields(self.spec)}
-            allowed = requested | {rules.get(name, {}).get("key") or name for name in requested}
-            if set(prop) - allowed:
-                raise ValueError("提案含未声明或已自动绑定的参数")
+            allowed = self._allowed_proposal_keys()
+            extra = set(prop) - allowed
+            if extra:
+                raise ValueError(f"以下参数未声明或已锁定不可修改：{', '.join(sorted(extra))}")
             resolved = {k: v for k, v in prop.items() if k in fields and k not in rules}
             for k in resolved:
                 raw_sources[k] = {"origin": "proposal"}
         else:
+            locked_overrides = {
+                p for p, r in rules.items()
+                if p in prop and isinstance(r, dict) and parameters.is_locked_binding(r)
+            }
+            if locked_overrides:
+                raise ValueError(f"以下参数未声明或已锁定不可修改：{', '.join(sorted(locked_overrides))}")
             resolved = self.args({**scope, **prop})
             for k in resolved:
                 if k in prop:
@@ -1315,14 +1350,30 @@ class SealedHandler:
                     raw_sources[k] = {"origin": "scope", "key": k}
                 else:
                     raw_sources[k] = {"origin": "unknown"}
-        for param_name, rule in (self.spec.get("input_bindings") or {}).items():
+        for param_name, rule in rules.items():
             if not isinstance(rule, dict):
                 continue
             src = rule.get("from")
             if src == "scope":
                 key = str(rule.get("key") or param_name)
-                if key in scope:
-                    resolved[param_name] = scope[key]
+                scope_val = scope.get(key)
+                if not parameters.is_locked_binding(rule):
+                    override_key = (
+                        param_name
+                        if self._has_explicit_value(prop, param_name)
+                        else (key if self._has_explicit_value(prop, key) else None)
+                    )
+                    if override_key is not None:
+                        override_val = prop[override_key]
+                        resolved[param_name] = override_val
+                        meta: dict[str, Any] = {"origin": "proposal"}
+                        if scope_val not in (None, "") and str(scope_val) != str(override_val):
+                            meta["overrode_scope"] = scope_val
+                            meta["scope_key"] = key
+                        raw_sources[param_name] = meta
+                        continue
+                if key in scope and (scope_val not in (None, "") or "param_schema" not in self.spec):
+                    resolved[param_name] = scope_val
                     raw_sources[param_name] = {"origin": "scope", "key": key}
             elif src == "proposal":
                 key = str(rule.get("key") or param_name)
@@ -1333,6 +1384,10 @@ class SealedHandler:
                     resolved[param_name] = prop[param_name]
                     raw_sources[param_name] = {"origin": "proposal"}
             elif src == "slot_data":
+                if not parameters.is_locked_binding(rule) and self._has_explicit_value(prop, param_name):
+                    resolved[param_name] = prop[param_name]
+                    raw_sources[param_name] = {"origin": "proposal"}
+                    continue
                 slot_id = str(rule.get("slot") or "")
                 sdata = self._read_slot_data(doc, slot_id)
                 key = rule.get("key") or rule.get("path")
@@ -1350,6 +1405,10 @@ class SealedHandler:
                 field_ref = str(rule.get("field") or key or "")
                 raw_sources[param_name] = {"origin": "slot_data", "step": slot_id, "field": field_ref}
             elif src == "slot_files":
+                if not parameters.is_locked_binding(rule) and self._has_explicit_value(prop, param_name):
+                    resolved[param_name] = prop[param_name]
+                    raw_sources[param_name] = {"origin": "proposal"}
+                    continue
                 slot_id = str(rule.get("slot") or "")
                 filename = rule.get("filename")
                 resolved_filename = str(filename or "")
@@ -1405,8 +1464,9 @@ class SealedHandler:
         return self.invoke("capture", self.resolve_inputs(doc, proposal), doc=doc)
 
     def prepare(self, doc, proposal):
-        if set(proposal) - self._allowed_proposal_keys():
-            raise ValueError("提案含未声明的参数")
+        extra = set(proposal) - self._allowed_proposal_keys()
+        if extra:
+            raise ValueError(f"以下参数未声明或已锁定不可修改：{', '.join(sorted(extra))}")
         field_sources: dict[str, dict[str, Any]] = {}
         data = self.resolve_inputs(doc, proposal, sources_out=field_sources)
         if "param_schema" in self.spec:

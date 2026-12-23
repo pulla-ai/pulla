@@ -5,6 +5,13 @@ import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounte
 import WorkLinks from "./work/WorkLinks.vue";
 import { composerDraftsKey, draftKey } from "../utils/composerDrafts";
 import { chatSearchKey, mergeHistory } from "../utils/chatHistory";
+import {
+  dispatchInteractiveFreeText,
+  findActiveInteractiveCard,
+  isInteractiveFormCard,
+  isInteractiveQuestionCard,
+  resolveComposerSendMode,
+} from "../utils/interactiveSend";
 import { api, getActor, modelApi, request, type AskQuestion, type ChatSessionDetail, type ChatTurn, type InteractionField, type PendingExternalState, type TurnInterruptSummary, type TurnProgress, type WorkLinkItem, type WorkSummary, type WorkspaceFile, summarizeArgs, toolTitle, type ToolStep } from "../api";
 import { designSession, post, type CatalogueItem } from "../workApi";
 import OpeningCard from "./work/OpeningCard.vue";
@@ -562,6 +569,8 @@ async function cancelSupplement(id: string) {
   } catch (err) { error.value = err instanceof Error ? err.message : t("chat.cancelSupplementFailed"); }
 }
 const queuedSupplements = ref<{ input_id: string; text: string; state: string }[]>([]);
+const liveTurnUserMessages = ref<{ id: string; text: string }[]>([]);
+const activeInteractiveCard = computed(() => findActiveInteractiveCard(permissions.value));
 
 function isTaskTerminal(status: string) {
   return status === "completed" || status === "failed" || status === "stopped" || status === "killed";
@@ -650,6 +659,7 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
   liveWorkLinks.value = [];
   liveTasks.value = [];
   queuedSupplements.value = [];
+  liveTurnUserMessages.value = [];
   workQuestionResult.value = "";
   permissions.value = pending;
   for (const card of permissions.value) {
@@ -851,6 +861,17 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
             liveTasks.value = [...liveTasks.value, nextTask];
           }
         }
+        if (event.type === "interaction_free_text" && data.request_id) {
+          const rid = String(data.request_id);
+          permissions.value = permissions.value.filter((card) => card.request_id !== rid);
+          delete questionDrafts.value[rid];
+          delete questionOthers.value[rid];
+          delete formDrafts.value[rid];
+          const ftext = String(data.text || "").trim();
+          if (ftext && !liveTurnUserMessages.value.some((m) => m.id === rid)) {
+            liveTurnUserMessages.value = [...liveTurnUserMessages.value, { id: rid, text: ftext }];
+          }
+        }
         if ((event.type === "supplement" || event.type === "supplement_user") && data.input_id) {
           const sidInput = String(data.input_id);
           const st = String(data.state || "queued");
@@ -898,6 +919,7 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
           liveWorkLinks.value = [];
           liveTasks.value = [];
           queuedSupplements.value = [];
+          liveTurnUserMessages.value = [];
         }
       } catch { /* Keep the streamed reply when refreshing the transcript is unavailable. */ }
     }
@@ -967,8 +989,55 @@ async function send() {
   let message = typed.trim();
   if (!message && !pendingFiles.value.length && !uploadedDraftPaths.value.length) return;
   if (!message) message = t("chat.defaultAttachmentMsg");
+  const sendMode = resolveComposerSendMode({
+    busy: busy.value,
+    activeInteractiveCard: activeInteractiveCard.value,
+  });
+  if (sendMode === "interactive_free_text" && activeInteractiveCard.value && props.sessionId) {
+    const sid = props.sessionId;
+    const card = activeInteractiveCard.value;
+    let payload = message;
+    error.value = "";
+    supplementing.value = true;
+    try {
+      await props.saveOpeningEdits?.();
+      if (props.sessionId !== sid || epoch !== draftEpoch || props.switchingWork) return;
+      if (pendingFiles.value.length || uploadedDraftPaths.value.length) {
+        payload = withAttachments(message, await uploadPending(sid));
+        await refreshFiles();
+      }
+      if (props.sessionId !== sid || epoch !== draftEpoch || props.switchingWork) return;
+      await dispatchInteractiveFreeText({
+        sessionId: sid,
+        card,
+        message: payload,
+        resolvePermission: api.resolvePermission,
+        removeCard: (rid) => {
+          permissions.value = permissions.value.filter((item) => item.request_id !== rid);
+          delete questionDrafts.value[rid];
+          delete questionOthers.value[rid];
+          delete formDrafts.value[rid];
+        },
+        appendLiveUserMessage: (entry) => {
+          if (!liveTurnUserMessages.value.some((m) => m.id === entry.id)) {
+            liveTurnUserMessages.value = [...liveTurnUserMessages.value, entry];
+          }
+        },
+      });
+      if (text.value === typed) text.value = "";
+      uploadedDraftPaths.value = [];
+      follow.value = true;
+      nextTick(() => scrollToBottom());
+    } catch (item) {
+      if (props.sessionId !== sid || epoch !== draftEpoch) return;
+      error.value = item instanceof Error ? item.message : t("chat.permissionSubmitFailed");
+    } finally {
+      supplementing.value = false;
+    }
+    return;
+  }
   let nextTurn = false;
-  if (busy.value) {
+  if (sendMode === "supplement") {
     if (!props.sessionId || !turnId.value || stopping.value || supplementing.value) return;
     const sid = props.sessionId, id = turnId.value, generation = pumpGen.value;
     let supplement = message;
@@ -987,7 +1056,11 @@ async function send() {
       if (text.value === typed) text.value = "";
       uploadedDraftPaths.value = [];
       if (!queuedSupplements.value.some(q => q.input_id === res.input_id)) queuedSupplements.value.push({ input_id: res.input_id, text: supplement, state: res.state || "queued" });
-      showLocalUser(supplement);
+      if (!liveTurnUserMessages.value.some(m => m.id === res.input_id)) {
+        liveTurnUserMessages.value = [...liveTurnUserMessages.value, { id: res.input_id, text: supplement }];
+      }
+      follow.value = true;
+      nextTick(() => scrollToBottom());
     } catch (item) {
       // Replay only a definitive pre-delivery rejection. A lost response may already have reached the model.
       if ((item as {code?: string}).code === "turn_input_closed") nextTurn = await finishPreviousTurn(sid, id, generation);
@@ -1242,11 +1315,26 @@ async function decide(requestId: string, decision: "allow" | "allow_session" | "
 }
 
 function isQuestionCard(card: PermissionCard) {
-  return (card.kind === "question" || card.tool === "AskUserQuestion") && Array.isArray(card.questions) && card.questions.length > 0;
+  return isInteractiveQuestionCard(card);
 }
 
 function isFormCard(card: PermissionCard) {
-  return (card.kind === "form" || card.tool === "RequestUserInteraction") && Array.isArray(card.fields) && card.fields.length > 0;
+  return isInteractiveFormCard(card);
+}
+
+async function preferFreeText(card: PermissionCard) {
+  if (!props.sessionId) return;
+  error.value = "";
+  try {
+    await api.resolvePermission(props.sessionId, card.request_id, "deny", undefined, { reason: "prefer_free_text" });
+    permissions.value = permissions.value.filter((item) => item.request_id !== card.request_id);
+    delete questionDrafts.value[card.request_id];
+    delete questionOthers.value[card.request_id];
+    delete formDrafts.value[card.request_id];
+    nextTick(() => composerBox.value?.focus());
+  } catch (item) {
+    error.value = item instanceof Error ? item.message : t("chat.permissionSubmitFailed");
+  }
 }
 
 function isFileAccessCard(card: PermissionCard) {
@@ -2105,6 +2193,7 @@ watch(
     permissions.value = [];
     liveTools.value = [];
     liveWorkLinks.value = [];
+    liveTurnUserMessages.value = [];
     liveProgress.value = null;
     interruptSummary.value = null;
     progressExpanded.value = false;
@@ -2420,6 +2509,9 @@ onUnmounted(() => {
           <button v-if="sup.state === 'queued'" class="link-btn" @click="cancelSupplement(sup.input_id)">{{ t("chat.cancelChip") }}</button>
         </span>
       </div>
+      <div v-for="um in liveTurnUserMessages" :key="um.id" class="message user">
+        <MarkdownText :source="um.text" />
+      </div>
       <div v-if="busy || status" class="turn-progress-card" role="status">
         <div class="tp-row">
           <span class="tp-dot" aria-hidden="true" />
@@ -2471,6 +2563,13 @@ onUnmounted(() => {
         <template v-if="isQuestionCard(card)">
           <div class="permission-head">
             <strong>{{ t("chat.questionCardTitle") }}</strong>
+            <button
+              class="btn ghost compact card-close-btn"
+              type="button"
+              :aria-label="t('chat.closeFormAria')"
+              :title="t('chat.preferFreeTextBtn')"
+              @click="preferFreeText(card)"
+            >✕</button>
           </div>
           <div v-for="q in card.questions" :key="q.question" class="ask-q-block">
             <div class="ask-q-title">
@@ -2501,12 +2600,20 @@ onUnmounted(() => {
           </div>
           <div class="composer-row wrap">
             <button class="btn primary" type="button" @click="submitQuestion(card)">{{ t("chat.submitAnswer") }}</button>
+            <button class="btn soft" type="button" @click="preferFreeText(card)">{{ t("chat.preferFreeTextBtn") }}</button>
             <button class="btn ghost" type="button" @click="decide(card.request_id, 'deny')">{{ t("chat.skip") }}</button>
           </div>
         </template>
         <template v-else-if="isFormCard(card)">
           <div class="permission-head">
             <strong>{{ card.title || t("chat.formDefaultTitle") }}</strong>
+            <button
+              class="btn ghost compact card-close-btn"
+              type="button"
+              :aria-label="t('chat.closeFormAria')"
+              :title="t('chat.preferFreeTextBtn')"
+              @click="preferFreeText(card)"
+            >✕</button>
           </div>
           <p v-if="card.description" class="muted" style="margin: 0 0 10px">{{ card.description }}</p>
           <div class="interaction-fields">
@@ -2547,6 +2654,7 @@ onUnmounted(() => {
           </div>
           <div class="composer-row wrap" style="margin-top: 10px">
             <button class="btn primary" type="button" @click="submitForm(card)">{{ card.confirm_label || t("chat.submit") }}</button>
+            <button class="btn soft" type="button" @click="preferFreeText(card)">{{ t("chat.preferFreeTextBtn") }}</button>
             <button class="btn ghost" type="button" @click="decide(card.request_id, 'deny')">{{ card.cancel_label || t("chat.cancel") }}</button>
           </div>
         </template>
@@ -2638,7 +2746,7 @@ onUnmounted(() => {
           :disabled="!composerKey || switchingWork"
           v-model="text"
           rows="2"
-          :placeholder="dragging ? t('chat.dropPlaceholder') : t('chat.composerPlaceholder')"
+          :placeholder="dragging ? t('chat.dropPlaceholder') : activeInteractiveCard ? t('chat.composerPlaceholderInteractive') : t('chat.composerPlaceholder')"
           @keydown="onComposerKey"
           @paste="onPaste"
         />
@@ -2718,11 +2826,11 @@ onUnmounted(() => {
             <button
               class="btn primary composer-send-btn"
               type="button"
-              :title="busy ? t('chat.queueFollowUpTitle') : t('chat.send')"
-              :disabled="!composerKey || switchingWork || modeSaving || (busy && (!sessionId || !turnId || stopping || supplementing || (!text.trim() && !pendingFiles.length && !uploadedDraftPaths.length)))"
+              :title="activeInteractiveCard ? t('chat.sendFreeTextReplyTitle') : busy ? t('chat.queueFollowUpTitle') : t('chat.send')"
+              :disabled="!composerKey || switchingWork || modeSaving || (activeInteractiveCard ? (!sessionId || supplementing || (!text.trim() && !pendingFiles.length && !uploadedDraftPaths.length)) : (busy && (!sessionId || !turnId || stopping || supplementing || (!text.trim() && !pendingFiles.length && !uploadedDraftPaths.length))))"
               @click="send"
             >
-              {{ busy ? t("chat.queueFollowUp") : t("chat.send") }}
+              {{ activeInteractiveCard ? t("chat.sendFreeTextReply") : busy ? t("chat.queueFollowUp") : t("chat.send") }}
             </button>
           </div>
         </div>
@@ -2867,4 +2975,5 @@ onUnmounted(() => {
 .work-response p { margin:0; }
 .work-response button { justify-self:start; }
 .suggestion-buttons { display:flex; flex-wrap:wrap; gap:8px; }
+.card-close-btn { margin-left: auto; padding: 2px 7px; font-size: 13px; line-height: 1.2; }
 </style>

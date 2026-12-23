@@ -2,6 +2,15 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.2.12] - 2026-12-23
+
+### Highlights
+
+- **Sealed Capability Discovery & Single-Step Batch Approval**: Surfaced sealed work-order capabilities in `format_catalogue` and discovery search (`src/pulla/harness/prompts.py`, `src/pulla/harness/bindings.py`, `src/pulla/work/service.py`); added single-step batch execution approval (`step_auto`) with fail-closed revocation boundaries (`src/pulla/work/store.py`, `src/pulla/work/sealed_runner.py`, `src/pulla/server/workbench.py`, `LampTrack.vue`, `LedgerPage.vue`).
+- **Interactive Form/Question Free-Text Takeover**: Added `web/src/utils/interactiveSend.ts` (`isInteractiveQuestionCard`, `isInteractiveFormCard`, `findActiveInteractiveCard`, `resolveComposerSendMode`, `dispatchInteractiveFreeText`) allowing users to answer active interactive cards via free text directly from the composer (`SessionPane.vue`, `SessionList.vue`, `sessions/service.py`).
+- **Overridable Scope Bindings & Preview Attribution**: Added `is_locked_binding` (`src/pulla/work/parameters.py`) so `scope` bindings remain overridable unless `locked: true` or `const`, and surfaced `overrode_scope` in `web/src/utils/actionPreview.ts` (`formatSourceLabel`).
+- **Tests**: Added `tests/test_2026_12_23v1_experience.py` and `web/tests/interactive-send.test.mjs`, and expanded `web/tests/action-preview.test.mjs`.
+
 ## [0.2.11] - 2026-12-23
 
 ### Highlights

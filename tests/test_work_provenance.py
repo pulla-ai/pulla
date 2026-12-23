@@ -366,7 +366,7 @@ def test_p0_1_action_params_bound_preview_and_contract(tmp_path):
                 {"name": "reason_code", "label": "原因分类", "type": "string", "options": ["shortage", "price_diff"], "required": False},
             ]),
             "input_bindings": {
-                "statement_no": {"from": "scope", "key": "statement_no"},
+                "statement_no": {"from": "scope", "key": "statement_no", "locked": True},
                 "api_token": {"from": "const", "value": "sk-secret-value-1234567890"},
             },
         }
@@ -392,7 +392,7 @@ def test_p0_1_action_params_bound_preview_and_contract(tmp_path):
                 {"name": "statement_no", "label": "对账单号", "type": "string", "required": True},
             ]),
             "input_bindings": {
-                "statement_no": {"from": "scope", "key": "statement_no"},
+                "statement_no": {"from": "scope", "key": "statement_no", "locked": True},
             },
         }
 

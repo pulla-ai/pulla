@@ -18,6 +18,7 @@ const zhLabels = {
   assignee: "处理人",
   summary: "摘要",
   sourceProposal: "本次提案填入",
+  sourceProposalOverrodeScope: (orig) => `助手按资料修正（原开单预填：${orig}）`,
   sourceSlotFile: (filename) => `绑定自文件 ${filename}`,
   sourceSlotFileGeneric: "绑定自前置文件",
   sourceSlotData: (step) => `绑定自「${step}」`,
@@ -125,5 +126,36 @@ test("buildActionPreviewRows formats default and unknown parameter sources", () 
   assert.deepEqual(rows, [
     { name: "currency", label: "币种", value: "CNY", sourceOrigin: "default", sourceLabel: "参数默认值" },
     { name: "extra", label: "附加字段", value: "val", sourceOrigin: "unknown", sourceLabel: "来源未记录" },
+  ]);
+});
+
+test("buildActionPreviewRows renders overrode_scope label when proposal overrides scope prefill", () => {
+  const prepared = {
+    parameters: [
+      { name: "name", label: "供应商名称", type: "string" },
+      { name: "note", label: "备注", type: "string" },
+    ],
+    after: { name: "昆山童悦婴童用品有限公司", note: "常规入驻" },
+  };
+  const sources = {
+    name: { origin: "proposal", overrode_scope: "悦婴", scope_key: "supplier_name" },
+    note: { origin: "proposal" },
+  };
+  const rows = buildActionPreviewRows(prepared, sources, zhLabels);
+  assert.deepEqual(rows, [
+    {
+      name: "name",
+      label: "供应商名称",
+      value: "昆山童悦婴童用品有限公司",
+      sourceOrigin: "proposal",
+      sourceLabel: "助手按资料修正（原开单预填：悦婴）",
+    },
+    {
+      name: "note",
+      label: "备注",
+      value: "常规入驻",
+      sourceOrigin: "proposal",
+      sourceLabel: "本次提案填入",
+    },
   ]);
 });

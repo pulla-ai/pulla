@@ -948,8 +948,10 @@ def work_routes(board):
                 token = body.get("token")
             await run_in_threadpool(
                 work.submit_action, actor, kind, oid, step, token=token, user_confirmed=True,
-                keep_open=body.get("keep_open"),
+                keep_open=body.get("keep_open"), auto_step=bool(body.get("auto_step")),
             )
+        elif op == "revoke_auto":
+            await run_in_threadpool(work.revoke_step_auto, actor, kind, oid, step)
         elif op == "complete":
             await run_in_threadpool(
                 work.complete_step, actor, kind, oid, step,
