@@ -209,7 +209,19 @@ def _probe_failure(data_dir):
                                  text=True, encoding="utf-8", errors="replace")
             if res.returncode != 0:
                 reason = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
-                last_line = reason.splitlines()[-1][:240] if reason else f"exit {res.returncode}"
+                if sys.platform == "win32":
+                    diag_code = (
+                        "import os, subprocess, sys; "
+                        "bb = os.environ['PULLA_WINDOWS_SANDBOX_SHELL']; "
+                        "r1 = subprocess.run([bb, 'sh', '-c', 'echo hi'], capture_output=True, text=True); "
+                        "r2 = subprocess.run([bb, 'sh', '-c', '(echo sub)'], capture_output=True, text=True); "
+                        "print('py_ok', os.access(bb, os.X_OK), 'r1', r1.returncode, r1.stderr.strip(), 'r2', r2.returncode, r2.stderr.strip())"
+                    )
+                    dcmd = _sandbox_command([sys.executable, "-I", "-S", "-c", diag_code], writable=[root], read=read)
+                    dres = subprocess.run(dcmd, cwd=root, env=env, timeout=20, stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+                    reason = f"{reason} | diag({dres.returncode}): {(dres.stdout or dres.stderr).strip()}"
+                last_line = reason.splitlines()[-1][:400] if reason else f"exit {res.returncode}"
                 logging.getLogger(__name__).warning("账号沙箱自检子进程失败 (%s): %s", res.returncode, reason)
                 return f"账号沙箱自检失败（{last_line}），请检查 {detail} 后重启 Pulla。"
             if (root / "probe").read_text(encoding="utf-8").strip() != "ok" or private.read_text(encoding="utf-8") != "private":
