@@ -209,23 +209,7 @@ def _probe_failure(data_dir):
                                  text=True, encoding="utf-8", errors="replace")
             if res.returncode != 0:
                 reason = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
-                if sys.platform == "win32":
-                    bb_path = env["PULLA_WINDOWS_SANDBOX_SHELL"]
-                    diag_code = (
-                        "import os, subprocess; "
-                        "bb = os.environ['PULLA_WINDOWS_SANDBOX_SHELL']; "
-                        "out = []; "
-                        "\ntry:\n out.append(('read_bb', len(open(bb, 'rb').read(4))));\nexcept Exception as e:\n out.append(('read_bb', repr(e))); "
-                        "\ntry:\n out.append(('icacls_bb', subprocess.check_output(['icacls', bb], text=True, stderr=subprocess.STDOUT).strip()));\nexcept Exception as e:\n out.append(('icacls_bb', repr(e))); "
-                        "\ntry:\n out.append(('whoami', subprocess.check_output(['whoami', '/groups'], text=True, stderr=subprocess.STDOUT).splitlines()[-6:]));\nexcept Exception as e:\n out.append(('whoami', repr(e)));\n"
-                        "print('DIAG3:', out)"
-                    )
-                    dcmd = _sandbox_command([sys.executable, "-I", "-S", "-c", diag_code], writable=[root], read=read)
-                    dres = subprocess.run(dcmd, cwd=root, env=env, timeout=20, stdin=subprocess.DEVNULL,
-                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
-                    parent_acl = subprocess.run(["icacls", bb_path], capture_output=True, text=True).stdout.strip()
-                    reason = f"{reason} | parent_acl={parent_acl!r} | diag({dres.returncode}): {(dres.stdout or dres.stderr).strip()}"
-                last_line = reason.splitlines()[-1][:600] if reason else f"exit {res.returncode}"
+                last_line = reason.splitlines()[-1][:240] if reason else f"exit {res.returncode}"
                 logging.getLogger(__name__).warning("账号沙箱自检子进程失败 (%s): %s", res.returncode, reason)
                 return f"账号沙箱自检失败（{last_line}），请检查 {detail} 后重启 Pulla。"
             if (root / "probe").read_text(encoding="utf-8").strip() != "ok" or private.read_text(encoding="utf-8") != "private":

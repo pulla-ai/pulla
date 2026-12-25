@@ -1219,6 +1219,13 @@ class SealedHandler:
         if self.diagnostics is not None:
             self.diagnostics.update(debug_logs=bounded(self.diagnostics.get("debug_logs", "") + logs), traceback=trace)
         if proc.returncode or "__pulla_result__" not in msg:
+            import logging
+            logging.getLogger(__name__).warning(
+                "python_isolated failed (rc=%s): trace=%s logs=%s",
+                proc.returncode,
+                trace[:500],
+                logs[:500],
+            )
             raise Conflict(trace if self.diagnostics is not None and trace else "隔离 Python 处理器执行失败")
         return msg["__pulla_result__"]
 

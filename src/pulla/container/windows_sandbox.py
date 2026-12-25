@@ -83,6 +83,14 @@ class _Limits(c.Structure):
                 ("scheduling", w.DWORD), ("io", c.c_uint64 * 6), ("memory", _SIZE * 4)]
 
 
+class _Trustee(c.Structure):
+    _fields_ = [("multiple", _PTR), ("op", w.DWORD), ("form", w.DWORD), ("kind", w.DWORD), ("name", _PTR)]
+
+
+class _ExplicitAccess(c.Structure):
+    _fields_ = [("permissions", w.DWORD), ("mode", w.DWORD), ("inheritance", w.DWORD), ("trustee", _Trustee)]
+
+
 @lru_cache(maxsize=1)
 def _winapi():
     kernel = c.WinDLL("kernel32", use_last_error=True)
@@ -100,8 +108,22 @@ def _winapi():
     adv.ConvertStringSidToSidW.restype = w.BOOL
     adv.FreeSid.argtypes = [_PTR]
     adv.FreeSid.restype = _PTR
+    adv.GetKernelObjectSecurity.argtypes = [w.HANDLE, w.DWORD, _PTR, w.DWORD, c.POINTER(w.DWORD)]
+    adv.GetKernelObjectSecurity.restype = w.BOOL
+    adv.GetSecurityDescriptorDacl.argtypes = [_PTR, c.POINTER(w.BOOL), c.POINTER(_PTR), c.POINTER(w.BOOL)]
+    adv.GetSecurityDescriptorDacl.restype = w.BOOL
+    adv.SetEntriesInAclW.argtypes = [w.ULONG, c.POINTER(_ExplicitAccess), _PTR, c.POINTER(_PTR)]
+    adv.SetEntriesInAclW.restype = w.DWORD
+    adv.InitializeSecurityDescriptor.argtypes = [_PTR, w.DWORD]
+    adv.InitializeSecurityDescriptor.restype = w.BOOL
+    adv.SetSecurityDescriptorDacl.argtypes = [_PTR, w.BOOL, _PTR, w.BOOL]
+    adv.SetSecurityDescriptorDacl.restype = w.BOOL
+    adv.SetKernelObjectSecurity.argtypes = [w.HANDLE, w.DWORD, _PTR]
+    adv.SetKernelObjectSecurity.restype = w.BOOL
     kernel.LocalFree.argtypes = [_PTR]
     kernel.LocalFree.restype = _PTR
+    kernel.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, _PTR, w.DWORD, w.DWORD, w.HANDLE]
+    kernel.CreateFileW.restype = w.HANDLE
     kernel.CreateJobObjectW.argtypes = [_PTR, w.LPCWSTR]
     kernel.CreateJobObjectW.restype = w.HANDLE
     kernel.SetInformationJobObject.argtypes = [w.HANDLE, c.c_int, _PTR, w.DWORD]
@@ -176,7 +198,52 @@ def _grant_once(path, sid, permission, inode):
     _acl(path, sid, permission)
 
 
+@lru_cache(maxsize=1)
+def _allow_nul_device():
+    """Grant AppContainer SIDs access to \\Device\\Null when running elevated."""
+    kernel, _, adv = _winapi()
+    hnul = kernel.CreateFileW(r"\\.\NUL", 0x00020000 | 0x00040000, 7, None, 3, 0, None)
+    if hnul in (None, 0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+        return
+    sids = []
+    new_acl = _PTR()
+    try:
+        sd_size = w.DWORD()
+        adv.GetKernelObjectSecurity(hnul, 4, None, 0, c.byref(sd_size))
+        if not sd_size.value:
+            return
+        sd_buf = c.create_string_buffer(sd_size.value)
+        _check(adv.GetKernelObjectSecurity(hnul, 4, sd_buf, sd_size, c.byref(sd_size)), "GetKernelObjectSecurity")
+        present, defaulted, prev_acl = w.BOOL(), w.BOOL(), _PTR()
+        _check(adv.GetSecurityDescriptorDacl(sd_buf, c.byref(present), c.byref(prev_acl), c.byref(defaulted)),
+               "GetSecurityDescriptorDacl")
+        for sddl in ("S-1-15-2-1", "S-1-15-2-2"):
+            sid = _PTR()
+            _check(adv.ConvertStringSidToSidW(sddl, c.byref(sid)), "ConvertStringSidToSidW")
+            sids.append(sid)
+        entries = (_ExplicitAccess * len(sids))(
+            *(_ExplicitAccess(0xE0000000, 1, 0, _Trustee(None, 0, 0, 2, sid)) for sid in sids)
+        )
+        rc = adv.SetEntriesInAclW(len(entries), entries, prev_acl if present.value else None, c.byref(new_acl))
+        if rc:
+            raise c.WinError(rc)
+        new_sd = c.create_string_buffer(64)
+        _check(adv.InitializeSecurityDescriptor(new_sd, 1), "InitializeSecurityDescriptor")
+        _check(adv.SetSecurityDescriptorDacl(new_sd, True, new_acl, False), "SetSecurityDescriptorDacl")
+        _check(adv.SetKernelObjectSecurity(hnul, 4, new_sd), "SetKernelObjectSecurity")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 5:
+            raise
+    finally:
+        if new_acl.value:
+            kernel.LocalFree(new_acl)
+        for sid in sids:
+            kernel.LocalFree(sid)
+        kernel.CloseHandle(hnul)
+
+
 def _prepare(spec):
+    _allow_nul_device()
     kernel, _, adv = _winapi()
     package = _profile(spec["name"])
     sid = w.LPWSTR()
