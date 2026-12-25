@@ -19,6 +19,7 @@ const loading = ref(false);
 const busyId = ref("");
 const statusFilter = ref<"all" | "published" | "draft" | "disabled">("all");
 const openMenuId = ref("");
+const menuAbove = ref(false);
 const confirmDeleteId = ref("");
 const importInput = ref<HTMLInputElement | null>(null);
 
@@ -75,10 +76,9 @@ function displayTemplateTitle(title?: string | null): string {
 function structureSummary(item: TemplateSummary): string {
   const steps = item.lamps?.length || 0;
   const routes = item.route_count || 0;
-  const orders = item.order_count || 0;
   const stepText = steps === 1 ? t("studio.list.stepSingle") : t("studio.list.stepPlural", { count: steps });
   const routeText = routes === 1 ? t("studio.list.routeSingle") : t("studio.list.routePlural", { count: routes });
-  const orderText = orders === 1 ? t("studio.list.orderSingle") : t("studio.list.orderPlural", { count: orders });
+  const orderText = t("studio.list.orderStats", { archived: item.archived_count || 0, active: item.active_count || 0 });
   return `${stepText} · ${routeText} · ${orderText}`;
 }
 
@@ -194,7 +194,9 @@ function badgeOf(item: TemplateSummary): { cls: string; text: string } {
   return { cls: "draft", text: t("studio.list.badgeDraft") };
 }
 
-function toggleMenu(id: string) {
+function toggleMenu(id: string, event: MouseEvent) {
+  const { bottom } = (event.currentTarget as HTMLElement).getBoundingClientRect();
+  menuAbove.value = window.innerHeight - bottom < Math.min(340, window.innerHeight / 2);
   confirmDeleteId.value = "";
   openMenuId.value = openMenuId.value === id ? "" : id;
 }
@@ -233,7 +235,10 @@ onUnmounted(() => {
     </div>
 
     <TemplateAccess v-if="editingAccess" :title="editingAccess.title" :path="'/api/templates/'+editingAccess.id+'/access'" @close="editingAccess=undefined" @saved="load" />
-    <div v-if="items.length" class="toolbar"><input v-model="query" type="search" :placeholder="t('studio.list.searchPlaceholder')"><button v-for="itemTag in tags" :key="itemTag" class="btn compact" :aria-pressed="tag===itemTag" :class="{warm:tag===itemTag}" @click="tag=tag===itemTag?'':itemTag">{{ itemTag }}</button></div>
+    <div v-if="items.length" class="toolbar template-filters">
+      <input v-model="query" class="filter-search" type="search" :aria-label="t('studio.list.searchPlaceholder')" :placeholder="t('studio.list.searchPlaceholder')" />
+      <button v-for="itemTag in tags" :key="itemTag" class="btn compact" :aria-pressed="tag === itemTag" :class="{ warm: tag === itemTag }" @click="tag = tag === itemTag ? '' : itemTag">{{ itemTag }}</button>
+    </div>
     <div v-if="items.length" class="templates-filter-row">
       <div class="segmented" role="tablist" :aria-label="t('studio.list.filterAria')">
         <button
@@ -300,28 +305,24 @@ onUnmounted(() => {
             <h2 class="entity-title" :title="displayTemplateTitle(item.title)">
               {{ displayTemplateTitle(item.title) }}
             </h2>
-            <div class="entity-meta">
-              <span class="domain-chip">{{ domainText(item.domain) }}</span><span v-for="itemTag in item.tags" :key="itemTag" class="pill">{{ itemTag }}</span>
-            </div>
           </div>
 
           <div class="entity-head-right" @click.stop>
             <span class="status-chip" :class="'st-' + badgeOf(item).cls">
               <i class="status-dot" />{{ badgeOf(item).text }}
             </span>
-            <button v-if="item.kind" type="button" class="btn ghost compact" @click="editingAccess=item">{{ t("studio.list.accessAndTags") }}</button>
-            <div class="card-menu-wrap">
+            <div class="card-menu-wrap" @keydown.esc="openMenuId = ''">
               <button
                 type="button"
                 class="btn ghost icon-btn menu-dots"
                 :aria-expanded="openMenuId === item.id"
                 :aria-label="t('studio.list.moreActionsAria')"
                 :disabled="busyId === item.id"
-                @click="toggleMenu(item.id)"
+                @click="toggleMenu(item.id, $event)"
               >
                 ⋯
               </button>
-              <div v-if="openMenuId === item.id" class="card-menu" role="menu">
+              <div v-if="openMenuId === item.id" class="card-menu" :class="{ 'open-up': menuAbove }" role="menu">
                 <button
                   v-if="item.status === 'published'"
                   type="button"
@@ -376,6 +377,11 @@ onUnmounted(() => {
             </div>
           </div>
         </header>
+        <div class="entity-meta">
+          <span class="domain-chip">{{ domainText(item.domain) }}</span>
+          <span v-for="itemTag in item.tags" :key="itemTag" class="pill">{{ itemTag }}</span>
+          <button v-if="item.kind" type="button" class="link-btn access-link" @click.stop="editingAccess = item">{{ t("studio.list.accessAndTags") }}</button>
+        </div>
 
         <p v-if="item.connector_unverified" class="connector-advisory">{{ t("studio.list.connectorUnverified") }}</p>
         <MiniLampStrip :lamps="item.lamps" />
@@ -408,6 +414,10 @@ onUnmounted(() => {
   color: var(--seal, #3a352e);
   font-weight: 500;
 }
+.entity-head { align-items: center; }
+.entity-meta { margin-top: -8px; }
+.access-link { margin-left: auto; font-size: 12px; }
+.entity-card:has(.card-menu) { z-index: 2; }
 .entity-head-right {
   display: flex;
   align-items: center;
@@ -430,6 +440,9 @@ onUnmounted(() => {
   right: 0;
   z-index: 20;
   min-width: 170px;
+  max-height: min(42dvh, 330px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 5px;
   border-radius: 11px;
   background: #fff;
@@ -438,7 +451,8 @@ onUnmounted(() => {
   display: grid;
   gap: 2px;
 }
-.card-menu button {
+.card-menu.open-up { top: auto; bottom: calc(100% + 4px); }
+.card-menu > button {
   width: 100%;
   text-align: left;
   border: 0;
@@ -472,8 +486,12 @@ onUnmounted(() => {
   gap: 4px;
   flex-wrap: wrap;
 }
+.template-filters { flex-wrap: wrap; }
+.template-filters input { flex: 0 1 260px; }
 .template-structure { font-size: 12.5px; color: var(--muted); margin: 8px 0 12px; }
-.entity-foot { margin-top: auto; flex-wrap: nowrap; } .card-foot-btns { flex-wrap: nowrap; white-space: nowrap; }
+.lamp-rail-shell { margin-top: auto; }
+.entity-foot { margin-top: 0; }
+.card-foot-btns { margin-left: auto; justify-content: flex-end; }
 .entity-foot-meta { min-width: 0; }
 @media (max-width: 640px) {
   .entity-head {

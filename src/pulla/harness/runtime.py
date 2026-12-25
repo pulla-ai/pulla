@@ -40,6 +40,7 @@ class InProcessTool:
     input_schema: dict
     handler: Callable[[dict], Any] = field(repr=False)
     auto_allow: bool = False
+    readonly: bool = False
 
 
 class TurnInputClosed(RuntimeError):
@@ -96,10 +97,9 @@ class TurnEvent:
         # Defense in depth: never put credential material on the event bus.
         for key in ("api_key", "auth_token", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "PULLA_API_KEY"):
             payload.pop(key, None)
-        if self.type in {"tool", "tool_result"}:
-            payload = sanitize_tool_result(payload)
-        else:
-            payload = sanitize_json_nul(payload)
+        payload = sanitize_json_nul(payload)
+        if self.type in {"tool", "tool_result"} and isinstance(payload.get("output"), list):
+            payload["output"] = sanitize_tool_result(payload["output"])
         return {"type": self.type, "data": payload}
 
 
@@ -180,18 +180,17 @@ class ConversationRuntime(Protocol):
         ...
 
 
-def history_prelude(history: list[dict], *, limit: int = 24) -> str:
-    """Turn stored text-only history into a prelude for a first SDK resume."""
+def history_prelude(history: list[dict]) -> str:
+    """Replay dialogue since the last clear/compact when starting a clean SDK session."""
     lines: list[str] = []
-    kept = [item for item in history if item.get("role") in {"user", "assistant"}]
-    for item in kept[-limit:]:
+    for item in history:
+        if item.get("role") not in {"user", "assistant"}:
+            continue
         role = "用户" if item.get("role") == "user" else "助手"
         body = item.get("body") or {}
         text = (body.get("text") or body.get("content") or item.get("content") or "").strip()
         if not text:
             continue
-        if len(text) > 1200:
-            text = text[:1200] + "…"
         lines.append(f"{role}：{text}")
     if not lines:
         return ""

@@ -17,7 +17,7 @@ from typing import Any
 
 from pulla.work.errors import Conflict
 from pulla.work.handlers import HandlerRegistry
-from pulla.work.pack import ActionResult, content
+from pulla.work.pack import ActionResult
 
 
 class StarterLedger:
@@ -114,13 +114,12 @@ class _FinanceSnapshotCapture:
 
     def capture(self, doc: dict) -> dict[str, Any]:
         scope = doc.get("scope") or {}
-        period = str(scope.get("period") or time.strftime("%Y-%m")).strip()
-        entity = str(scope.get("entity") or "总部").strip()
-        prior = self.ledger.list_records("finance", subject=entity, limit=6)
+        period = str(scope.get("period") or "").strip()
+        entity = str(scope.get("entity") or "").strip()
+        prior = self.ledger.list_records("finance", subject=entity, limit=6) if entity else []
         return {
             "period": period,
             "entity": entity,
-            "is_first_period": len(prior) == 0,
             "previous_closes": [
                 {
                     "receipt_no": item.get("receipt_no"),
@@ -130,7 +129,6 @@ class _FinanceSnapshotCapture:
                 }
                 for item in prior
             ],
-            "required_inputs": ["银行对账单 / 流水表", "ERP 或业务明细台账", "发票与报销汇总表"],
             "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
 
@@ -145,27 +143,22 @@ class _FinanceCloseAction:
     def prepare(self, doc: dict, proposal: dict) -> dict[str, Any]:
         scope = doc.get("scope") or {}
         proposal = dict(proposal or {})
-        period = str(proposal.get("period") or scope.get("period") or time.strftime("%Y-%m")).strip()
-        entity = str(proposal.get("entity") or scope.get("entity") or "总部").strip()
-        report = content(doc, "close_report") or {}
-        summary = str(proposal.get("summary") or report.get("summary") or f"{entity} {period} 月结完成并申请关账").strip()
-        prior = self.ledger.list_records("finance", subject=entity, limit=1)
+        period = str(proposal.get("period") or scope.get("period") or "").strip()
+        entity = str(proposal.get("entity") or scope.get("entity") or "").strip()
+        if not period or not entity:
+            raise Conflict("请明确本次正式关账的会计期间和核算主体")
+        summary = str(proposal.get("summary") or "").strip()
         return {
             "period": period,
             "entity": entity,
-            "base": {
-                "period": period,
-                "entity": entity,
-                "period_status": "open",
-                "last_closed_period": prior[0].get("period") if prior else None,
-            },
             "change": {
                 "period": period,
                 "entity": entity,
                 "period_status": "closed",
                 "summary": summary,
             },
-            "summary": f"正式关账：{entity} {period}（{summary[:80]}）",
+            "target_identifier": f"{entity} {period}",
+            "summary": f"正式关账：{entity} {period}" + (f"（{summary[:80]}）" if summary else ""),
         }
 
     def execute(self, doc: dict, prepared: dict, request: str) -> ActionResult:
@@ -202,14 +195,12 @@ class _VendorProfileCapture:
 
     def capture(self, doc: dict) -> dict[str, Any]:
         scope = doc.get("scope") or {}
-        counterparty = str(scope.get("counterparty") or "待补充合作方").strip()
-        amount = str(scope.get("amount") or "").strip()
-        prior = self.ledger.list_records("contract", subject=counterparty, limit=8) if counterparty != "待补充合作方" else []
+        counterparty = str(scope.get("counterparty") or "").strip()
+        amount = scope.get("amount")
+        prior = self.ledger.list_records("contract", subject=counterparty, limit=8) if counterparty else []
         return {
             "counterparty": counterparty,
             "amount": amount,
-            "is_new_vendor": len(prior) == 0,
-            "prior_count": len(prior),
             "prior_approvals": [
                 {
                     "receipt_no": item.get("receipt_no"),
@@ -219,7 +210,6 @@ class _VendorProfileCapture:
                 }
                 for item in prior
             ],
-            "review_focus": ["付款节点与质保金", "知识产权归属", "违约责任与单方解约权", "数据安全与保密条款"],
             "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
 
@@ -237,23 +227,19 @@ class _ProcurementApprovalAction:
         counterparty = str(proposal.get("counterparty") or scope.get("counterparty") or "").strip()
         if not counterparty:
             raise Conflict("请填写合作方 / 供应商名称后再发起立项签发")
-        amount = str(proposal.get("amount") or scope.get("amount") or "以最终合同为准").strip()
-        risk = content(doc, "risk_review") or {}
-        summary = str(proposal.get("summary") or risk.get("summary") or f"{counterparty} 合同风控已闭环，申请正式立项签发").strip()
+        amount = proposal.get("amount", scope.get("amount"))
+        summary = str(proposal.get("summary") or "").strip()
         return {
             "counterparty": counterparty,
             "amount": amount,
-            "base": {
-                "counterparty": counterparty,
-                "approval_status": "reviewing",
-            },
             "change": {
                 "counterparty": counterparty,
                 "amount": amount,
                 "approval_status": "approved",
                 "summary": summary,
             },
-            "summary": f"正式立项签发：{counterparty}（{amount}）",
+            "target_identifier": counterparty,
+            "summary": f"正式立项签发：{counterparty}" + (f"（{amount}）" if amount is not None else ""),
         }
 
     def execute(self, doc: dict, prepared: dict, request: str) -> ActionResult:
@@ -288,7 +274,7 @@ def starter_handlers(db_path: Path | str | None = None, *, registry: HandlerRegi
     reg.register_capture(
         "starters.finance.read_period_snapshot",
         _FinanceSnapshotCapture(ledger),
-        description="读取当前核算主体历次已关账期基线与待对账清单（后续可替换为企业 ERP 取数连接器）。",
+        description="读取核算主体最近六条本地关账记录。",
     )
     reg.register_action(
         "starters.finance.post_month_close",
@@ -298,7 +284,7 @@ def starter_handlers(db_path: Path | str | None = None, *, registry: HandlerRegi
     reg.register_capture(
         "starters.contract.read_vendor_profile",
         _VendorProfileCapture(ledger),
-        description="从企业台账读取该合作方历史立项记录与风控基线（后续可替换为 SRM/CRM 连接器）。",
+        description="读取合作方最近八条本地立项记录。",
     )
     reg.register_action(
         "starters.contract.issue_procurement_approval",

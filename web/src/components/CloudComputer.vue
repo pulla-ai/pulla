@@ -63,6 +63,9 @@ const statusNote = computed(() => {
   const status = data.value;
   const box = container.value;
   if (!status) return "";
+  if (localMode.value && !status.enabled) {
+    return localInfo.value?.state === "preparing" ? t("sandbox.localPreparing") : t("sandbox.localPaused");
+  }
   const image = box?.image_present;
   if (box?.docker_available === false) {
     return box.docker_error
@@ -213,7 +216,9 @@ onUnmounted(() => window.clearInterval(timer));
         </p>
       </div>
       <div v-if="localMode" class="card-actions">
-        <span class="pill published" data-test="cloud-state">{{ t("sandbox.localBadge") }}</span>
+        <span class="pill" :class="data?.enabled ? 'published' : 'disabled'" data-test="cloud-state">
+          {{ data?.enabled ? t("sandbox.localBadge") : localInfo?.state === "preparing" ? t("sandbox.localPending") : t("sandbox.stateUnavailable") }}
+        </span>
       </div>
       <div v-else-if="container" class="card-actions">
         <span class="pill" :class="pillClass" data-test="cloud-state">{{ stateLabel }}</span>
@@ -270,7 +275,7 @@ onUnmounted(() => window.clearInterval(timer));
         </p>
       </div>
       <div v-if="dockerMode || localMode" class="card-actions">
-        <button class="btn soft compact" type="button" :disabled="pyBusy" @click="error = ''; showPyModal = true">{{ t("sandbox.pyInstallBtn") }}</button>
+        <button class="btn soft compact" type="button" :disabled="pyBusy || (localMode && !data?.enabled)" @click="error = ''; showPyModal = true">{{ t("sandbox.pyInstallBtn") }}</button>
         <ConfirmButton
           v-if="dockerMode && py && py.user_count > 0"
           :label="t('sandbox.pyResetBtn')"
@@ -284,7 +289,7 @@ onUnmounted(() => window.clearInterval(timer));
     </div>
     <div v-if="py?.running" class="py-box">
       <div class="py-toolbar">
-        <input v-model="pyQuery" class="py-search" :placeholder="t('sandbox.pySearchPlaceholder')" />
+        <input v-model="pyQuery" type="search" class="filter-search py-search" :aria-label="t('sandbox.pySearchPlaceholder')" :placeholder="t('sandbox.pySearchPlaceholder')" />
         <div class="segmented">
           <button class="seg-btn" :class="{ active: pyFilter === 'all' }" type="button" @click="pyFilter = 'all'">{{ t("sandbox.pyFilterAll", { n: py.total_count }) }}</button>
           <button class="seg-btn" :class="{ active: pyFilter === 'user' }" type="button" @click="pyFilter = 'user'">{{ t("sandbox.pyFilterUser", { n: py.user_count }) }}</button>
@@ -293,7 +298,7 @@ onUnmounted(() => window.clearInterval(timer));
       <div v-if="!filteredPackages.length" class="muted" style="font-size: 13px; padding: 8px 0">{{ t("sandbox.pyEmptyFilter") }}</div>
       <ul v-else class="py-list">
         <li v-for="pkg in filteredPackages" :key="pkg.name" class="py-item">
-          <code>{{ pkg.name }}</code>
+          <code :title="pkg.name">{{ pkg.name }}</code>
           <span class="muted">{{ pkg.version }}</span>
           <span v-if="pkg.user" class="tag">{{ t("sandbox.pyUserTag") }}</span>
         </li>
@@ -372,8 +377,8 @@ onUnmounted(() => window.clearInterval(timer));
 .card-actions { display: flex; gap: 6px; align-items: center; }
 .py-box { margin-top: 10px; }
 .py-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 8px; }
-.py-search { max-width: 240px; }
-.py-list { list-style: none; margin: 0; padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); max-height: 220px; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px 12px; font-size: 13px; }
+.py-search { flex: 1 1 185px; max-width: 240px; }
+.py-list { list-style: none; margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); max-height: 220px; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); gap: 8px 16px; font-size: 13px; }
 .py-item { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .py-item code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

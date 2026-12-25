@@ -62,7 +62,7 @@ const items = computed<Item[]>(() => {
 
 async function searchSessions() {
   try {
-    sessions.value = (await api.listSessions(query.value.trim())).sessions.filter((row) => !row.archived);
+    sessions.value = (await api.listSessions(query.value.trim())).sessions;
   } catch {
     sessions.value = [];
   }

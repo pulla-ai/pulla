@@ -31,77 +31,44 @@ TEXT_SUFFIXES = {
     ".htm",
 }
 INDEX_MAX_BYTES = 64 * 1024
-_HEX64 = re.compile(r"^[a-f0-9]{64}$", re.I)
 _UUID = re.compile(r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$", re.I)
 _CASE_ID = re.compile(r"^[a-z]{2,10}(?:[-_][a-z0-9]{1,8})*[-_]\d{2,}$", re.I)
 _TOKEN_SPLIT = re.compile(r"[\s,，。、；;：:/|()（）\[\]【】\"'“”‘’?!？！]+")
 _MIXED_SEG = re.compile(r"[a-z0-9][a-z0-9._-]*|[\u4e00-\u9fff]+", re.I)
-_TECH_KEYS = {"sha256", "hash", "fingerprint", "token", "request_id", "receipt_document", "order_id"}
 
 
-_SECRET_MASK_PATTERNS = (
-    re.compile(r"(?i)\b(sk|ak|pk|rk)-[A-Za-z0-9_\-]{12,}"),
-    re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd|authorization|bearer)\b\s*[:=]\s*\S+"),
-    re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{16,}"),
-    re.compile(r"\b[A-Za-z0-9_\-]{32,}\b"),
-)
-
-
-def _mask_secrets(text: str) -> str:
-    out = text or ""
-    for pattern in _SECRET_MASK_PATTERNS:
-        out = pattern.sub("[已隐藏]", out)
-    return out
+def _adopted_http_statuses(steps):
+    return " · ".join(dict.fromkeys(
+        f"HTTP {status}" for step in steps for r in step.get("receipts", ())
+        if r.get("adopted") and r.get("kind") == "action"
+        and (status := r.get("http_status")) is not None and not 200 <= status < 300
+    ))
 
 
 def result_summary(steps):
-    """Use receipts from the active line. Reading a later file alone proves no verification."""
-    done = [step for step in steps if step["state"] == "done"]
-    for index in reversed(range(len(done))):
-        step = done[index]
-        if step["kind"] != "action":
-            continue
-        receipt = step.get("evidence") or {}
+    """Keep the submitted conclusion separate from the transport facts."""
+    done = [s for s in steps if s["state"] == "done"]
+    return " · ".join(filter(None, (_conclusion(done), _adopted_http_statuses(done))))
+
+
+def _conclusion(done):
+    for step in reversed(done):
+        summary = step.get("summary")
+        if step.get("receipt_modified"):
+            return f"「{step['label']}」回执被修改过 " + str(step.get("modification_note") or summary or "")[:150]
         if step.get("is_fallback"):
-            summary = f"「{step['label']}」已提交自述替代说明（非外部系统签发）"
-            if note := receipt.get("summary"):
-                summary += "：" + _mask_secrets(" ".join(str(note).split()))[:150]
-            return summary
-        fields = []
-
-        def collect(data, *, root=False):
-            # Prefer the new values, then top-level fields, then ancillary nested details.
-            for key in sorted(data, key=lambda k: (k not in {"received", "after"}, isinstance(data[k], dict))):
-                value = data[key]
-                if len(fields) >= 3:
-                    return
-                if key in _TECH_KEYS or key in {"request", "previous", "before"} or (root and key == "status") or re.search(r"auth|cookie|token|secret|passw|api.?key", key, re.I):
-                    continue
-                if isinstance(value, dict):
-                    collect(value)
-                elif isinstance(value, (str, int, float)) and str(value).strip():
-                    fields.append(str(value) if key in {"summary", "message", "note"} else f"{key} {value}")
-
+            return f"「{step['label']}」已提交自述替代说明" + (" · " + str(summary)[:150] if summary else "")
         if step.get("provenance") == "manual_verified":
-            summary = f"人工核实「{step['label']}」已落地"
-            if note := receipt.get("note") or receipt.get("summary"):
-                fields.append(str(note))
-        else:
-            collect(receipt, root=True)
-            summary = (f"已执行「{step['label']}」" if step.get("provenance") == "system_issued"
-                       else f"「{step['label']}」已留档，外部执行来源不明")
-        if fields:
-            summary += "：" + _mask_secrets(" · ".join(" ".join(f.split()) for f in fields))[:150]
-        request = receipt.get("request")
-        if request and step.get("provenance") in {"system_issued", "manual_verified"} and any(
-            s["kind"] == "capture" and s.get("provenance") == "system_issued"
-            and s.get("evidence", {}).get("verified") is True
-            and s["evidence"].get("verified_request") == request for s in done[index + 1:]
-        ):
-            summary += "（已读回核验）"
-        return summary
-    return next((" ".join(str(s["evidence"].get("summary") or "").split())[:200]
-                 for s in reversed(done) if s["kind"] == "delivery"), "")
+            note = (step.get("verification") or {}).get("note") or summary
+            return f"人工核实「{step['label']}」已落地" + (" · " + str(note)[:150] if note else "")
+        if summary:
+            return " ".join(str(summary).split())[:200]
+    for step in reversed(done):
+        if step.get("receipt_ids") or (step.get("kind") == "action" and step.get("provenance") == "system_issued"):
+            return f"已采纳「{step['label']}」回执"
+        if step.get("kind") == "action" and not step.get("provenance"):
+            return f"「{step['label']}」已留档，外部执行来源不明"
+    return ""
 
 
 def parse_search_tokens(query: str) -> tuple[list[str], list[str]]:
@@ -173,16 +140,14 @@ CREATE TABLE IF NOT EXISTS work_reference (
 
 def _iter_strings(node):
     if isinstance(node, dict):
-        for k, v in node.items():
-            if str(k).lower() in _TECH_KEYS:
-                continue
+        for v in node.values():
             yield from _iter_strings(v)
     elif isinstance(node, list):
         for item in node:
             yield from _iter_strings(item)
     elif isinstance(node, (str, int, float)) and not isinstance(node, bool):
         text = str(node).strip()
-        if text and not _HEX64.fullmatch(text):
+        if text:
             yield text
 
 
@@ -217,7 +182,7 @@ def _extract_matches(db, doc: dict, view: dict, query: str, limit: int = 3) -> l
     for step in view.get("steps") or []:
         sid = step["id"]
         label = step["label"]
-        for text in _iter_strings(step.get("evidence") or {}):
+        for text in _iter_strings([step.get("summary"), step.get("evidence")]):
             hit = _first_hit(text, terms)
             if hit:
                 key = ("lamp", sid)
@@ -323,6 +288,8 @@ def index_order(db, doc, pack, updated):
     for step in doc["line"]:
         slot = doc["slots"].get(step, {})
         texts.append(pack.slot(step).label)
+        if slot.get("summary"):
+            texts.append(slot["summary"])
         if slot.get("data"):
             texts.append(json.dumps(slot.get("data", {}), ensure_ascii=False))
         for file in slot.get("files", []):
@@ -376,9 +343,10 @@ class Ledger:
             where.append("i.owner=?")
             params.append(actor)
         else:
-            where.append("i.status='goal_met' AND (i.visibility='enterprise_archive' OR i.owner=? OR ?)")
+            where.append("i.status IN ('goal_met','in_progress','pending') AND "
+                         "(i.visibility='enterprise_archive' OR i.owner=? OR (i.status='goal_met' AND ?))")
             params.extend([actor, admin])
-        if scope == "mine" and status == "active":
+        if status == "active":
             where.append("i.status IN ('in_progress','pending')")
             status = ""
         for field, value in [("domain", domain), ("status", status)]:
@@ -398,6 +366,12 @@ class Ledger:
                 params.append(query)
             else:
                 terms = semantic_tokens + id_tokens or [query]
+                if scope == "enterprise":
+                    # Another owner's active order exposes its heading and opening fields, not draft files.
+                    header = "i.id || ' ' || i.subject || ' ' || i.intent || ' ' || COALESCE(json_extract(body,'$.scope'),'')"
+                    hits = " OR ".join(f"instr(lower({header}),lower(?))>0" for _ in terms)
+                    where.append(f"(i.owner=? OR i.status='goal_met' OR EXISTS (SELECT 1 FROM work wh WHERE wh.id=i.id AND ({hits})))")
+                    params.extend([actor, *terms])
                 if postgres_enabled():
                     clause = in_facts_or_files("{alias}.text ILIKE ? ESCAPE '!'")
                     terms = ["%" + t.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%" for t in terms]
@@ -409,10 +383,30 @@ class Ledger:
         ranking, weights = "0", []
         if query and not _UUID.fullmatch(query):
             filtered += " JOIN work_ledger_fts f ON i.rowid=f.rowid"
-            terms = [(query, 100), *((t, 25) for t in id_tokens), *((t, 10) for t in semantic_tokens)]
-            match = in_facts_or_files("instr(lower({alias}.text),lower(?))>0")
-            ranking = " + ".join(f"CASE WHEN {match} THEN {weight} ELSE 0 END" for _, weight in terms)
-            weights = [t for term, _ in terms for t in (term, term)]
+            # Keep the business ID above newer orders that merely cite it in a receipt.
+            # Only score matches before pagination. The index already contains the scope text.
+            business = id_tokens[0] if id_tokens else query
+            if postgres_enabled():
+                scope_hit = "EXISTS (SELECT 1 FROM jsonb_each_text(w0.body::jsonb->'scope') v WHERE v.key NOT IN ('route','goal') AND lower(v.value)=lower(?))"
+            else:
+                scope_hit = "EXISTS (SELECT 1 FROM json_each(w0.body,'$.scope') v WHERE v.key NOT IN ('route','goal') AND lower(v.value)=lower(?))"
+            exact = "lower(i.subject)=lower(?)"
+            weights = [business]
+            if _CASE_ID.fullmatch(business):
+                # _CASE_ID admits only digits, letters, hyphens and underscores.
+                pattern = r"(^|[^a-z0-9_-])" + business.lower() + r"([^a-z0-9_-]|$)"
+                exact = "lower(i.subject) ~ ?" if postgres_enabled() else "whole_id(?,lower(i.subject))"
+                weights = [pattern]
+            ranking = (f"CASE WHEN {exact} OR {scope_hit} THEN 500 "
+                       "WHEN instr(lower(i.subject),lower(?))>0 THEN 300 "
+                       "WHEN instr(lower(f.text),lower(?))>0 THEN 100 "
+                       "WHEN EXISTS (SELECT 1 FROM work_file_excerpt x WHERE x.work_id=i.id "
+                       "AND instr(lower(x.text),lower(?))>0) THEN 30 ELSE 0 END")
+            weights.extend([business, business, business, business])
+            for term in semantic_tokens + id_tokens:
+                if term.lower() != business.lower():
+                    ranking += " + CASE WHEN instr(lower(f.text),lower(?))>0 THEN 10 ELSE 0 END"
+                    weights.append(term)
         predicate = " AND ".join(where)
         candidates, total = [], 0
         kinds = self.work.candidate_kinds(owner=actor if scope == "mine" else None,
@@ -433,8 +427,13 @@ class Ledger:
             tags_by_kind[name] = tags
             with store.tx(False) as db:
                 total += db.execute(f"SELECT count(*) FROM {filtered} WHERE {predicate}", params).fetchone()[0]
+                ranked = filtered
+                if weights:
+                    ranked += " JOIN work w0 ON w0.id=i.id"
+                    if not postgres_enabled() and _CASE_ID.fullmatch(business):
+                        db.create_function("whole_id", 2, lambda pattern, s: int(bool(re.search(pattern, s or ""))))
                 rows = db.execute(
-                    f"SELECT i.id,i.updated,{ranking} AS score FROM {filtered} WHERE {predicate} "
+                    f"SELECT i.id,i.updated,{ranking} AS score FROM {ranked} WHERE {predicate} "
                     "ORDER BY score DESC,i.updated DESC,i.id DESC LIMIT ?", [*weights, *params, offset + limit],
                 )
                 candidates.extend((score, updated, oid, name) for oid, updated, score in rows)
@@ -472,7 +471,7 @@ class Ledger:
                         "json_extract(body,'$.confirmation_mode') AS mode, json_extract(body,'$.action') AS event_action, "
                         "row_number() OVER (PARTITION BY work_id ORDER BY revision DESC) AS n FROM event "
                         f"WHERE work_id IN ({marks}) AND (json_extract(body,'$.action') IN ('user_confirmed','sent') OR "
-                        "(json_extract(body,'$.action') IN ('executed','reconciled_unresolved') AND json_extract(body,'$.status')='done') OR "
+                        "(json_extract(body,'$.action') IN ('executed','reconciled_unresolved') AND json_extract(body,'$.status') IN ('done','adopted')) OR "
                         "(json_extract(body,'$.action')='pending_resolved' AND json_extract(body,'$.outcome')='confirmed_done'))) e "
                         "WHERE n=1", ids)}
                     reviews = {tuple(r) for r in db.execute(
@@ -547,6 +546,10 @@ class Ledger:
             "outcome": view["outcome"], "next": view.get("next"),
             "updated": row["updated"], "revision": row["revision"], "subject": view["subject"], "title": view["title"],
             "opening_values": {k: v for k, v in doc.get("scope", {}).items() if k not in {"route", "goal"}},
+            "read_only_completion": view["goal_met"] and done > 0 and not view["external_attempted"] and all(
+                s["kind"] in {"capture", "action"} and s["provenance"] == "system_issued"
+                for s in view["steps"] if s["state"] == "done"
+            ),
             "result_summary": result_summary(view["steps"]), "confirmed_by": confirmation[0] if confirmation else None,
             "confirmation_mode": confirmation[1] if confirmation else None,
             "confirmation_event": confirmation[2] if confirmation else None, "continues": None,
@@ -559,7 +562,7 @@ class Ledger:
             item["continues"] = {"kind": origin.get("continues_kind") or store.kind, "order_id": origin["continues"]}
         if owner == actor and origin.get("kind") == "session" and origin.get("session_id"):
             item["origin_session_id"] = origin["session_id"]
-        if query and (matches := _extract_matches(db, doc, view, query)):
+        if query and (owner == actor or row["status"] == "goal_met") and (matches := _extract_matches(db, doc, view, query)):
             item["matches"] = matches
         return item
 
@@ -660,6 +663,11 @@ class Ledger:
                         "closed_steps",
                         "outcome",
                         "unresolved_receipts",
+                        "external_receipt_count", "external_unadopted_count",
+                        "external_write_count",
+                        "external_attempted",
+                        "last_external_write",
+                        "last_external_write_at",
                         "status",
                         "goal_met",
                         "frozen",
@@ -696,13 +704,20 @@ class Ledger:
         share = self.archived(actor, kind, order_id, revision=revision)
         return self._artifact_from_share(actor, share, sha)
 
+    @staticmethod
+    def _artifact_name(step, sha):
+        for f in [*step["files"], *(f for r in step.get("receipts", ()) for f in r["files"])]:
+            if f["sha256"] == sha:
+                return f.get("filename") or ""
+        if not step.get("receipts") and sha == step["evidence"].get("receipt_document"):
+            return "receipt.json"  # Legacy actions recorded the document separately.
+        return None
+
     def _artifact_from_share(self, actor, share, sha):
         """Reuse a server-rendered revision, checking visibility again when reading each blob."""
         kind, oid = share["kind"], share["order_id"]
         for step in [*share["steps"], *share.get("closed_steps", [])]:
-            if sha == step["evidence"].get("receipt_document") or any(
-                f["sha256"] == sha for f in step["files"]
-            ):
+            if self._artifact_name(step, sha) is not None:
                 store = self.work.store(kind)
                 with store.tx(False) as db:
                     self._visible_owner(db, actor, kind, oid)
@@ -711,21 +726,11 @@ class Ledger:
 
     def artifact_text(self, actor, kind, order_id, sha, *, offset=0, limit=32000, revision=None, sheet=0):
         share = self.archived(actor, kind, order_id, revision=revision)
-        filename = ""
-        found = False
         for step in [*share["steps"], *share.get("closed_steps", [])]:
-            if sha == step["evidence"].get("receipt_document"):
-                found = True
-                filename = "receipt.json"
+            filename = self._artifact_name(step, sha)
+            if filename is not None:
                 break
-            for f in step["files"]:
-                if f["sha256"] == sha:
-                    found = True
-                    filename = f.get("filename") or ""
-                    break
-            if found:
-                break
-        if not found:
+        else:
             raise Missing("该原件未列入归档交付单")
         store = self.work.store(kind)
         with store.tx(False) as db:
@@ -766,7 +771,7 @@ class Ledger:
                         fallback_orders.add(key)
                         counts["fallback"] += 1
                 if action == "redo" and event.get("reason"):
-                    cleaned = " ".join(_mask_secrets(str(event["reason"])).split())[:160]
+                    cleaned = " ".join(str(event["reason"]).split())[:160]
                     if cleaned:
                         key = (stage, cleaned)
                         if key not in reason_counts:
@@ -827,7 +832,7 @@ def markdown(share, *, events=None):
     for removed in share.get("closed_steps") or []:
         lines.append(f"- 已移出「{removed['label']}」")
     for receipt in share.get("unresolved_receipts") or []:
-        state = {"unresolved": "待核对，勿重发", "done": "已执行", "absent": "未执行", "failed": "失败"}.get(
+        state = {"unresolved": "待核对，勿重发", "received": "已收到外部回执", "done": "已执行", "absent": "未执行", "failed": "失败"}.get(
             receipt.get("status"), "状态未知")
         ver = receipt.get("verification") if isinstance(receipt.get("verification"), dict) else {}
         if receipt.get("provenance") == "manual_verified" or ver.get("source") == "manual_verification":
@@ -835,9 +840,9 @@ def markdown(share, *, events=None):
             v_at = ver.get("verified_at") or receipt.get("verified_at") or ""
             v_note = ver.get("note") or receipt.get("note") or ""
             meta = f"核实人：{v_by}" + (f"，时间：{v_at}" if v_at else "") + (f"，依据：{v_note}" if v_note else "")
-            lines.append(f"- 移出前发出的请求 {receipt.get('request', '')} · {state} · 人工核实（{meta}；无外部接口终态回执）")
+            lines.append(f"- 移出前尝试发送的请求 {receipt.get('request', '')} · {state} · 人工核实（{meta}；无外部接口终态回执）")
         else:
-            lines.append(f"- 移出前发出的请求 {receipt.get('request', '')} · {state}")
+            lines.append(f"- 移出前尝试发送的请求 {receipt.get('request', '')} · {state}")
     if share.get("closed_steps") or share.get("unresolved_receipts"):
         lines.append("")
     for step in share.get("steps") or []:
@@ -850,10 +855,17 @@ def markdown(share, *, events=None):
                 lines.extend(["> 提示：子工单包含自述替代步骤", ""])
         if step.get("is_fallback"):
             lines.extend(["> 来源：自述替代提交（非外部系统签发）", ""])
+        if step.get("receipt_modified"):
+            lines.extend(["> 回执被修改过" + (" · " + step["modification_note"] if step.get("modification_note") else ""), ""])
+        if step.get("stale_receipt_adopted"):
+            ids = "、".join(step["stale_receipt_ids"])
+            lines.extend([f"> 沿用历史回执 {ids}" + (" · " + step["stale_receipt_note"] if step.get("stale_receipt_note") else ""), ""])
+        if statuses := _adopted_http_statuses([step]):
+            lines.extend([f"> 已采纳外部写入回执 · {statuses}", ""])
         evidence = [f"{label}：{step[key]}" for key, label in (
             ("recorded_revision", "原件登记修订"), ("recorded_at", "原件登记时间"),
             ("snapshot_version", "快照版本"), ("captured_at", "取得快照"),
-            ("sent_at", "请求发出"), ("executed_at", "外部写入"), ("reconciled_at", "回查"),
+            ("sent_at", "尝试发送"), ("executed_at", "外部写入"), ("reconciled_at", "回查"),
         ) if step.get(key) is not None]
         if evidence:
             lines.extend([" · ".join(evidence), ""])
@@ -876,11 +888,12 @@ def markdown(share, *, events=None):
             lines.extend([f"> {step.get('confirmed_by') or '办理人'} 授权全自动执行", ""])
         if step.get("kind") == "delivery" and (step.get("evidence") or {}).get("provisional") is True:
             lines.append("暂用待补 · " + str(step["evidence"].get("provisional_note") or ""))
-        summary = (step.get("evidence") or {}).get("summary")
+        summary = step.get("summary")
         if summary:
             lines.extend([str(summary), ""])
         for file in step.get("files") or []:
-            lines.append(f"- {file.get('filename') or '未命名文件'}")
+            label = " · 补充文件" if file.get("file_source") == "supplemental" else ""
+            lines.append(f"- {file.get('filename') or '未命名文件'}{label}")
         if step.get("skip_reason"):
             lines.append(f"已跳过：{step['skip_reason']}")
         lines.append("")

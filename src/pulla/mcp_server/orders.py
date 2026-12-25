@@ -4,6 +4,7 @@ import base64
 import binascii
 from urllib.parse import urlencode
 
+from pulla.work.view import agent_receipts
 from pulla.work.errors import Conflict, Missing
 
 FILE_LIMIT = 64 * 1024 * 1024
@@ -82,10 +83,10 @@ def delivery_state(view):
     return "in_progress"
 
 
-def order_card(ctx, view, *, revision=None):
+def order_card(ctx, view, *, revision=None, receipt=None):
     result = select(
         view,
-        "kind order_id intent title subject revision current_revision template_version visibility historical status goal_met outcome steps closed_steps next frozen last_cascade unresolved_receipts can_write can_approve result_summary parent_chain parent_lit",
+        "kind order_id intent title subject revision current_revision template_version visibility historical status goal_met outcome steps closed_steps next frozen last_cascade unresolved_receipts can_write can_approve result_summary parent_chain parent_lit external_write_count external_receipt_count external_unadopted_count external_attempted",
     )
     result["delivery_state"] = delivery_state(view)
     if result.get("visibility"):
@@ -110,7 +111,9 @@ def order_card(ctx, view, *, revision=None):
             **select(preview, "step prepared target current_snapshot prior_executions parameter_sources order_revision"),
             "preview_digest": preview["token"],
         }
-    return result
+    if receipt:
+        result["receipt"] = receipt
+    return agent_receipts(result, read_with="pulla_get_order(order_id, filename, sha256, offset)")
 
 
 def compact_card(card, *, submitted=None):
@@ -228,14 +231,14 @@ def archive(ctx, a):
     return with_file(ctx, result, a, archived=True)
 
 
-def with_file(ctx, result, args, *, archived=False):
+def with_file(ctx, result, args, *, archived=False, paged=False):
     filename = args.get("filename")
     if not filename:
         return result
     hashes = {
         f["sha256"]
-        for s in result["steps"]
-        for f in s["files"]
+        for s in [*result["steps"], *result.get("closed_steps", [])]
+        for f in [*s["files"], *(item for r in s.get("receipts", []) for item in r["files"])]
         if f["filename"] == filename
     }
     if args.get("sha256"):
@@ -244,6 +247,11 @@ def with_file(ctx, result, args, *, archived=False):
         raise Missing("没有找到这份原件")
     if len(hashes) != 1:
         raise ValueError("有多份同名原件，请提供文件摘要或在工单网页查看")
+    if paged and "offset" in args:
+        page = ctx.ledger.artifact_text if archived else ctx.work.read_artifact_text
+        result["file"] = page(ctx.actor, result["kind"], result["order_id"], hashes.pop(),
+                              offset=args["offset"], revision=args.get("revision"))
+        return result
     read = ctx.ledger.artifact if archived else ctx.work.get_artifact
     body = read(ctx.actor, result["kind"], result["order_id"], hashes.pop(),
                 **({"revision": args.get("revision")} if archived else {}))
@@ -285,7 +293,7 @@ def handle_order(ctx, name, a):
         except Missing:
             view = ctx.ledger.archived(actor, kind, oid, revision=a.get("revision"))
             archived = True
-        result = with_file(ctx, order_card(ctx, view, revision=a.get("revision")), a, archived=archived)
+        result = with_file(ctx, order_card(ctx, view, revision=a.get("revision")), a, archived=archived, paged=True)
         return compact_card(result) if a.get("compact") else result
     if name == "app_order_control" and a["op"] == "continue":
         parent = ctx.ledger.archived(actor, kind, oid)
@@ -303,11 +311,12 @@ def handle_order(ctx, name, a):
             },
         )
     ctx.work.writable(actor, kind, oid)
+    accepted = {}
     if name == "submit_step":
         if "proposal" in a:
-            if a.get("files"):
+            if a.get("files") or a.get("receipt_ids"):
                 raise ValueError("读取步骤只需提供读取参数")
-            accepted = ctx.work.capture(actor, kind, oid, step, a["proposal"], revision=a.get("revision"))
+            accepted = ctx.work.capture(actor, kind, oid, step, a["proposal"], revision=a.get("revision"), handler_name=a.get("handler"))
         else:
             accepted = ctx.work.put(
                 actor,
@@ -319,13 +328,15 @@ def handle_order(ctx, name, a):
                     "submitted_by": actor,
                     "source": "mcp",
                 },
-                uploads=uploads(a.get("files", [])),
+                uploads=uploads(a.get("files", [])), receipt_ids=a.get("receipt_ids"), keep_open=a.get("keep_open") is True,
+                confirm_stale_receipt=a.get("confirm_stale_receipt") is True, stale_receipt_note=a.get("stale_receipt_note", ""),
+                confirm_modified_receipt=a.get("confirm_modified_receipt") is True, modification_note=a.get("modification_note", ""),
                 revision=a.get("revision"), create_only="revision" not in a,
             )
     elif name == "prepare_action":
-        ctx.work.prepare_action(actor, kind, oid, step, a["proposal"], revision=a.get("revision"))
+        ctx.work.prepare_action(actor, kind, oid, step, a["proposal"], revision=a.get("revision"), handler_name=a.get("handler"))
     elif name == "reconcile_action":
-        ctx.work.reconcile(actor, kind, oid, step, request_id=a.get("request_id"))
+        accepted = ctx.work.reconcile(actor, kind, oid, step, request_id=a.get("request_id"))
     elif name == "app_confirm_action":
         view = ctx.work.read(actor, kind, oid)
         if a["revision"] != view["revision"]:
@@ -357,7 +368,7 @@ def handle_order(ctx, name, a):
         else:
             if "proposal" in a:
                 raise Conflict("修改业务参数后请先更新预览")
-            ctx.work.submit_action(
+            accepted = ctx.work.submit_action(
                 actor, kind, oid, step, token=a["preview_digest"], user_confirmed=True
             )
     else:
@@ -369,8 +380,8 @@ def handle_order(ctx, name, a):
         else:
             method = {"skip": ctx.work.skip, "redo": ctx.work.redo, "close": ctx.work.close_step}[op]
             method(actor, kind, oid, a["step"], a.get("reason"), revision=rev)
-    card = order_card(ctx, ctx.board.refresh(actor, kind, oid))
-    if name == "submit_step":
+    card = order_card(ctx, ctx.board.refresh(actor, kind, oid), receipt=accepted.get("receipt"))
+    if accepted.get("submitted_receipt"):
         card["submitted_receipt"] = {
             **accepted["submitted_receipt"],
             "verified_note": "本次原件已保存，大小与 SHA-256 一致无需回读。整单状态与外部回执另看当前工单。",

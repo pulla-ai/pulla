@@ -1,3 +1,4 @@
+from receipt_support import adopt
 import json
 
 import pytest
@@ -7,23 +8,22 @@ from pulla.server.app import create_app
 from pulla.skills.distill import draft_from_order
 from pulla.skills.parse import parse_skill
 from pulla.templates.schema import draft_issues
-from pulla.work.file_contract import require_capture_data
 from pulla.work.ledger import Ledger
 from test_supervisor_closure import ready_work
 
 
-def test_archive_reads_the_latest_receipt(tmp_path):
+def test_archive_keeps_the_authored_conclusion_after_receipt_adoption(tmp_path):
     work, _, _, oid = ready_work(tmp_path)
     from pulla.templates.access import Access
     ledger = Ledger(work, Access(frozenset()))
     args = ("alice", "issue_triage", oid)
     preview = work.prepare_action(*args, "writeback", {"comment": "已处理"})
-    work.submit_action(*args, "writeback", token=preview["token"], user_confirmed=True)
+    adopt(work, args[0], work.submit_action(*args, "writeback", token=preview["token"], user_confirmed=True))
     action = ledger.archived(*args, allow_in_progress=True)["result_summary"]
-    assert action.startswith("已执行「") and "已读回核验" not in action and "口述整理" not in action
-    work.capture(*args, "verified")
+    assert action == "口述整理，日志待补"
+    adopt(work, args[0], work.capture(*args, "verified"))
     archived = ledger.archived(*args)["result_summary"]
-    assert archived == action + "（已读回核验）"
+    assert archived == action
     assert ledger.search("alice")["items"][0]["result_summary"] == archived
 
 
@@ -34,15 +34,6 @@ def test_all_routes_must_contain_earlier_binding_source(source):
              "forged_handlers": {"write": {"input_bindings": {"原件": {"from": source, "slot": "a"}}}}}
     errors = [e["message"] for e in draft_issues(draft) if e["code"].startswith("binding:")]
     assert len(errors) == 1 and all(key in errors[0] for key in ("a", "short", "原件", "写入"))
-
-
-def test_capture_rejects_only_physical_emptiness():
-    for empty in (None, "", [], {}, {"items": [None, {}]}, {"ok": True, "data": [], "total": 0},
-                  {"ok": True, "status": 200, "data": None, "text": "null"}):
-        with pytest.raises(ValueError, match="外部接口返回空数据"):
-            require_capture_data(empty)
-    for meaningful in (False, 0, {"count": 0}, {"data": False}, {"actual": "待补"}):
-        require_capture_data(meaningful)
 
 
 def test_description_metadata_and_file_agree(tmp_path):
@@ -99,3 +90,12 @@ def test_continue_with_required_field_preserves_origin(tmp_path):
                     "intent": card["intent"], "continues": oid, "continues_kind": pack.kind}).json()
     child = c.post("/api/work/open", json={"session_id": sid, "card_id": opened["id"]}).json()
     assert child["continues"]["order_id"] == oid
+
+
+def test_placeholders_are_legacy_only():
+    from pulla.work.file_contract import missing_files, require_files
+    decl = ["holds_{demand_id}.json"]
+    assert not missing_files(decl, [{"filename": "holds_HJ-421.json"}])
+    assert missing_files(decl, [{"filename": "holds_HJ-421.pdf"}])
+    with pytest.raises(ValueError, match="占位符"):
+        require_files(decl, "预留")

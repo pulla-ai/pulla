@@ -80,7 +80,7 @@ def load_pack(
     if not KIND_RE.match(kind):
         raise ValueError("kind 只能由小写字母、数字和下划线组成，并以字母开头")
     title = _need_str(data, "title")
-    slots = tuple(_slot(item) for item in _need_list(data, "slots"))
+    slots = tuple(_slot(item, published=version is not None) for item in _need_list(data, "slots"))
     if not slots:
         raise ValueError("至少要有一个槽位")
     if any(s.kind == "sub_order" and s.sub_kind == kind for s in slots):
@@ -373,7 +373,12 @@ def _compile_select(rules):
     return select_route
 
 
-def _slot(raw) -> SlotSpec:
+def capture_binding_issue(slot_id, kind, capabilities):
+    if kind == "capture" and any(c["kind"] == "action" for c in capabilities):
+        return f"槽位「{slot_id}」类型为自动读取，不能绑定外部写入能力"
+
+
+def _slot(raw, *, published=False) -> SlotSpec:
     if not isinstance(raw, dict):
         raise ValueError("槽位必须是对象")
     slot_id = _need_str(raw, "id")
@@ -384,6 +389,8 @@ def _slot(raw) -> SlotSpec:
     raw_caps = slot_capabilities(raw)
     if kind in {"delivery", "sub_order"} and (handler or raw_caps):
         raise ValueError(f"槽位「{slot_id}」是常规交付步骤，不应绑定处理器")
+    if issue := capture_binding_issue(slot_id, kind, raw_caps):
+        raise ValueError(issue)
     bound_caps: list[BoundCapability] = []
     seen_cap_names: set[str] = set()
     for cap in raw_caps:
@@ -435,7 +442,7 @@ def _slot(raw) -> SlotSpec:
         tool=str(tool),
         handler=handler,
         optional=raw.get("optional") is True, stoppable=raw.get("stoppable") is True,
-        expected_files=() if kind == "sub_order" else require_files(raw.get("expected_files"), raw.get("label") or slot_id),
+        expected_files=() if kind == "sub_order" else require_files(raw.get("expected_files"), raw.get("label") or slot_id, published=published),
         sub_kind=sub_kind if kind == "sub_order" else "",
         sub_route=str(raw.get("sub_route") or "") if kind == "sub_order" else "",
         sub_scope_map=tuple(mapping.items()) if kind == "sub_order" else (),

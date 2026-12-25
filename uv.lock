@@ -39,6 +39,16 @@ wheels = [
 ]
 
 [[package]]
+name = "bubblewrap-bin"
+version = "0.11.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/1a/49/f1a0d7183817fd423c1212f2070795d45d8a8568490bcaca8f0272005371/bubblewrap_bin-0.11.0.tar.gz", hash = "sha256:c8e877a3dadc0397b71f43f76b03fa81dc4a80999c490b6b31c2577fbb6b4e83", size = 4649, upload-time = "2026-04-28T06:36:54.473Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/af/d9/ed3f436811cc7053797bee1e739aa81cca30061bde5e244d651909e27a62/bubblewrap_bin-0.11.0-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:e48a66717241522b2d08830f8cc3f877c944c7759d8f9301131ea63121d46813", size = 58196, upload-time = "2026-04-28T06:36:53.434Z" },
+    { url = "https://files.pythonhosted.org/packages/bc/01/e142d75984a2b691e40ff534fab39d6d4da7dc8ba53c25d0746eccd29d7e/bubblewrap_bin-0.11.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:592c8c60b80e6f45c5f152ad1b93b6e10cd26f11057a96621e4928706be5d94f", size = 57346, upload-time = "2026-04-28T06:36:52.524Z" },
+]
+
+[[package]]
 name = "certifi"
 version = "2026.11.20"
 source = { registry = "https://pypi.org/simple" }
@@ -558,7 +568,7 @@ wheels = [
 
 [[package]]
 name = "pulla"
-version = "0.2.12"
+version = "0.3.0"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -575,6 +585,8 @@ dev = [
     { name = "uvicorn" },
 ]
 harness = [
+    { name = "bubblewrap-bin", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
+    { name = "certifi", marker = "sys_platform != 'win32'" },
     { name = "claude-agent-sdk" },
 ]
 postgres = [
@@ -593,6 +605,8 @@ server = [
 
 [package.metadata]
 requires-dist = [
+    { name = "bubblewrap-bin", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'harness'", specifier = "==0.11.0" },
+    { name = "certifi", marker = "sys_platform != 'win32' and extra == 'harness'" },
     { name = "claude-agent-sdk", marker = "extra == 'harness'", specifier = "==0.2.189" },
     { name = "cryptography", marker = "extra == 'dev'", specifier = ">=43" },
     { name = "cryptography", marker = "extra == 'server'", specifier = ">=43" },

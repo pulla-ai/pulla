@@ -146,21 +146,22 @@ watch(count, async () => {
   margin-top: 11px;
 }
 .mini-rail.fit-compact {
+  min-width: 0;
   width: 100%;
   justify-content: space-between;
 }
 .mini-rail.fit-compact .mini-node {
   width: auto;
   flex: 0 1 72px;
-  min-width: 56px;
+  min-width: 0;
 }
 .mini-rail.fit-compact .mini-label {
-  max-width: 72px;
+  max-width: 100%;
 }
 .mini-rail.fit-compact .mini-wire {
   flex: 1 1 8px;
   width: auto;
-  min-width: 8px;
+  min-width: 4px;
   max-width: 24px;
 }
 .mini-node.design-node.has-confirm.kind-delivery .mini-bead {

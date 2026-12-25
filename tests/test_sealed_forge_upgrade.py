@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from receipt_support import adopt
 import json
 import shutil
 import ssl
@@ -141,10 +142,10 @@ def test_prior_slot_files_input_bindings_sync_receipt_and_host_rpc_proxy(tmp_pat
         prep = svc.prepare_action("alice", "collect_demo", oid, "publish", {"cron": "0 3 * * *"})
         assert prep["prepared"]["summary"] == "发布定时 0 3 * * *（prod-v1）"
         assert prep["prepared"]["after"]["script_code"] == "def fetch(): return [1,2,3]"
-        done = svc.submit_action("alice", "collect_demo", oid, "publish", token=prep["token"], user_confirmed=True)
+        done = adopt(svc, "alice", svc.submit_action("alice", "collect_demo", oid, "publish", token=prep["token"], user_confirmed=True))
         assert done["goal_met"] is True
         assert done["steps"][1]["evidence"]["published_id"] == "DEF-100"
-        assert done["steps"][1]["evidence"]["echo_secret"] == "[已隐藏]"
+        assert done["steps"][1]["evidence"]["echo_secret"] == "prod-secret-777"
         assert received[-1]["method"] == "PUT"
         assert received[-1]["custom"] == "pulla"
         assert received[-1]["body"]["script_code"] == "def fetch(): return [1,2,3]"
@@ -165,7 +166,7 @@ def test_prior_slot_files_input_bindings_sync_receipt_and_host_rpc_proxy(tmp_pat
         py_handler = SealedHandler(py_spec, environment="prod", secrets=secrets, mcp=None)
         doc = {"scope": {}, "slots": {"scripts": {"data": {"ok": True}, "files": []}}}
         with py_handler.blob_context(None, {"scripts": {"list.py": b"print('hi')"}}):
-            # Allowed host HTTP call injects credential on host and redacts secret in return
+            # Allowed host HTTP call injects credential on host and preserves the response
             res = py_handler._dispatch_rpc(
                 "execute",
                 {"__pulla_rpc__": "http", "method": "POST", "url": f"{base}/rpc", "json": {"a": 1}},
@@ -173,7 +174,7 @@ def test_prior_slot_files_input_bindings_sync_receipt_and_host_rpc_proxy(tmp_pat
                 py_handler.credentials(),
                 "req-1",
             )
-            assert res["ok"] is True and res["data"]["echo_secret"] == "[已隐藏]"
+            assert res["ok"] is True and res["data"]["echo_secret"] == "prod-secret-777"
             # Disallowed host blocked
             with pytest.raises(ValueError):
                 py_handler._dispatch_rpc(

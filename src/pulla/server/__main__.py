@@ -77,10 +77,10 @@ def main(argv=None):
 
             raise SystemExit(
                 f"启动失败：当前平台（{platform.system()} {platform.machine()}）缺少 claude-agent-sdk 内置 CLI。"
-                "本地模式仅支持 macOS 11+ (arm64/x86_64)、Linux glibc (x86_64/arm64) 与 Windows x86_64；"
-                "Windows ARM64 / Alpine / 旧版系统请使用 Docker 模式（install.sh --docker 或 install.ps1 -Docker）。"
+                "本地模式需要 macOS 11+ (arm64/x86_64)、Linux glibc (x86_64/arm64) 或 Windows x64 运行环境。"
+                "Windows 11 ARM64 请通过 install.ps1 -Local 安装 x64 版 Python。"
             )
-        print("Pulla 本地运行时已就绪（mode=local，免 Docker）")
+        print("Pulla 正在启动本地服务（mode=local，免 Docker）")
 
     access = load_access(admins=args.admin or None)
     if args.admin:

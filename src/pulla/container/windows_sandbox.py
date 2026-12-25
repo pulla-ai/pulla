@@ -1,0 +1,226 @@
+"""Native Windows 10+ process boundary. Run the launcher in a separate process.
+
+CreateProcessW receives the package token, job and inherited pipe list atomically.
+Only the launcher holds the job handle. Killing it also stops the whole child tree.
+"""
+from __future__ import annotations
+
+import ctypes as c
+from ctypes import wintypes as w
+from functools import lru_cache
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+_PTR = c.c_void_p
+_SIZE = c.c_size_t
+_SDK_SPEC = "PULLA_WINDOWS_CLI"
+_INTERNET_CLIENT = "S-1-15-3-1"
+_PRIVATE_NETWORK_CLIENT_SERVER = "S-1-15-3-3"
+
+
+def policy(writable, read, network, *, allow_lan=False):
+    rw = sorted({os.path.normcase(str(p)) for p in writable})
+    ro = sorted({os.path.normcase(str(p)) for p in read})
+    if not rw:
+        raise ValueError("缺少账号工作目录")
+    # Separate identities also prevent a shell from inheriting the CLI or browser ACL.
+    key = json.dumps([rw, ro, network]).encode()
+    # Network capabilities belong to each new token. Keep the account profile
+    # and its existing file ACLs stable across upgrades.
+    sids = [_INTERNET_CLIENT] if network else []
+    if network and allow_lan:
+        sids.append(_PRIVATE_NETWORK_CLIENT_SERVER)
+    return dict(name="Pulla." + hashlib.sha256(key).hexdigest()[:32], rw=rw, ro=ro, network_sids=sids)
+
+
+def command(argv, spec):
+    # The base interpreter avoids a venv redirector between Popen and the job owner.
+    if spec["network_sids"]:
+        _prepare(spec)
+    return [sys._base_executable, "-I", "-S", __file__, json.dumps(spec), *map(str, argv)]
+
+
+def sdk_wrapper(cli, spec, env):
+    import sysconfig
+    wrapper = Path(sysconfig.get_path("scripts")) / "pulla-sandbox.exe"
+    if not wrapper.is_file():
+        raise RuntimeError("缺少 Windows 沙箱启动器，请重新运行安装脚本")
+    _prepare(spec)
+    keys = [*env, "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION"]
+    env[_SDK_SPEC] = json.dumps([str(cli), spec, keys])
+    return str(wrapper)
+
+
+class _Sid(c.Structure):
+    _fields_ = [("sid", _PTR), ("attributes", w.DWORD)]
+
+
+class _Capabilities(c.Structure):
+    _fields_ = [("package", _PTR), ("caps", c.POINTER(_Sid)), ("count", w.DWORD), ("reserved", w.DWORD)]
+
+
+class _Startup(c.Structure):
+    # STARTUPINFOEXW, with the embedded STARTUPINFOW flattened.
+    _fields_ = [("cb", w.DWORD), ("reserved", _PTR), ("desktop", _PTR), ("title", _PTR),
+                ("geometry", w.DWORD * 7), ("flags", w.DWORD), ("show", w.WORD),
+                ("reserved_size", w.WORD), ("reserved_data", _PTR), ("stdin", w.HANDLE),
+                ("stdout", w.HANDLE), ("stderr", w.HANDLE), ("attributes", _PTR)]
+
+
+class _Process(c.Structure):
+    _fields_ = [("process", w.HANDLE), ("thread", w.HANDLE), ("pid", w.DWORD), ("tid", w.DWORD)]
+
+
+class _Limits(c.Structure):
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    _fields_ = [("times", c.c_int64 * 2), ("flags", w.DWORD), ("working_set", _SIZE * 2),
+                ("active", w.DWORD), ("affinity", _SIZE), ("priority", w.DWORD),
+                ("scheduling", w.DWORD), ("io", c.c_uint64 * 6), ("memory", _SIZE * 4)]
+
+
+def _check(ok):
+    if not ok:
+        raise c.WinError(c.get_last_error())
+
+
+def _profile(name):
+    userenv = c.WinDLL("userenv", use_last_error=True)
+    package = _PTR()
+    result = userenv.CreateAppContainerProfile(name, name, name, None, 0, c.byref(package))
+    if result & 0xffffffff == 0x800700B7:  # HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)
+        result = userenv.DeriveAppContainerSidFromAppContainerName(name, c.byref(package))
+    if result:
+        raise c.WinError(result)
+    return package
+
+
+def _acl(path, sid, permission):
+    system = Path(os.environ["SYSTEMROOT"])
+    shared = [system, *(Path(os.environ[k]) for k in ("PROGRAMFILES", "PROGRAMFILES(X86)") if k in os.environ)]
+    if path.resolve(strict=True) != path or path.parent == path or path.drive.startswith("\\"):
+        raise ValueError("Windows 沙箱只支持已验证的本地目录")
+    if any(path.is_relative_to(root) for root in shared):
+        if permission == "M":
+            raise ValueError("账号文件不能存放在 Windows 系统或应用目录")
+        return  # System installations already grant package RX. Never edit their ACLs.
+    inherit = "(OI)(CI)" if path.is_dir() else ""
+    opts = ["/grant:r", f"*{sid}:{inherit}({permission})"] if permission else ["/remove:g", f"*{sid}"]
+    subprocess.run([system / "System32/icacls.exe", path, *opts, "/L", "/Q"],
+                   check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+@lru_cache(maxsize=512)
+def _grant_once(path, sid, permission, inode):
+    # File IDs change when an account folder is replaced. Avoid reapplying
+    # inheritable ACLs to every file in the Python runtime on every command.
+    _acl(path, sid, permission)
+
+
+def _prepare(spec):
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    package = _profile(spec["name"])
+    sid = w.LPWSTR()
+    try:
+        _check(adv.ConvertSidToStringSidW(package, c.byref(sid)))
+        for permission, paths in (("M", spec["rw"]), ("RX", spec["ro"])):
+            for raw in paths:
+                path = Path(raw)
+                _grant_once(path, sid.value, permission, path.stat().st_ino)
+        return sid.value
+    finally:
+        adv.FreeSid(package)
+        c.WinDLL("kernel32").LocalFree(sid)
+
+
+def _launch(spec, argv, env):
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    userenv = c.WinDLL("userenv", use_last_error=True)
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = w.HANDLE
+    kernel.GetStdHandle.restype = w.HANDLE
+    name = spec["name"]
+    # Offline processors have one-shot directories. Remove their temporary
+    # distribution grants and profile when the job exits.
+    temporary = None if spec["network_sids"] else _prepare(spec)
+    package = _PTR()
+    result = userenv.DeriveAppContainerSidFromAppContainerName(name, c.byref(package))
+    if result:
+        raise c.WinError(result)
+    job = w.HANDLE(kernel.CreateJobObjectW(None, None))
+    _check(job)
+    allocated = []
+    try:
+        # SECURITY_CAPABILITIES points to a contiguous SID_AND_ATTRIBUTES array.
+        # Keep all SIDs alive until CreateProcessW has consumed the attributes.
+        for capability in spec["network_sids"]:
+            sid = _PTR()
+            _check(adv.ConvertStringSidToSidW(capability, c.byref(sid)))
+            allocated.append(sid)
+        entries = (_Sid * len(allocated))(*(_Sid(sid, 4) for sid in allocated))  # SE_GROUP_ENABLED
+        caps = _Capabilities(package, entries if allocated else None, len(entries), 0)
+
+        limits = _Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        _check(kernel.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits)))
+        handles = [kernel.GetStdHandle(n) for n in (-10, -11, -12)]
+        unique = list(dict.fromkeys(handles))
+        for handle in unique:
+            _check(kernel.SetHandleInformation(w.HANDLE(handle), 1, 1))
+        pipes = (w.HANDLE * len(unique))(*unique)
+        attrs = [(0x20009, caps), (0x20002, pipes), (0x2000D, job)]
+        size = _SIZE()
+        kernel.InitializeProcThreadAttributeList(None, len(attrs), 0, c.byref(size))
+        buf = c.create_string_buffer(size.value)
+        _check(kernel.InitializeProcThreadAttributeList(buf, len(attrs), 0, c.byref(size)))
+        try:
+            for key, item in attrs:
+                _check(kernel.UpdateProcThreadAttribute(buf, 0, key, c.byref(item), c.sizeof(item), None, None))
+            startup = _Startup(cb=c.sizeof(_Startup), flags=subprocess.STARTF_USESTDHANDLES,
+                               stdin=handles[0], stdout=handles[1], stderr=handles[2], attributes=c.addressof(buf))
+            proc = _Process()
+            exe = shutil.which(argv[0], path=env.get("PATH"))
+            if not exe or Path(exe).suffix.lower() != ".exe":
+                raise RuntimeError("Windows 沙箱需要可执行程序")
+            line = c.create_unicode_buffer(subprocess.list2cmdline([exe, *argv[1:]]))
+            block = c.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(env.items(), key=lambda kv: kv[0].upper())))
+            flags = 0x00080000 | 0x400 | subprocess.CREATE_NO_WINDOW  # EXTENDED_STARTUPINFO_PRESENT | UNICODE_ENVIRONMENT
+            _check(kernel.CreateProcessW(exe, line, None, None, True, flags, block, os.getcwd(),
+                                         c.byref(startup), c.byref(proc)))
+        finally:
+            kernel.DeleteProcThreadAttributeList(buf)
+        kernel.CloseHandle(w.HANDLE(proc.thread))
+        process = w.HANDLE(proc.process)
+        _check(kernel.WaitForSingleObject(process, -1) == 0)
+        code = w.DWORD()
+        _check(kernel.GetExitCodeProcess(process, c.byref(code)))
+        kernel.CloseHandle(process)
+        return code.value
+    finally:
+        kernel.CloseHandle(job)
+        adv.FreeSid(package)
+        for sid in allocated:
+            kernel.LocalFree(sid)
+        if temporary:
+            try:
+                for path in spec["ro"]:
+                    _acl(Path(path), temporary, None)
+            finally:
+                userenv.DeleteAppContainerProfile(name)
+
+
+def main():
+    if os.name != "nt":
+        raise SystemExit("Windows only")
+    if __name__ == "__main__":
+        return _launch(json.loads(sys.argv[1]), sys.argv[2:], dict(os.environ))
+    cli, spec, keys = json.loads(os.environ.pop(_SDK_SPEC))
+    return _launch(spec, [cli, *sys.argv[1:]], {k: os.environ[k] for k in keys if k in os.environ})
+
+
+if __name__ == "__main__":
+    sys.exit(main())

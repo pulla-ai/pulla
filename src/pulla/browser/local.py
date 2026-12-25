@@ -12,7 +12,7 @@ account. Downloads and screenshots: the calling conversation's folder.
 
 Desktop launch configuration:
 official desktop Chrome with a window (``headless: False``,
-``--window-size=1280,720``), its own user-data-dir, attached over CDP, no
+``--window-size=1280,720``), its own user-data-dir, CDP over inherited pipes, no
 ``--enable-automation``. Headless Chrome is easy for anti-bot checks to spot
 (e.g. 小红书 300012), so it is opt-in only: ``PULLA_BROWSER_HEADLESS=1``.
 The work pane shows frames of the same page and forwards input on takeover;
@@ -29,8 +29,9 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
 
+
+from pulla.execution import ToolFailure
 from pulla.browser.runtime import BROWSER_ACTIONS, BROWSER_TOOLS, BrowserNotReady
 from pulla.browser.session import WORKER, WORKER_DIR, BrowserRuntimeError, BrowserWorker
 
@@ -245,7 +246,8 @@ class LocalBrowser:
 
     # -- protocol ---------------------------------------------------------
     def available(self) -> bool:
-        return not self.missing
+        from pulla.container.local_sandbox import sandbox_status
+        return not self.missing and sandbox_status()[0] == "ok"
 
     def status(self, actor: str | None = None) -> dict:
         base = {
@@ -256,8 +258,14 @@ class LocalBrowser:
             "headless": self.headless,
             "view": "frames",
         }
-        if not self.available():
-            base["reason"] = "浏览器暂时不可用：缺少 " + "、".join(self.missing) + "。"
+        if not base["available"]:
+            if isinstance(self.missing, str):
+                base["reason"] = self.missing
+            elif self.missing:
+                base["reason"] = "浏览器暂时不可用：缺少 " + "、".join(self.missing) + "。"
+            else:
+                from pulla.container.local_sandbox import sandbox_status
+                base["reason"] = sandbox_status()[1]
             return base
         if actor:
             worker = self._workers.get(actor)
@@ -283,18 +291,25 @@ class LocalBrowser:
         if name == "Browser":
             op = arguments.get("action") or ""
             if op not in BROWSER_ACTIONS:
-                return {"error": f"不支持的浏览器动作：{op}"}
+                return ToolFailure({"error": f"不支持的浏览器动作：{op}"})
             params = arguments.get("params") or {}
         elif name == "BrowserExecute":
             op, params = "execute", {"code": arguments.get("code") or ""}
         else:
             raise BrowserNotReady(f"未知浏览器工具：{name}")
-        if arguments.get('_file_policy'):
-            params = {**params, '_file_policy': arguments['_file_policy']}
+        from pulla.container import layout
+        if isinstance(self, DockerBrowser):
+            policy = {"write": [layout.ROOT]}
+        else:
+            mounts = layout.work_mounts(self.data_dir, actor)
+            # Resolve the shared-files alias before the generic /pulla drive.
+            aliases = {layout.SHARED: mounts[layout.FILES], **mounts}
+            policy = {"write": list(map(str, mounts.values())), "aliases": {k: str(v) for k, v in aliases.items()}}
+        params = {**params, "_file_policy": policy}
         try:
             timeout = _timeout(arguments.get("timeout_s"))
         except ValueError as exc:
-            return {"error": str(exc)}
+            return ToolFailure({"error": str(exc)})
         workspace = str(workspace)
         from pulla.execution import check_active, register_abort
         check_active()
@@ -390,21 +405,46 @@ class LocalBrowser:
         with self._lock:
             worker = self._workers.get(actor)
             if worker is None:
-                env = dict(self.environ)
+                from pulla.container.layout import work_mounts
+                from pulla.container.local_sandbox import sandbox_command, tool_env
+                from pulla.browser.install import browser_root
+                state = _browser_dir(self.data_dir, actor)
+                env = tool_env(state)
+                deps = [self.worker.parent, Path(self.node)]
+                env["OPENSSL_CONF"] = os.devnull
                 if self.playwright:
                     env["PULLA_PLAYWRIGHT_MODULE"] = self.playwright
-                if "PLAYWRIGHT_BROWSERS_PATH" not in env:
-                    from pulla.browser.install import browser_root
+                    deps.append(Path(self.playwright))
+                if self.chrome:
+                    chrome = Path(self.chrome).resolve()
+                    deps.append(next((p for p in chrome.parents if p.suffix == ".app"), chrome.parent))
+                env["PLAYWRIGHT_BROWSERS_PATH"] = self.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(
+                    browser_root(environ=self.environ) / "browsers")
+                def launch():
+                    from contextlib import ExitStack
+                    from pulla.container.egress import outlet
+                    with ExitStack() as resources:
+                        endpoint = resources.enter_context(outlet(worker.env))
+                        command = sandbox_command(
+                            [self.node, self.worker], network=True, allow_lan=True, browser=True, outlet=endpoint,
+                            writable=[state, *work_mounts(self.data_dir, actor).values()], read=deps,
+                        )
+                        return command, resources.pop_all()
 
-                    env["PLAYWRIGHT_BROWSERS_PATH"] = str(browser_root(environ=env) / "browsers")
+                args = ["--window-size=1280,720"]
+                if os.name == "nt":
+                    # Chrome's outer process is already confined by the OS job and package token.
+                    args.extend(["--disable-background-networking", "--disable-breakpad"])
+                if sys.platform == "darwin":
+                    # macOS cannot nest Seatbelt. The default-deny account sandbox
+                    # is inherited by Chrome and its children before Node starts.
+                    args.extend(["--use-mock-keychain", "--disable-background-networking", "--no-sandbox"])
                 worker = BrowserWorker(
-                    node=self.node,
-                    state_dir=_browser_dir(self.data_dir, actor),
-                    env=env,
-                    # Same browser_options as the export's Runner.
+                    node=self.node, launcher=launch, cwd=state, state_dir=state, env=env,
                     options={
+                        "pipe": True,
                         "headless": self.headless,
-                        "args": ["--window-size=1280,720"],
+                        "args": args,
                         **({"executable": self.chrome} if self.chrome else {}),
                     },
                     worker=self.worker,
@@ -418,7 +458,7 @@ class LocalBrowser:
         try:
             return future.result(timeout + 10)
         except BrowserRuntimeError as exc:
-            return {"error": str(exc), "state": dict(worker.state)}
+            return ToolFailure({"error": str(exc), "state": dict(worker.state)})
 
     def _dispatch(self, actor, op, params, workspace, timeout):
         # Blocking by design: the SDK host runs browser/net tools in a worker
@@ -551,6 +591,10 @@ class DockerBrowser(LocalBrowser):
             return f"{CONTAINER_BROWSER_DIR}/scratch"
         if text.startswith("/pulla/"):
             return text
+        from pulla.container.layout import container_path
+        mounted = container_path(self.data_dir, actor, text)
+        if mounted:
+            return mounted
         paths = self._manager_for().paths(actor)
         try:
             resolved = Path(text).resolve()
@@ -647,13 +691,15 @@ def default_browser(data_dir, environ=None):
     mode = str(environ.get("PULLA_BROWSER", "")).strip().lower()
     if mode in {"off", "0", "false", "none"}:
         return UnavailableBrowser()
-    runtime: LocalBrowser = (
-        LocalBrowser(data_dir, environ=environ)
-        if rt_mode == "local"
-        else DockerBrowser(data_dir, environ=environ)
-    )
-    if not runtime.available():
-        fallback = UnavailableBrowser()
-        fallback.missing = runtime.missing
-        return fallback
-    return runtime
+    if rt_mode == "local":
+        runtime = LocalBrowser(data_dir, environ=environ)
+        # The sandbox can still be preparing when the web app is built.
+        if not runtime.missing:
+            return runtime
+    else:
+        runtime = DockerBrowser(data_dir, environ=environ)
+        if runtime.available():
+            return runtime
+    fallback = UnavailableBrowser()
+    fallback.missing = runtime.missing
+    return fallback

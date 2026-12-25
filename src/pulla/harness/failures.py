@@ -68,8 +68,8 @@ AUTH = (
 MODEL = (
     "model not found",
     "model_not_found",
-    "does not exist",
-    "not supported",
+    "model does not exist",
+    "model not supported",
     "unknown model",
     "rate limit",
     "quota",
@@ -94,6 +94,7 @@ MESSAGES = {
     "model": "模型暂时不可用（可能是限流、额度用完或模型名配置有误），可稍后点「重试」",
     "container": "云电脑容器当前不可用，请确认 Docker / Colima 与容器镜像正常后重试",
     "session": "会话上下文已自动重置，请点击「重试」继续",
+    "protocol": "模型接口拒绝了请求格式（HTTP 422），请重试或切换模型。",
     "work_rule": "当前步骤未满足工单条件，请先补齐当前待办步骤的事实",
     "interrupted": "被中断，可重试",
     "internal": "服务暂时出错，这一轮没完成，可点重试",
@@ -102,9 +103,21 @@ MESSAGES = {
 
 
 def classify(error) -> str:
+    status = error.get("status_code") if isinstance(error, dict) else getattr(error, "status_code", None)
+    if isinstance(status, int):
+        if status in (401, 403):
+            return "auth"
+        if status == 422:
+            return "protocol"
+        if status == 429:
+            return "rate_limit"
+        if 500 <= status < 600:
+            return "upstream"
     text = (str(error) if error is not None else "").lower()
     name = error.__class__.__name__.lower() if isinstance(error, BaseException) else ""
     blob = f"{name} {text}"
+    if re.search(r"\b(?:api error|http|status(?: code)?)[: ]+422\b|\b422 unprocessable (?:entity|content)\b", blob):
+        return "protocol"
     if any(k in blob for k in ("context length", "context_length", "prompt is too long", "context window", "too many tokens")):
         return "context"
     if any(k in blob for k in ("turn_budget_exceeded", "max_budget", "max_turns")):

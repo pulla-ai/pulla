@@ -18,7 +18,7 @@ from pulla.persist import SqliteStore, now
 class TicketBackend(Protocol):
     def snapshot(self, key: str) -> dict: ...
 
-    def write(self, key: str, change: dict, request: str) -> dict: ...
+    def write(self, key: str, change: dict, request: str) -> dict | None: ...
 
     def read_back(self, key: str, request: str) -> dict | None: ...
 
@@ -105,7 +105,7 @@ class PersistentTicket(SqliteStore):
     def snapshot(self, key: str) -> dict:
         return self.ensure(key)
 
-    def write(self, key: str, change: dict, request: str) -> dict:
+    def write(self, key: str, change: dict, request: str) -> dict | None:
         key = str(key)
         request = str(request)
         with self.tx() as db:
@@ -121,7 +121,7 @@ class PersistentTicket(SqliteStore):
                     "INSERT INTO demo_ticket_write(request, ticket_key, body, created_at) VALUES (?, ?, ?, ?)",
                     (request, key, json.dumps(record, ensure_ascii=False), stamp),
                 )
-                return {"status": "pending", "request": request}
+                return None  # Simulate a lost response.
             if self.mode == "failed":
                 record = {"status": "failed", "request": request, "error": "write definitely failed"}
                 db.execute(
@@ -145,7 +145,7 @@ class PersistentTicket(SqliteStore):
                 (request, key, json.dumps(receipt, ensure_ascii=False), stamp),
             )
             if change.get("simulate_pending"):
-                return {"status": "pending", "request": request}
+                return None  # Simulate a lost response.
             return receipt
 
     def read_back(self, key: str, request: str) -> dict | None:
@@ -157,7 +157,7 @@ class PersistentTicket(SqliteStore):
             return None
         record = json.loads(row["body"])
         if record.get("status") == "pending":
-            return {"status": "pending", "request": str(request)}
+            return None  # Simulate a lost response.
         return record
 
 
@@ -189,13 +189,13 @@ class MemoryTicket:
         self.ensure(key)
         return deepcopy(self.issues[key])
 
-    def write(self, key: str, change: dict, request: str) -> dict:
+    def write(self, key: str, change: dict, request: str) -> dict | None:
         if request in self.writes:
             return deepcopy(self.writes[request])
         self.calls += 1
         if self.mode == "pending":
             self.writes[request] = {"key": key, "change": dict(change), "status": "pending"}
-            return {"status": "pending", "request": request}
+            return None  # Simulate a lost response.
         if self.mode == "failed":
             self.writes[request] = {"key": key, "change": dict(change), "status": "failed"}
             return {"status": "failed", "request": request, "error": "write definitely failed"}
@@ -213,7 +213,7 @@ class MemoryTicket:
         receipt = {"status": "done", "request": request, "key": key, "ticket": deepcopy(issue)}
         self.writes[request] = receipt
         if change.get("simulate_pending"):
-            return {"status": "pending", "request": request}
+            return None  # Simulate a lost response.
         return receipt
 
     def read_back(self, key: str, request: str) -> dict | None:
@@ -222,7 +222,7 @@ class MemoryTicket:
             return None
         if pending.get("status") == "pending":
             # Still in-flight with no final receipt. Calling again does not invent one.
-            return {"status": "pending", "request": request}
+            return None  # Simulate a lost response.
         if pending.get("status") == "failed":
             return dict(pending)
         return deepcopy(pending)

@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from pulla.execution import ToolFailure
 from pulla.harness.runtime import InProcessTool
 from pulla.sdkhost.env import redact
 from pulla.harness.runtime import ModelCredential
@@ -25,7 +26,7 @@ OFFLOAD_TOOLS = frozenset({"Browser", "BrowserExecute", "SearchWeb", "FetchWeb",
 IMAGE_MAX_BYTES = 5_000_000
 
 
-def _image_block(value: Any) -> dict | None:
+def _image_block(value: Any, workspace) -> dict | None:
     # Browser screenshot results point at a file in the session folder.
     # DockerBrowser attaches internal _host_path so the host process can read
     # container-written screenshots without exposing host paths to the model.
@@ -33,29 +34,27 @@ def _image_block(value: Any) -> dict | None:
         return None
     path = value.get("_host_path") or value.get("path")
     try:
-        file = Path(str(path))
+        file = Path(str(path)).resolve()
+        if not workspace or not file.is_relative_to(Path(workspace).absolute()):
+            return None
         if path and file.is_file() and file.stat().st_size <= IMAGE_MAX_BYTES:
             return {"type": "image", "mimeType": value["mime"], "data": base64.b64encode(file.read_bytes()).decode()}
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
     return None
 
 
-def _as_result(value: Any, credential: ModelCredential | None = None) -> dict:
-    image = _image_block(value)
-    public_value = {k: v for k, v in value.items() if k != "_host_path"} if isinstance(value, dict) and "_host_path" in value else value
-    if isinstance(public_value, (dict, list, tuple)):
-        text = json.dumps(public_value, ensure_ascii=False, default=str)
-    else:
-        text = "" if public_value is None else str(public_value)
+def _as_result(value: Any, credential: ModelCredential | None = None, *, workspace=None) -> dict:
+    image = _image_block(value, workspace)
+    public_value = {k: v for k, v in value.items() if k != "_host_path"} if workspace and isinstance(value, dict) and "_host_path" in value else value
+    text = public_value if isinstance(public_value, str) else json.dumps(public_value, ensure_ascii=False, default=str)
     text = redact(text, credential)
-    encoded = text.encode("utf-8")
-    if len(encoded) > 96 * 1024:
-        text = encoded[:96 * 1024].decode("utf-8", "ignore") + "\n[工具结果过长，已截断。请按文件或分页读取剩余内容。]"
+    # Large work receipts have a byte-addressed reference in the agent view.
+    # Other tool results must remain valid payloads for the SDK's result handling.
     content = [{"type": "text", "text": text}]
     if image:
         content.append(image)
-    return {"content": content, **({"is_error": True} if isinstance(public_value, dict) and public_value.get("error") else {})}
+    return {"content": content, **({"is_error": True} if isinstance(value, ToolFailure) else {})}
 
 
 def build_mcp_servers(
@@ -63,6 +62,7 @@ def build_mcp_servers(
     *,
     credential: ModelCredential | None = None,
     controller=None,
+    workspace=None,
 ) -> dict:
     if not tools:
         return {}
@@ -83,11 +83,11 @@ def build_mcp_servers(
                                             timeout=timeout)
                     if inspect.isawaitable(result):
                         result = await asyncio.wait_for(result, timeout)
-                    return _as_result(result, credential)
+                    return _as_result(result, credential, workspace=workspace if spec.name in {"Browser", "BrowserExecute"} else None)
                 except (TimeoutError, InterruptedError) as exc:
                     return {**_as_result({"error": str(exc), "code": "tool_timeout" if isinstance(exc, TimeoutError) else "stopped"}, credential), "is_error": True}
                 except BrowserRuntimeError as exc:
-                    return _as_result({"error": str(exc), "code": "browser_error"}, credential)
+                    return _as_result(ToolFailure(error=str(exc), code="browser_error"), credential)
 
             # Different SDK versions accept slightly different signatures.
             try:

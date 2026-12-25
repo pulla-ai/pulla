@@ -58,18 +58,10 @@ def _sanitize_image_block(block: dict[str, Any]) -> dict[str, Any]:
     return sanitized
 
 
-def _sanitize_images(value: Any) -> Any:
-    if isinstance(value, list):
-        return [_sanitize_images(item) for item in value]
-    if isinstance(value, tuple):
-        return [_sanitize_images(item) for item in value]
-    if isinstance(value, dict):
-        if value.get("type") == "image":
-            return _sanitize_image_block(value)
-        return {key: _sanitize_images(item) for key, item in value.items()}
-    return value
-
-
 def sanitize_tool_result(value: Any) -> Any:
-    """Remove NUL bytes and inline base64 image payloads from persisted tool output."""
-    return _sanitize_images(sanitize_json_nul(value))
+    """Only the SDK content array defines image blocks. Nested fields are application data."""
+    cleaned = sanitize_json_nul(value)
+    if not isinstance(cleaned, list):
+        return cleaned
+    return [_sanitize_image_block(item) if isinstance(item, dict) and item.get("type") == "image"
+            else item for item in cleaned]

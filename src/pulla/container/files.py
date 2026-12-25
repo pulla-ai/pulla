@@ -47,14 +47,31 @@ class ContainerFileError(ValueError):
         self.status = status
 
 
+def _junction(path: Path) -> bool:
+    # Windows directory junctions are followed even by some followlinks=False walkers.
+    if os.name != "nt":
+        return False
+    try:
+        return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except FileNotFoundError:
+        return False
+
+
+def _ignore_junctions(directory, names):
+    return [name for name in names if _junction(Path(directory) / name)]
+
+
 class _LocalFiles:
     """In-process cross-platform filesystem worker scoped to one account's directories."""
 
     def __init__(self, data_dir: Path | str, actor: str):
         self.data_dir = Path(data_dir).resolve()
         self.actor = actor
+        layout.work_mounts(self.data_dir, actor)
         self._mounts = layout.mounts(self.data_dir, actor)
         for virtual, host in self._mounts.items():
+            if host.resolve() != host:
+                raise ContainerFileError("账号目录不能是链接", 403)
             if virtual != '/pulla/shared':
                 host.mkdir(parents=True, exist_ok=True)
         self._trash_dir = self._mounts[layout.TRASH]
@@ -63,6 +80,8 @@ class _LocalFiles:
         value = str(raw or layout.ROOT).replace('\\', '/')
         if not value.startswith('/') or '\x00' in value:
             raise ContainerFileError('请使用 /pulla 开头的逻辑路径', 400)
+        if os.name == 'nt' and (':' in value or Path(value).is_reserved()):
+            raise ContainerFileError('不支持设备路径或文件流', 400)
         norm = layout.canonical(value)
         if norm != layout.ROOT and not norm.startswith(layout.ROOT + '/'):
             raise ContainerFileError('本地模式下仅允许访问当前账号文件空间（/pulla）', 403)
@@ -76,7 +95,7 @@ class _LocalFiles:
                 root_resolved = host_root.resolve()
                 target = host_root / Path(*rel.split('/')) if rel else host_root
                 try:
-                    check = target.resolve() if not target.is_symlink() else target.parent.resolve()
+                    check = target.resolve()
                     check.relative_to(root_resolved)
                 except ValueError:
                     raise ContainerFileError('路径超出了当前账号文件空间', 403) from None
@@ -100,7 +119,9 @@ class _LocalFiles:
 
     def _info(self, virtual: str, host: Path) -> dict:
         s = host.lstat()
-        link = stat.S_ISLNK(s.st_mode)
+        link = stat.S_ISLNK(s.st_mode) or _junction(host)
+        if link and not any(host.resolve().is_relative_to(root) for root in self._mounts.values()):
+            raise OSError("链接超出账号范围")
         directory = host.is_dir()
         name = posixpath.basename(virtual.rstrip('/')) or '/'
         return {
@@ -111,7 +132,7 @@ class _LocalFiles:
             'modified': s.st_mtime,
             'etag': files_worker.stamp(host) if host.exists() else '',
             'symlink': link,
-            'target': str(host.resolve()) if link else None,
+            'target': layout.container_path(self.data_dir, self.actor, host) if link else None,
             'managed': self._managed(virtual),
             'readonly': not os.access(host, os.W_OK),
             'mime': mimetypes.guess_type(name)[0] or 'application/octet-stream',
@@ -159,7 +180,7 @@ class _LocalFiles:
                     dirs[:] = [
                         d for d in dirs
                         if (hidden or not d.startswith('.'))
-                        and posixpath.join(cur_v, d) != layout.TRASH
+                        and posixpath.join(cur_v, d) != layout.TRASH and not _junction(cur_p / d)
                     ]
                     for name in dirs + names:
                         scanned += 1
@@ -276,7 +297,7 @@ class _LocalFiles:
         elif src_h.is_symlink():
             dst_h.symlink_to(os.readlink(src_h))
         elif src_h.is_dir():
-            shutil.copytree(src_h, dst_h, symlinks=True)
+            shutil.copytree(src_h, dst_h, symlinks=True, ignore=_ignore_junctions if os.name == "nt" else None)
         else:
             shutil.copy2(src_h, dst_h)
         return self._info(dst_v, dst_h)
@@ -319,13 +340,13 @@ class _LocalFiles:
                         if src.is_dir():
                             z.writestr(prefix + '/', '')
                             for base, dirs, names in os.walk(src, followlinks=False):
-                                dirs[:] = [d for d in dirs if not (Path(base) / d).is_symlink()]
+                                dirs[:] = [d for d in dirs if not (Path(base) / d).is_symlink() and not _junction(Path(base) / d)]
                                 for directory in dirs:
                                     child = Path(base) / directory
                                     z.writestr(prefix + '/' + child.relative_to(src).as_posix() + '/', '')
                                 for name in names:
                                     child = Path(base) / name
-                                    if child.is_file() and not child.is_symlink():
+                                    if not child.is_symlink() and not _junction(child) and child.is_file():
                                         z.write(child, prefix + '/' + child.relative_to(src).as_posix())
                         elif src.is_file():
                             z.write(src, prefix)
@@ -384,6 +405,8 @@ class _LocalFiles:
                 rows = []
                 if self._trash_dir.exists():
                     for box in self._trash_dir.iterdir():
+                        if box.is_symlink() or (box / 'meta.json').is_symlink():
+                            continue
                         try:
                             rows.append(json.loads((box / 'meta.json').read_text(encoding='utf-8')))
                         except (OSError, ValueError):
@@ -394,7 +417,7 @@ class _LocalFiles:
                 if len(token) != 32 or any(c not in '0123456789abcdef' for c in token):
                     raise ContainerFileError('无效的回收站项目', 400)
                 box = self._trash_dir / token
-                if not box.is_dir():
+                if not box.is_dir() or box.is_symlink() or (box / 'meta.json').is_symlink():
                     raise ContainerFileError('回收站项目不存在', 404)
                 if operation == 'purge':
                     shutil.rmtree(box)

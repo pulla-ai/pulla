@@ -18,7 +18,6 @@ _SECRET_PATTERNS = [
     re.compile(r"(?i)\b(sk|ak|pk|rk)-[A-Za-z0-9_\-]{12,}"),
     re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd|authorization|bearer)\b\s*[:=]\s*\S+"),
     re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{16,}"),
-    re.compile(r"\b[A-Za-z0-9_\-]{32,}\b"),
 ]
 
 SYSTEM = (
@@ -123,7 +122,8 @@ def draft_from_order(view, events, *, model=None):
     import json
     kind = view["kind"]
     steps = [s for s in view["steps"] if s["state"] == "done"]
-    evidence = [{"步骤": s["label"], "交付说明": s["description"], "摘要": s["evidence"]} for s in steps]
+    evidence = [{"步骤": s["label"], "交付说明": s["description"], "摘要": s.get("summary") or s.get("receipt_summary") or ""}
+                for s in steps]
     reasons = [e.get("reason") for e in events if e["action"] in {"redo", "rejected"} and e.get("reason")]
     name = kind.replace("_", "-") + "-guide"
     facts = json.dumps({"交付": evidence, "重做经验": reasons}, ensure_ascii=False)

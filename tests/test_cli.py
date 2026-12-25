@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 
 import pytest
@@ -20,6 +21,14 @@ def test_cli_version_and_help(capsys):
     assert "pulla " in capsys.readouterr().out
     assert cli.main([]) == 0
     assert "usage: pulla" in capsys.readouterr().out
+
+
+def test_upgrade_version_selects_release_not_display(monkeypatch):
+    requested = []
+    monkeypatch.setattr(cli, "cmd_upgrade", lambda args, home: requested.append(args.version) or 0)
+    assert cli.main(["upgrade", "--version", "v0.2.13"]) == 0
+    assert cli.main(["upgrade"]) == 0
+    assert requested == ["v0.2.13", None]
 
 
 def test_cli_config_load_and_save(tmp_path, monkeypatch):

@@ -25,52 +25,21 @@ def current_snapshot(pack, doc, step, handler_name=None):
 
 def snapshot_slot(pack, doc, step, handler_name=None):
     action = pack.slot(step)
-    reference, credential, namespace = _source(pack, action, handler_name=handler_name)
     cap = next((c for c in action.bound_capabilities() if c.name == handler_name), None) if handler_name else None
     handler = (pack.action_handlers(step).get(handler_name) if handler_name else None) or pack.actions.get(step)
     explicit = (cap.compare_step if cap else "") or action.compare_step or getattr(handler, "spec", {}).get("compare_step")
-    best, best_rank = None, 0
-    states = line.states(doc)
     route = doc["line"]
-    if step not in route:
+    if not explicit or step not in route or explicit not in route[:route.index(step)]:
         return None
-    for sid in reversed(route[:route.index(step)]):
-        slot = pack.slot(sid)
-        if slot.kind != "capture" or states[sid] != line.DONE:
-            continue
-        value = doc["slots"][sid]
-        if value.get("provenance") == "self_reported":
-            continue
-        if explicit:
-            if sid == explicit:
-                return value
-            continue
-        if value.get("data") is None:
-            continue
-        ref, cred, ns = _source(pack, slot)
-        if reference and ref:
-            if reference.split(".", 1)[0] == ref.split(".", 1)[0]:
-                return value
-        elif credential and cred:
-            if credential == cred and best_rank < 2:
-                best, best_rank = value, 2
-        elif namespace and namespace == ns and best_rank < 1:
-            best, best_rank = value, 1
-    return best
+    if pack.slot(explicit).kind != "capture" or line.states(doc)[explicit] != line.DONE:
+        return None
+    value = doc["slots"].get(explicit)
+    if value and value.get("provenance") != "self_reported":
+        return value
+    return None
 
 
 def action_target(pack, step, prepared, handler_name=None):
     reference, credential, namespace = _source(pack, pack.slot(step), handler_name=handler_name)
     system = pack.connector_names.get(reference) or reference.split(".", 1)[0] or credential or namespace
-    identifiers = ("ticketid", "ticketkey", "issuekey", "issueid", "orderid", "orderno", "ordernumber",
-                   "sku", "skuid", "ticketno", "workorderno", "businessid", "billno", "documentid",
-                   "recordid", "单号", "订单号", "工单号", "id", "key")
-    for values in (prepared.get("after"), prepared.get("proposal"), prepared):
-        if not isinstance(values, dict):
-            continue
-        keys = {key.replace("_", "").replace("-", "").lower(): value for key, value in values.items()}
-        for key in identifiers:
-            value = keys.get(key)
-            if type(value) in (str, int) and str(value).strip():
-                return {"system": system, "identifier": str(value)}
-    return {"system": system, "identifier": ""}
+    return {"system": system, "identifier": str(prepared.get("target_identifier") or "")}

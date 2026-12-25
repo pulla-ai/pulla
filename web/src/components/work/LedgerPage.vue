@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ReceiptPanel from "./ReceiptPanel.vue";
 import EvidenceTime from "./EvidenceTime.vue";
 import SubOrderTree from "./SubOrderTree.vue";
 import { domainText, openingLocation } from "../../workApi";
@@ -192,6 +193,18 @@ function lampState(lamp: LedgerLamp): string {
   return lamp.state || "grey";
 }
 
+function confirmationLabel(row: LedgerRow) {
+  const by = row.confirmed_by;
+  if (row.read_only_completion) return t("ledger.stepBadge.readOnly");
+  if (!by) return t("ledger.ownerMeta", { name: row.owner });
+  if (row.confirmation_mode === "full_auto")
+    return t(row.confirmation_event === "sent" ? "ledger.stepBadge.autoDispatched" : "ledger.stepBadge.autoBy", { by });
+  if (row.confirmation_mode === "step_authorized") return t("ledger.stepBadge.stepAuthBy", { by });
+  if (row.confirmation_event === "pending_resolved") return t("work.track.provenanceManual") + " · " + by;
+  if (row.confirmation_event === "user_confirmed") return t("ledger.stepBadge.confirmedBy", { by });
+  return t("ledger.stepBadge.manual", { by });
+}
+
 function cardBadge(row: LedgerRow): { cls: string; text: string } {
   if (row.status === "goal_met") return delivered(row.outcome)
     ? { cls: "done", text: t("ledger.badge.done") }
@@ -205,6 +218,14 @@ function cardBadge(row: LedgerRow): { cls: string; text: string } {
   return { cls: "todo", text: t("ledger.badge.todo") };
 }
 
+function sourceLabel(s: Lamp) {
+  if (s.is_fallback) return t("ledger.stepBadge.fallback");
+  if (s.receipt_modified || s.provenance === "modified_receipt") return t("work.receipts.modified");
+  if (s.provenance === "manual_verified") return t("work.track.provenanceManual");
+  if (s.provenance === "system_issued") return t(s.write_count ? "ledger.systemReceipt" : "ledger.systemRead");
+  return s.files?.length ? t("ledger.deliveredFile") : "";
+}
+
 function stepStateBadge(s: Lamp, d: Order): { cls: string; text: string } {
   if (d.frozen?.step === s.id) return { cls: "pending", text: d.frozen.confirmation_mode === "full_auto" && d.frozen.by
     ? t("ledger.stepBadge.autoSent", { by: d.frozen.by }) : t("ledger.stepBadge.pending") };
@@ -216,6 +237,8 @@ function stepStateBadge(s: Lamp, d: Order): { cls: string; text: string } {
   }
   if (s.state === "done") {
     if (s.is_fallback) return { cls: "fallback", text: t("ledger.stepBadge.fallback") };
+    if (s.kind === "action" && s.write_count === 0 && !d.external_attempted && d.goal_met)
+      return { cls: "done", text: t("ledger.stepBadge.readOnly") };
     if (s.kind !== "delivery" && s.provenance === "manual_verified") {
       return { cls: "done", text: t("work.track.provenanceManual") };
     }
@@ -227,7 +250,7 @@ function stepStateBadge(s: Lamp, d: Order): { cls: string; text: string } {
               ? "ledger.stepBadge.autoBy"
               : s.confirmation_mode === "step_authorized"
                 ? "ledger.stepBadge.stepAuthBy"
-                : "ledger.stepBadge.confirmedBy",
+                : s.write_count ? "ledger.stepBadge.manual" : "ledger.stepBadge.confirmedBy",
             { by: s.confirmed_by },
           )
         : t("ledger.stepBadge.done"),
@@ -505,7 +528,7 @@ async function load(directJump = false) {
       scope: scope.value,
       kind: kind.value,
       domain: domain.value,
-      status: scope.value === "mine" ? status.value : "",
+      status: status.value,
       tag: tag.value, q: queryText,
       offset: String(page.value * 20),
       limit: "20",
@@ -600,7 +623,16 @@ onUnmounted(() => {
   window.removeEventListener("keydown", onLedgerKeyDown);
 });
 
+const expandedProgress = ref("");
+function progressOnly(row: LedgerRow) {
+  return row.status !== "goal_met" && !row.can_write;
+}
+
 async function open(r: LedgerRow) {
+  if (progressOnly(r)) {
+    expandedProgress.value = expandedProgress.value === r.order_id ? "" : r.order_id;
+    return;
+  }
   error.value = "";
   try {
     // Completed orders open the verification & export modal directly; in-progress orders jump to the owner's session.
@@ -628,6 +660,7 @@ async function open(r: LedgerRow) {
 }
 
 function primaryCtaLabel(r: LedgerRow): string {
+  if (progressOnly(r)) return t(expandedProgress.value === r.order_id ? "ledger.hideProgress" : "ledger.viewProgress");
   if (r.status === "goal_met") return t("ledger.ctaReviewExport");
   if (r.origin_session_alive) return t("ledger.ctaContinue");
   return t("ledger.ctaContinueChat");
@@ -818,7 +851,7 @@ function closeDetail() {
           <option value="">{{ t("ledger.allTemplates") }}</option>
           <option v-for="tplItem in catalog" :key="tplItem.kind" :value="tplItem.kind">{{ tplItem.title }}</option>
         </select>
-        <select v-if="scope === 'mine'" v-model="status" class="filter-select" :aria-label="t('ledger.orderStatusAria')">
+        <select v-model="status" class="filter-select" :aria-label="t('ledger.orderStatusAria')">
           <option value="">{{ t("ledger.allStatuses") }}</option>
           <option v-for="(text, key) in statusFilterLabels" :key="key" :value="key">{{ text }}</option>
         </select>
@@ -865,7 +898,7 @@ function closeDetail() {
                 <span class="dot-sep">·</span>
                 <span>{{ domainText(r.domain) }}</span>
                 <span class="dot-sep">·</span>
-                <span>{{ r.confirmed_by ? t(r.confirmation_mode === "full_auto" ? (r.confirmation_event === "sent" ? "ledger.stepBadge.autoDispatched" : "ledger.stepBadge.autoBy") : r.confirmation_mode === "step_authorized" ? "ledger.stepBadge.stepAuthBy" : "ledger.stepBadge.confirmedBy", { by: r.confirmed_by }) : t("ledger.ownerMeta", { name: r.owner }) }}</span>
+                <span>{{ confirmationLabel(r) }}</span>
               </div>
             </div>
             <span class="status-chip" :class="'st-' + cardBadge(r).cls">
@@ -909,6 +942,11 @@ function closeDetail() {
             </p>
           </details>
 
+          <div v-if="progressOnly(r) && expandedProgress === r.order_id" class="result-summary">
+            <strong>{{ t("ledger.ownerMeta", { name: r.owner }) }} · {{ r.order_id }}</strong>
+            <p>{{ r.intent }}</p>
+            <p v-for="(value, key) in r.opening_values" :key="key">{{ key }} · {{ value }}</p>
+          </div>
           <footer class="entity-foot">
             <span class="entity-foot-meta">
               {{ progressText(r.done_count ?? r.lit_count ?? 0, r.skipped_count ?? 0, r.total_count ?? r.lamps?.length ?? 0) }}<template v-if="r.updated"> · {{ formatTime(r.updated) }}</template>
@@ -997,7 +1035,10 @@ function closeDetail() {
               <span v-else-if="detail.can_write" class="pill">{{ t("ledger.badge.todo") }}</span>
               <span v-else class="pill">{{ t("ledger.inProgressReadOnly") }}</span>
             </div>
-
+            <p v-if="detail.result_summary" class="result-summary handoff-summary">{{ detail.result_summary }}</p>
+            <div class="toolbar" v-if="detail.goal_met">
+              <span class="tag" v-for="source in new Set(detail.steps.map(sourceLabel).filter(Boolean))" :key="source">{{ source }}</span>
+            </div>
           </div>
           <div class="toolbar">
             <button
@@ -1170,7 +1211,6 @@ function closeDetail() {
               <template v-if="detail.owner">{{ t("ledger.detailOwner", { owner: detail.owner }) }}</template>
             </p>
             <OutcomeNotes :outcome="detail.outcome" />
-            <p v-if="detail.result_summary" class="result-summary"><b>{{ t("ledger.submittedSummary") }}</b> · {{ detail.result_summary }}</p>
             <div v-if="detail.continues || detail.continued_by?.length" class="lineage-row">
               <button
                 v-if="detail.continues"
@@ -1198,6 +1238,8 @@ function closeDetail() {
                 <strong>{{ t("work.outcome.removed") }}</strong>
                 {{ detail.closed_steps.map(s => s.label).join(t("work.listSep")) }}
               </p>
+              <ReceiptPanel v-for="s in detail.closed_steps" :key="s.id" :step="s"
+                :root="orderPath(detail.kind, detail.order_id)" :revision="detail.historical ? detail.revision : undefined" />
               <div v-for="r in detail.unresolved_receipts" :key="r.request" class="result-summary">
                 {{ t("work.track.unresolvedItem", { step: detailStepLabels[r.step] || r.step }) }}
                 <code>{{ r.request }}</code>
@@ -1205,7 +1247,7 @@ function closeDetail() {
                 <span v-if="r.provenance === 'manual_verified'" class="tag">{{ t("work.track.provenanceManual") }}</span>
                 <EvidenceTime :item="r" />
                 <StepVerificationCard :verification="r.verification" />
-                <ArtifactPreview v-for="f in r.files" :key="f.sha256 + f.filename"
+                <ArtifactPreview v-for="f in (r.receipt_id ? [] : r.files)" :key="f.sha256 + f.filename"
                   :root="orderPath(detail.kind, detail.order_id)" :file="f"
                   :revision="detail.historical ? detail.revision : undefined" />
               </div>
@@ -1236,13 +1278,13 @@ function closeDetail() {
 
               <EvidenceTime :item="s" />
               <StepVerificationCard :verification="s.verification" />
-              <div v-if="s.evidence?.summary" class="archive-summary">
+              <div v-if="s.summary" class="archive-summary">
                 <small class="muted">{{ t("ledger.submittedSummary") }}</small>
-                <MarkdownText :source="String(s.evidence.summary)" />
+                <MarkdownText :source="String(s.summary)" />
               </div>
 
               <p
-                v-if="!s.evidence?.summary && !s.files?.length && s.state !== 'done' && s.state !== 'skipped'"
+                v-if="!s.summary && !s.files?.length && s.state !== 'done' && s.state !== 'skipped'"
                 class="muted"
                 style="margin: 8px 0 0; font-size: 12.5px"
               >
@@ -1250,6 +1292,10 @@ function closeDetail() {
               </p>
 
               <SubOrderTree v-if="s.sub_order" :child="s.sub_order" />
+              <ReceiptPanel :step="s" :root="orderPath(detail.kind, detail.order_id)"
+                :revision="detail.historical ? detail.revision : undefined" />
+              <p v-if="s.receipt_summary && !s.summary" class="archive-summary">{{ s.receipt_summary }}</p>
+              <p v-if="s.files?.length" class="muted">{{ s.label }} · {{ sourceLabel(s) }}</p>
               <div v-if="s.files?.length" class="archive-files">
                 <ArtifactPreview
                   v-for="f in s.files"
@@ -1371,7 +1417,7 @@ function closeDetail() {
 }
 .template-launch-card { cursor: pointer; }
 .template-launch-card .entity-head { align-items: start; }
-.template-launch-card .mini-rail-box { margin-top: auto; }
+.template-launch-card .lamp-rail-shell { margin-top: auto; }
 .tpl-hint {
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   margin: 0;
@@ -1752,7 +1798,7 @@ function closeDetail() {
 .entity-title { overflow-wrap: anywhere; }
 .template-launch-card .entity-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .launch-structure { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); font-size: 12px; margin: 12px 0; }
-.template-launch-card .entity-foot { margin-top: auto; }
+.template-launch-card .entity-foot { margin-top: 0; }
 @media(max-height: 500px) {
   .archive-mask .archive-modal .modal-head { padding-block: 6px; gap: 4px; }
   .archive-mask .archive-modal .modal-head :deep(.compact h3) { -webkit-line-clamp: 1; }
@@ -1767,6 +1813,7 @@ function closeDetail() {
 .archive-modal .archive-body { overflow: visible; grid-template-columns: minmax(0,1fr); padding-top: 12px; }
 .archive-body > *, .archive-files, .archive-files > *, .archive-info, .handoff input { min-width: 0; max-width: 100%; }
 .archive-info strong { font-size: 13px; color: var(--muted); }
+.handoff-summary { white-space: normal; margin: 6px 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
 .archive-info .result-summary, .archive-intent { white-space: normal; margin: 6px 0 0; font-size: 13px; }
 .archive-tabs { flex: none; flex-wrap: wrap; }
 .filter-tags { gap: 6px; flex-wrap: wrap; }

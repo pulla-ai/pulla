@@ -41,3 +41,8 @@ test("any_file accepts any real original file, rejects empty or generated_summar
   assert.deepEqual(missingFiles(["any_file"], [{ name: "PR261101-业务资料包.txt" }]), []);
   assert.equal(describeFiles(["any_file"], " 或 ", "、", "任意 1 份真实原件"), "任意 1 份真实原件");
 });
+
+test("a storage collision suffix cannot satisfy a second exact filename", () => {
+  const files = [{ name: "res.json" }, { name: "res-2.json", original_filename: "res.json" }];
+  assert.deepEqual(missingFiles(["res.json", "res-2.json"], files), ["res-2.json"]);
+});

@@ -22,6 +22,12 @@ class Delivery:
     uploads: dict[str, bytes] = field(default_factory=dict)
     kind: str | None = None
     revision: int | None = None
+    receipt_ids: list[str] | None = None
+    confirm_modified_receipt: bool = False
+    modification_note: str = ""
+    keep_open: bool = False
+    confirm_stale_receipt: bool = False
+    stale_receipt_note: str = ""
 
 
 @dataclass(frozen=True)

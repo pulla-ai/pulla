@@ -85,13 +85,14 @@ def _detect_windows_git_bash(env: dict[str, str]) -> str | None:
     explicit = env.get("CLAUDE_CODE_GIT_BASH_PATH")
     if explicit and Path(explicit).is_file():
         return explicit
-    for candidate in (
-        r"C:\Program Files\Git\bin\bash.exe",
-        r"C:\Program Files\Git\usr\bin\bash.exe",
-        r"C:\Program Files (x86)\Git\bin\bash.exe",
-    ):
-        if Path(candidate).is_file():
-            return candidate
+    home = Path(env.get("PULLA_HOME") or Path.home() / ".pulla")
+    for root in (Path(env.get("PROGRAMFILES", r"C:\Program Files")) / "Git",
+                 Path(env.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Git",
+                 Path(env.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "Programs/Git",
+                 home / "tools/git"):
+        for rel in ("bin/bash.exe", "usr/bin/bash.exe"):
+            if (root / rel).is_file():
+                return str(root / rel)
     git_bin = shutil.which("git", path=env.get("PATH") or env.get("Path"))
     if git_bin:
         root = Path(git_bin).resolve().parent.parent
@@ -115,7 +116,7 @@ def cli_environ(
     """
     env = curated_environ(parent)
     if os.name == "nt" and not env.get("CLAUDE_CODE_GIT_BASH_PATH"):
-        detected = _detect_windows_git_bash(env)
+        detected = _detect_windows_git_bash(os.environ if parent is None else parent)
         if detected:
             env["CLAUDE_CODE_GIT_BASH_PATH"] = detected
     env["CLAUDE_CONFIG_DIR"] = str(config_dir)

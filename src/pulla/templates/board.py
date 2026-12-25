@@ -34,6 +34,14 @@ def _sync_slot_capabilities(node: dict, caps: list[dict]) -> None:
         node["capabilities"] = clean
 
 
+def _discard_unused_handlers(body, removed):
+    used = {c.get("handler") for slot in body["slots"] for c in slot_capabilities(slot)}
+    for cap in removed:
+        name = cap.get("handler")
+        if name and name not in used:
+            (body.get("forged_handlers") or {}).pop(name, None)
+
+
 def _cap_handler_name(sid: str, lib_name: str, existing_caps: list[dict], *, replace: bool = False) -> str:
     if replace or not existing_caps:
         return "connector." + sid
@@ -67,12 +75,8 @@ def _binding_help(body, tool):
     params = [f"{f['name']}({f['type']})" for f in fields] or spec.get("parameters", [])
     opening = [f["name"] for f in body.get("opening_fields", []) if isinstance(f, dict) and f.get("name")]
     slots = [s["id"] for s in body["slots"]]
-    typed = bool(tool.get("connector_id")) or "param_schema" in spec or "spec" not in tool
-    sources = "scope(key=开单字段)、proposal(办理时填写)、const(value=固定值)、slot_files(slot=前序步骤 ID，仅文件或文本)"
-    if typed:
-        sources += "（类型化能力不支持 slot_data）"
-    else:
-        sources += "、slot_data(slot=前序步骤 ID)"
+    sources = ("scope(key=开单字段)、proposal(办理时填写)、const(value=固定值)、slot_files(slot,filename,handler)、"
+               "slot_data(slot,key,handler)。多能力前序步骤请指定 handler，文件参数不支持 slot_data")
     return (
         f"目标参数：{', '.join(params) or '无'}；必填：{', '.join(required) or '无'}。"
         f"可用来源：{sources}。开单字段：{', '.join(opening) or '无'}；草稿步骤 ID：{', '.join(slots) or '无'}。"
@@ -136,6 +140,7 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
             "visibility",
             "sources",
         }
+        previous_caps = [cap for s in body["slots"] for cap in slot_capabilities(s)]
         for key in allowed_top:
             if key in spec and (spec[key] is not None or key == "visibility"):
                 body[key] = spec[key]
@@ -146,6 +151,7 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
         slot_ids = [str(s["id"]) for s in slots]
         slot_confirm_ids = [str(s["id"]) for s in slots if s.get("confirm")]
         body["slots"] = slots
+        _discard_unused_handlers(body, previous_caps)
         routes = [r for r in (body.get("routes") or []) if isinstance(r, dict) and r.get("id")]
         if not routes and slot_ids:
             routes = [{"id": "standard", "label": "标准路线", "steps": slot_ids, "confirm": list(slot_confirm_ids)}]
@@ -233,12 +239,15 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
         )
         if not route:
             raise ValueError("路线不存在")
-        if sid not in route["steps"]:
+        if (old is None or "route" in args) and sid not in route["steps"]:
             route["steps"].append(sid)
         if "confirm" in args:
-            route["confirm"] = [s for s in route.get("confirm", []) if s != sid] + (
-                [sid] if args["confirm"] else []
-            )
+            targets = [route] if "route" in args else body["routes"]
+            for target in targets:
+                if sid in target["steps"]:
+                    target["confirm"] = [s for s in target.get("confirm", []) if s != sid] + (
+                        [sid] if args["confirm"] else []
+                    )
         if slot.get("stoppable"):
             body["goals"][sid] = slot.get("label", sid)
         if args.get("source"):
@@ -250,7 +259,9 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
         route["steps"] = args["steps"]
     elif name == "RemoveLamp":
         sid = args["step"]
+        removed = [c for s in body["slots"] if s["id"] == sid for c in slot_capabilities(s)]
         body["slots"] = [s for s in body["slots"] if s["id"] != sid]
+        _discard_unused_handlers(body, removed)
         for r in body["routes"]:
             r["steps"] = [s for s in r["steps"] if s != sid]
             r["confirm"] = [s for s in r.get("confirm", []) if s != sid]
@@ -313,8 +324,8 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
                     else:
                         updated_caps.append(new_cap)
                 _sync_slot_capabilities(node, updated_caps)
-                if not node.get("expected_files") or replace:
-                    node["expected_files"] = [tool["default_output_file"]]
+                if not node.get("expected_files"):
+                    node["expected_files"] = [tool.get("default_output_file") or "any_file"]
             else:
                 match_idx = (
                     next(
@@ -357,8 +368,10 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
                         else:
                             updated_caps.append(new_cap)
                     _sync_slot_capabilities(node, updated_caps)
-                    if tool.get("connector_id") and (not node.get("expected_files") or replace or not existing_caps):
-                        node["expected_files"] = [tool["default_output_file"]]
+                    if tool.get("connector_id") and not node.get("expected_files"):
+                        node["expected_files"] = [tool.get("default_output_file") or "any_file"]
+            if replace:
+                _discard_unused_handlers(body, existing_caps)
             result = templates.save_draft(actor, tid, body, base_revision=draft["draft_no"], editor=editor)
         except ValueError as exc:
             raise ValueError(f"{exc}。{_binding_help(body, tool)}") from exc
@@ -374,26 +387,20 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
         target_h = str(args.get("handler") or "").strip()
         target_ref = str(args.get("connector_tool") or args.get("capability_name") or "").strip()
         existing_caps = slot_capabilities(node)
-        kept = [
-            c for c in existing_caps
-            if not (
-                (target_h and c.get("handler") == target_h)
-                or (target_ref and (c.get("connector_tool") == target_ref or c.get("connector_tool", "").endswith("." + target_ref)))
-            )
-        ]
-        if len(kept) == len(existing_caps):
+        matched = [c for c in existing_caps
+                   if (not target_h or c.get("handler") == target_h)
+                   and (not target_ref or c.get("connector_tool") == target_ref
+                        or c.get("connector_tool", "").endswith("." + target_ref))]
+        if not matched or not (target_h or target_ref):
             raise ValueError("该步骤上找不到指定的绑定能力")
-        removed_handlers = {c.get("handler") for c in existing_caps} - {c.get("handler") for c in kept}
+        if len(matched) > 1:
+            choices = "、".join(f"{c.get('handler')} ({c.get('connector_tool')})" for c in matched)
+            raise ValueError(f"匹配到多个能力，请指定完整 handler 或 connector_tool：{choices}")
+        kept = [c for c in existing_caps if c is not matched[0]]
         _sync_slot_capabilities(node, kept)
         if not kept:
             node["kind"] = "delivery"
-        for h in removed_handlers:
-            if h and not any(
-                c.get("handler") == h
-                for s in body.get("slots", [])
-                for c in slot_capabilities(s)
-            ):
-                (body.get("forged_handlers") or {}).pop(h, None)
+        _discard_unused_handlers(body, matched)
     elif name == "DraftStarterSkill":
         body["starter_skill_draft"] = {"name": args["name"], "body": args["body"]}
         body["starter_skills"] = list(dict.fromkeys([*body.get("starter_skills", []), args["name"]]))

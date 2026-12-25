@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from receipt_support import adopt_web
 import time
 
 import pytest
@@ -43,6 +44,8 @@ def _open(client, sid, intent="排查样例", kind="issue_triage", **scope):
         )
     )
     view = _ok(client.post("/api/work/open", json={"session_id": sid, "card_id": card["id"]}))
+    if kind == "issue_triage":
+        view = adopt_web(client, view)
     return f"/api/work/{kind}/{view['order_id']}", view
 
 
@@ -84,7 +87,7 @@ def test_single_owner_in_progress_isolation_and_enterprise_archive_handoff(tmp_p
     assert alice.get("/api/work/collaborators").status_code == 404
 
     # Owner completes writeback -> archived to enterprise ledger where colleagues can inspect & continue cleanly.
-    done = _ok(alice.post(root + "/actions/writeback/submit", json={"token": prep["token"]}))
+    done = adopt_web(alice, adopt_web(alice, _ok(alice.post(root + "/actions/writeback/submit", json={"token": prep["token"]}))))
     assert done["goal_met"] is True
     wb_step = next(s for s in done["steps"] if s["id"] == "writeback")
     assert wb_step["confirmed_by"] == "alice"

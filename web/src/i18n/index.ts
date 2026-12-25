@@ -96,6 +96,6 @@ export function formatDateTime(value?: string | null, opts?: Intl.DateTimeFormat
   if (Number.isNaN(date.getTime())) return String(value);
   return date.toLocaleString(
     localeTag(),
-    opts || { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" },
+    { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", timeZoneName: "shortOffset", ...opts },
   );
 }

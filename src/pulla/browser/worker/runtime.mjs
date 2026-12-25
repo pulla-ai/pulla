@@ -78,11 +78,11 @@ After clicking a download link, call Browser(action="downloads", params:{wait:tr
 Wait for visible locators, URL, text, or load/domcontentloaded. Never wait for networkidle
 (SSE, long-poll, and some challenge pages never reach it and will hang). kind=type types keystrokes when fill does not trigger input handlers.
 Scroll with kind=scroll (direction/amount or into_view); press Enter/Escape may omit a target.
-kind=drag is a real pointer or HTML5 drag (element onto a drop target, slider/canvas pointer drag,
+kind=drag dispatches once. Use mode=dnd for HTML5, mode=pointer for a pointer drag (element onto a drop target, slider/canvas pointer drag,
 or file drop onto a dropzone — not only <input type=file>). kind=zoom is ctrl+wheel over an element
 or page zoom (keyboard/CDP). kind=pip enters or exits picture-in-picture. double_click, right_click
 and wheel are first-class pointer actions. Batch them in params.actions. Results include positions,
-scale or pip state and a verified flag only when the page itself shows a change; do not claim
+scale or pip state. observed_change compares sampled element and viewport state only. Do not claim
 success from the Playwright call alone.
 Screenshots are visual evidence; refs belong to the latest observation of that tab. Files go to workspace/download.
 Alert/confirm/prompt dialogs are auto-dismissed so the page does not freeze; beforeunload is accepted
@@ -195,15 +195,17 @@ export class BrowserRuntime {
     if (!executable) throw new Error('No Chrome executable is configured for the harness browser.')
     const env = { ...process.env, ...(this.config.env || {}) }
     const canUnshare = process.platform === 'linux' ? await probeUserNamespace() : undefined
-    const sandbox = resolveChromeSandbox({ platform: process.platform, env, canUnshare })
+    const sandbox = process.platform === 'darwin' && this.config.args?.includes('--no-sandbox')
+      ? { enabled: false, reason: 'macOS account Seatbelt active' }
+      : resolveChromeSandbox({ platform: process.platform, env, canUnshare })
     const environment = resolveLaunchEnvironment(this.config, {
       chromeVersion: await detectChromeVersion(executable),
       platform: process.platform,
       arch: process.arch,
       sandbox,
     })
-    // Launch official Chrome (or the host's bundled Chrome for Testing) as a
-    // desktop process, then attach over CDP. Do not use Playwright's locale or
+    // Local workers use a private CDP pipe. Docker workers attach to a
+    // container-local CDP endpoint. Do not use Playwright's locale or
     // userAgent options: locale collapses navigator.languages, and a forged UA
     // would replace the official brands. Language comes from --lang/--accept-lang
     // and process env; timezone comes from TZ.
@@ -215,8 +217,10 @@ export class BrowserRuntime {
         profile,
         headless,
         environment,
-        proxy: this.config.proxy,
-        extraArgs: this.config.args || [],
+        chromium: this.config.pipe ? this.driver.chromium : undefined,
+        proxy: env.PULLA_ACCOUNT_PROXY || this.config.proxy,
+        extraArgs: [...(this.config.args || []), ...(env.PULLA_ACCOUNT_PROXY
+          ? ['--proxy-bypass-list=<-loopback>', '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'] : [])],
         env: chromeProcessEnv(env, environment),
         timeout,
       })
@@ -225,13 +229,13 @@ export class BrowserRuntime {
         executable: launched.executable,
         cdpUrl: launched.cdpUrl,
         sandbox: launched.sandbox,
-        mode: 'desktop-cdp',
+        mode: launched.context ? 'desktop-pipe' : 'desktop-cdp',
         extension: launched.extension,
       }
-      this.browser = await this.driver.chromium.connectOverCDP(launched.cdpUrl, {
+      this.browser = launched.context?.browser() || await this.driver.chromium.connectOverCDP(launched.cdpUrl, {
         timeout: Math.min(timeout, 15_000),
       })
-      this.context = this.browser.contexts()[0] || await this.browser.newContext({ acceptDownloads: true })
+      this.context = launched.context || this.browser.contexts()[0] || await this.browser.newContext({ acceptDownloads: true })
       this.context.setDefaultTimeout(15000)
       this.context.setDefaultNavigationTimeout(30000)
       // Only forward caller-supplied extra headers; Chrome already sends the
@@ -553,20 +557,11 @@ export class BrowserRuntime {
     } catch (error) { throw this.fail(error, page) }
   }
   async locatorIn(frame, params) {
-    if (params.role) {
-      if (params.exact === true) return frame.getByRole(params.role, { name: params.name, exact: true })
-      const exact = frame.getByRole(params.role, { name: params.name, exact: true })
-      try { if (params.name && await exact.count()) return exact } catch { /* Fall through to substring. */ }
-      return frame.getByRole(params.role, { name: params.name, exact: false })
-    }
-    if (params.label) {
-      if (params.exact === true) return frame.getByLabel(params.label, { exact: true })
-      const exact = frame.getByLabel(params.label, { exact: true })
-      try { if (await exact.count()) return exact } catch { /* Fall through to substring. */ }
-      return frame.getByLabel(params.label, { exact: false })
-    }
+    const exact = params.exact !== false
+    if (params.role) return frame.getByRole(params.role, { name: params.name, exact })
+    if (params.label) return frame.getByLabel(params.label, { exact })
     if (params.selector) return frame.locator(params.selector)
-    if (params.text) return frame.getByText(params.text, { exact: !!params.exact })
+    if (params.text) return frame.getByText(params.text, { exact })
   }
   async resolveTarget(page, params) {
     if (params.ref) {
@@ -590,14 +585,16 @@ export class BrowserRuntime {
       throw new Error('Provide an observed ref, role/name, label or selector.')
     }
     const frames = params.frame !== undefined ? [this.frameAt(page, params.frame)] : page.frames()
+    const hits = []
     for (const [offset, frame] of frames.entries()) {
       const locator = await this.locatorIn(frame, params)
-      if (!locator) continue
-      try {
-        if (await locator.count()) {
-          return { target: locator, frame, frameIndex: params.frame !== undefined ? params.frame : page.frames().indexOf(frame) ?? offset }
-        }
-      } catch { /* Skip unreadable frames. */ }
+      const count = await locator.count()
+      if (count) hits.push({ target: locator, frame, frameIndex: params.frame ?? offset, count })
+    }
+    if (hits.length === 1 && hits[0].count === 1) return hits[0]
+    if (hits.length) {
+      const choices = hits.map(({ frameIndex, count }) => ({ frame: frameIndex, count }))
+      throw new Error('Ambiguous element. Specify an observed ref or frame and unique target. Matches: ' + JSON.stringify(choices))
     }
     throw new Error(`Element was not found. Frames: ${JSON.stringify(this.frameList(page))}`)
   }
@@ -711,16 +708,9 @@ export class BrowserRuntime {
         })))
       } catch { /* Detached mid-action. */ }
     }
-    const result = await page.evaluate(() => {
-      const el = document.getElementById('result') || document.querySelector('output, [data-result], [data-drop-result], [data-zoom]')
-      if (!el) return { scroll: { x: window.scrollX, y: window.scrollY } }
-      return {
-        id: el.id || 'result',
-        text: (el.innerText || el.textContent || '').slice(0, 400),
-        value: 'value' in el ? String(el.value) : undefined,
-        scroll: { x: window.scrollX, y: window.scrollY },
-      }
-    }).catch(() => null)
+    const result = await page.evaluate(() => ({
+      scroll: { x: window.scrollX, y: window.scrollY },
+    })).catch(() => null)
     return { result, elements }
   }
   changed(before, after) { return JSON.stringify(before) !== JSON.stringify(after) }
@@ -800,31 +790,26 @@ export class BrowserRuntime {
       const before = await this.signals(page, [zone])
       const names = await this.dropFilesOn(page, zone, params.files, point)
       const after = await this.signals(page, [zone])
-      const verified = this.changed(before, after)
-      if (!verified) throw new Error(`Files were dispatched onto the dropzone (${names.join(', ')}) but the page did not record a drop. This is not a success.`)
-      return { kind: 'drag', mode: 'files', files: names, start: point, end: point, target: after.elements[0] || null, observed: after.result, verified }
+      const observedChange = this.changed(before, after)
+      return { kind: 'drag', mode: 'files', files: names, start: point, end: point, target: after.elements[0] || null,
+        dispatched: true, observed: after.result, observed_change: observedChange,
+        note: 'Drop events dispatched once. Check the page or upload response before deciding whether to retry.' }
     }
     const start = await this.pointOf(source, params.from_offset, params.from)
     let end = await this.pointOf(drop, params.to_offset, params.to)
     if (!end && source && params.to_offset) end = await this.pointOf(source, params.to_offset)
     if (!start || !end) throw new Error('drag needs a source and a destination (element, to/from offsets, or page coordinates).')
-    const isRange = source && await source.evaluate((el) => el.tagName === 'INPUT' && el.type === 'range').catch(() => false)
-    const draggable = source && await source.evaluate((el) => el.draggable || el.getAttribute('draggable') === 'true').catch(() => false)
-    let mode = params.mode || (isRange || (!drop && params.to_offset) ? 'pointer' : (draggable || drop ? 'dnd' : 'pointer'))
+    const mode = params.mode || (drop ? 'dnd' : 'pointer')
     const before = await this.signals(page, [source, drop])
-    await this.pointerDrag(page, start, end, params.steps)
-    let after = await this.signals(page, [source, drop])
-    let via = 'pointer'
-    if (mode === 'dnd' && !this.changed(before, after) && source) {
-      await this.html5Drag(page, source, drop, start, end)
-      after = await this.signals(page, [source, drop])
-      via = 'dnd'
-    }
-    const verified = this.changed(before, after)
-    const note = verified ? 'Page state changed after the drag.' : 'Drag finished but no page-visible change was detected; inspect the target. A Playwright call alone is not proof of success.'
-    return { kind: 'drag', mode, via, start: { x: start.x, y: start.y }, end: { x: end.x, y: end.y },
+    if (mode === 'dnd') await this.html5Drag(page, source, drop, start, end)
+    else if (mode === 'pointer') await this.pointerDrag(page, start, end, params.steps)
+    else throw new Error('Select drag mode pointer or dnd.')
+    const after = await this.signals(page, [source, drop])
+    const observedChange = this.changed(before, after)
+    const note = observedChange ? 'Page state changed after the drag.' : 'Drag finished but no page-visible change was detected; inspect the target. A Playwright call alone is not proof of success.'
+    return { kind: 'drag', mode, via: mode, dispatched: true, start: { x: start.x, y: start.y }, end: { x: end.x, y: end.y },
       source: after.elements[0] || null, target: after.elements[1] || after.elements[0] || null,
-      observed: after.result, verified, note }
+      observed: after.result, observed_change: observedChange, note }
   }
   async sessionCdp(page) {
     this.cdpSessions ||= new WeakMap()
@@ -849,7 +834,6 @@ export class BrowserRuntime {
       visualViewport: window.visualViewport?.scale,
       devicePixelRatio: window.devicePixelRatio,
       zoom: document.body.style.zoom || getComputedStyle(document.body).zoom,
-      result: document.getElementById('result')?.innerText || undefined,
     }))
     let cdpScale
     try { cdpScale = (await (await this.sessionCdp(page)).send('Page.getLayoutMetrics')).visualViewport?.scale } catch { /* No CDP scale. */ }
@@ -866,7 +850,7 @@ export class BrowserRuntime {
       await (await this.sessionCdp(page)).send('Emulation.setPageScaleFactor', { pageScaleFactor: Number(params.level) })
       const after = await this.readScale(page, target)
       return { kind: 'zoom', mode: 'pinch', pinch: false, via: 'cdp-page-scale', before, scale: after,
-        verified: this.changed(before, after),
+        dispatched: true, observed_change: this.changed(before, after),
         note: 'Two-finger pinch gestures are not reliably emulated; applied CDP page scale instead of faking a pinch.' }
     }
     let via
@@ -889,18 +873,12 @@ export class BrowserRuntime {
         await page.keyboard.press(key)
         await page.keyboard.up(modifier)
         via = 'keyboard'
-        const mid = await this.readScale(page, target)
-        if (!this.changed(before, mid) && params.level == null) {
-          const factor = key === 'Digit0' ? 1 : key === 'Minus' ? Math.max(0.5, (before.cdpScale || before.visualViewport || 1) * 0.8) : (before.cdpScale || before.visualViewport || 1) * 1.25
-          await (await this.sessionCdp(page)).send('Emulation.setPageScaleFactor', { pageScaleFactor: factor })
-          via = 'cdp-page-scale'
-        }
       }
     }
     const after = await this.readScale(page, target)
-    const verified = this.changed(before, after)
-    return { kind: 'zoom', mode, via, before, scale: after, verified,
-      note: verified ? 'Scale changed after zoom input.' : 'Zoom input was dispatched but no scale change was readable; inspect the visible page. Never waits for networkidle.' }
+    const observedChange = this.changed(before, after)
+    return { kind: 'zoom', mode, via, before, scale: after, dispatched: true, observed_change: observedChange,
+      note: observedChange ? 'Observed state changed after zoom input.' : 'Zoom input was dispatched but no scale change was readable; inspect the visible page. Never waits for networkidle.' }
   }
   async pipState(page) {
     return boundedRead(() => page.evaluate(() => {
@@ -939,93 +917,29 @@ export class BrowserRuntime {
       throw new Error(`页面脚本超过 ${timeout / 1000} 秒，已关闭该标签页以停止执行；浏览器仍可用，但此页未保存的表单已丢失。请重新打开所需页面。网络诊断优先用 pulla-netcheck；页面内 fetch 必须加 AbortSignal.timeout(5000)，不要串行探测多个站点。`)
     } finally { clearTimeout(timer) }
   }
-  async findPipControl(page, params) {
-    const name = /picture[- ]?in[- ]?picture|画中画|迷你播放|^pip$/i
-    if (params.role || params.name || params.label) {
-      const named = await this.locatorIn(params.frame !== undefined ? this.frameAt(page, params.frame) : page, params.role || params.label ? params : { role: 'button', name: params.name })
-      if (named && await named.count()) return named
-    }
-    const button = page.getByRole('button', { name })
-    if (await button.count()) return button.first()
-    return null
-  }
-  async requestPip(page, video) {
-    await video.evaluate((el) => { el.muted = true; return el.play().catch(() => {}) })
-    await video.evaluate((el) => {
-      el.dataset.pipResult = ''
-      el.addEventListener('click', () => {
-        el.requestPictureInPicture()
-          .then(() => { el.dataset.pipResult = 'ok' })
-          .catch((error) => { el.dataset.pipResult = `${error.name}:${error.message}` })
-      }, { once: true })
-    })
-    await video.click({ force: true })
-    const gestured = await video.evaluate((el) => new Promise((resolve) => {
-      const started = Date.now()
-      const tick = () => {
-        if (el.dataset.pipResult || Date.now() - started > 2000) resolve(el.dataset.pipResult)
-        else setTimeout(tick, 20)
-      }
-      tick()
-    }))
-    if (gestured === 'ok') return { via: 'gesture' }
-    const direct = await video.evaluate(async (el) => {
-      if (!document.pictureInPictureEnabled) return { error: 'Picture-in-picture is not enabled in this browser.', name: 'NotSupportedError' }
-      try { await el.requestPictureInPicture(); return { ok: true } }
-      catch (error) { return { error: error.message, name: error.name } }
-    })
-    if (!direct.ok) {
-      throw new Error(`Picture-in-picture was blocked (${direct.name || gestured || 'Error'}): ${direct.error || gestured}. This is not a success.`)
-    }
-    return { via: 'requestPictureInPicture' }
-  }
   async applyPip(page, target, params) {
     const op = params.exit || params.action === 'exit' || params.state === 'exit' || params.pip === 'exit' ? 'exit'
       : (params.action === 'status' || params.state === 'status' ? 'status' : 'enter')
-    if (op === 'status') return { kind: 'pip', action: 'status', pip: await this.pipState(page), verified: true }
-    if (op === 'exit') {
-      const control = target || await this.findPipControl(page, params)
-      if (control) await control.click({ timeout: 2000, noWaitAfter: true }).catch(() => {})
-      for (let i = 0; i < 10 && (await this.pipState(page)).active; i++) await page.waitForTimeout(50)
-      const afterClick = await this.pipState(page)
-      if (!afterClick.active) return { kind: 'pip', action: 'exit', via: control ? 'control' : 'already-exited', pip: afterClick, verified: true }
-      const exited = await page.evaluate(async () => {
-        if (!document.pictureInPictureElement) return { ok: true, via: 'already-exited' }
-        try {
-          const result = await Promise.race([
-            document.exitPictureInPicture().then(() => ({ ok: true, via: 'exitPictureInPicture' })),
-            new Promise((resolve) => setTimeout(() => resolve({ ok: false, name: 'TimeoutError', error: 'exitPictureInPicture timed out' }), 2000)),
-          ])
-          return result
-        } catch (error) { return { ok: false, error: error.message, name: error.name } }
-      })
-      for (let i = 0; i < 10 && (await this.pipState(page)).active; i++) await page.waitForTimeout(50)
-      const pip = await this.pipState(page)
-      if (pip.active) throw new Error(`Picture-in-picture is still active (${exited.name || 'Error'}: ${exited.error || 'exit did not take effect'}). This is not a success.`)
-      return { kind: 'pip', action: 'exit', via: exited.via, pip, verified: true }
+    const before = await this.pipState(page)
+    if (op === 'status' || before.active === (op === 'enter')) {
+      return { kind: 'pip', action: op, pip: before, dispatched: false, verified: true }
     }
-    const already = await this.pipState(page)
-    if (already.active) return { kind: 'pip', action: 'enter', via: 'already-active', pip: already, verified: true }
-    const control = await this.findPipControl(page, params)
-    const looksLikeControl = control && (!target || control === target || params.role === 'button' || /pip|picture|画中画/i.test(params.name || params.label || ''))
+    const scope = params.frame !== undefined ? this.frameAt(page, params.frame) : page
+    const control = target && await target.evaluate((el) => el.tagName !== 'VIDEO')
+    let via
     if (control) {
-      await control.click()
-      const pip = await this.pipState(page)
-      if (pip.active) return { kind: 'pip', action: 'enter', via: 'control', pip, verified: true }
+      await target.click({ timeout: 2000, noWaitAfter: true })
+      via = 'control'
+    } else if (op === 'exit') {
+      await boundedRead(() => scope.evaluate(() => document.exitPictureInPicture()))
+      via = 'exitPictureInPicture'
+    } else {
+      const video = target || scope.locator('video')
+      await boundedRead(() => video.evaluate(async (el) => { await el.requestPictureInPicture() }))
+      via = 'requestPictureInPicture'
     }
-    let video = target
-    if (!video || await video.evaluate((el) => el.tagName !== 'VIDEO').catch(() => true)) {
-      const found = (params.frame !== undefined ? this.frameAt(page, params.frame) : page).locator('video').first()
-      if (await found.count()) video = found
-    }
-    if (!video) throw new Error('No video element or picture-in-picture control was found. This is not a success.')
-    const via = await this.requestPip(page, video)
     const pip = await this.pipState(page)
-    if (!pip.active) {
-      const reason = pip.enabled === false ? 'Picture-in-picture is not enabled in this browser.' : 'The video did not enter picture-in-picture after a user-gesture request.'
-      throw new Error(`${reason} This is not a success.`)
-    }
-    return { kind: 'pip', action: 'enter', ...via, pip, verified: true }
+    return { kind: 'pip', action: op, via, pip, dispatched: true, verified: pip.active === (op === 'enter') }
   }
   async applyWheel(page, target, params) {
     const before = await this.signals(page, [target])
@@ -1034,7 +948,7 @@ export class BrowserRuntime {
     const dy = params.delta ?? params.amount ?? (params.direction === 'up' ? -120 : 120)
     await page.mouse.wheel(Number(params.x) || 0, Number(dy))
     const after = await this.signals(page, [target])
-    return { kind: 'wheel', delta: { x: Number(params.x) || 0, y: Number(dy) }, observed: after.result, verified: this.changed(before, after),
+    return { kind: 'wheel', delta: { x: Number(params.x) || 0, y: Number(dy) }, observed: after.result, dispatched: true, observed_change: this.changed(before, after),
       note: this.changed(before, after) ? 'Scroll position or page text changed after the wheel.' : 'Wheel event was dispatched without a readable scroll change; inspect the visible page.' }
   }
 
@@ -1045,7 +959,14 @@ export class BrowserRuntime {
       const steps = []
       for (let i = 0; i < params.actions.length; i++) {
         const step = { tab: params.tab, frame: params.frame, ...params.actions[i] }
-        try { steps.push(await this.actOne(page, step)) }
+        try {
+          const result = await this.actOne(page, step)
+          steps.push(result)
+          if (result.wait_completed === false) {
+            return { dispatched: true, steps, url: page.url(), wait_completed: false,
+              wait_error: result.wait_error, remaining: params.actions.length - steps.length }
+          }
+        }
         catch (error) {
           throw new Error(`Batch action ${i + 1}/${params.actions.length} failed (${step.kind || 'click'}): ${error.message}`
             + (steps.length ? `\nprior_steps: ${JSON.stringify(steps)}` : ''))
@@ -1104,11 +1025,18 @@ export class BrowserRuntime {
       else throw new Error('Unknown action kind. Use BrowserExecute for other native Playwright operations.')
       if (beforeSignals) {
         const after = await this.signals(page, [target])
-        const verified = this.changed(beforeSignals, after)
-        detail = { ...detail, observed: after.result, verified,
-          note: verified ? 'Page state changed after the pointer action.' : 'Pointer action dispatched; inspect the visible result. A Playwright call alone is not proof.' }
+        const observedChange = this.changed(beforeSignals, after)
+        detail = { ...detail, observed: after.result, dispatched: true, observed_change: observedChange,
+          note: observedChange ? 'Page state changed after the pointer action.' : 'Pointer action dispatched; inspect the visible result. A Playwright call alone is not proof.' }
       }
-      if (params.wait_for) await this.waitFor(page, { ...params, selector: params.wait_for, url: undefined, text: undefined, waitUntil: undefined, load: undefined })
+      if (params.wait_for) {
+        try {
+          await this.waitFor(page, { ...params, selector: params.wait_for, url: undefined, text: undefined, waitUntil: undefined, load: undefined })
+        } catch (error) {
+          detail.wait_error = error.message
+          detail.wait_completed = false
+        }
+      }
       const effects = (action === 'click' || action === 'press' || action === 'double_click' || action === 'dblclick') ? {
         navigated: page.url() !== beforeUrl,
         new_tabs: [...this.tabs.keys()].filter((id) => !beforeTabs.includes(id)),
@@ -1132,6 +1060,18 @@ export class BrowserRuntime {
   async preview(params = {}) {
     if (!this.context && !params.start) return { started: false, control: this.control, reason: this.reason }
     const page = await this.page(params.tab)
+    // Fit the pane without stretching the frame. Keep desktop layouts readable
+    // on a narrow split and cap the number of pixels encoded on each poll.
+    const w = Number(params.width), h = Number(params.height)
+    if (Number.isFinite(w) && Number.isFinite(h) && w >= 1 && h >= 1) {
+      const scale = Math.min(Math.max(1, 960 / w), 1600 / Math.max(w, h))
+      const width = Math.max(1, Math.round(w * scale))
+      const height = Math.max(1, Math.round(h * scale))
+      const current = page.viewportSize()
+      if (current?.width !== width || current?.height !== height) {
+        await page.setViewportSize({ width, height })
+      }
+    }
     const quality = Math.min(Math.max(Number(params.quality) || 60, 20), 90)
     const image = await page.screenshot({ type: 'jpeg', quality, scale: 'css', timeout: 8000, animations: 'disabled', caret: 'initial' })
     const tab = this.idOf(page)
@@ -1220,7 +1160,7 @@ export class BrowserRuntime {
         if (size > 0 && size <= 32768 && !headers['content-encoding'] && headers['content-type']?.includes('json')) {
           try { metadata.response_schema = contractShape(await boundedRead(() => item.response.json())) } catch { /* unavailable body */ }
         }
-        return { ...metadata, status: item.status, response_type: (headers['content-type'] || '').split(';')[0] }
+        return { ...metadata, structure_only: true, sample_only: true, status: item.status, response_type: (headers['content-type'] || '').split(';')[0] }
       }
       return { url: item.url, status: item.status, ...(await this.limit(await boundedRead(() => item.response.text(), 5000), p.limit, 'network-response')) }
     }

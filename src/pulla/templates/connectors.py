@@ -9,6 +9,7 @@ from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
+from pulla.templates.forge import trial_passed
 from pulla.templates.store import now
 from pulla.work import parameters
 from pulla.work.connector_policy import reject_literals, transport_url
@@ -142,7 +143,7 @@ def capability(system, body):
     local = str(body.get("name") or "").removeprefix(system["slug"] + ".")
     if not SLOT_NAME.fullmatch(local):
         raise ValueError("请填写系统内唯一的英文能力标识")
-    output = require_files([body.get("default_output_file")], body.get("title") or local)[0]
+    output = require_files([body.get("default_output_file") or "any_file"], body.get("title") or local)[0]
     raw = body.get("spec")
     if not isinstance(raw, dict):
         raise ValueError("请填写能力实现")
@@ -176,14 +177,9 @@ def capability(system, body):
     return item
 
 
-_TEST_SLUG = re.compile(r"(?:^|[-_])(?:r\d+b\d+|errprobe\d*|testprobe\d*)(?:$|[-_])", re.I)
-
-
 def _directory_rows(db, where="", args=()):
     rows = db.execute("SELECT id,slug,name FROM enterprise_connector" + where + " ORDER BY name,id", args)
-    systems = [{**dict(row), "test_system": bool(_TEST_SLUG.search(row["slug"]))} for row in rows]
-    # Stable partition before pagination keeps named production systems together.
-    return sorted(systems, key=lambda system: system["test_system"])
+    return [dict(row) for row in rows]
 
 
 class Connectors:
@@ -230,21 +226,25 @@ class Connectors:
     def list(self, offset=0, limit=100, q=""):
         with self.store.tx(False) as db:
             systems = []
-            where = " WHERE LOWER(name) LIKE ? OR LOWER(slug) LIKE ?"
-            args = ("%" + q.lower() + "%",) * 2
+            where = """ WHERE LOWER(name) LIKE ? OR LOWER(slug) LIKE ? OR LOWER(description) LIKE ?
+                       OR EXISTS (SELECT 1 FROM sealed_library t WHERE t.connector_id=enterprise_connector.id
+                       AND (LOWER(t.name) LIKE ? OR LOWER(t.title) LIKE ? OR LOWER(t.description) LIKE ?))"""
+            args = ("%" + q.lower() + "%",) * 6
             rows = _directory_rows(db, where, args)
             total = len(rows)
             for row in rows[offset:offset + limit]:
                 cid = row["id"]
                 item = self._system(db, cid)
                 tools = self.tools(db, connector_id=cid)
-                systems.append({**item, "test_system": row["test_system"], "capability_count": len(tools), "verified_count": sum(bool(t["verified_at"]) for t in tools),
+                systems.append({**item, "capability_count": len(tools), "verified_count": sum(bool(t["verified_at"]) for t in tools),
+                                "matches": [t["title"] or t["name"] for t in tools if q and q.lower() in
+                                            " ".join((t["name"], t["title"], t["description"])).lower()],
                                 "credentials": self._status(item)})
             return {"personal_credentials": True, "total": total, "more": offset + limit < total, "connectors": systems, "ungrouped": self.store.list_library_tools(db, connector_id="")}
 
     @staticmethod
     def public_tool(item):
-        return {k: item[k] for k in ("name", "title", "description", "kind", "param_schema", "default_output_file", "verified_at")}
+        return {k: item[k] for k in ("name", "title", "description", "kind", "param_schema", "default_output_file", "verified_at", "http_status")}
 
     def design_tools(self):
         with self.store.tx(False) as db:
@@ -311,6 +311,19 @@ class Connectors:
         self.forge.secrets.seal_existing_work_slot(item["credential_slot"])
         return cid
 
+    @staticmethod
+    def recheck_credentials(db, slot, keys):
+        # Some systems share a credential slot but declare different fields.
+        affected = []
+        for cid, raw in db.execute("SELECT id,credential_fields FROM enterprise_connector WHERE credential_slot=?", (slot,)).fetchall():
+            fields = json.loads(raw)
+            if not set(fields).intersection(keys):
+                continue
+            affected.extend(row[0] for row in db.execute(
+                "SELECT name FROM sealed_library WHERE connector_id=? AND verified_at<>'' ORDER BY name", (cid,)))
+            db.execute("UPDATE sealed_library SET verified_at='', verified_snapshot='', http_status=NULL WHERE connector_id=?", (cid,))
+        return affected
+
     def save_system(self, actor, body, cid=None):
         with self.store.tx() as db:
             old = self._system(db, cid) if cid else {}
@@ -335,14 +348,14 @@ class Connectors:
                 self.forge.secrets.seal_existing_work_slot(item["credential_slot"])
                 prod_retargeted = bool(old["base_url_prod"]) and old["base_url_prod"] != item["base_url_prod"]
                 if prod_retargeted or any(old[k] != item[k] for k in META if k not in {"name", "description", "base_url_prod"}):
-                    db.execute("UPDATE sealed_library SET verified_at='' WHERE connector_id=?", (cid,))
+                    db.execute("UPDATE sealed_library SET verified_at='', http_status=NULL WHERE connector_id=?", (cid,))
             else:
                 cid = self._insert(db, actor, item)
             for env, fields in credentials.items():
-                changed = update_values(self.forge.secrets, slot_key(env, item["credential_slot"]), fields)
-                if changed and env == "test":
-                    db.execute("""UPDATE sealed_library SET verified_at='' WHERE connector_id IN
-                                  (SELECT id FROM enterprise_connector WHERE credential_slot=?)""", (item["credential_slot"],))
+                key = slot_key(env, item["credential_slot"])
+                previous = self.forge.secrets.get_json(key) or {}
+                if update_values(self.forge.secrets, key, fields) and env == "test":
+                    self.recheck_credentials(db, item["credential_slot"], [k for k, v in fields.items() if previous.get(k) != v])
         return self.get(cid)
 
     def delete(self, cid, name=None):
@@ -385,7 +398,7 @@ class Connectors:
             self.store.delete_library_tool(db, move_from)
         self.store.upsert_library_tool(db, actor, cap["name"], title=cap["title"], description=cap["description"],
                                        spec=spec)
-        db.execute("""UPDATE sealed_library SET connector_id=?, param_schema=?, default_output_file=?, verified_at=''
+        db.execute("""UPDATE sealed_library SET connector_id=?, param_schema=?, default_output_file=?, verified_at='', verified_snapshot='', http_status=NULL
                       WHERE name=?""", (system["id"], pack(cap["param_schema"]), cap["default_output_file"], cap["name"]))
         return self.store.get_library_tool(db, cap["name"])
 
@@ -428,19 +441,22 @@ class Connectors:
             result = self.forge.run_sample(spec, {"proposal": values}, snapshots, request_log=requests, diagnostics=diagnostics, actor=actor)
         except ValueError:
             # A slow failing trial must not clear a newer successful verification.
-            if tool["verified_at"]:
-                with self.store.tx() as db:
-                    db.execute("""UPDATE sealed_library SET verified_at='', verified_snapshot='' WHERE connector_id=? AND name=?
-                                  AND updated_at=? AND verified_at=?""", (cid, tool["name"], tool["updated_at"], tool["verified_at"]))
+            with self.store.tx() as db:
+                db.execute("""UPDATE sealed_library SET verified_at='', verified_snapshot='', http_status=NULL
+                              WHERE connector_id=? AND name=? AND updated_at=? AND verified_at=?""",
+                           (cid, tool["name"], tool["updated_at"], tool["verified_at"]))
             raise
         with self.store.tx() as db:
             current, row = self._compiled(db, cid, name)
             if (current != spec or row["updated_at"] != tool["updated_at"] or self.forge.snapshots(spec) != snapshots
                     or credentials != handler.credentials(actor=actor)):
                 raise Conflict("能力已更新，请重新试跑")
-            stamp = now()
-            db.execute("UPDATE sealed_library SET verified_at=?, verified_snapshot=? WHERE name=?", (stamp, fingerprint(snapshots), row["name"]))
-        return {"ok": True, "verified_at": stamp, "request_preview": requests, **diagnostics, "result": result}
+            status = diagnostics.get("http_status")
+            reusable = trial_passed(spec, result, diagnostics)
+            stamp = now() if reusable else ""
+            db.execute("UPDATE sealed_library SET verified_at=?, verified_snapshot=?, http_status=? WHERE name=?",
+                       (stamp, fingerprint(snapshots) if reusable else "", status, row["name"]))
+        return {"ok": True, "passed": reusable, "verified_at": stamp, "request_preview": requests, **diagnostics, "result": result}
 
     def batch_save_caps(self, actor, cid, items, *, test_readonly=False):
         """Save multiple capabilities for one connector in a single call, optionally testing no-required-param captures."""
@@ -466,14 +482,14 @@ class Connectors:
                     has_req = any(f.get("required") for f in (pub.get("param_schema") or []))
                     if not has_req:
                         try:
-                            trial = self.test(cid, pub["name"], {}, actor=actor)
+                            trial = self.test(cid, pub["name"], {}, actor=actor, requests=[], diagnostics={})
                             pub["verified_at"] = trial.get("verified_at", "")
                         except ValueError as exc:
                             trial = {"ok": False, "error": str(exc)}
                 saved_items.append({"name": pub["name"], "title": pub["title"], "kind": pub["kind"],
                                     "driver": pub.get("driver") or saved.get("driver") or "",
                                     "verified_at": pub.get("verified_at") or "",
-                                    **({"test": {"ok": trial.get("ok", True), "error": trial.get("error", "")}} if trial is not None else {})})
+                                    **({"test": trial} if trial is not None else {})})
             except ValueError as exc:
                 failed_items.append({"name": local_name, "error": str(exc)})
         return {
@@ -583,25 +599,13 @@ class Connectors:
             }
             compiled = compile_spec(system, temp_cap)
             result = self.forge.run_sample(compiled, {"proposal": args}, {}, request_log=requests, diagnostics=diagnostics, actor=actor)
-        # Keep probe output compact so huge API payloads never blow the agent tool window.
-        preview = json.dumps(result, ensure_ascii=False)
-        truncated = len(preview) > 12000
-        if truncated:
-            summary = {
-                "truncated": True,
-                "total_chars": len(preview),
-                "top_keys": list(result.keys())[:30] if isinstance(result, dict) else [],
-                "sample": preview[:12000] + "…",
-            }
-        else:
-            summary = result
         return {
             "ok": True,
             "mode": mode,
             "ephemeral": True,
             "request_preview": requests,
             **diagnostics,
-            "result": summary,
+            "result": result,
         }
 
     def export(self, cid):

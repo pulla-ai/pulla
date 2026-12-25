@@ -1,4 +1,5 @@
 """Objective file declarations; content and format choices belong to the author."""
+import re
 from pathlib import PurePosixPath
 
 ANY_FILE = "any_file"
@@ -36,10 +37,16 @@ def _valid_part(value):
     if not value or value in {"*", "*.*", ".*", ".", ".."} or any(c in value for c in "/\\"):
         return False
     suffix = value[2:] if value.startswith("*.") else value[1:] if value.startswith(".") else value
-    return bool(suffix.strip(".")) and not any(c in suffix for c in "*?[]")
+    return bool(suffix.strip(".")) and not any(c in suffix for c in "*?[]{}<>")
 
 
-def require_files(values, label):
+def require_files(values, label, *, published=False):
+    if published and isinstance(values, (list, tuple)):
+        fixed = [re.sub(r"\{[^{}\/]+\}", "id", v) if isinstance(v, str) else v for v in values]
+        if fixed != list(values) and all(valid_declaration(v) for v in fixed):
+            return tuple(v.strip() for v in values)
+    if isinstance(values, (list, tuple)) and any(isinstance(v, str) and re.search(r"[{}<>]", v) for v in values):
+        raise ValueError("文件名声明不能包含 {...} 或 <...> 占位符，请使用固定文件名 precheck.json、格式后缀 *.json 或 any_file")
     if not isinstance(values, (list, tuple)) or not values or not all(valid_declaration(v) for v in values):
         raise ValueError(
             f"节点「{label}」必须指定至少一个合法文件名或文件格式后缀（或 any_file），如 report、report.json 或 *.md"
@@ -48,7 +55,8 @@ def require_files(values, label):
 
 
 def missing_files(expected, files):
-    names = [PurePosixPath(str(f.get("filename") or "")).name.lower() for f in files]
+    # Collision suffixes are storage names, not separately delivered originals.
+    names = [PurePosixPath(str(f.get("original_filename") or f.get("filename") or "")).name.lower() for f in files]
     real_names = [
         PurePosixPath(str(f.get("filename") or "")).name.lower()
         for f in files
@@ -59,6 +67,10 @@ def missing_files(expected, files):
         pat = part.lower()
         if pat == ANY_FILE:
             return bool(real_names)
+        if "{" in pat:  # Previously published declarations may contain a business ID.
+            parts = re.split(r"\{[^{}\/]+\}", pat)
+            pattern = "[^/]+".join(map(re.escape, parts))
+            return any(re.fullmatch(pattern, name) for name in names)
         if pat.startswith("*.") or pat.startswith("."):
             suffix = pat[1:] if pat.startswith("*") else pat
             match = any(name.endswith(suffix) for name in names)
@@ -95,24 +107,3 @@ def output_filename(pattern, slot):
     if pattern.startswith("."):
         return slot + pattern
     return pattern if PurePosixPath(pattern).suffix else pattern + ".json"
-
-
-def require_capture_data(value):
-    """Ignore only transport envelopes and structurally empty containers."""
-    def present(item):
-        if isinstance(item, dict):
-            if {"ok", "status", "data", "text"} <= item.keys() and isinstance(item["status"], int):
-                if not 200 <= item["status"] < 300:
-                    raise ValueError(f"外部接口返回 HTTP {item['status']}，请检查单号或入参映射")
-                if item["data"] is not None:
-                    return present(item["data"])
-                return present(item["text"]) and str(item["text"]).strip() != "null"
-            if "data" in item and set(item) <= {"data", "ok", "status", "http_status", "total", "code", "message"}:
-                return present(item["data"])
-            return any(present(v) for k, v in item.items() if k != "http_status")
-        if isinstance(item, list):
-            return any(present(v) for v in item)
-        return item is not None and (not isinstance(item, str) or bool(item.strip()))
-
-    if not present(value):
-        raise ValueError("外部接口返回空数据，请检查单号或入参映射")

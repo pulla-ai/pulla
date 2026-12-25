@@ -31,7 +31,7 @@ const groups = computed(() => [
 <template>
   <section class="settings-tab">
     <p class="hint tab-lead">{{ t("settings.shortcuts.lead") }}</p>
-    <div class="settings-grid">
+    <div class="settings-grid shortcut-grid">
       <section v-for="group in groups" :key="group.id" class="card-block">
         <h2 class="card-title">{{ group.title }}</h2>
         <dl class="shortcut-list">

@@ -165,12 +165,16 @@ function resetStudioWidth() {
 }
 
 let generation = 0;
+let listRequest = 0;
+let changeRequest = 0;
 
 async function lists() {
+  const requestId = ++listRequest;
   const [r, s] = await Promise.all([
     request<{ sessions: typeof recent.value }>(base),
     request<{ connectors: typeof systems.value }>("/api/connectors?catalog=1"),
   ]);
+  if (requestId !== listRequest) return;
   recent.value = r.sessions;
   systems.value = s.connectors;
 }
@@ -245,16 +249,17 @@ async function focus(id: string) {
 }
 
 async function changed(name: string, args: Record<string, unknown>) {
+  const requestId = ++changeRequest;
   const current = sid.value;
   try {
     const detail = await request<ChatSessionDetail>(base + "/" + encodeURIComponent(current));
-    if (current !== sid.value) return;
+    if (current !== sid.value || requestId !== changeRequest) return;
     session.value = detail;
     revision.value++;
     highlight.value = ["SaveConnectorCapability", "TestConnectorCapability"].includes(name) ? String(args.name || "") : "";
     await lists();
   } catch (e) {
-    if (current === sid.value) error.value = formatErr(e);
+    if (current === sid.value && requestId === changeRequest) error.value = formatErr(e);
   }
 }
 
@@ -548,8 +553,8 @@ async function openBrowser() {
   flex: 1 1 120px;
   min-width: 0;
   max-width: 15rem;
-  height: 30px;
-  padding: 2px 8px;
+  height: 32px;
+  padding-inline-start: 10px;
   font-size: 12.5px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -557,7 +562,7 @@ async function openBrowser() {
   color: var(--ink);
 }
 .cs-select.cs-target {
-  background: var(--paper, #faf7f2);
+  background-color: var(--paper, #faf7f2);
 }
 .studio-browser-toolbar {
   flex: 0 0 auto;

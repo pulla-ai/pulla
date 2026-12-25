@@ -15,17 +15,17 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Thread
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
-from pulla.work.connector_policy import transport_handlers, transport_url
+from pulla.work.connector_policy import AUTH_HEADER, transport_handlers, transport_url
 from pulla.work.connector_worker import LOG_LIMIT
 from pulla.work.connector_slots import slot_key
-from pulla.work.errors import Conflict, MissingPersonalCredentials
-from pulla.work.file_contract import require_capture_data
+from pulla.work.errors import Conflict, MissingPersonalCredentials, NotDispatched
+from pulla.network import HttpReply
 from pulla.work.pack import ActionResult
 from pulla.work import connector_cache, connector_files, connector_requests, parameters
 from pulla.work.hashing import fingerprint
@@ -35,7 +35,41 @@ DRIVERS = {"demo_finance", "http_declarative", "mcp_sealed", "python_isolated"}
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 BINDING_SOURCES = {"scope", "proposal", "slot_data", "slot_files", "const"}
 MAX_RPC_CALLS = 100
-MAX_RESPONSE_BYTES = MAX_SLOT_FILE_BYTES = connector_files.MAX_FILE_BYTES
+MAX_RESPONSE_BYTES = connector_files.MAX_TOTAL_BYTES
+MAX_SLOT_FILE_BYTES = connector_files.MAX_FILE_BYTES
+
+
+class _Reply(dict):
+    """The provider payload and optional wire bytes, separate from transport metadata."""
+
+    def __init__(self, raw, *, http_status=None, body=None, mime="application/json", filename=None, binary=False, truncated=False, source=None):
+        super().__init__(raw if isinstance(raw, dict) else {"result": raw})
+        self.raw = raw
+        self.http_status = http_status
+        self.body = body
+        self.mime = mime
+        self.filename = filename
+        self.binary = binary
+        self.truncated = truncated
+        self.source = source
+
+
+def _open_response(opener, request, timeout):
+    """urllib exposes a received non-2xx response as a readable HTTPError."""
+    try:
+        return opener.open(request, timeout=timeout)
+    except HTTPError as response:
+        return response
+
+
+_INVOKED = ContextVar("pulla_invoked", default=None)
+
+
+def _mark_invoked():
+    if (marker := _INVOKED.get()) is not None:
+        marker.set()
+
+
 _OUTPUT = ContextVar("pulla_connector_output", default=None)
 
 _BLOB_READER: ContextVar[Callable[[str], bytes] | None] = ContextVar("pulla_sealed_blob_reader", default=None)
@@ -119,7 +153,7 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
 
     try:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=5)
+            proc.kill()  # The launcher owns a kill-on-close Windows Job.
         else:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -165,7 +199,9 @@ class _PythonExecContext:
                 popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
             else:
                 popen_kw["start_new_session"] = True
-            return [sys.executable, "-I"], popen_kw, _kill_process_tree
+            from pulla.container.local_sandbox import sandbox_command
+            cmd = sandbox_command([sys.executable, "-I"], writable=[Path(tmpdir).resolve()])
+            return cmd, popen_kw, _kill_process_tree
 
         config = DockerConfig.from_env()
         if not config.bin:
@@ -325,13 +361,15 @@ def validate(spec, *, pending_base=False):
         if not isinstance(param_name, str) or not SLOT_NAME.fullmatch(param_name) or param_name == "request":
             raise ValueError(f"input_bindings 参数名无效：{param_name}")
         if not isinstance(rule, dict) or not isinstance(rule.get("from"), str) or rule["from"] not in BINDING_SOURCES:
-            allowed = BINDING_SOURCES - {"slot_data"} if "param_schema" in spec else BINDING_SOURCES
+            allowed = BINDING_SOURCES
             raise ValueError(f"参数 {param_name} 的来源类型无效（支持：{', '.join(sorted(allowed))}）")
         if "locked" in rule and type(rule["locked"]) is not bool:
             raise ValueError(f"参数 {param_name} 的 locked 开关应为布尔值")
         if rule["from"] in {"scope", "proposal"} and "key" in rule and not isinstance(rule["key"], str):
             raise ValueError(f"参数 {param_name} 的来源字段 key 应为字符串")
         if rule["from"] in {"slot_data", "slot_files"}:
+            if "handler" in rule and (not isinstance(rule["handler"], str) or not rule["handler"].strip()):
+                raise ValueError(f"参数 {param_name} 的来源能力 handler 应为非空字符串")
             slot_id = str(rule.get("slot") or "").strip()
             if not SLOT_NAME.fullmatch(slot_id):
                 raise ValueError(f"参数 {param_name} 需要有效的前序步骤标识 slot")
@@ -340,10 +378,10 @@ def validate(spec, *, pending_base=False):
         bindings = {k: dict(rule) for k, rule in bindings.items()}
         spec["input_bindings"] = bindings
         for name, rule in bindings.items():
-            if rule["from"] == "slot_data":
-                raise ValueError(f"类型化参数 {name} 不支持 slot_data，请按字段类型选择来源")
             if name not in fields:
                 raise ValueError(f"请为已声明的参数选择入参来源：{name}")
+            if rule["from"] == "slot_data" and fields[name]["type"] == "file":
+                raise ValueError(f"文件参数 {name} 不支持 slot_data，请绑定 slot_files")
             if rule["from"] == "slot_files" and fields[name]["type"] not in {"file", "string"}:
                 raise ValueError(f"{name} 只有文件或文本入参可以绑定前序文件")
             if rule["from"] == "const":
@@ -449,27 +487,15 @@ def validate(spec, *, pending_base=False):
     return spec
 
 
-SENSITIVE_KEY = re.compile(r"auth|cookie|token|secret|passw|passwd|api.?key|signature|^sign$|credential", re.I)
-
-
-def _redactions(credentials, *parts):
-    """Include literal sensitive request fields when an external system echoes them."""
+def _request_credentials(credentials, headers):
+    """Only explicit authentication headers supply extra credentials for request logs."""
     hidden = dict(credentials)
-    def collect(value):
-        if isinstance(value, list):
-            for item in value:
-                collect(item)
-        elif isinstance(value, dict):
-            for key, item in value.items():
-                if isinstance(item, str) and item and SENSITIVE_KEY.search(str(key)):
-                    hidden[len(hidden)] = item
-                    scheme, _, token = item.partition(" ")
-                    if scheme.lower() in {"bearer", "basic"} and token:
-                        hidden[len(hidden)] = token
-                else:
-                    collect(item)
-    for part in parts:
-        collect(part)
+    for key, value in headers.items():
+        if AUTH_HEADER.fullmatch(key):
+            hidden[("header", key)] = value
+            scheme, _, token = str(value).partition(" ")
+            if scheme.lower() in {"bearer", "basic"} and token:
+                hidden[("scheme", key)] = token
     return hidden
 
 
@@ -493,31 +519,6 @@ def _redact(value, credentials):
     return clean(value)
 
 
-_MIN_BINARY_SECRET_LEN = 8
-
-
-def _contains_secret_bytes(body: bytes, values) -> bool:
-    for v in values:
-        if not v:
-            continue
-        raw = str(v).encode("utf-8", errors="ignore")
-        if len(raw) >= _MIN_BINARY_SECRET_LEN and raw in body:
-            return True
-    return False
-
-
-def _redact_result(value, credentials):
-    if not isinstance(value, dict) or not isinstance(value.get("_files"), list):
-        return _redact(value, credentials)
-    safe = _redact({k: v for k, v in value.items() if k != "_files"}, credentials)
-    safe["_files"] = [
-        {**_redact({k: v for k, v in f.items() if k != "content_base64"}, credentials),
-         "content_base64": f.get("content_base64")} if isinstance(f, dict) else f
-        for f in value["_files"]
-    ]
-    return safe
-
-
 class SealedHandler:
     def __init__(self, spec, *, environment, secrets, mcp, service_snapshot=None, local_call=None):
         self.local_call = local_call
@@ -535,20 +536,14 @@ class SealedHandler:
         if self.request_log is None:
             return
         hidden = {**credentials, **dict(enumerate(self._trial_signatures))}
-        def clean(value):
-            if isinstance(value, dict):
-                return {k: "[已隐藏]" if SENSITIVE_KEY.search(str(k)) else clean(v) for k, v in value.items()}
-            if isinstance(value, list):
-                return [clean(v) for v in value]
-            return _redact(value, hidden)
         parts = urlsplit(url)
-        params = [(k, "[已隐藏]" if SENSITIVE_KEY.search(k) else clean(v)) for k, v in parse_qsl(parts.query, keep_blank_values=True)]
+        params = parse_qsl(parts.query, keep_blank_values=True)
         target = parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1], query=urlencode(params), fragment="").geturl()
-        entry = {"method": method, "url": clean(target)}
+        entry = {"method": method, "url": target}
         if params:
             entry["params"] = dict(params)
         if payload is not None:
-            entry["payload"] = clean(payload)
+            entry["payload"] = payload
         entry = _redact(entry, hidden)
         entry.update(status_code=None, latency_ms=None)
         self.request_log.append(entry)
@@ -648,15 +643,11 @@ class SealedHandler:
                 allowed.add(str(rule["slot"]))
         return allowed
 
-    def _read_slot_data(self, doc: dict, slot_id: str) -> dict:
+    def _read_slot_data(self, doc: dict, slot_id: str, handler=None) -> Any:
         allowed = self._allowed_slot_set()
         if allowed and slot_id not in allowed:
             raise Conflict(f"未授权读取前序步骤「{slot_id}」的数据")
-        slot = (doc.get("slots") or {}).get(slot_id)
-        if not isinstance(slot, dict):
-            return {}
-        data = slot.get("data")
-        return dict(data) if isinstance(data, dict) else {}
+        return parameters.slot_data(doc, slot_id, handler)
 
     def _list_slot_file_names(self, doc: dict, slot_id: str) -> list[str]:
         allowed = self._allowed_slot_set()
@@ -713,6 +704,10 @@ class SealedHandler:
             raise Conflict("当前环境未挂载企业 MCP 服务")
         service = self.mcp.store.get_enterprise(service_name, include_connector_sources=True)
         meta = next((t for t in service.get("tools") or [] if t.get("name") == tool_name), {})
+        if self.diagnostics is not None:
+            schema = meta.get("input_schema") or {}
+            self.diagnostics.update(expected_schema_keys=sorted(schema.get("properties") or {}),
+                                    actual_sent_keys=sorted(payload), phase=phase)
         selected = self.spec.get("connector_tool") and self.spec["driver"] == "mcp_sealed" and self.spec.get(phase) == tool_name
         if service.get("status") != "published" or not meta or not (meta.get("seal_for_work") or selected):
             raise Conflict("企业工具未启用工单封印")
@@ -739,34 +734,31 @@ class SealedHandler:
             else:
                 conn = self.mcp.hub.open(connection, credentials)
             try:
-                credentials = _redactions(credentials, payload)
                 entry = self._record_request("MCP", f"mcp://{service_name}/{tool_name}", payload, credentials)
                 started = time.monotonic()
                 try:
+                    _mark_invoked()
                     result = conn.call(tool_name, payload)
                 finally:
                     if entry is not None:
                         entry["latency_ms"] = round((time.monotonic() - started) * 1000)
-                if isinstance(result, dict) and result.get("isError"):
-                    parts = []
-                    for block in result.get("content") or []:
-                        if isinstance(block, dict) and block.get("text"):
-                            parts.append(str(block["text"]).strip())
-                    detail = _redact(" ".join(parts), credentials)[:400] if parts else ""
-                    raise Conflict("企业连接器能力返回执行错误" + (f"：{detail}" if detail else ""))
-                step, expected = self._output()
-                result = connector_files.mcp_result(result, expected, step, allow_text=bool(self.spec.get("connector_tool")))
             finally:
-                conn.close()
+                # A transport cleanup error cannot undo an already received reply.
+                try:
+                    conn.close()
+                except (OSError, McpError):
+                    pass
         except McpError as exc:
             raise Conflict(_redact(str(exc), credentials)) from None
-        if for_script and credentials and isinstance(result, dict):
-            for item in result.get("_files") or []:
-                if isinstance(item, dict):
-                    raw = connector_files.decode(item.get("content_base64"))
-                    if _contains_secret_bytes(raw, credentials.values()):
-                        raise Conflict("MCP 原件含宿主凭证，无法传给隔离脚本")
-        return _redact_result(result, _redactions(credentials, result))
+        if isinstance(result, HttpReply):
+            if getattr(result, "rpc_result", False):
+                if for_script:
+                    return result.raw
+                reply = self._http_reply(result)
+                reply.source = "mcp_sealed"
+                return reply
+            return result.as_dict() if for_script else self._http_reply(result)
+        return result
 
     def _host_http(
         self,
@@ -842,7 +834,9 @@ class SealedHandler:
         elif body is not None:
             raw_body = body.encode("utf-8")
         request = Request(target_url, data=raw_body, headers=req_headers, method=verb)
-        credentials = _redactions(credentials, req_headers, dict(parse_qsl(urlsplit(target_url).query)), json_body)
+        credentials = _request_credentials(credentials, req_headers)
+        if diagnostic_secrets is not None:
+            diagnostic_secrets.update(str(v) for v in credentials.values() if v)
         jar = cookies if use_credentials and cookies is not None else CookieJar()
         entry = None
         if self.request_log is not None:
@@ -863,53 +857,25 @@ class SealedHandler:
         opener = build_opener(*transport_handlers(self.spec.get("skip_tls_verify")), HTTPCookieProcessor(jar))
         started = time.monotonic()
         try:
-            with opener.open(request, timeout=self.spec.get("timeout_seconds", 25)) as stream:
+            _mark_invoked()
+            with _open_response(opener, request, self.spec.get("timeout_seconds", 25)) as stream:
                 status_code = getattr(stream, "status", 200)
                 if entry is not None:
                     entry["status_code"] = status_code
-                response_headers = {k.lower(): v for k, v in getattr(stream, "headers", {}).items()
-                                    if k.lower() in {"content-type", "content-disposition"}}
-                response_body = stream.read(MAX_RESPONSE_BYTES + 1)
-        except HTTPError as exc:
-            if entry is not None:
-                entry["status_code"] = exc.code
-            err_raw = exc.read(65536) if hasattr(exc, "read") else b""
-            hidden = {**credentials, **{("cookie", c.name, c.path): c.value for c in jar}}
-            err_text = err_raw.decode("utf-8", errors="replace")
-            try:
-                hidden = _redactions(hidden, json.loads(err_text))
-            except ValueError:
-                pass
-            err_text = _redact(err_text, hidden)
-            return {"status": exc.code, "ok": False, "text": err_text, "data": None, "headers": {}}
+                reply = HttpReply(stream, MAX_RESPONSE_BYTES)
         except (URLError, TimeoutError) as exc:
             raise Conflict(_classify_transport_error(exc, credentials)) from exc
         finally:
             if entry is not None:
                 entry["latency_ms"] = round((time.monotonic() - started) * 1000)
-        if len(response_body) > MAX_RESPONSE_BYTES:
-            raise ValueError(f"回执超过 {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB")
-        mime = response_headers.get("content-type", "").partition(";")[0].strip().lower()
-        hidden = {**credentials, **{("cookie", c.name, c.path): c.value for c in jar}}
-        headers = _redact(response_headers, hidden)
-        if raw or (mime and not mime.startswith("text/") and not mime.endswith(("json", "xml", "javascript"))):
-            if _contains_secret_bytes(response_body, hidden.values()):
-                raise Conflict("响应中含凭据，无法提供原始字节")
-            return {"ok": True, "status": status_code, "headers": headers, "data": None, "text": "",
-                    "content_base64": base64.b64encode(response_body).decode("ascii")}
-        text = response_body.decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
-            parsed = None
-        if diagnostic_secrets is not None:
-            # A login may issue a temporary token used by the next call. Retain it only for
-            # redacting this invocation's outgoing diagnostics and final business receipt.
-            diagnostic_secrets.update(_redactions({}, parsed).values())
-        return _redact(
-            {"status": status_code, "ok": 200 <= int(status_code) < 300, "data": parsed, "text": text, "headers": headers},
-            hidden,
-        )
+        # Existing connector scripts use ok for the HTTP status range only.
+        # It never controls whether the response is returned, recorded or adopted.
+        meta = {"status": reply.status, "headers": reply.headers, "ok": 200 <= reply.status < 300}
+        if reply.truncated:
+            meta.update(truncated=True, stored_bytes=len(reply.body))
+        if raw or reply.binary:
+            return {**meta, "data": None, "text": "", "content_base64": base64.b64encode(reply.body).decode("ascii")}
+        return {**meta, "data": reply.raw, "text": reply.body.decode("utf-8")}
 
     def _cache_scope(self, doc, credentials):
         slot = self.spec.get("credential_slot") or self.spec.get("connector_tool", "").partition(".")[0] or fingerprint(self.spec)
@@ -941,10 +907,17 @@ class SealedHandler:
             value = connector_cache.access(scope, op, req.get("key"), req.get("value"), req.get("ttl", 600))
             if diagnostic_secrets is not None:
                 cached = req.get("value") if op == "cache_set" else value
-                if isinstance(cached, str) and cached:
-                    diagnostic_secrets.add(cached)
-                else:
-                    diagnostic_secrets.update(_redactions({}, cached).values())
+                # Session cache values are private, regardless of field names.
+                def protect(item):
+                    if isinstance(item, dict):
+                        for child in item.values():
+                            protect(child)
+                    elif isinstance(item, list):
+                        for child in item:
+                            protect(child)
+                    elif isinstance(item, str) and item:
+                        diagnostic_secrets.add(item)
+                protect(cached)
             return value
         if op in {"sign", "hmac_sha256"}:
             signature = connector_requests.sign(credentials.get(req.get("field")), req.get("message", ""),
@@ -962,11 +935,14 @@ class SealedHandler:
                 raise Conflict(f"未在白名单 allowed_mcp_tools 中声明 {svc}.{tool}")
             return self._call_mcp_tool(svc, tool, req.get("arguments") or {}, phase=phase, credentials=credentials, for_script=True)
         if op == "slot_data":
-            return self._read_slot_data(doc, str(req.get("slot") or ""))
+            return self._read_slot_data(doc, str(req.get("slot") or ""), req.get("handler"))
         if op == "slot_files":
             return {"files": self._list_slot_file_names(doc, str(req.get("slot") or ""))}
         if op == "read_slot_file":
-            return self._read_slot_file_text(doc, str(req.get("slot") or ""), str(req.get("filename") or ""))
+            slot_id = str(req.get("slot") or "")
+            entry, = parameters.slot_files(doc, slot_id, req.get("filename"), req.get("handler"),
+                                           inline=(_INLINE_SLOT_FILES.get() or {}).get(slot_id))
+            return self._read_slot_file_text(doc, slot_id, entry["filename"])
         raise ValueError(f"未知的受控代理操作：{op}")
 
     def invoke(self, phase, payload, *, doc: dict | None = None, credentials=None):
@@ -974,6 +950,7 @@ class SealedHandler:
         if spec["driver"] == "demo_finance":
             if not self.local_call or phase not in {"capture", "execute", "reconcile"}:
                 raise ValueError("本地连接器没有可用的实现")
+            _mark_invoked()
             return self.local_call(phase, self.environment + "/" + str((doc or {}).get("order_id", "sample")), payload.get("request"))
         if credentials is None:
             credentials = {} if phase == "prepare" else self.credentials(actor=(doc or {}).get("owner", ""))
@@ -998,14 +975,12 @@ class SealedHandler:
                 phase=phase,
                 credentials=credentials,
             )
-        if phase == "capture":
-            require_capture_data(result)
-        if not isinstance(result, dict):
-            if self.spec.get("connector_tool") and result is not None:
-                result = {"result": result}
-            else:
-                raise ValueError("封印回执必须是 JSON 对象")
-        return _redact_result(result, credentials)
+        if phase == "prepare":
+            if not isinstance(result, dict):
+                raise ValueError("预览必须是 JSON 对象")
+            return result
+        return result if isinstance(result, _Reply) else _Reply(result, source=driver,
+                                                              mime="text/plain" if isinstance(result, str) else "application/json")
 
     def _http_url(self, config: dict, phase: str) -> str:
         if phase == "reconcile":
@@ -1125,74 +1100,43 @@ class SealedHandler:
             headers=headers,
             method=method,
         )
-        credentials = _redactions(credentials, headers, dict(parse_qsl(urlsplit(url).query)), body)
+        credentials = _request_credentials(credentials, headers)
         entry = self._record_request(method, url, body if method != "GET" else None, credentials)
+        if self.diagnostics is not None:
+            sent = {key for key, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)}
+            if method != "GET" and isinstance(body, dict):
+                sent.update(body)
+            expected = ["request"] if phase == "reconcile" else sorted(f["name"] for f in self.spec.get("param_schema", []))
+            self.diagnostics.update(expected_schema_keys=expected, actual_sent_keys=sorted(sent), phase=phase)
         req_tag = f"，request_id={request_id}" if request_id else ""
         started = time.monotonic()
         try:
-            with build_opener(*transport_handlers(self.spec.get("skip_tls_verify"))).open(request, timeout=self.spec.get("timeout_seconds", 25)) as stream:
+            opener = build_opener(*transport_handlers(self.spec.get("skip_tls_verify")))
+            _mark_invoked()
+            with _open_response(opener, request, self.spec.get("timeout_seconds", 25)) as stream:
                 status_code = getattr(stream, "status", 200)
                 if entry is not None:
                     entry["status_code"] = status_code
-                response_headers = {k.lower(): v for k, v in getattr(stream, "headers", {}).items()
-                                    if k.lower() in {"content-type", "content-disposition"}}
-                response_body = stream.read(MAX_RESPONSE_BYTES + 1)
-        except HTTPError as exc:
-            if entry is not None:
-                entry["status_code"] = exc.code
-            err_body = ""
-            try:
-                err_body = exc.read(4096).decode("utf-8", "replace").strip()
-            except Exception:
-                err_body = ""
-            try:
-                credentials = _redactions(credentials, json.loads(err_body))
-            except ValueError:
-                pass
-            safe_detail = _redact(err_body, credentials)[:400] if err_body else (exc.reason or "")
-            raise Conflict(
-                f"系统对接接口返回错误（HTTP {exc.code}{req_tag}）"
-                + (f"：{safe_detail}" if safe_detail else "")
-            ) from exc
+                reply = HttpReply(stream, MAX_RESPONSE_BYTES)
         except (URLError, TimeoutError) as exc:
             detail = _classify_transport_error(exc, credentials)
             raise Conflict(f"系统对接接口连接失败或超时（{phase}{req_tag}）：{detail}") from exc
         finally:
             if entry is not None:
                 entry["latency_ms"] = round((time.monotonic() - started) * 1000)
-        if len(response_body) > MAX_RESPONSE_BYTES:
-            raise ValueError(f"回执超过 {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB")
+        return self._http_reply(reply)
+
+    def _http_reply(self, reply):
+        from email.message import Message
+
         step, expected = self._output()
-        mime = response_headers.get("content-type", "").partition(";")[0].lower().strip()
-        raw = response_body
-        if status_code == 202 and phase in {"execute", "reconcile"} and not mime.endswith("json"):
-            return {"status": "pending", "http_status": status_code}
-        if mime and not mime.endswith("json") and any(not p.lower().endswith(".json") for p in expected):
-            from email.message import Message
-            disposition = Message()
-            disposition["Content-Disposition"] = response_headers.get("content-disposition", "")
-            name = connector_files.resolve_download_name(disposition.get_filename(), expected, step, mime)
-            result = {"http_status": status_code, "_files": [connector_files.encoded_file(name, raw, mime)]}
-            if phase == "reconcile" and status_code == 200:
-                result["status"] = "done"
-            return result
-        if phase == "capture" and not raw.strip():
-            require_capture_data(None)
-        if self.spec.get("connector_tool"):
-            try:
-                result = json.loads(raw) if raw or self.spec.get("output_file", "").lower().endswith(".json") else {"http_status": status_code}
-            except (ValueError, UnicodeError):
-                if self.spec.get("output_file", "").lower().endswith(".json"):
-                    raise ValueError("节点声明输出 JSON，但外部接口未返回有效 JSON") from None
-                result = {"text": raw.decode("utf-8", errors="replace"), "http_status": status_code}
-            result = _redact_result(result, _redactions(credentials, result))
-            if status_code == 202 and phase == "execute":
-                return {"status": "pending", "response": result}
-            return result
-        try:
-            return json.loads(raw)
-        except (ValueError, UnicodeError):
-            raise ValueError("外部接口未返回有效 JSON，请检查接口地址和响应格式") from None
+        disposition = Message()
+        disposition["Content-Disposition"] = reply.headers.get("content-disposition", "")
+        mime = reply.mime or ("application/octet-stream" if reply.binary else
+                              "text/plain" if isinstance(reply.raw, str) else "application/json")
+        name = connector_files.resolve_download_name(disposition.get_filename(), expected, step, mime)
+        return _Reply(reply.raw, mime=mime, filename=name, binary=reply.binary, body=reply.body,
+                      http_status=reply.status, truncated=reply.truncated)
 
     def python(self, phase, payload, credentials, *, doc=None):
         from pulla.container.docker import runtime_mode
@@ -1276,13 +1220,7 @@ class SealedHandler:
             self.diagnostics.update(debug_logs=bounded(self.diagnostics.get("debug_logs", "") + logs), traceback=trace)
         if proc.returncode or "__pulla_result__" not in msg:
             raise Conflict(trace if self.diagnostics is not None and trace else "隔离 Python 处理器执行失败")
-        result = msg["__pulla_result__"]
-        metadata = result
-        if isinstance(result, dict) and "_files" in result:
-            metadata = connector_files.slim_receipt(result, connector_files.collect_files(result))
-        if len(json.dumps(metadata, ensure_ascii=False, separators=(",", ":")).encode()) > MAX_RESPONSE_BYTES:
-            raise Conflict("隔离处理器回执过大（结构化数据上限 16 MiB）")
-        return _redact_result(result, hidden)
+        return msg["__pulla_result__"]
 
     def _allowed_proposal_keys(self) -> set[str]:
         bindings = self.spec.get("input_bindings") or {}
@@ -1389,7 +1327,7 @@ class SealedHandler:
                     raw_sources[param_name] = {"origin": "proposal"}
                     continue
                 slot_id = str(rule.get("slot") or "")
-                sdata = self._read_slot_data(doc, slot_id)
+                sdata = self._read_slot_data(doc, slot_id, rule.get("handler"))
                 key = rule.get("key") or rule.get("path")
                 if key:
                     cur: Any = sdata
@@ -1411,6 +1349,10 @@ class SealedHandler:
                     continue
                 slot_id = str(rule.get("slot") or "")
                 filename = rule.get("filename")
+                entries = parameters.slot_files(doc, slot_id, filename, rule.get("handler"),
+                                                inline=(_INLINE_SLOT_FILES.get() or {}).get(slot_id))
+                if filename or rule.get("handler"):
+                    filename = entries[0]["filename"]
                 resolved_filename = str(filename or "")
                 if param_name in fields:
                     if not filename:
@@ -1422,6 +1364,7 @@ class SealedHandler:
                         filename = names[0]
                         resolved_filename = str(filename)
                     file = self._read_slot_file_text(doc, slot_id, filename)
+                    file["filename"] = entries[0].get("original_filename", filename)
                     if fields[param_name]["type"] == "file":
                         resolved[param_name] = file
                     elif file["encoding"] == "utf-8":
@@ -1444,6 +1387,8 @@ class SealedHandler:
             elif src == "const":
                 resolved[param_name] = rule.get("value")
                 raw_sources[param_name] = {"origin": "const"}
+            if rule.get("handler") and src in {"slot_files", "slot_data"} and param_name in raw_sources:
+                raw_sources[param_name]["handler"] = rule["handler"]
         defaulted: set[str] = set()
         final = (
             parameters.normalize(self.spec["param_schema"], resolved, defaulted=defaulted)
@@ -1461,7 +1406,19 @@ class SealedHandler:
         return final
 
     def capture(self, doc, proposal=None):
-        return self.invoke("capture", self.resolve_inputs(doc, proposal), doc=doc)
+        sources = {}
+        inputs = self.resolve_inputs(doc, proposal, sources_out=sources)
+        reply = self.invoke("capture", inputs, doc=doc)
+        if isinstance(reply, _Reply):
+            # Describe the effective filter before credential injection. Do not copy file bodies.
+            file_fields = {f["name"] for f in self.spec.get("param_schema", ()) if f["type"] == "file"}
+            reply.effective_inputs = {
+                k: ({"filename": v["filename"]} if k in file_fields else
+                    {"filename": sources[k]["filename"]} if sources[k]["origin"] == "slot_files" else v)
+                for k, v in inputs.items()
+            }
+            reply.field_sources = sources
+        return reply
 
     def prepare(self, doc, proposal):
         extra = set(proposal) - self._allowed_proposal_keys()
@@ -1495,15 +1452,19 @@ class SealedHandler:
         }
 
     def execute(self, doc, prepared, request, *, credentials=None):
-        after = prepared.get("after") if isinstance(prepared, dict) else None
-        base_payload = dict(after) if isinstance(after, dict) else self.resolve_inputs(doc, prepared)
-        result = self.invoke("execute", {**base_payload, "request": request}, doc=doc, credentials=credentials)
-        if self.spec.get("connector_tool") and self.spec.get("sync_receipt") and "status" in result and result["status"] not in ("done", "pending", "absent", "failed"):
-            files = result.pop("_files", None)
-            result = {"response": result, **({"_files": files} if files is not None else {})}
-        if self.spec.get("sync_receipt") and "status" not in result:
-            result = {**result, "status": "done", "request": request}
-        return self.outcome(result, request)
+        invoked = Event()  # RPC worker threads share this per-invocation marker.
+        marker = _INVOKED.set(invoked)
+        try:
+            after = prepared.get("after") if isinstance(prepared, dict) else None
+            base_payload = dict(after) if isinstance(after, dict) else self.resolve_inputs(doc, prepared)
+            result = self.invoke("execute", {**base_payload, "request": request}, doc=doc, credentials=credentials)
+        except Exception as exc:
+            if not invoked.is_set():
+                raise NotDispatched(str(exc)) from exc
+            raise
+        finally:
+            _INVOKED.reset(marker)
+        return ActionResult("received", request, result)
 
     def action_identity(self, doc, prepared):
         after = prepared.get("after") if isinstance(prepared, dict) else None
@@ -1522,7 +1483,7 @@ class SealedHandler:
 
     def reconcile(self, doc, request):
         if self.spec["driver"] == "demo_finance":
-            return self.outcome(self.invoke("reconcile", {"request": request}, doc=doc), request)
+            return ActionResult("received", request, self.invoke("reconcile", {"request": request}, doc=doc))
         if self.spec.get("sync_receipt"):
             has_reconcile = (
                 bool(self.spec.get("reconcile"))
@@ -1532,19 +1493,7 @@ class SealedHandler:
                 else _fn_arg_count(self.spec.get("source", ""), "reconcile") > 0
             )
             if not has_reconcile:
-                return ActionResult("pending", request, {"note": "未配置只读对账，外部结果仍待核实"})
+                return ActionResult("pending", request)
         if self.spec["driver"] == "mcp_sealed" and not self.spec.get("reconcile"):
-            return ActionResult("pending", request, {"note": "未配置只读对账，外部结果仍待核实"})
-        return self.outcome(self.invoke("reconcile", {"request": request}, doc=doc), request)
-
-    @staticmethod
-    def outcome(result, request):
-        if result.get("request", request) != request:
-            raise Conflict(f"回执与当前请求不匹配（request_id={request}）")
-        status = result.get("status")
-        if status not in {"done", "pending", "absent", "failed"}:
-            raise ValueError(
-                f"回执状态无效（收到 status={status!r}，契约要求为 done / pending / absent / failed；"
-                f"若同步接口不返回 status 字段，可开启 sync_receipt=true；request_id={request}）"
-            )
-        return ActionResult(status, request, result)
+            return ActionResult("pending", request)
+        return ActionResult("received", request, self.invoke("reconcile", {"request": request}, doc=doc))

@@ -57,3 +57,55 @@ test('cookie recovery preserves databases already in the Chrome profile', async 
     assert.equal(cookies[0].name, 'login');
   } finally { await fs.rm(dir, {recursive:true,force:true}); }
 });
+
+
+test('one gesture dispatches once even when the page reacts asynchronously', async () => {
+  const actions = [];
+  const page = { mouse: { move: async () => {} }, keyboard: {
+    down: async () => {}, press: async () => actions.push("keyboard"), up: async () => {},
+  } };
+  const target = {};
+  const rt = Object.assign(Object.create(BrowserRuntime.prototype), {
+    specOf: () => null,
+    pointOf: async () => ({ x: 25, y: 40 }),
+    signals: async () => ({ elements: [], result: { scroll: { x: 0, y: 0 } } }),
+    pointerDrag: async () => actions.push("pointer"),
+    html5Drag: async () => actions.push("html5"),
+    dropFilesOn: async () => { actions.push("files"); return ["example.pdf"]; },
+    readScale: async () => ({ visualViewport: 1 }),
+    sessionCdp: async () => ({ send: async () => actions.push("cdp") }),
+  });
+  for (const params of [{ mode: "dnd" }, { mode: "pointer" }, { files: ["example.pdf"] }]) {
+    const result = await rt.applyDrag(page, target, params);
+    assert.equal(result.dispatched, true);
+    assert.equal(result.observed_change, false);
+    assert.equal(result.verified, undefined);
+  }
+  const zoom = await rt.applyZoom(page, null, { mode: "page" });
+  assert.equal(zoom.observed_change, false);
+  assert.deepEqual(actions, ["html5", "pointer", "files", "keyboard"]);
+});
+
+test('preview fits the visible pane, keeps its aspect ratio and avoids repeated reflow', async () => {
+  const runtime = new BrowserRuntime({}, {});
+  const sizes = [];
+  const page = {
+    viewportSize: () => sizes.at(-1) || null,
+    setViewportSize: async size => sizes.push(size),
+    screenshot: async () => Buffer.from('jpeg'),
+    url: () => 'about:blank', title: async () => 'preview',
+  };
+  runtime.context = {};
+  runtime.page = async () => page;
+  runtime.state = async () => ({ tabs: [] });
+  await runtime.preview();
+  await runtime.preview({ width: 0, height: 600 });
+  assert.equal(sizes.length, 0);
+  for (let i = 0; i < 2; i++) {
+    const frame = await runtime.preview({ width: '500', height: '650' });
+    assert.deepEqual(frame.viewport, { width: 960, height: 1248 });
+  }
+  assert.equal(sizes.length, 1);
+  await runtime.preview({ width: 2400, height: 1200 });
+  assert.deepEqual(sizes[1], { width: 1600, height: 800 });
+});

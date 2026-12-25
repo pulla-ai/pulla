@@ -224,7 +224,7 @@ def test_mcp_operator_override_survives_service_refresh(team):
     assert not merge_tools([tool], persisted)[0]["readonly"]
 
 
-def test_receipt_summary_uses_values_from_current_write():
+def test_receipt_summary_does_not_infer_values_from_response_fields():
     summary = result_summary(
         [
             {
@@ -241,7 +241,7 @@ def test_receipt_summary_uses_values_from_current_write():
             }
         ]
     )
-    assert "NEW" in summary and "NEW-ID" in summary and "OLD" not in summary
+    assert summary == "「写入」已留档，外部执行来源不明"
 
 
 def test_draft_opening_matches_employee_conditions_and_session_identity(team):

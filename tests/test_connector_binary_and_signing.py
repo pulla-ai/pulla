@@ -1,4 +1,5 @@
 """Connector contracts through work orders, isolated Python, HTTP and managed stdio."""
+from receipt_support import adopt
 import base64
 from email import policy
 from email.parser import BytesParser
@@ -147,21 +148,26 @@ def test_originals_and_slim_evidence(tmp_path, endpoint, driver, backend, monkey
                               hub=ConnectorHub({"accounting": StaticConnector(conn)}))
         originals.update({"note.txt": "说明".encode(), "photo.png": PNG})
     handler = SealedHandler(spec, environment="test", secrets=SecretBox(tmp_path / "secrets"), mcp=mcp)
-    svc, args = work_order(tmp_path, handler, [*originals, "snapshot.json"])
-    doc = svc.capture(*args, "download")
+    svc, args = work_order(tmp_path, handler, list(originals) if driver == "http_declarative" else [*originals, "snapshot.json"])
+    doc = adopt(svc, args[0], svc.capture(*args, "download"))
     assert doc["goal_met"]
     step = doc["steps"][0]
     files = {f["filename"]: f for f in step["files"]}
-    assert files.keys() == originals.keys() | {"snapshot.json"}
+    assert files.keys() == originals.keys() | (set() if driver == "http_declarative" else {"snapshot.json"})
     for name, body in originals.items():
         assert files[name]["sha256"] == hashlib.sha256(body).hexdigest()
         assert svc.get_artifact(*args, files[name]["sha256"]) == body
     assert files["invoice.pdf"]["type"] == "application/pdf"
-    snapshot = json.loads(svc.get_artifact(*args, files["snapshot.json"]["sha256"]))
-    if driver == "mcp_sealed":
-        assert snapshot["summary"] == "OK" and snapshot["content"] == [{"type": "text", "text": "归档附言"}]
-    assert snapshot["_files"] == step["evidence"]["_files"]
-    assert "content_base64" not in json.dumps([step, svc.history(*args), snapshot])
+    if driver == "http_declarative":
+        assert step["receipts"][0]["raw_body"] == base64.b64encode(PDF).decode()
+    else:
+        snapshot = json.loads(svc.get_artifact(*args, files["snapshot.json"]["sha256"]))
+        assert snapshot == step["receipts"][0]["raw_body"]
+        if driver == "mcp_sealed":
+            assert snapshot == result
+        else:
+            assert snapshot["_files"][0]["content_base64"] == base64.b64encode(PDF).decode()
+    assert "content_base64" not in json.dumps(svc.history(*args))
 
 
 def test_multipart_slot_and_action_reconciliation(tmp_path, endpoint, monkeypatch):
@@ -192,11 +198,11 @@ def reconcile(payload, ctx):
     assert handler.request_log[0]["payload"] == {"fields": ["office"], "files": [
         {"field": "document", "filename": "invoice.pdf", "size": len(PDF)}, {"field": "memo", "filename": "memo.txt", "size": 5}]}
     assert "fixture-account-77" not in json.dumps(handler.request_log)
-    doc = svc.reconcile(*args, "download")
+    doc = adopt(svc, args[0], svc.reconcile(*args, "download"))
     assert doc["goal_met"] and len(uploads) == 1
     evidence = doc["steps"][-1]["evidence"]
-    assert svc.get_artifact(*args, evidence["_files"][0]["sha256"]) == PDF
-    assert b"content_base64" not in svc.get_artifact(*args, evidence["receipt_document"])
+    assert base64.b64decode(evidence["_files"][0]["content_base64"]) == PDF
+    assert json.loads(svc.get_artifact(*args, doc["steps"][-1]["receipts"][-1]["sha256"]))["_files"] == evidence["_files"]
     assert "content_base64" not in json.dumps(svc.history(*args))
 
 
@@ -210,11 +216,16 @@ def test_declarative_async_download_reconciles_without_resubmitting(tmp_path, en
     preview = svc.prepare_action(*args, "download", {})
     pending = svc.submit_action(*args, "download", token=preview["token"], user_confirmed=True)
     assert not pending["goal_met"]
-    final = svc.reconcile(*args, "download")
+    checked = svc.reconcile(*args, "download")
+    with pytest.raises(ValueError, match="receipt.json"):
+        adopt(svc, args[0], checked)
+    final = svc.complete_step(*args, "download", receipt_ids=[checked["receipt"]["receipt_id"]],
+                              uploads={"receipt.json": json.dumps({"request": pending["receipt"]["request_id"]}).encode()})
     files = {f["filename"]: f for f in final["steps"][0]["files"]}
     assert final["goal_met"] and requests == ["queued"]
     assert svc.get_artifact(*args, files["invoice.pdf"]["sha256"]) == PDF
-    assert json.loads(svc.get_artifact(*args, files["receipt.json"]["sha256"]))["status"] == "done"
+    assert pending["receipt"]["http_status"] == 202 and pending["receipt"]["raw_body"] == ""
+    assert final["steps"][0]["receipts"][-1]["sha256"] == files["invoice.pdf"]["sha256"]
 
 
 def test_download_names_and_opaque_resource_uris():
@@ -224,10 +235,10 @@ def test_download_names_and_opaque_resource_uris():
         connector_files.mime("text/csv; charset=utf-8\r\nX-Other: value", "export.csv")
     result = {"content": [{"type": "resource", "resource": {"uri": "https://example.test/items/531",
               "mimeType": "application/pdf", "blob": base64.b64encode(PDF).decode()}}]}
-    files = connector_files.mcp_result(result, ["invoice.pdf"], "step", allow_text=False)["_files"]
-    assert files[0]["filename"] == "invoice.pdf"
-    with pytest.raises(ValueError, match="other"):
-        connector_files.json_names(["invoice.pdf", "other"], files, "step")
+    files = connector_files.mcp_files(result, ["invoice.pdf"], "step")
+    assert files[0]["filename"] == "531"
+    assert connector_files.download_name(["invoice.pdf", "other.xlsx"], "step", "application/json") == "step.json"
+    assert connector_files.download_name(["invoice.pdf", "summary.json"], "step", "application/json") == "summary.json"
 
 
 def test_host_signatures_and_trial_redaction(tmp_path, monkeypatch):
@@ -261,7 +272,7 @@ def capture(payload, ctx):
     key.public_key().verify(base64.b64decode(result["rsa-sha256/base64"]), message.encode(), padding.PKCS1v15(), hashes.SHA256())
     handler.request_log, handler.diagnostics = [], {}
     trial = handler.capture({})
-    assert set(trial.values()) == {"[已隐藏]"}
+    assert trial == result
     assert handler.diagnostics["debug_logs"].strip() == "[已隐藏]"
     for invalid in ({"algo": "rsa-sha256"}, {"algo": "unknown"}, {"encoding": "bad"}):
         with pytest.raises(ValueError) as exc:
@@ -285,7 +296,7 @@ def test_cache_lifetime_and_compartments(tmp_path, monkeypatch):
         h = SealedHandler({**base, "source": source}, secrets=secrets, environment=env, mcp=None)
         h.diagnostics = {}
         answer = h.capture({"owner": actor})
-        assert "cached-personal-token" not in str(h.diagnostics) + str(answer)
+        assert "cached-personal-token" not in str(h.diagnostics)
         return answer
     writer = """def capture(p, ctx):
     ctx.cache_set('login', {'token':'cached-personal-token', 'state':'ready'}, ttl=10)
@@ -297,7 +308,7 @@ def test_cache_lifetime_and_compartments(tmp_path, monkeypatch):
     return {'hit':bool(value), 'echo':value}
 """
     invoke(writer)
-    assert invoke(reader) == {"hit": True, "echo": {"token": "[已隐藏]", "state": "ready"}}
+    assert invoke(reader) == {"hit": True, "echo": {"token": "cached-personal-token", "state": "ready"}}
     assert not invoke(reader, actor="bob")["hit"] and not invoke(reader, env="prod")["hit"]
     clock[0] += 10
     assert not invoke(reader)["hit"]
@@ -318,8 +329,6 @@ def test_invalid_originals(bad):
             connector_files.collect_files({"_files": bad})
     else:
         assert connector_files.collect_files({"_files": []}) == []
-    with pytest.raises(ValueError, match="invoice.pdf"):
-        connector_files.json_names(["invoice.pdf", "summary.json"], [{"filename": "x.pdf"}], "deliver")
 
 
 def test_local_stdio_source_and_orphan_credentials(tmp_path, monkeypatch):
@@ -361,7 +370,7 @@ for line in sys.stdin:
     post(route, {"name": "read", "kind": "capture", "driver": "mcp_sealed", "default_output_file": "data.json",
                  "spec": {"service": "ledger-cli", "capture": "lookup"}})
     trial = post(route + "/read/test", {})
-    assert trial["result"] == {"cwd": str(tmp_path / "sealed-mcp" / "ledger-cli"), "mapped": True, "clean": True}
+    assert trial["result"]["structuredContent"] == {"cwd": str(tmp_path / "sealed-mcp" / "ledger-cli" / "test"), "mapped": True, "clean": True}
     assert not app.state.harness.mcp.store.list_enterprise()
 
     assert c.delete("/api/connectors/" + first["id"]).status_code == 204
@@ -394,7 +403,7 @@ for line in sys.stdin:
     with pytest.raises(McpError):
         conn.call("blocked")
     conn.close()
-    port = int((tmp_path / "sealed-mcp/timer/listener").read_text())
+    port = int((tmp_path / "sealed-mcp/timer/test/listener").read_text())
     with socket.socket() as probe:
         assert probe.connect_ex(("127.0.0.1", port)) != 0
     assert conn.process.poll() is not None
@@ -454,17 +463,9 @@ def test_encoded_limit_and_cache_limits():
 
 
 def test_short_credentials_do_not_break_binary_download_and_header_names_stay_safe(tmp_path, endpoint, monkeypatch):
-    from pulla.work.sealed_runner import _contains_secret_bytes
-
-    # Short non-secret identifiers / cookies (e.g. corp_id="1", db="0", lang="zh") must not trip
-    # binary leak checks on PDF/XLSX bytes, while real secrets (>= 8 bytes) still get blocked.
-    assert not _contains_secret_bytes(PDF, ["1", "0", "obj", "endobj", "zh"])
-    assert _contains_secret_bytes(PDF + b"sk-real-secret-token", ["sk-real-secret-token"])
-
-    # Content-Disposition path prefixes are stripped and mismatched names fall back to exact expected_files.
     assert connector_files.resolve_download_name("exports/2026/invoice.pdf", ["*.pdf"], "step", "application/pdf") == "invoice.pdf"
-    assert connector_files.resolve_download_name("../evil.pdf", ["invoice.pdf", "snapshot.json"], "step", "application/pdf") == "invoice.pdf"
-    assert connector_files.resolve_download_name("export_20261209.pdf", ["invoice.pdf", "snapshot.json"], "step", "application/pdf") == "invoice.pdf"
+    assert connector_files.resolve_download_name("../evil.pdf", ["invoice.pdf", "snapshot.json"], "step", "application/pdf") == "evil.pdf"
+    assert connector_files.resolve_download_name("export_20261209.pdf", ["invoice.pdf", "snapshot.json"], "step", "application/pdf") == "export_20261209.pdf"
     assert connector_files.resolve_download_name("export_20261209.pdf", ["*.pdf"], "step", "application/pdf") == "export_20261209.pdf"
 
     # End-to-end python_isolated binary download with short credential fields alongside a real token.
@@ -479,6 +480,6 @@ def test_short_credentials_do_not_break_binary_download_and_header_names_stay_sa
         environment="test", secrets=secrets, mcp=None,
     )
     svc, args = work_order(tmp_path, handler, ["invoice.pdf"])
-    doc = svc.capture(*args, "download")
+    doc = adopt(svc, args[0], svc.capture(*args, "download"))
     assert doc["goal_met"]
     assert svc.get_artifact(*args, doc["steps"][0]["files"][0]["sha256"]) == PDF

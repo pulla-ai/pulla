@@ -121,3 +121,10 @@ test("continue and related opening send the visible order selection explicitly",
   assert.equal(calls[1].allow_new_from_active, true);
   assert.equal(calls[1].continues, "order-a");
 });
+
+test("work timestamps display both local time and its UTC offset", async () => {
+  const { formatTime } = await client();
+  const display = formatTime("2026-12-25T11:29:06+00:00", "Asia/Shanghai", true);
+  assert.match(display, /19:29:06/);
+  assert.match(display, /GMT\+8/);
+});

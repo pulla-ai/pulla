@@ -52,6 +52,7 @@ slots:
   description: 核对变更后，由本人确认后写回。
   kind: action
   handler: issue_triage.write_ticket
+  compare_step: snapshot
   tool: PrepareWorkAction
   expected_files:
   - writeback_receipt.json

@@ -1,5 +1,6 @@
 """Exercise the lamp workbench through the same HTTP and chat interfaces as members."""
 
+from receipt_support import adopt_web
 import io
 import zipfile
 
@@ -34,6 +35,8 @@ def open_card(client, sid, kind="issue_triage", **scope):
     view = post(client, "/api/work/open", session_id=sid, card_id=card["id"])
     again = post(client, "/api/work/open", session_id=sid, card_id=card["id"])
     assert again["order_id"] == view["order_id"]
+    if kind == "issue_triage" and view["steps"][0]["id"] == "snapshot":
+        view = adopt_web(client, view)
     return f"/api/work/{kind}/{view['order_id']}", view
 
 
@@ -61,6 +64,8 @@ def test_confirmed_open_frozen_reconciliation_and_immutable_evidence(tmp_path):
     view = post(alice, "/api/work/open", session_id=sid, card_id=card["id"])
     oid = view["order_id"]
     root = f"/api/work/issue_triage/{oid}"
+    assert view["steps"][0]["state"] == "todo" and view["steps"][0]["receipts"]
+    view = adopt_web(alice, view)
     assert [s["state"] for s in view["steps"]] == ["done", "todo", "grey", "grey", "grey"]
     assert bob.get(root).status_code == 404
     assert alice.post(root + "/steps/report/deliver", json={"data": {"summary": "过早"}}).status_code == 409
@@ -82,9 +87,16 @@ def test_confirmed_open_frozen_reconciliation_and_immutable_evidence(tmp_path):
     assert (
         alice.post(root + "/actions/writeback/submit", json={"token": proposal["token"]}).status_code == 409
     )
-    assert not checked(bob.get("/api/ledger"))["items"]
+    summary, = checked(bob.get("/api/ledger"))["items"]
+    assert summary["order_id"] == oid and summary["status"] == "pending"
+    assert not checked(bob.get("/api/ledger", params={"status": "goal_met"}))["items"]
+    assert bob.get(root + "/artifacts/" + sha).status_code == 404
+    assert not checked(bob.get("/api/ledger", params={"q": "lantern"}))["items"]
+    assert checked(alice.get("/api/ledger", params={"q": "lantern"}))["items"][0]["matches"]
     done = post(alice, root + "/actions/writeback/reconcile")
-    assert done["goal_met"] and done["steps"][-1]["evidence"]["verified"]
+    assert not done["goal_met"] and not done["frozen"]
+    done = adopt_web(alice, adopt_web(alice, done))
+    assert done["goal_met"] and done["steps"][-1]["receipts"][0]["adopted"]
     assert (
         checked(bob.get("/api/ledger", params={"q": "lantern", "domain": "support"}))["items"][0]["order_id"]
         == oid
@@ -221,7 +233,7 @@ def test_builder_import_undo_trial_publication_and_old_order_pin(tmp_path):
     assert open_card(bob2, session(bob2), kind="invoice_check")[1]["template_version"] == 2
 
 
-def test_sealed_mcp_hidden_from_chat_and_test_receipt_redacted(tmp_path):
+def test_sealed_mcp_hidden_from_chat_and_raw_test_receipt(tmp_path):
     connection = StaticConnection(
         tools=[{"name": "commit"}, {"name": "lookup"}],
         results={
@@ -274,7 +286,7 @@ def test_sealed_mcp_hidden_from_chat_and_test_receipt_redacted(tmp_path):
     checked(admin.put("/api/work/credentials/test/ticket", json={"token": "local-test-value"}))
     result = post(admin, base + "/handlers/tickets.send/test", proposal={"comment": "核实"})
     assert "local-test-value" not in str(result)
-    assert result["result"]["receipt"]["note"] == "[已隐藏]"
+    assert result["result"]["receipt"]["structuredContent"] == {"status": "done", "request": result["result"]["request_id"]}
     assert post(admin, base + "/verify")["ok"]
     spec["parameters"].append("title")
     assert not checked(admin.put(base + "/draft", json={"draft": body}))["ready"]
@@ -418,6 +430,7 @@ def test_visual_rehearsal_frozen_receipt_cascade_and_draft_pin(tmp_path):
         events.append([s["state"] for s in order["steps"]])
 
     act("capture", "snapshot")
+    act("complete", "snapshot", receipt_ids=[order["steps"][0]["receipts"][0]["receipt_id"]])
     act("skip", "evidence")
     act("deliver", "report", data={"summary": "已核对"})
     assert order["steps"][2]["waiting_confirm"] and order["steps"][2]["files"][0]["filename"] == "report.md"
@@ -428,10 +441,34 @@ def test_visual_rehearsal_frozen_receipt_cascade_and_draft_pin(tmp_path):
     draft["body"]["title"] = "并行修订"
     checked(admin.put(base + "/draft", json={"draft": draft["body"], "draft_no": draft["draft_no"]}))
     act("reconcile", "writeback")
+    act("complete", "writeback", receipt_ids=[order["steps"][3]["receipts"][0]["receipt_id"]])
     act("capture", "verified")
+    act("complete", "verified", receipt_ids=[order["steps"][4]["receipts"][0]["receipt_id"]])
     assert order["goal_met"]
     act("redo", "report")
     assert events[-1] == ["done", "skipped", "todo", "grey", "grey"]
+    assert not checked(admin.get("/api/ledger?scope=mine"))["items"]
+
+
+def test_rehearsal_can_explicitly_simulate_missing_files_without_changing_receipts(tmp_path):
+    _, admin, _, _ = clients(tmp_path)
+    tid = post(admin, "/api/builder/studio", starter="sample")["template_id"]
+    base = "/api/templates/" + tid
+    draft = checked(admin.get(base))["draft"]
+    node = next(s for s in draft["body"]["slots"] if s["id"] == "snapshot")
+    node["expected_files"] = ["invoice.pdf", "details.xlsx"]
+    checked(admin.put(base + "/draft", json={"draft": draft["body"], "draft_no": draft["draft_no"]}))
+    payload = {"mode": "rehearsal", "scope": {"route": "standard"}}
+    trial = base + "/trial"
+    payload.update(order_id=post(admin, trial, **payload)["order_id"], step="snapshot")
+    receipt = post(admin, trial, **payload, op="capture")["steps"][0]["receipts"][0]
+    payload.update(op="complete", receipt_ids=[receipt["receipt_id"]])
+    failed = admin.post(trial, json=payload)
+    assert not failed.is_success and "invoice.pdf" in failed.text
+    row = post(admin, trial, **payload, simulate_supplements=True)["steps"][0]
+    assert row["state"] == "done" and not row["receipt_modified"]
+    assert row["files"][0]["sha256"] == receipt["sha256"]
+    assert {f["filename"] for f in row["files"] if f.get("file_source") == "supplemental"} == set(node["expected_files"])
     assert not checked(admin.get("/api/ledger?scope=mine"))["items"]
 
 
@@ -502,3 +539,55 @@ def test_template_enable_delete_lifecycle_and_lamp_card_summaries(tmp_path):
     assert checked(alice.get(f"/api/work/issue_triage/{oid}"))["order_id"] == oid
     assert any(item["order_id"] == oid for item in checked(alice.get("/api/ledger?scope=mine"))["items"])
 
+
+
+def test_rehearsal_mixed_capabilities_are_optional_and_individually_addressable(tmp_path):
+    _, admin, _, _ = clients(tmp_path)
+    tid = post(admin, "/api/builder/studio", starter="blank")["template_id"]
+    base = "/api/templates/" + tid
+    caps = [{"handler": "sample." + key, "title": key, "kind": kind}
+            for key, kind in (("stock", "capture"), ("holds", "capture"), ("drafts", "capture"),
+                              ("erp", "action"), ("srm", "action"))]
+    body = {"kind": "mixed_trial", "title": "备货",
+            "slots": [{"id": "plan", "kind": "action", "label": "备货", "description": "按缺口办理",
+                       "capabilities": caps, "expected_files": ["result.json"]}],
+            "routes": [{"id": "full", "steps": ["plan"]}], "goals": {"full": "备货完成"}}
+    draft = checked(admin.get(base))["draft"]
+    saved = checked(admin.put(base + "/draft", json={"draft": body, "draft_no": draft["draft_no"]}))
+    payload = {"mode": "rehearsal", "draft_no": saved["draft"]["draft_no"], "scope": {"route": "full"}}
+    for sequence in (caps[:3], caps[3:4], caps[3:]):
+        order = post(admin, base + "/trial", **payload)
+        assert len(order["steps"][0]["capabilities"]) == 5
+
+        def act(op, **values):
+            return post(admin, base + "/trial", **payload, order_id=order["order_id"], op=op,
+                        step="plan", revision=order["revision"], **values)
+        for cap in sequence:
+            if cap["kind"] == "capture":
+                order = act("capture", handler=cap["handler"], keep_open=True)
+            else:
+                order = act("prepare", handler=cap["handler"], proposal={"summary": "预演"}, keep_open=True)
+                assert order["preview"]["handler"] == cap["handler"]
+                order = act("submit", token=order["preview"]["token"], keep_open=True)
+            assert not order["goal_met"] and order["steps"][0]["receipts"] and not order["steps"][0]["files"]
+        order = act("complete", receipt_ids=[r["receipt_id"] for r in order["steps"][0]["receipts"]])
+        assert order["goal_met"]
+        assert [e["handler"] for e in order["steps"][0]["executions"]] == [c["handler"] for c in sequence]
+        assert order["external_write_count"] == sum(1 for c in sequence if c["kind"] == "action")
+        if not order["external_write_count"]:
+            assert not order["steps"][0].get("verification")
+            assert not order["steps"][0]["confirmation_mode"]
+
+
+def test_published_business_diff_is_scoped_to_changes():
+    from copy import deepcopy
+    from pulla.templates.service import draft_diff
+    previous = {"slots": [{"id": str(i), "label": str(i), "prompt": "保留原号"} for i in range(1, 15)],
+                "routes": [{"id": "r", "steps": [str(i) for i in range(1, 15)]}]}
+    new = deepcopy(previous)
+    new["slots"][9]["prompt"] = "沿用未发送原号"
+    new["routes"][0]["confirm"] = ["14"]
+    diff = draft_diff(previous, new)
+    assert [s["id"] for s in diff["changed"]] == ["10", "14"]
+    assert diff["unchanged"] == 12 and not diff["order"]
+    assert diff["changed"][0]["fields"] == [{"field": "prompt", "before": "保留原号", "after": "沿用未发送原号"}]

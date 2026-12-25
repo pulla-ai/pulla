@@ -7,6 +7,10 @@ import time
 
 CURRENT: ContextVar["ExecutionScope | None"] = ContextVar("pulla_execution", default=None)
 
+class ToolFailure(dict):
+    """Explicit Pulla invocation failure. Vendor-supplied fields are ordinary data."""
+
+
 class ExecutionScope:
     def __init__(self, stopped=lambda: False, timeout=120):
         self.stopped = stopped

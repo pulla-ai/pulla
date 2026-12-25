@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from receipt_support import adopt_web
 from starlette.testclient import TestClient
 
 from pulla.server.app import create_app
@@ -72,7 +73,7 @@ def test_persistent_drill_ticket_survives_server_restart(tmp_path):
             json={"session_id": sid, "kind": "issue_triage", "intent": "重启回执演练", "scope": {"ticket_id": "INC-900"}},
         )
     )
-    view = _ok(alice1.post("/api/work/open", json={"session_id": sid, "card_id": card["id"]}))
+    view = adopt_web(alice1, _ok(alice1.post("/api/work/open", json={"session_id": sid, "card_id": card["id"]})))
     oid = view["order_id"]
     root = f"/api/work/issue_triage/{oid}"
     _ok(alice1.post(root + "/steps/evidence/skip", json={"reason": "演练跳过"}))
@@ -97,7 +98,7 @@ def test_persistent_drill_ticket_survives_server_restart(tmp_path):
     alice2 = TestClient(app2, headers={"X-Pulla-Actor": "alice"})
 
     # Read-only reconcile after restart finds the durable receipt and completes the order!
-    done = _ok(alice2.post(root + "/actions/writeback/reconcile", json={}))
+    done = adopt_web(alice2, adopt_web(alice2, _ok(alice2.post(root + "/actions/writeback/reconcile", json={}))))
     assert done["goal_met"] is True
     verified = done["steps"][-1]
     assert verified["id"] == "verified" and verified["state"] == "done"

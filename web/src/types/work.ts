@@ -50,7 +50,7 @@ export interface WorkStep {
   label: string;
   description: string;
   kind: SlotKind;
-  provenance?: "system_issued" | "manual_verified" | "self_reported" | "sub_order" | null;
+  provenance?: "system_issued" | "modified_receipt" | "manual_verified" | "self_reported" | "sub_order" | null;
   sub_order?: SubOrderStepState;
   is_fallback?: boolean;
   state: StepState;

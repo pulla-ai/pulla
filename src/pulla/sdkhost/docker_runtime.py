@@ -19,7 +19,6 @@ from pathlib import Path
 from pulla.container.docker import (
     CONTAINER_CLAUDE_DIR,
     CONTAINER_SESSIONS_DIR,
-    CONTAINER_SHARED_DIR,
     ContainerError,
     ContainerManager,
     manager_for,
@@ -54,6 +53,7 @@ class DockerRuntime(SdkRuntime):
         if not self.credential.configured:
             return {"text": "尚未配置对话模型，请在模型设置中选择可用模型。", "status": "error", "error_code": "auth", "runtime": self.name, "tool_trace": [], "model_configured": False}
         manager = self._manager_for(request)
+        request.data_root = manager.data_dir
         controller.emit("status", phase="container_starting")
         reason = manager.ineligible(request)
         name = None
@@ -116,7 +116,7 @@ class DockerRuntime(SdkRuntime):
 
         roots = super()._workspace_roots(request)
         vws = f"{CONTAINER_SESSIONS_DIR}/{Path(request.workspace).resolve().name}"
-        return replace(roots, virtual_workspace=vws, virtual_readonly=(CONTAINER_SHARED_DIR,))
+        return replace(roots, virtual_workspace=request.file_access.cwd if request.file_access else vws)
 
     def _build_options(self, request: TurnRequest, **kwargs):
         options = super()._build_options(request, **kwargs)

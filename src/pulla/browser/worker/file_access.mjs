@@ -1,4 +1,4 @@
-// Browser-authored filesystem and Playwright operations share session grants.
+// Browser-authored filesystem and Playwright operations share the account scope.
 // Runtime-owned browser profiles remain outside the work-file interface.
 import fs from 'node:fs'
 import path from 'node:path'
@@ -7,9 +7,15 @@ import { fileURLToPath } from 'node:url'
 export function fileAccess(runtime) {
   function resolve(value) {
     let target = value instanceof URL ? fileURLToPath(value) : String(value)
+    const aliases = runtime.filePolicy?.aliases || {}
+    const mount = Object.keys(aliases).find(p => target === p || target.startsWith(p + '/'))
+    if (mount) target = path.join(aliases[mount], target.slice(mount.length))
+    if (process.platform === 'win32' && (/^[\\/]{2}/.test(target) || target.slice(2).includes(':'))) {
+      throw new Error('请使用账号内的本地文件路径')
+    }
     target = path.resolve(runtime.workspace, target)
     let parent = target, suffix = []
-    while (!fs.existsSync(parent) && parent !== '/') { suffix.unshift(path.basename(parent)); parent = path.dirname(parent) }
+    while (!fs.existsSync(parent) && parent !== path.dirname(parent)) { suffix.unshift(path.basename(parent)); parent = path.dirname(parent) }
     return path.join(fs.realpathSync(parent), ...suffix)
   }
   function check(value, mode = 'read') {
@@ -18,8 +24,11 @@ export function fileAccess(runtime) {
     if (target === '/var/lib/pulla-runtime' || target.startsWith('/var/lib/pulla-runtime/') || target.startsWith('/pulla/.runtime')) throw new Error('运行状态由系统管理，请使用工作文件')
     const policy = runtime.filePolicy || { read: [], write: [runtime.workspace] }
     const scopes = [...(policy.write || []), ...(mode === 'read' ? policy.read || [] : [])]
-    if (!scopes.some(scope => target === scope || target.startsWith(scope.replace(/\/$/, '') + '/'))) {
-      throw new Error(`需要文件授权：请先用 RequestFileAccess 为 ${target} 申请 ${mode} 授权`)
+    if (!scopes.some(scope => {
+      const relative = path.relative(scope, target)
+      return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep)
+    })) {
+      throw new Error('只能访问本人账号的工作文件')
     }
     return target
   }

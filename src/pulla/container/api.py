@@ -36,11 +36,16 @@ def container_routes(app) -> list:
     def _status(actor: str) -> dict:
         mode = _mode()
         if mode == "local":
+            from pulla.container.local_sandbox import sandbox_status
+            state, reason = sandbox_status()
+            local = local_env.status(app.data_dir, actor, sessions=getattr(app, "sessions", None))
+            if state != "ok":
+                local.update(state=state, state_label="准备中" if state == "preparing" else "执行已暂停")
             return {
                 "mode": "local",
-                "enabled": True,
-                "enable_hint": "",
-                "local": local_env.status(app.data_dir, actor, sessions=getattr(app, "sessions", None)),
+                "enabled": state == "ok",
+                "enable_hint": reason,
+                "local": local,
                 "container": None,
                 "env": env_store.names(actor),
             }
@@ -92,7 +97,7 @@ def container_routes(app) -> list:
 
     def _python_status(actor: str) -> dict:
         if _mode() == "local":
-            return local_env.python_packages(app.data_dir)
+            return local_env.python_packages(app.data_dir, actor)
         try:
             return manager().python_packages(actor)
         except ContainerError as exc:
@@ -117,7 +122,7 @@ def container_routes(app) -> list:
         packages = payload.get("packages")
         try:
             if _mode() == "local":
-                result = await run_in_threadpool(local_env.install_python_packages, app.data_dir, packages)
+                result = await run_in_threadpool(local_env.install_python_packages, app.data_dir, packages, actor)
             else:
                 result = await run_in_threadpool(manager().install_python_packages, actor, packages)
         except ContainerError as exc:
@@ -128,7 +133,7 @@ def container_routes(app) -> list:
         actor = app._actor(request)
         if _mode() == "local":
             return JSONResponse(
-                {"error": "本地运行模式共享当前 Python 环境，不支持一键重置；如需完全隔离的独立环境，请切换到 Docker 模式"},
+                {"error": "本地模式的 Python 扩展包按账号安装，暂不支持一键重置。"},
                 status_code=409,
             )
         try:

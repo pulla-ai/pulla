@@ -16,6 +16,51 @@ from pulla.settings.execution import ExecutionSettings, add_execution_settings
 CHAT = "chat"
 
 
+def _summary(value, limit: int = 400) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text") or item.get("content") or ""))
+            else:
+                parts.append(str(item))
+        text = "\n".join(p for p in parts if p)
+    elif isinstance(value, dict):
+        text = json.dumps(value, ensure_ascii=False)
+    else:
+        text = str(value)
+    text = text.strip()
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _compact_trace(trace: list) -> list:
+    """Keep a short, persistable record of each tool step for the timeline."""
+    out = []
+    for item in trace or []:
+        if not isinstance(item, dict):
+            continue
+        arguments = item.get("arguments") or {}
+        safe_args = {}
+        if isinstance(arguments, dict):
+            for key, value in arguments.items():
+                if str(key).lower() in {"api_key", "auth_token", "password", "secret", "token"}:
+                    continue
+                safe_args[key] = value if isinstance(value, (int, float, bool)) or value is None else _summary(value, 300)
+        out.append(
+            {
+                "name": item.get("name") or "",
+                "arguments": safe_args,
+                "ok": item.get("ok", True),
+                "error": _summary(item.get("error"), 200) if item.get("error") else None,
+                "output": _summary(item.get("output")),
+                "duration_ms": item.get("duration_ms"),
+            }
+        )
+    return out
+
+
 def add_connector_studio(db):
     if "connector_id" not in table_columns(db, "chat_session"):
         db.execute("ALTER TABLE chat_session ADD COLUMN connector_id TEXT")
@@ -188,7 +233,6 @@ class SessionStore(SqliteStore):
             "browser_used": "ALTER TABLE chat_session ADD COLUMN browser_used INTEGER NOT NULL DEFAULT 0",
             "runtime": "ALTER TABLE chat_session ADD COLUMN runtime TEXT",
             "pinned": "ALTER TABLE chat_session ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
-            "archived": "ALTER TABLE chat_session ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
             "source": "ALTER TABLE chat_session ADD COLUMN source TEXT NOT NULL DEFAULT 'chat'",
             "title_locked": "ALTER TABLE chat_session ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0",
             "folder_id": "ALTER TABLE chat_session ADD COLUMN folder_id TEXT",
@@ -324,7 +368,7 @@ class SessionStore(SqliteStore):
             item["preview"] = preview
             item["match"] = snippets.get(item["id"], "")
             item["pinned"] = bool(item.get("pinned"))
-            item["archived"] = bool(item.get("archived"))
+            item.pop("archived", None)  # Older databases may still carry the unused flag.
             item["source"] = item.get("source") or "chat"
             item["title_locked"] = bool(item.get("title_locked"))
             item["folder_id"] = item.get("folder_id") or None
@@ -338,13 +382,11 @@ class SessionStore(SqliteStore):
             items.append(item)
         return items
 
-    def set_flags(self, actor: str, session_id: str, *, pinned=None, archived=None, builder_sandbox=None) -> None:
+    def set_flags(self, actor: str, session_id: str, *, pinned=None, builder_sandbox=None) -> None:
         self.require_session(actor, session_id)
         with self.tx() as db:
             if pinned is not None:
                 db.execute("UPDATE chat_session SET pinned = ? WHERE id = ? AND actor = ?", (1 if pinned else 0, session_id, actor))
-            if archived is not None:
-                db.execute("UPDATE chat_session SET archived = ? WHERE id = ? AND actor = ?", (1 if archived else 0, session_id, actor))
             if builder_sandbox is not None:
                 db.execute(
                     "UPDATE chat_session SET builder_sandbox = ?, sdk_session_id = NULL WHERE id = ? AND actor = ?",
@@ -412,6 +454,7 @@ class SessionStore(SqliteStore):
             if not row:
                 raise Missing("没有这个会话")
             item = row_dict(row)
+            item.pop("archived", None)
             if item.get("source") == "connector_studio" and self.connector_guard:
                 self.connector_guard(actor)
             item.update(self._message_page(db, session_id, limit=message_limit))
@@ -510,17 +553,50 @@ class SessionStore(SqliteStore):
         return {"seq": seq, "role": role, "body": body, "created_at": stamp}
 
 
-    def set_work_card(self, actor, session_id, card, *, cancel_opening=False):
-        intended = card.get("kind") if card and card.get("type") == "opening" else None
+    def credential_card(self, actor, session_id, *, add=None, saved=None, dismiss=None):
+        # Keep one visible head plus its siblings in the existing session card.
         with self.tx() as db:
-            result = db.execute("UPDATE chat_session SET work_card=?, intended_template_kind=COALESCE(?,intended_template_kind) WHERE actor=? AND id=?",
-                                (json.dumps(card, ensure_ascii=False) if card else None, "" if cancel_opening else intended, actor, session_id))
-            if not result.rowcount:
+            row = db.execute("SELECT work_card FROM chat_session WHERE actor=? AND id=?" +
+                             (" FOR UPDATE" if postgres_enabled() else ""), (actor, session_id)).fetchone()
+            if not row:
                 raise Missing("没有这个会话")
+            current = load(row[0], {}) or {}
+            if current.get("type") != "credential_slot" and not add:
+                return
+            cards = [current, *current.pop("pending_slots", [])] if current.get("type") == "credential_slot" else []
+            target = (add["slot"], add["environment"]) if add else saved
+            if target:
+                cards = [c for c in cards if (c["slot"], c["environment"]) != target]
+            if dismiss:
+                cards = [c for c in cards if c["id"] != dismiss]
+            if add:
+                cards.append(add)
+            value = ({**cards[0], "pending_slots": cards[1:]} if cards else None)
+            db.execute("UPDATE chat_session SET work_card=? WHERE actor=? AND id=?",
+                       (json.dumps(value, ensure_ascii=False) if value else None, actor, session_id))
+
+    @staticmethod
+    def save_card(db, actor, session_id, card, *, queue=None, cancel_opening=False):
+        # Entering or leaving a draft changes the tools available to the SDK.
+        opening = (card or {}).get("type") == "opening"
+        intended = card["kind"] if opening else ("" if cancel_opening or queue is not None else None)
+        result = db.execute("""UPDATE chat_session SET work_card=?, work_queue=COALESCE(?,work_queue),
+                            intended_template_kind=COALESCE(?,intended_template_kind),
+                            sdk_session_id=CASE WHEN (COALESCE(json_extract(work_card,'$.type'),'')='opening')=?
+                                                THEN sdk_session_id END WHERE actor=? AND id=?""",
+                            (json.dumps(card, ensure_ascii=False) if card else None,
+                             json.dumps(queue, ensure_ascii=False) if queue is not None else None,
+                             intended, opening, actor, session_id))
+        if not result.rowcount:
+            raise Missing("没有这个会话")
+
+    def set_work_card(self, actor, session_id, card, *, cancel_opening=False):
+        with self.tx() as db:
+            self.save_card(db, actor, session_id, card, cancel_opening=cancel_opening)
 
     def set_builder(self, actor, session_id, tid):
         with self.tx() as db:
-            result = db.execute("UPDATE chat_session SET builder_id=?, source='builder', work_id=NULL, work_kind=NULL, work_card=NULL, intended_template_kind='', last_open_card=NULL WHERE actor=? AND id=? AND source<>'connector_studio'", (tid, actor, session_id))
+            result = db.execute("UPDATE chat_session SET sdk_session_id=NULL, builder_id=?, source='builder', work_id=NULL, work_kind=NULL, work_card=NULL, intended_template_kind='', last_open_card=NULL WHERE actor=? AND id=? AND source<>'connector_studio'", (tid, actor, session_id))
             if not result.rowcount:
                 raise Missing("没有这个会话")
 
@@ -536,7 +612,7 @@ class SessionStore(SqliteStore):
                                            (actor, session_id)).fetchone():
                 raise Conflict("助手仍在处理当前任务，请等待结束后再切换工单")
             db.execute(
-                "UPDATE chat_session SET work_id = ?, work_kind = ?, last_open_card=NULL, work_card=NULL, intended_template_kind='', builder_id=NULL, updated_at = ? WHERE id = ? AND actor = ?",
+                "UPDATE chat_session SET sdk_session_id = NULL, work_id = ?, work_kind = ?, last_open_card=NULL, work_card=NULL, intended_template_kind='', builder_id=NULL, updated_at = ? WHERE id = ? AND actor = ?",
                 (work_id, work_kind, now(), session_id, actor),
             )
 
@@ -705,13 +781,21 @@ class SessionStore(SqliteStore):
                 return False
             if preserve_stream:
                 parts = []
-                for row in db.execute("SELECT type,body FROM chat_event WHERE turn_id=? AND type IN ('text_delta','text') ORDER BY seq", (turn_id,)):
-                    fragment = load(row["body"], {}).get("text") or ""
+                tools = {}
+                for row in db.execute("SELECT type,body FROM chat_event WHERE turn_id=? AND type IN ('text_delta','text','tool') ORDER BY seq", (turn_id,)):
+                    data = load(row["body"], {})
+                    if row["type"] == "tool":
+                        index = data.get("index", ("event", len(tools)))
+                        tools.setdefault(index, {}).update(data)
+                        continue
+                    fragment = data.get("text") or ""
                     if row["type"] == "text":
                         parts = [fragment]
                     else:
                         parts.append(fragment)
                 result["text"] = "".join(parts).strip() or result.get("text") or "已停止"
+                # Only completed calls have a known result.
+                result["tool_trace"] = _compact_trace([t for t in tools.values() if t.get("phase") != "start"])
                 message = {**result, "status": status}
             changed = db.execute("UPDATE chat_turn SET status=?,updated_at=?,result=? WHERE id=? AND status='running'",
                                  (status, stamp, json.dumps(result, ensure_ascii=False), turn_id))
@@ -722,9 +806,13 @@ class SessionStore(SqliteStore):
                     message = {**message, "work_links": links}
                 self._append_message(db, turn["actor"], turn["session_id"], "assistant", message, stamp)
             if session_update is not None:
-                freeze, runtime, sdk_id = session_update
-                db.execute("""UPDATE chat_session SET last_freeze=?,runtime=COALESCE(?,runtime),sdk_session_id=?
-                              WHERE id=? AND actor=?""", (json.dumps(freeze, ensure_ascii=False), runtime, sdk_id, turn["session_id"], turn["actor"]))
+                freeze, runtime, sdk_id, bound_id, opening = session_update
+                # A tool can switch the order during a turn. Never restore the old CLI transcript then.
+                db.execute("""UPDATE chat_session SET last_freeze=?,runtime=COALESCE(?,runtime),
+                              sdk_session_id=CASE WHEN COALESCE(work_id,'')=?
+                                AND (COALESCE(json_extract(work_card,'$.type'),'')='opening')=?
+                                THEN ? ELSE NULL END WHERE id=? AND actor=?""",
+                           (json.dumps(freeze, ensure_ascii=False), runtime, bound_id or "", opening, sdk_id, turn["session_id"], turn["actor"]))
             if event:
                 seq = db.execute("SELECT COALESCE(MAX(seq),0)+1 FROM chat_event WHERE turn_id=?", (turn_id,)).fetchone()[0]
                 db.execute("INSERT INTO chat_event(turn_id,seq,type,body,created_at) VALUES (?,?,?,?,?)",
@@ -764,6 +852,17 @@ class SessionStore(SqliteStore):
         db.execute("INSERT INTO chat_event(turn_id,seq,type,body,created_at) VALUES(?,?,?,?,?)",
                    (turn_id, seq, kind, json.dumps(data or {}, ensure_ascii=False), stamp))
         return {"seq": seq, "type": kind, "data": data, "created_at": stamp}
+
+    def connector_test_writes(self, actor, session_id, turn_id):
+        with self.tx(False) as db:
+            rows = db.execute("""SELECT e.turn_id, e.body FROM chat_turn t JOIN chat_event e ON t.id=e.turn_id
+                              WHERE t.actor=? AND t.session_id=? AND e.type='connector_test_write'""",
+                              (actor, session_id)).fetchall()
+        if not rows:
+            return {}
+        received = sum(bool(item.get("received", item.get("confirmed"))) for _, body in rows if (item := json.loads(body)))
+        return {"test_write_count": received, "turn_test_attempts": sum(tid == turn_id for tid, _ in rows),
+                "test_unconfirmed": len(rows) - received}
 
     def append_event(self, turn_id: str, type: str, data: dict) -> dict:
         with self.tx() as db:

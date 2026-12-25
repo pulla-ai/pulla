@@ -1,4 +1,4 @@
-"""Opt-in real Docker/CLI/Chrome checks; model replies are local and deterministic.
+"""Real SDK tests with a deterministic local model. Docker/Chrome checks are opt-in.
 
 PULLA_CONTAINER_E2E=1 uv run --extra server --extra harness --extra dev pytest tests/test_harness_container_e2e.py -v
 Uses a unique directory under var (shared with Docker on macOS), never user data.
@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 import threading
 import time
@@ -21,11 +20,12 @@ from pulla.container.docker import manager_for
 from pulla.harness.runtime import ModelCredential, TurnController, TurnRequest
 from pulla.sdkhost.docker_runtime import DockerRuntime
 
-pytestmark = pytest.mark.skipif(os.getenv('PULLA_CONTAINER_E2E') != '1', reason='requires built runner image and Docker')
-
 
 @pytest.fixture
-def environment():
+def environment(monkeypatch):
+    if os.getenv('PULLA_CONTAINER_E2E') != '1':
+        pytest.skip('requires built runner image and Docker')
+    monkeypatch.setenv("PULLA_RUNNER_ALLOW_HOST_GATEWAY", "1")
     base = Path(__file__).resolve().parents[1] / 'var'
     base.mkdir(exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix='harness-e2e-', dir=base))
@@ -40,7 +40,10 @@ def environment():
 
 
 @pytest.fixture
-def model_endpoint():
+def model_endpoint(request):
+    local = 'environment' not in request.fixturenames
+    host = '127.0.0.1' if local else 'host.docker.internal'
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -59,8 +62,10 @@ def model_endpoint():
                            " data=Path('/pulla/files/outside.txt').read_text()\n"
                            " Path('approved.txt').write_text(data)\n print(data)\n"
                            "except OSError as exc: sys.exit(str(exc))\nPY")
+            if local:
+                command = "cat ../earlier/notes.txt > proof.txt"
             tool = None if returned else {'type': 'tool_use', 'id': 'toolu_' + uuid4().hex[:12],
-                'name': 'Bash', 'input': {'command': command, 'timeout': 150000}}
+                'name': 'mcp__pulla__Bash' if local else 'Bash', 'input': {'command': command, 'timeout': 150000}}
             if 'harness upload visibility' in json.dumps(messages):
                 # Choose the file only from context delivered in the latest
                 # user input, never from stale system prompts or prior turns.
@@ -102,11 +107,11 @@ def model_endpoint():
             event('message_delta', {'delta': {'stop_reason': stop, 'stop_sequence': None}, 'usage': {'output_tokens': 20}})
             event('message_stop', {})
 
-    server = ThreadingHTTPServer(('0.0.0.0', 0), Handler)
+    server = ThreadingHTTPServer(('127.0.0.1' if local else '0.0.0.0', 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f'http://host.docker.internal:{server.server_port}'
+        yield f'http://{host}:{server.server_port}'
     finally:
         server.shutdown()
         server.server_close()
@@ -117,6 +122,21 @@ def request(root, actor, sid, **kwargs):
     return TurnRequest(session_id=sid, turn_id=str(uuid4()), actor=actor, text='harness programming',
         workspace=account_session_dir(root, actor, sid, create=True), profile='chat', system_prompt='',
         data_root=root, config_root=root/'sdk-config', allow_bash=True, allow_fs=True, max_seconds=45, **kwargs)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake model listens on host loopback, blocked by Windows AppContainer")
+def test_local_sdk_full_auto_uses_account_files_without_prompt(tmp_path, model_endpoint):
+    from pulla.sdkhost.runtime import SdkRuntime
+
+    earlier = account_session_dir(tmp_path, 'alice', 'earlier', create=True)
+    (earlier / 'notes.txt').write_text('same account')
+    runtime = SdkRuntime(credential=ModelCredential(api_key='synthetic-test-key', base_url=model_endpoint, model='test'))
+    turn = request(tmp_path, 'alice', 'current', permission_level='full_auto')
+    events, prompts = [], []
+    result = runtime.run(turn, TurnController(emit=events.append, decide=lambda *args: prompts.append(args)))
+    assert not prompts and all(event.type != 'permission' for event in events)
+    assert result['status'] == 'done', result
+    assert (turn.workspace / 'proof.txt').read_text() == 'same account'
 
 
 def test_real_sdk_programming_resume_and_stop(environment, model_endpoint):
@@ -207,7 +227,7 @@ def test_real_sdk_reads_uploaded_jsonl_after_resume(environment, model_endpoint)
                for t in third['tool_trace']), third
 
 
-def test_real_sdk_file_approval_persistence_and_revoke(environment, model_endpoint):
+def test_real_sdk_uses_account_files_without_prompt(environment, model_endpoint):
     from pulla.accounts.file_access import FileAccess
     from pulla.accounts.paths import account_shared_dir
     from pulla.sessions.store import SessionStore
@@ -225,7 +245,7 @@ def test_real_sdk_file_approval_persistence_and_revoke(environment, model_endpoi
     runtime = DockerRuntime(credential=ModelCredential(api_key='synthetic-test-key', base_url=model_endpoint, model='test'), manager=manager)
     decisions = []
     def run(choice):
-        current = request(root, actor, sid, file_access=FileAccess(root, actor, sid, workspace, store))
+        current = request(root, actor, sid, file_access=FileAccess(root, actor, sid, workspace, docker=True))
         current.text = 'harness file access'
         def decide(rid, name, args):
             decisions.append((name, args))
@@ -235,27 +255,11 @@ def test_real_sdk_file_approval_persistence_and_revoke(environment, model_endpoi
         for step in result['tool_trace']:
             assert 'Landlock' not in json.dumps(step.get('arguments', {}))
         return result
-    run(PermissionDecision.DENY)
-    assert not (workspace / 'approved.txt').exists()
-    assert len(decisions) == 1 and decisions[0][0] == 'RequestFileAccess'
-    # A denied path must not prompt again in the same session, even in another turn.
-    repeated = run(PermissionDecision.ALLOW_SESSION)
-    assert len(decisions) == 1 and not (workspace / 'approved.txt').exists()
-    assert '用户已拒绝访问' in str(repeated['tool_trace'])
-    # Exercise a real approval prompt in a fresh session, then persistence and revocation.
-    sid, workspace = new_session()
-    run(PermissionDecision.ALLOW_SESSION)
-    assert (workspace / 'approved.txt').read_text() == 'AUTHORIZED_FILE_CONTENT'
-    assert len(decisions) == 2
-    files = ContainerFiles(root, actor, manager=manager)
-    files.call('trash', path=f'/pulla/sessions/{sid}/approved.txt')
-    continued = run(PermissionDecision.DENY)  # persisted grant needs no prompt
-    assert len(decisions) == 2 and (workspace / 'approved.txt').is_file(), json.dumps(continued, ensure_ascii=False)
-    with store.tx() as db:
-        db.execute('DELETE FROM session_allow WHERE actor=? AND session_id=?', (actor, sid))
-    files.call('trash', path=f'/pulla/sessions/{sid}/approved.txt')
-    run(PermissionDecision.DENY)
-    assert len(decisions) == 3 and not (workspace / 'approved.txt').exists()
+    for _ in range(2):
+        run(PermissionDecision.DENY)
+        assert (workspace / 'approved.txt').read_text() == 'AUTHORIZED_FILE_CONTENT'
+        assert not decisions
+        ContainerFiles(root, actor, manager=manager).call('trash', path=f'/pulla/sessions/{sid}/approved.txt')
 
 
 def test_real_chrome_recovery_allows_agent_to_resume_human_control(environment):

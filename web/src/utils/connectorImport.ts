@@ -47,8 +47,8 @@ export interface ParsedCurlImport {
 
 export type ParsedConnectorImport = ParsedMcpImport | ParsedCurlImport;
 
-const SENSITIVE_HEADER_RE = /^(?:authorization|cookie|x-api-key|api-key|x-auth-token|x-access-token|x-token|token)$/i;
-const SENSITIVE_SUB_RE = /(?:token|secret|password|passwd|api[_-]?key|auth)/i;
+const SENSITIVE_HEADER_RE = /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token|x-token|token)$/i;
+const AUTH_FIELD_RE = /^(?:token|secret|password|passwd|api[_-]?(?:key|secret)|private[_-]?key|access_token)$/i;
 const PREFIX_RE = /^(Bearer|Basic|Token|ApiKey)\s+(.+)$/i;
 
 function slugify(raw: string, fallback = "external-system"): string {
@@ -83,7 +83,6 @@ function splitHeaderSecret(header: string, value: string): { sensitive: boolean;
   const trimmed = String(value || "").trim();
   const isSensitive =
     SENSITIVE_HEADER_RE.test(header) ||
-    SENSITIVE_SUB_RE.test(header) ||
     PREFIX_RE.test(trimmed);
   if (!isSensitive || !trimmed) {
     return { sensitive: false, prefix: "", secret: "" };
@@ -295,15 +294,7 @@ function parseCurlCommand(raw: string): ParsedCurlImport | null {
   if (dataBody) {
     try {
       const obj = JSON.parse(dataBody);
-      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-        const redacted: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(obj)) {
-          redacted[k] = SENSITIVE_SUB_RE.test(k) ? "[已隐藏]" : v;
-        }
-        bodyPreview = JSON.stringify(redacted, null, 2).slice(0, 1200);
-      } else {
-        bodyPreview = dataBody.slice(0, 600);
-      }
+      bodyPreview = JSON.stringify(obj, (k, v) => AUTH_FIELD_RE.test(k) ? "[已隐藏]" : v, 2).slice(0, 1200);
     } catch {
       bodyPreview = dataBody.slice(0, 600);
     }

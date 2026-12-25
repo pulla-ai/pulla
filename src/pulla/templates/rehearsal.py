@@ -7,7 +7,7 @@ from pulla.work.pack import ActionResult
 
 
 class SampleCapture:
-    def capture(self, doc):
+    def capture(self, doc, proposal=None):
         return {"summary": "已读取预演快照", "order": doc["order_id"]}
 
 
@@ -19,10 +19,10 @@ class SampleAction:
         return {"summary": "将本次办理结果写入模拟目标", "after": proposal}
 
     def execute(self, doc, prepared, request):
-        return ActionResult("pending" if self.delayed else "done", request, {"模拟回执": request})
+        return ActionResult("pending", request) if self.delayed else ActionResult("received", request, {"模拟回执": request})
 
     def reconcile(self, doc, request):
-        return ActionResult("done", request, {"模拟回执": request})
+        return ActionResult("received", request, {"模拟回执": request})
 
 
 def rehearsal_pack(body, route_id, *, delayed=False):
@@ -45,6 +45,10 @@ def rehearsal_pack(body, route_id, *, delayed=False):
     }, require_handlers=False)
     return replace(
         pack,
+        step_captures={s.id: {c.name: SampleCapture() for c in s.bound_capabilities() if c.kind == "capture"}
+                       for s in pack.slots},
+        step_actions={s.id: {c.name: SampleAction(delayed) for c in s.bound_capabilities() if c.kind == "action"}
+                      for s in pack.slots},
         captures={s.id: SampleCapture() for s in pack.slots if s.kind == "capture"},
         actions={s.id: SampleAction(delayed) for s in pack.slots if s.kind == "action"},
     )

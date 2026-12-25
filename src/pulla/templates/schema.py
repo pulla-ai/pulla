@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from pulla.work.declaration import KIND_RE, missing_handlers, slot_capabilities
+from pulla.work.declaration import KIND_RE, capture_binding_issue, missing_handlers, slot_capabilities
 from pulla.work.handlers import HandlerRegistry
 from pulla.work.file_contract import require_files
 
@@ -42,7 +42,7 @@ def normalize_draft(data: dict | None) -> dict:
     return draft
 
 
-def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None) -> list[dict[str, str]]:
+def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None, *, warnings=None) -> list[dict[str, str]]:
     """Each issue names one missing fact a person or the assistant should address next."""
     draft = normalize_draft(data)
     issues: list[dict[str, str]] = []
@@ -80,6 +80,8 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None) -> 
             issues.append({"code": f"slot:{slot_id}", "message": f"「{slot_id}」的类型只能是由人提交、自动读取或自动执行"})
         if kind_name in {"delivery", "sub_order"} and (slot.get("handler") or slot.get("capabilities")):
             issues.append({"code": f"slot:{slot_id}", "message": f"「{slot_id}」由人提交，不需要对接系统"})
+        if issue := capture_binding_issue(slot_id, kind_name, slot_capabilities(slot)):
+            issues.append({"code": f"slot:{slot_id}", "message": issue})
         try:
             if kind_name != "sub_order":
                 require_files(slot.get("expected_files"), slot.get("label") or slot_id)
@@ -132,6 +134,7 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None) -> 
 
     fields = {"route", "goal"} | {f.get("name") for f in draft.get("opening_fields", []) if isinstance(f, dict)}
     handlers_by_name = draft.get("forged_handlers") or {}
+    sources = {s.get("id"): slot_capabilities(s) for s in slots if isinstance(s, dict)}
     for slot in slots:
         if not isinstance(slot, dict) or slot.get("kind") not in {"capture", "action"}:
             continue
@@ -151,6 +154,13 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None) -> 
                     if ref not in known:
                         problem = f"引用了不存在的节点「{ref}」"
                     else:
+                        upstream = sources.get(ref, [])
+                        target = rule.get("handler")
+                        if target and not any(c.get("handler") == target for c in upstream):
+                            problem = f"指定的来源能力「{target}」不在前序步骤「{ref}」中"
+                        elif not target and len(upstream) > 1 and warnings is not None:
+                            warnings.append({"code": f"binding:{sid}:{param}",
+                                             "message": f"节点「{sid}」入参「{param}」的前序步骤「{ref}」有多个能力，请指定来源 handler"})
                         for route in routes:
                             steps = route.get("steps", []) if isinstance(route, dict) else []
                             if sid in steps and ref not in steps[:steps.index(sid)]:
@@ -164,14 +174,14 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None) -> 
         issues.append({"code": "goals", "message": "还没有写完成时告诉用户的话"})
 
     select = draft.get("select") or []
+    select_help = 'select 是规则数组，每项只允许 when 和 route，例如 {"when": {"开单字段名": "值"}, "route": "路线ID"}'
     if select and not isinstance(select, list):
-        issues.append({"code": "select", "message": "开单时选择结局的规则格式不对"})
+        issues.append({"code": "select", "message": select_help})
     elif isinstance(select, list):
         for index, rule in enumerate(select):
-            if not isinstance(rule, dict) or "route" not in rule:
-                issues.append({"code": "select", "message": f"第 {index + 1} 条选择规则没有指定结局"})
-            elif set(rule) - {"when", "route"}:
-                issues.append({"code": "select", "message": f"第 {index + 1} 条选择规则格式不对"})
+            if (not isinstance(rule, dict) or not isinstance(rule.get("route"), str)
+                    or not isinstance(rule.get("when", {}), dict) or set(rule) - {"when", "route"}):
+                issues.append({"code": "select", "message": f"第 {index + 1} 条选择规则格式不对。{select_help}"})
             elif rule["route"] not in route_ids and route_ids:
                 issues.append({"code": "select", "message": f"选择规则指向了不存在的结局「{rule['route']}」"})
 

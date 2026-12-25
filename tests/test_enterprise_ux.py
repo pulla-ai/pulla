@@ -34,11 +34,11 @@ def test_http_sync_is_default_but_explicit_async_is_preserved(monkeypatch):
     assert 'sync_receipt' not in spec
     handler = SealedHandler(spec, environment='test', secrets=None, mcp=None)
     monkeypatch.setattr(handler, 'invoke', lambda *args, **kwargs: {'ok':True})
-    assert handler.execute({'scope':{},'slots':{}}, {'after':{}}, 'req-1').status == 'done'
+    assert handler.execute({'scope':{},'slots':{}}, {'after':{}}, 'req-1').status == 'received'
     # No read-back endpoint is not evidence that an external write never happened.
     assert handler.reconcile({}, 'req-1').status == 'pending'
     monkeypatch.setattr(handler, 'invoke', lambda *args, **kwargs: {'status':'pending'})
-    assert handler.execute({'scope':{},'slots':{}}, {'after':{}}, 'req-2').status == 'pending'
+    assert handler.execute({'scope':{},'slots':{}}, {'after':{}}, 'req-2').status == 'received'
     async_spec = {**spec, 'sync_receipt':False,
                   'test':{**spec['test'],'reconcile':'https://example.com/read'},
                   'prod':{**spec['prod'],'reconcile':'https://example.com/read'}}

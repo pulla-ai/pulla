@@ -71,7 +71,6 @@ const visibleJobs = computed(() => {
 const sessionChoices = computed(() => {
   const needle = sessionQuery.value.trim().toLowerCase();
   return sessions.value
-    .filter((item) => !item.archived)
     .filter((item) => {
       if (!needle) return true;
       return [item.title, item.work_brief?.subject, item.work_brief?.intent, item.work_id, formatTime(item.updated_at)]

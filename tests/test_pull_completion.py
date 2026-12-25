@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from receipt_support import adopt_web
 import json
 
 import pytest
@@ -184,18 +185,13 @@ def test_http_sealed_headers_no_overwrite_native_slot_data_and_recoverable_error
     monkeypatch.setattr("pulla.work.sealed_runner.build_opener", lambda *a, **kw: _FakeOpener())
     prepared = handler.prepare(doc, {})
     res = handler.execute(doc, prepared, "req-uuid-999")
-    assert res.status == "done"
+    assert res.status == "received"
     assert captured_headers.get("Authorization") == "Bearer secret-tok-777"
     assert captured_body["amount"] == 1280.5
     assert captured_body["approved"] is True
     assert captured_body["retries"] == 3
 
-    # 2. Invalid receipt status error clearly reports expected contract and request_id.
-    with pytest.raises(ValueError) as exc_info:
-        SealedHandler.outcome({"ok": True}, "req-uuid-404")
-    err_msg = str(exc_info.value)
-    assert "done / pending / absent / failed" in err_msg
-    assert "req-uuid-404" in err_msg
+    assert res.data == {"status": "done", "request": captured_body.get("request")}
 
 
 def test_distill_skill_from_completed_order_saves_to_personal_skills(tmp_path):
@@ -207,7 +203,7 @@ def test_distill_skill_from_completed_order_saves_to_personal_skills(tmp_path):
             json={"session_id": sid, "kind": "issue_triage", "intent": "排查网关超时", "scope": {"ticket_id": "INC-501", "goal": "report"}},
         )
     )
-    order = _ok(alice.post("/api/work/open", json={"session_id": sid, "card_id": card["id"]}))
+    order = adopt_web(alice, _ok(alice.post("/api/work/open", json={"session_id": sid, "card_id": card["id"]})))
     root = f"/api/work/issue_triage/{order['order_id']}"
     _ok(alice.post(root + "/steps/evidence/skip", json={"reason": "样例"}))
     sha = _ok(alice.post(root + "/artifacts", content=b"# report\nok"))["sha256"]

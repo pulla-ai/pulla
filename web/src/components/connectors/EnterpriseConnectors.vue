@@ -192,6 +192,15 @@ const form = ref<Record<string, any>>({});
 const secret = ref<Record<string, Record<string, string>>>({ test: {}, prod: {} });
 const sample = ref<Record<string, any>>({});
 const result = ref<any>();
+const receipt = ref<HTMLElement>();
+const recheckNotice = ref("");
+const testSummary = computed(() => {
+  const value = result.value;
+  if (!value) return "";
+  const id = [value.http_status != null && "HTTP " + value.http_status, value.request_id].filter(Boolean).join(" · ");
+  const label = t(!value.ok ? "connector.testFailed" : value.passed ? "connector.testPassed" : "connector.protocolFailed");
+  return id ? label + " · " + id : label;
+});
 const preview = ref<Record<string, any>>();
 const file = ref<File>();
 
@@ -206,9 +215,7 @@ const filterTabs = computed(() => [
   ["action", t("connector.kindAction")],
 ] as const);
 
-const matches = computed(() =>
-  directory.value.connectors.filter((s) => (s.name + " " + s.slug).toLowerCase().includes(search.value.toLowerCase())),
-);
+const matches = computed(() => directory.value.connectors);
 const capabilities = computed(() =>
   (system.value?.capabilities || []).filter((item) => !filter.value || item.kind === filter.value),
 );
@@ -252,7 +259,9 @@ function close() {
   }
 }
 
+let selectSeq = 0;
 async function select(id: string) {
+  const seq = ++selectSeq;
   if (selected.value !== id) {
     system.value = undefined;
     filter.value = "";
@@ -262,9 +271,16 @@ async function select(id: string) {
   if (!id || id === "_ungrouped") return;
   try {
     const item = await request<System>(path(id));
-    if (selected.value === id) system.value = item;
+    if (selected.value === id && seq === selectSeq) {
+      system.value = item;
+      const entry = directory.value.connectors.find(s => s.id === id);
+      if (entry && item.capabilities) {
+        entry.capability_count = item.capabilities.length;
+        entry.verified_count = item.capabilities.filter(c => c.verified_at).length;
+      }
+    }
   } catch (e) {
-    if (selected.value === id) error.value = formatErr(e);
+    if (selected.value === id && seq === selectSeq) error.value = formatErr(e);
   }
 }
 
@@ -359,14 +375,18 @@ function saveSystem() {
       }),
     });
     form.value.id = saved.id;
+    recheckNotice.value = "";
     for (const env of environments.value) {
       const values = Object.fromEntries(
         Object.entries(secret.value[env.key]).filter(([k, v]) => v && saved.credential_fields.includes(k)),
       );
       if (Object.keys(values).length) {
-        await request("/api/work/credentials/" + env.key + "/" + saved.credential_slot, {
+        const update = await request<{retest?: string[]; changed_keys: string[]}>("/api/work/credentials/" + env.key + "/" + saved.credential_slot, {
           method: "PUT",
           body: JSON.stringify(values),
+        });
+        if (update.retest?.length) recheckNotice.value = env.label + " · " + t("work.cred.retest", {
+          fields: update.changed_keys.join(", "), names: update.retest.join(", "),
         });
       }
     }
@@ -406,7 +426,7 @@ function doTrial() {
       });
     } catch (err) {
       result.value = err;
-      if (!result.value?.traceback) formError.value = formatErr(err);
+      formError.value = "";
     }
     await refresh(selected.value);
   });
@@ -505,6 +525,7 @@ function credentialText(s: System, env: string) {
       </div>
     </header>
 
+    <p v-if="recheckNotice" class="notice-bar" role="status">{{ recheckNotice }}</p>
     <p v-if="error" role="alert" class="error">{{ error }}</p>
 
     <div class="directory">
@@ -520,7 +541,8 @@ function credentialText(s: System, env: string) {
         </label>
         <button v-for="s in matches" :key="s.id" class="system" type="button" :aria-pressed="selected === s.id" @click="select(s.id)">
           <span>
-            <strong>{{ s.name }} <small v-if="s.test_system" class="tag">{{ t("connector.testTag") }}</small></strong>
+            <strong>{{ s.name }} </strong>
+            <small v-if="s.matches?.length">{{ s.matches.join(" · ") }}</small>
             <small>{{ t("connector.capCount", { count: s.capability_count ?? 0 }) }}</small>
           </span>
           <small class="muted"><span :title="health(s).label" :style="{ color: health(s).color }">● {{ health(s).label }}</span></small>
@@ -740,7 +762,8 @@ function credentialText(s: System, env: string) {
               }}
             </small>
             <small :class="cap.verified_at ? 'verified' : 'muted'">
-              {{ cap.verified_at ? t("connector.verified") : t("connector.unverified") }}
+              {{ t(cap.verified_at ? "connector.verified" : cap.http_status != null ? "connector.notReusable" : "connector.unverified") }}
+              <template v-if="cap.http_status != null"> · HTTP {{ cap.http_status }}</template>
             </small>
           </div>
           <div class="toolbar">
@@ -885,14 +908,24 @@ function credentialText(s: System, env: string) {
         <ParameterInput v-model="sample[f.name]" :field="f" />
       </label>
       <p v-if="!edit.param_schema.length" class="muted">{{ t("connector.noParamsHint") }}</p>
-      <template v-if="result">
-        <RequestPreview :requests="result.request_preview" :logs="result.debug_logs" :trace="result.traceback" />
+      <div v-if="result" ref="receipt">
+        <strong>{{ testSummary }}</strong>
+        <p v-if="result.truncated">{{ t("work.receipts.partial", { bytes: result.stored_bytes }) }}</p>
+        <details>
+          <summary>{{ t("connector.diagnostic") }}</summary>
+          <p v-if="!result.ok">{{ result.message }}</p>
+          <p v-if="result.expected_schema_keys">{{ t("connector.fieldsDeclared") }} · {{ result.expected_schema_keys.join(", ") || "—" }}</p>
+          <p v-if="result.actual_sent_keys">{{ t("connector.fieldsSent") }} · {{ result.actual_sent_keys.join(", ") || "—" }}</p>
+          <RequestPreview :requests="result.request_preview" :logs="result.debug_logs" :trace="result.traceback" />
+        </details>
         <template v-if="result.result !== undefined">
           <h3 class="receipt-heading">{{ t("connector.testReceiptTitle") }}</h3>
-          <pre class="code-preview">{{ JSON.stringify(result.result?.receipt ?? result.result, null, 2) }}</pre>
+          <pre class="code-preview">{{ JSON.stringify(result.result, null, 2) }}</pre>
         </template>
-      </template>
+      </div>
       <template #footer>
+        <button v-if="result" type="button" class="link-btn" :class="{ error: !result.passed }" role="status"
+          style="min-width:0; overflow-wrap:anywhere" @click="receipt?.scrollIntoView({behavior:'smooth', block:'start'})">{{ testSummary }} ↑</button>
         <p v-if="formError" class="error" role="alert">{{ formError }}</p>
         <button class="btn primary" type="button" :disabled="busy" @click="doTrial">
           {{ busy ? t("connector.testingBtn") : t("connector.runTestBtn") }}
@@ -1000,6 +1033,8 @@ function credentialText(s: System, env: string) {
   margin: 0;
   min-width: 0;
 }
+.index .toolbar { flex-wrap: wrap; gap: 6px; }
+.index .toolbar .btn { flex: 1 0 auto; padding-inline: 10px; }
 .index {
   padding: 14px;
   max-height: min(60dvh, 690px);

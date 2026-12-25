@@ -21,14 +21,14 @@ from pulla.sdkhost.sandbox import SandboxRoots, sandbox_settings
 FS_TOOLS = ("Read", "Write", "Edit", "Glob", "Grep")
 BASH_TOOLS = ("Bash",)
 TASK_TOOLS = ("Agent", "Task")
-# Network policy (docs/BROWSER.md):
+# Network tools:
 # * The CLI's own WebSearch is a server-side tool of one model vendor and is
 #   missing behind 火山方舟 / other Anthropic-compatible endpoints; its
 #   WebFetch summarises with a second vendor model call. Both stay off.
 # * Basic lookups go through Pulla's in-process SearchWeb / FetchWeb
 #   (pulla.browser.net: SSRF guard, size/time limits, per-request system
 #   proxy, multi-engine fallback). Interactive or logged-in pages go through
-#   the built-in Browser. Bash stays offline inside its sandbox.
+#   the built-in Browser. Bash can also connect from the account sandbox.
 # PULLA_SDK_WEBTOOLS=1 re-enables the CLI tools for a vendor-native endpoint.
 NETWORK_BUILTINS = ("WebFetch", "WebSearch")
 ALWAYS_DISALLOWED = (
@@ -80,7 +80,15 @@ def build_options(
     from claude_agent_sdk import ClaudeAgentOptions
 
     workspace = Path(request.workspace).resolve()
-    config_root = Path(request.config_root or (workspace.parent.parent / "sdk-config")).resolve()
+    access = request.file_access
+    local = access is not None and not access.docker
+    if local:
+        from pulla.accounts.paths import actor_dirname
+        config_root = access.data_dir / "sdk-config" / actor_dirname(access.actor)
+        if config_root.resolve() != config_root:
+            raise ValueError("SDK 目录不能是链接")
+    else:
+        config_root = Path(request.config_root or (workspace.parent.parent / "sdk-config")).resolve()
     config_root.mkdir(parents=True, exist_ok=True)
     try:
         config_root.chmod(0o700)
@@ -88,9 +96,13 @@ def build_options(
         pass
 
     env = cli_environ(credential, config_dir=config_root)
-    tmp_dir = workspace / ".pulla" / "tmp"
+    tmp_dir = config_root / "tmp" if local else config_root
+    if tmp_dir.resolve() != tmp_dir:
+        raise ValueError("SDK 临时目录不能是链接")
     tmp_dir.mkdir(parents=True, exist_ok=True)
     env["TMPDIR"] = env["TEMP"] = env["TMP"] = str(tmp_dir)
+    if local:
+        env["CLAUDE_CODE_TMPDIR"] = str(tmp_dir)
     is_chat = request.profile == "chat"
     allowed: list[str] = []
     disallowed = list(ALWAYS_DISALLOWED)
@@ -117,6 +129,14 @@ def build_options(
             tools.append("Bash")
         disallowed.extend(TASK_TOOLS)
 
+    if local:
+        # The local shell is a separate, credential-free sandboxed MCP tool.
+        tools = list(FS_TOOLS) if request.allow_fs else []
+        if is_chat and request.allow_fs:
+            tools.extend(["Agent", "Task", "TaskOutput", "TaskStop", "TodoWrite",
+                          "TaskCreate", "TaskList", "TaskGet", "TaskUpdate", "AskUserQuestion"])
+        disallowed.extend(["Bash", "BashOutput", "KillShell", "PowerShell", "Monitor"])
+
     for spec in request.tools:
         tool_name = f"mcp__pulla__{spec.name}"
         if tool_name not in allowed and spec.auto_allow:
@@ -141,7 +161,8 @@ def build_options(
         mcp_servers=mcp_servers or {},
         tools=tools,
         disallowed_tools=list(dict.fromkeys(disallowed)),
-        allowed_tools=allowed,
+        # Whole-tool allow rules bypass the SDK permission callback.
+        allowed_tools=[] if can_use_tool else allowed,
         permission_mode="default",
         can_use_tool=can_use_tool,
         setting_sources=[],
@@ -178,6 +199,10 @@ def build_options(
         # Still pass an empty dict when supported — it prevents the CLI from
         # loading user MCP config together with setting_sources=[].
         pass
+    if local:
+        from pulla.container.local_sandbox import cli_wrapper
+        kwargs["cli_path"] = cli_wrapper(access, config_root, kwargs.get("cli_path"), env)
+        kwargs["sandbox"] = {"enabled": False}  # Applied to the whole CLI by the launcher.
     return ClaudeAgentOptions(**_supported(ClaudeAgentOptions, kwargs))
 
 
@@ -186,13 +211,9 @@ def workspace_roots(request: TurnRequest) -> SandboxRoots:
     data_root = (Path(request.data_root) if request.data_root else workspace.parent.parent).resolve()
     secrets_root = (Path(request.secrets_root) if request.secrets_root else data_root / "secrets").resolve()
     config_root = (Path(request.config_root) if request.config_root else data_root / "sdk-config").resolve()
-    from pulla.accounts.paths import SHARED_DIR, session_account_root
-
-    account = session_account_root(workspace)
     return SandboxRoots(
         workspace=workspace,
         data_root=data_root,
         secrets_root=secrets_root,
         config_root=config_root,
-        readonly=((account / SHARED_DIR),) if account is not None else (),
     )

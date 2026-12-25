@@ -54,3 +54,10 @@ test("parseConnectorImport rejects empty or unrecognized text", () => {
   assert.throws(() => parseConnectorImport(""), /粘贴/);
   assert.throws(() => parseConnectorImport("hello world"), /未识别/);
 });
+
+
+test("a field containing auth or token can be an ordinary business input", () => {
+  const fields = { author: "Alice", delivery_token: "D-41", nested: { password: "private" } };
+  const parsed = parseConnectorImport("curl -X POST https://erp.example.com -d '" + JSON.stringify(fields) + "'");
+  assert.deepEqual(JSON.parse(parsed.bodyPreview), { ...fields, nested: { password: "[已隐藏]" } });
+});

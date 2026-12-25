@@ -23,6 +23,7 @@ class FakeDocker:
         self.image = image
         self.containers: dict[str, str] = {}
         self.old_layouts: set[str] = set()
+        self.binds = {}
 
     def __call__(self, cmd, capture_output=True, text=True, timeout=None):
         args = cmd[1:]
@@ -49,10 +50,9 @@ class FakeDocker:
                 fmt = args[args.index("--format") + 1]
             elif "-f" in args:
                 fmt = args[args.index("-f") + 1]
-            if ".Mounts" in fmt:
-                if name in self.old_layouts:
-                    return done(out="/pulla/sessions /pulla/shared /pulla/home /pulla/claude /pulla/browser\n")
-                return done(out="/pulla /pulla/sessions /pulla/shared /pulla/files /pulla/projects /pulla/.trash /pulla/home /var/lib/pulla-runtime/claude /var/lib/pulla-runtime/browser\n")
+            if ".HostConfig.Binds" in fmt:
+                import json
+                return done(out=json.dumps([] if name in self.old_layouts else self.binds[name]))
             return done(out=f"{self.containers[name]}|2026-11-30T06:00:00Z||4096|pulla-runner:latest|false\n")
         if verb == "rm":
             name = args[-1]
@@ -67,6 +67,7 @@ class FakeDocker:
             return done()
         if verb == "run":
             name = args[args.index("--name") + 1]
+            self.binds[name] = [args[i+1] for i, opt in enumerate(args) if opt == "-v"]
             self.containers[name] = "running"
             return done(out="cid\n")
         if verb in {"start", "restart"}:
@@ -161,6 +162,18 @@ def test_ensure_creates_one_container_per_account_with_same_path_mounts(tmp_path
     mgr.ensure("王小明")
     assert sum(1 for c in fake.calls if c[0] == "run") == 2
 
+
+
+def test_container_identity_and_actual_account_binds(tmp_path):
+    fake = FakeDocker()
+    mgr = _manager(tmp_path, fake)
+    assert mgr.container_name("a" * 62 + "1") != mgr.container_name("a" * 62 + "2")
+    assert mgr.container_name("bob-") != mgr.container_name("bob")
+    alice, bob = mgr.ensure("alice"), mgr.ensure("bob")
+    assert mgr._has_virtual_mounts("alice")
+    fake.binds[alice] = list(fake.binds[bob])
+    assert not mgr._has_virtual_mounts("alice")
+    mgr.shutdown()
 
 
 def test_directory_upgrade_preserves_old_layer_and_persistent_files(tmp_path):
@@ -289,14 +302,14 @@ def test_docker_runtime_moves_cli_into_container(tmp_path, monkeypatch):
     assert options.cwd == str(request.workspace.resolve())
 
 
-def test_local_runtime_injects_account_env(tmp_path):
+def test_local_runtime_keeps_account_secrets_out_of_cli(tmp_path):
     pytest.importorskip("claude_agent_sdk")
     from pulla.sdkhost.runtime import SdkRuntime
 
     AccountEnv(tmp_path).put("alice", "ERP_TOKEN", "erp-val")
     cred = ModelCredential(api_key="k", base_url="https://example.invalid", model="m")
     options = SdkRuntime(credential=cred)._build_options(_request(tmp_path), credential=cred, mcp_servers={}, hooks={}, can_use_tool=None)
-    assert options.env["ERP_TOKEN"] == "erp-val"
+    assert "ERP_TOKEN" not in options.env
     assert "claude-exec" not in str(options.cli_path or "")
 
 

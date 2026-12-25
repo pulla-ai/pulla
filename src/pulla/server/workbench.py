@@ -16,7 +16,6 @@ from pulla.work.outcome import skill_completion
 from pulla.work.errors import Conflict, Missing
 from pulla.work.ledger import Ledger, markdown, parse_search_tokens
 from pulla.server import work_actions, work_imports
-from pulla.sessions.workspace import Workspace
 from pulla.work.store import MAX_ARTIFACT
 from pulla.skills.distill import draft_from_order
 
@@ -76,12 +75,8 @@ class Workbench:
             queue.append(card)
         return row, card, queue
 
-    @staticmethod
-    def _save_inbox(db, actor, sid, queue, card):
-        db.execute("""UPDATE chat_session SET work_queue=?,work_card=?,intended_template_kind=?
-                      WHERE actor=? AND id=?""",
-                   (json.dumps(queue, ensure_ascii=False), json.dumps(card, ensure_ascii=False) if card else None,
-                    card["kind"] if card and card.get("type") == "opening" else "", actor, sid))
+    def _save_inbox(self, db, actor, sid, queue, card):
+        self.sessions.store.save_card(db, actor, sid, card, queue=queue)
 
     def _queue_stages(self, actor, queue):
         bindings = [(c.get("kind"), c.get("order_id")) for c in queue if c.get("order_id")]
@@ -165,7 +160,7 @@ class Workbench:
         if workspace_files is not None:
             if not isinstance(workspace_files, list) or not all(isinstance(f, str) for f in workspace_files):
                 raise ValueError("关联材料请用本会话的文件路径列表")
-            workspace = Workspace(row["workspace"])
+            workspace = self.sessions.workspace(actor, sid)
             paths = []
             for rel in dict.fromkeys(workspace_files):
                 path = workspace.resolve(rel)
@@ -204,7 +199,7 @@ class Workbench:
 
     def select_opening(self, actor, sid, card_id, *, cancel=False):
         with self.sessions.store.tx() as db:
-            row, current, queue = self._inbox(db, actor, sid)
+            _, current, queue = self._inbox(db, actor, sid)
             target = next((c for c in queue if c["id"] == card_id), None)
             if not target:
                 raise Conflict("开单卡已改变，请刷新")
@@ -214,7 +209,7 @@ class Workbench:
                 if cancel:
                     raise Conflict("工单已开办")
                 self.work.read(actor, target["kind"], target["order_id"])
-                db.execute("UPDATE chat_session SET work_kind=?,work_id=?,last_open_card=? WHERE id=? AND actor=?",
+                db.execute("UPDATE chat_session SET sdk_session_id=NULL,work_kind=?,work_id=?,last_open_card=? WHERE id=? AND actor=?",
                            (target["kind"], target["order_id"], card_id, sid, actor))
                 target = None
             elif cancel:
@@ -293,8 +288,22 @@ class Workbench:
             missing.append({"name": "route", "label": "适用路线"})
         else:
             raise Conflict("当前条件没有适用路线")
+        from pulla.templates.forge import readiness_summary
+        from pulla.work.sealed_runner import SealedHandler
+        issues = []
+        for step in steps:
+            handlers = pack.capture_handlers(step) | pack.action_handlers(step)
+            for name, handler in handlers.items():
+                if not isinstance(handler, SealedHandler) or handler.environment != "prod":
+                    continue
+                try:
+                    handler.check_environment()
+                except ValueError as exc:
+                    reference = handler.spec.get("connector_tool") or name
+                    code = "prod_address" if "地址" in str(exc) else "prod_credential"
+                    issues.append({"handler": name, "system": reference.split(".")[0], "code": code, "reference": reference})
         card_id = str(uuid4())
-        return {**preview, "id": card_id, "card_id": card_id, "type": "opening", "scope": scope,
+        return {**preview, "runtime_readiness": readiness_summary(issues), "id": card_id, "card_id": card_id, "type": "opening", "scope": scope,
                 "draft_scope": draft_scope, "ready": not missing, "missing_fields": missing, "goal": goal,
                 "steps": steps, "expected_files": {s.id: list(s.expected_files) for s in pack.slots},
                 "optional_steps": [sid for sid in steps if pack.slot(sid).optional],
@@ -358,7 +367,7 @@ class Workbench:
                                             "order_id": oid, "workspace_files": card.get("workspace_files") or []}
                 self._save_inbox(db, actor, sid, queue, None)
                 db.execute(
-                    "UPDATE chat_session SET work_kind=?,work_id=?,work_card=NULL,last_open_card=?,builder_id=NULL,intended_template_kind='' "
+                    "UPDATE chat_session SET sdk_session_id=NULL,work_kind=?,work_id=?,work_card=NULL,last_open_card=?,builder_id=NULL,intended_template_kind='' "
                     "WHERE actor=? AND id=?",
                     (kind, oid, card_id, actor, sid),
                 )
@@ -380,7 +389,7 @@ class Workbench:
                     self._save_inbox(db, actor, sid, keep, current or next((c for c in keep if not c.get("order_id")), None))
             db.execute("DELETE FROM work_relay WHERE actor=? AND kind=? AND order_id=?", (actor, kind, oid))
             db.execute(
-                "UPDATE chat_session SET work_id=NULL, work_kind=NULL, last_open_card=NULL "
+                "UPDATE chat_session SET sdk_session_id=NULL, work_id=NULL, work_kind=NULL, last_open_card=NULL "
                 "WHERE actor=? AND work_kind=? AND work_id=?",
                 (actor, kind, oid),
             )
@@ -452,17 +461,14 @@ class Workbench:
         seen: set[str] = {str(order_id)}
         if not (intent or "").strip():
             return []
-        # Short keyword matches are useful in Chinese even with no word separators.
-        terms = re.findall(r"(?=([一-龥]{2}))", intent)
-        extra = [v for v in dict.fromkeys(terms) if v not in {"本周", "请帮", "帮我", "一份", "生成", "处理", "核对", "工单"}]
-        queries = [intent.strip()]
-        if extra:
-            queries.append(" ".join(extra[:10]))
+        # Also support partial matches in unsegmented Chinese. No business stop words.
+        pairs = dict.fromkeys(re.findall(r"(?=([一-龥]{2}))", intent))
+        queries = dict.fromkeys([intent.strip(), " ".join(list(pairs)[:10])])
         for q in queries:
-            if len(picked) >= limit:
+            if not q or len(picked) >= limit:
                 break
             try:
-                res = self.ledger.search(actor, scope="enterprise", kind=kind, q=q, limit=limit + 3)
+                res = self.ledger.search(actor, scope="enterprise", status="goal_met", kind=kind, q=q, limit=limit + 3)
             except Exception:
                 continue
             words, numbers = parse_search_tokens(q)
@@ -603,7 +609,7 @@ class Workbench:
             ).strip(),
             "session_id": sid,
         }
-        self.sessions.store.set_work_card(actor, sid, card)
+        self.sessions.store.credential_card(actor, sid, add=card)
         return {
             **status,
             "card_sent": True,
@@ -695,7 +701,7 @@ class Workbench:
                 return {**result, "items": summaries, "scope": "mine",
                         "guidance": guidance + "不要自行拼接网址，续办原单请勿调用 ReadArchivedWork 或 OpenWork。"}
             res = self.ledger.search(
-                actor, q=q, kind=args.get("kind"), domain=args.get("domain"),
+                actor, q=q, kind=args.get("kind"), domain=args.get("domain"), status=args.get("status", ""),
                 offset=max(0, int(args.get("offset") or 0)),
             )
             if q:
@@ -714,7 +720,7 @@ class Workbench:
                     pass
             if not res.get("items"):
                 res["guidance"] = (
-                    "台账暂无匹配的已归档案例。可仅保留 1~2 个核心业务词重试一次，或直接基于当前已提供的业务材料办理。"
+                    "台账暂无匹配的工单。可仅保留 1~2 个核心业务词重试一次，或直接基于当前已提供的业务材料办理。"
                 )
             return res
         if name == "ReadArchivedWork":
@@ -793,6 +799,9 @@ def work_routes(board):
             return JSONResponse(board.select_opening(actor, sid, body.get("card_id")))
         if request.url.path.endswith("/cancel"):
             card = app.sessions.store.work_context(actor, sid).get("work_card") or {}
+            if card.get("type") == "credential_slot":
+                app.sessions.store.credential_card(actor, sid, dismiss=body.get("card_id") or card["id"])
+                return JSONResponse({"ok": True})
             if "revision" not in body and (body.get("card_id") or (card.get("type") == "opening" and card.get("id"))):
                 return JSONResponse(board.select_opening(actor, sid, body.get("card_id") or card["id"], cancel=True))
             if "revision" in body:
@@ -900,6 +909,7 @@ def work_routes(board):
             if sid:
                 result = await run_in_threadpool(board.refresh, actor, kind, oid, session_id=sid)
             return JSONResponse(result)
+        accepted = {}
         if op == "confirm":
             await run_in_threadpool(work.confirm, actor, kind, oid, body.get("step") or body.get("stage"), body.get("revision"))
         elif op == "deliver":
@@ -909,6 +919,9 @@ def work_routes(board):
             accepted = await run_in_threadpool(
                 work.put, actor, kind, oid, step, data=deliver_data, files=body.get("files"),
                 revision=body.get("revision"), create_only=body.get("revision") is None,
+                confirm_stale_receipt=body.get("confirm_stale_receipt") is True, stale_receipt_note=body.get("stale_receipt_note", ""),
+                receipt_ids=body.get("receipt_ids"), confirm_modified_receipt=body.get("confirm_modified_receipt") is True,
+                modification_note=body.get("modification_note", ""), keep_open=body.get("keep_open") is True,
             )
         elif op == "skip":
             await run_in_threadpool(work.skip, actor, kind, oid, step, body.get("reason"), body.get("revision"))
@@ -946,19 +959,25 @@ def work_routes(board):
                 token = prepared["token"]
             else:
                 token = body.get("token")
-            await run_in_threadpool(
+            submitted = await run_in_threadpool(
                 work.submit_action, actor, kind, oid, step, token=token, user_confirmed=True,
                 keep_open=body.get("keep_open"), auto_step=bool(body.get("auto_step")),
             )
+            accepted = submitted
+            if not submitted.get("receipt"):
+                body.pop("relay", None)
         elif op == "revoke_auto":
             await run_in_threadpool(work.revoke_step_auto, actor, kind, oid, step)
         elif op == "complete":
             await run_in_threadpool(
                 work.complete_step, actor, kind, oid, step,
-                summary=body.get("summary"), revision=body.get("revision"),
+                summary=body.get("summary"), revision=body.get("revision"), receipt_ids=body.get("receipt_ids"),
+                confirm_stale_receipt=body.get("confirm_stale_receipt") is True, stale_receipt_note=body.get("stale_receipt_note", ""),
+                files=body.get("files"), confirm_modified_receipt=body.get("confirm_modified_receipt") is True,
+                modification_note=body.get("modification_note", ""),
             )
         elif op == "reconcile":
-            await run_in_threadpool(work.reconcile, actor, kind, oid, step, request_id=body.get("request") or body.get("request_id"))
+            accepted = await run_in_threadpool(work.reconcile, actor, kind, oid, step, request_id=body.get("request") or body.get("request_id"))
         elif op == "resolve-pending":
             await run_in_threadpool(
                 work.resolve_pending,
@@ -976,8 +995,9 @@ def work_routes(board):
         elif op != "capture":
             raise Missing("未知工单操作")
         result = await run_in_threadpool(board.refresh, actor, kind, oid, session_id=body.get("session_id"))
-        if op in {"capture", "deliver"}:
-            result["submitted_receipt"] = accepted["submitted_receipt"]
+        result.update({k: accepted[k] for k in ("receipt", "submission_status", "submitted_receipt") if k in accepted})
+        if result.get("receipt") and body.get("relay"):
+            body["relay"] += " receipt_id=" + result["receipt"]["receipt_id"]
         if not result.get("goal_met") and body.get("relay"):
             result["relay_id"] = app.sessions.store.prepare_relay(actor, body.get("session_id"), result, op, body["relay"])
         return JSONResponse(result)

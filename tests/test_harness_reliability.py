@@ -264,6 +264,54 @@ def test_sdk_429_retries_once_and_context_failure_is_actionable(tmp_path):
     assert result['usage']['input_tokens']==12 and result['stop_reason']=='end_turn'
 
 
+@pytest.mark.parametrize("mode,readonly,attempts", [
+    ("limit", False, 1), ("limit", True, 2), ("empty", False, 1), ("link", False, 1),
+])
+def test_sdk_only_retries_declared_reads_and_keeps_tool_facts(tmp_path, mode, readonly, attempts):
+    from pulla.harness.runtime import InProcessTool
+    from pulla.sdkhost.runtime import SdkRuntime
+
+    name = "mcp__catalogue__Read"
+    url = "https://files.example.org/home/contracts/shared/receipt.pdf"
+
+    class Client:
+        runs = 0
+
+        def __init__(self, options): pass
+        async def connect(self): Client.runs += 1
+        async def disconnect(self): pass
+        async def query(self, prompt): pass
+
+        async def receive_response(self):
+            yield {"type": "assistant", "content": [{"type": "tool_use", "name": "mcp__pulla__" + name,
+                                                    "id": "a", "input": {}}]}
+            yield {"type": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "received"}]}
+            if mode == "limit":
+                raise RuntimeError("HTTP 429 rate limit")
+            yield {"type": "user", "content": [{"type": "tool_result", "tool_use_id": "unknown",
+                                                "is_error": True, "content": "unmatched"}]}
+            if mode == "link":
+                yield {"type": "assistant", "content": [{"type": "text", "text": url}]}
+            yield {"type": "result", "stop_reason": "end_turn"}
+
+    events = []
+    sdk = SdkRuntime(credential=ModelCredential(api_key="test-key"), client_factory=Client)
+    tool = InProcessTool(name, "mock", {"type": "object"}, lambda a: {}, readonly=readonly)
+    result = sdk.run(req(tmp_path, tools=[tool]), TurnController(emit=events.append))
+    assert Client.runs == attempts
+    if mode == "limit":
+        assert result["error_code"] == "rate_limit"
+        return
+    original, orphan = result["tool_trace"]
+    assert original["ok"] and original["output"] == "received"
+    assert not orphan["ok"] and orphan["error"] == "unmatched"
+    if mode == "empty":
+        assert result["status"] == "error" and "未收到助手结论" in result["text"]
+    else:
+        assert result["text"] == url
+        assert [e.data["text"] for e in events if e.type in {"text_delta", "done"}] == [url, url]
+
+
 def test_sdk_reports_stop_when_revoking_lease_closes_client(tmp_path):
     from pulla.sdkhost.runtime import SdkRuntime
 
@@ -683,7 +731,7 @@ def test_failure_classify_ignores_non_http_numbers():
     assert classify(RuntimeError("HTTP 429 Too Many Requests")) == "rate_limit"
 
 
-def test_work_context_compacts_long_orders_and_file_access_detects_shell_writes(tmp_path):
+def test_work_context_compacts_long_orders_and_uses_account_shell_scope(tmp_path):
     from pulla.accounts.file_access import FileAccess
     from pulla.harness.prompts import work_context_block
     from pulla.sessions.store import SessionStore
@@ -702,11 +750,8 @@ def test_work_context_compacts_long_orders_and_file_access_detects_shell_writes(
     ws.mkdir(parents=True)
     (tmp_path / "accounts" / "alice" / "files").mkdir(parents=True)
     sid = store.create("alice", title="test", workspace=str(ws))["id"]
-    access = FileAccess(tmp_path, "alice", sid, ws, store)
-    assert access.needs("Bash", {"command": "cp a.txt /pulla/files/out.txt"}) == [("/pulla/files", "write")]
-    assert access.needs("Bash", {"command": "sed -i 's/a/b/' /pulla/files/doc.txt"}) == [("/pulla/files", "write")]
-    assert access.needs("Bash", {"command": "python3 -c \"open('/pulla/files/out.txt','w').write('x')\""}) == [("/pulla/files", "write")]
-    assert access.needs("Bash", {"command": "cat /pulla/files/doc.txt"}) == [("/pulla/files/doc.txt", "read")]
+    access = FileAccess(tmp_path, "alice", sid, ws, docker=True)
+    assert access.shell_policy() == {"cwd": "/pulla/sessions/s1", "read": [], "write": ["/pulla"]}
 
 
 def test_file_guard_adapts_landlock_masks_to_kernel_abi():
@@ -764,7 +809,7 @@ def test_docker_browser_screenshot_vision_and_negative_cache_and_idle_guard(tmp_
     shot.write_bytes(b"\x89PNG\r\n\x1a\nfake")
     host_resolved = browser._host_path_for("alice", "/pulla/sessions/s1/shot.png")
     assert host_resolved == str(shot.resolve())
-    formatted = _as_result({"ok": True, "mime": "image/png", "path": "/pulla/sessions/s1/shot.png", "_host_path": host_resolved})
+    formatted = _as_result({"ok": True, "mime": "image/png", "path": "/pulla/sessions/s1/shot.png", "_host_path": host_resolved}, workspace=shot_dir)
     assert any(part.get("type") == "image" and part.get("mimeType") == "image/png" for part in formatted["content"])
     assert "_host_path" not in formatted["content"][0]["text"]
     assert str(tmp_path) not in formatted["content"][0]["text"]

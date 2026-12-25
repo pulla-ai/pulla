@@ -15,6 +15,8 @@ Coverage includes:
 
 from __future__ import annotations
 
+from receipt_support import adopt_web
+from receipt_support import adopt
 import time
 from pathlib import Path
 
@@ -158,7 +160,7 @@ def test_thermodynamic_pending_irreversibility_and_escape_hatches(tmp_path, late
         approved_goal="verified",
         request_id="o-thermo-1",
     )["order_id"]
-    svc.capture("alice", "issue_triage", oid, "snapshot")
+    adopt(svc, "alice", svc.capture("alice", "issue_triage", oid, "snapshot"))
     svc.put("alice", "issue_triage", oid, "evidence", data={"summary": "ok"}, uploads={"evidence.txt": b"1"})
     svc.put("alice", "issue_triage", oid, "report", data={"reply": "已处理"}, uploads={"report.md": b"# r"})
     prep = svc.prepare_action("alice", "issue_triage", oid, "writeback", {"comment": "已处理"})
@@ -188,10 +190,11 @@ def test_thermodynamic_pending_irreversibility_and_escape_hatches(tmp_path, late
         checked = svc.reconcile(*args, "writeback", request_id=req_id)
         receipt = next(r for r in checked["unresolved_receipts"] if r["request"] == req_id)
         lamp = next(s for s in checked["closed_steps"] if s["id"] == "writeback")
-        assert receipt["status"] == "done" and receipt["files"] == lamp["files"]
+        assert receipt["status"] == "received" and not lamp["files"]
+        assert receipt["files"] == lamp["receipts"][0]["files"]
         from pulla.work.ledger import Ledger
         ledger = Ledger(svc, svc.access)
-        artifact = lamp["files"][0]
+        artifact = receipt["files"][0]
         assert b'"amount":61' in svc.get_artifact(*args, artifact["sha256"]).replace(b' ', b'')
         assert ledger.artifact(*args, artifact["sha256"]) == svc.get_artifact(*args, artifact["sha256"])
         assert svc.reconcile(*args, "writeback", request_id=req_id)["revision"] == checked["revision"]
@@ -199,9 +202,10 @@ def test_thermodynamic_pending_irreversibility_and_escape_hatches(tmp_path, late
         return
 
     # 4. Simulate remote confirmed ABSENT (never applied): reconcile with request_id marks it resolved & unblocks restore!
-    ticket.writes.pop(req_id, None)
+    ticket.writes[req_id] = {"status": "absent"}
     reconciled = svc.reconcile("alice", "issue_triage", oid, "writeback", request_id=req_id)
-    assert any(u["request"] == req_id and u["status"] == "absent" for u in reconciled["unresolved_receipts"])
+    assert any(u["request"] == req_id and u["status"] == "received" and u["receipt"] == {"status": "absent"}
+               for u in reconciled["unresolved_receipts"])
     restored = svc.restore_step("alice", "issue_triage", oid, "writeback")
     assert any(s["id"] == "writeback" and s["state"] == "todo" for s in restored["steps"])
 
@@ -215,6 +219,7 @@ def test_thermodynamic_pending_irreversibility_and_escape_hatches(tmp_path, late
         )
     )
     order = _ok(alice.post("/api/work/open", json={"session_id": sid, "card_id": card["id"]}))
+    order = adopt_web(alice, order)
     oid2 = order["order_id"]
     root2 = f"/api/work/issue_triage/{oid2}"
     _ok(alice.post(root2 + "/steps/evidence/skip", json={"reason": "skip"}))
@@ -270,10 +275,10 @@ def test_virtual_container_paths_capability_envelope_and_desktop_listing(tmp_pat
     assert resolve_in_workspace(f"{CONTAINER_SESSIONS_DIR}/s-100/draft.csv", roots) == (ws / "draft.csv").resolve()
     assert resolve_in_workspace(f"{CONTAINER_SHARED_DIR}/handbook.pdf", roots) == (shared / "handbook.pdf").resolve()
 
-    # A shared read needs consent when no scoped file grant is present.
+    # The explicit read-only mount permits reads and denies writes.
     assert (
         decide_tool("Read", {"file_path": f"{CONTAINER_SHARED_DIR}/handbook.pdf"}, roots, allow_bash=True, allow_fs=True).action
-        == "confirm"
+        == "allow"
     )
     assert (
         decide_tool("Write", {"file_path": f"{CONTAINER_SHARED_DIR}/x.txt"}, roots, allow_bash=True, allow_fs=True).action
@@ -386,7 +391,7 @@ def test_shannon_snr_raw_friction_readonly_trail_and_action_params(tmp_path):
     assert fric["redo_reasons"]
     top = fric["redo_reasons"][0]
     assert "缺少税率拆分表且金额未对齐" in top["reason"]
-    assert ("sk" + "-1234567890abcdef1234") not in top["reason"]
+    assert ("sk" + "-1234567890abcdef1234") in top["reason"]
     assert top["count"] == 2
     # Must NOT have been collapsed into the old hardcoded bucket text!
     assert top["reason"] != "办理人要求重新核对交付"
@@ -592,7 +597,7 @@ def test_browser_docker_never_mkdirs_virtual_pulla_on_host_and_cascade_visibilit
         approved_goal="report",
         request_id="o-cas-1",
     )["order_id"]
-    svc.capture("alice", "issue_triage", oid, "snapshot")
+    adopt(svc, "alice", svc.capture("alice", "issue_triage", oid, "snapshot"))
     svc.put("alice", "issue_triage", oid, "evidence", data={"summary": "v1"}, uploads={"evidence.txt": b"1"})
     svc.put("alice", "issue_triage", oid, "report", data={"summary": "rep1"}, uploads={"report.md": b"# r1"})
     # Update upstream evidence -> report is cleared -> view exposes last_cascade!

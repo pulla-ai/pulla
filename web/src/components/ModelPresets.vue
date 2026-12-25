@@ -267,7 +267,7 @@ defineExpose({ load });
 .mp-result { width: 100%; font-size: 13px; }
 .mp-result.ok { color: var(--good); }
 .mp-result.bad { color: var(--danger); }
-.mp-form { margin-top: 20px; padding: 20px; border: 1px solid var(--line); border-radius: 12px; }
+.mp-form { container: provider / inline-size; margin-top: 20px; padding: 20px; border: 1px solid var(--line); border-radius: 12px; }
 .mp-form fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 .mp-form legend { font-size: 16px; font-weight: 600; }
 .model-list-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
@@ -276,5 +276,12 @@ defineExpose({ load });
 .model-row input, .model-row select { width: 100%; min-width: 0; }
 .model-catalog { display: flex; flex-wrap: wrap; gap: 6px; max-height: 180px; overflow: auto; margin: 12px 0; }
 .form-actions { margin-top: 20px; }
-@media (max-width: 760px) { .model-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .mp-form { padding: 14px; } }
+@container provider (max-width: 580px) {
+  .model-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .model-row .btn { grid-column: 1/-1; justify-self: end; }
+}
+@container provider (max-width: 280px) {
+  .model-row { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 760px) { .mp-form { padding: 14px; } }
 </style>

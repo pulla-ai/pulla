@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
-import { request } from "../api";
-import { localeTag, t } from "../i18n";
+import { formatTime, request } from "../api";
+import { t } from "../i18n";
 const props = defineProps<{ grantId: string }>();
 type Card = {
   target: string;
@@ -49,11 +49,11 @@ watch(
             ? t("mcpAccess.cardAuthDescClient", {
                 label: card.label || t("mcpAccess.cardDefaultCredential"),
                 client: card.last_client,
-                time: new Date(card.expires_at).toLocaleTimeString(localeTag()),
+                time: formatTime(card.expires_at, undefined, true),
               })
             : t("mcpAccess.cardAuthDesc", {
                 label: card.label || t("mcpAccess.cardDefaultCredential"),
-                time: new Date(card.expires_at).toLocaleTimeString(localeTag()),
+                time: formatTime(card.expires_at, undefined, true),
               })
         }}
       </p>

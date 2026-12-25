@@ -130,7 +130,11 @@ async function poll(start = false) {
   if (inflight || !status.value?.available) return;
   inflight = true;
   try {
-    const next = await api.browserPreview(start);
+    const pane = surface.value;
+    const size = pane?.clientWidth && pane.clientHeight && !document.hidden && !agentBusy.value
+      ? { width: pane.clientWidth, height: pane.clientHeight }
+      : undefined;
+    const next = await api.browserPreview(start, "", size);
     frame.value = next;
     if (!editingAddress.value && next.url) address.value = next.url;
     error.value = "";
@@ -234,7 +238,10 @@ function point(event: MouseEvent | WheelEvent) {
   const rect = img.getBoundingClientRect();
   const x = ((event.clientX - rect.left) / rect.width) * viewport.width;
   const y = ((event.clientY - rect.top) / rect.height) * viewport.height;
-  return { x: Math.round(x), y: Math.round(y) };
+  return {
+    x: Math.max(0, Math.min(viewport.width - 1, Math.round(x))),
+    y: Math.max(0, Math.min(viewport.height - 1, Math.round(y))),
+  };
 }
 
 let dragStart: { x: number; y: number } | null = null;
@@ -541,13 +548,13 @@ onBeforeUnmount(() => {
 .browser-tabs { display: flex; gap: 4px; padding: 0 16px 6px; overflow-x: auto; }
 .browser-tab { flex: 0 0 auto; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; background: #faf7f0; cursor: pointer; }
 .browser-tab.active { background: #fff; border-color: #bdb4a2; }
-.browser-surface { flex: 1; min-height: 0; margin: 0 16px; border: 1px solid var(--line); border-radius: 10px; overflow: auto; background: #f4f1ea; outline: none; display: flex; align-items: flex-start; justify-content: center; }
-.browser-surface.vnc-surface { overflow: hidden; align-items: stretch; justify-content: stretch; }
-.browser-vnc-screen { width: 100%; height: 100%; min-height: 360px; display: flex; align-items: center; justify-content: center; }
+.browser-surface { flex: 1; min-height: 0; margin: 0 16px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #f4f1ea; outline: none; display: flex; align-items: center; justify-content: center; }
+.browser-surface.vnc-surface { align-items: stretch; justify-content: stretch; }
+.browser-vnc-screen { width: 100%; height: 100%; min-height: 0; display: flex; align-items: center; justify-content: center; }
 .browser-vnc-screen > div { width: 100% !important; height: 100% !important; }
 .browser-surface.human { border-color: #d39b2a; box-shadow: 0 0 0 2px rgba(211, 155, 42, 0.18); }
 .browser-surface.human img { cursor: pointer; }
-.browser-surface img { width: 100%; height: auto; display: block; user-select: none; }
+.browser-surface img { flex: none; max-width: 100%; max-height: 100%; width: auto; height: auto; display: block; user-select: none; }
 .browser-empty { color: #9a958c; padding: 32px 20px; text-align: center; font-size: 14px; align-self: center; }
 .browser-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 16px 14px; }
 .browser-error { color: #b4372f; font-size: 13px; padding: 0 16px 12px; margin: 0; overflow-wrap: anywhere; }

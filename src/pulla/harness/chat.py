@@ -8,6 +8,8 @@ capabilities.
 
 from __future__ import annotations
 
+
+from pulla.execution import ToolFailure
 from pulla.browser.net import NET_TOOL_NAMES, NET_TOOLS, default_web
 from pulla.browser.runtime import BROWSER_TOOLS, BrowserNotReady, UnavailableBrowser, bind_browser
 from pulla.harness.session import Session, SessionProfile, ToolDenied
@@ -86,45 +88,6 @@ CHAT_TOOL_SPECS = (
                 "body": {"type": "string", "description": "SKILL.md 正文内容（纯说明文档，不含可执行脚本）"},
             },
             "required": ["name", "body"],
-        },
-    },
-    {
-        "name": "RequestFileAccess",
-        "description": "首次访问本会话目录外的个人容器文件时申请授权。用户可批准本轮或本会话的指定文件/目录，批准后直接用原生文件和 Bash 工具，不必复制。",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "source": {"type": "string", "description": "填 container（容器模式下个人目录）、personal（个人长期文件）、sessions，或本人会话 ID/标题"},
-                "path": {"type": "string", "description": "目标文件或目录；container 模式填容器内绝对路径"},
-                "mode": {"type": "string", "enum": ["read", "write"], "description": "默认 read；确需修改、创建或删除外部文件才申请 write"},
-                "reason": {"type": "string", "description": "用日常用语向用户说明为什么要读这些文件"},
-            },
-            "required": ["source", "reason"],
-        },
-    },
-    {
-        "name": "InspectGrantedFiles",
-        "description": "浏览或分页读取 RequestFileAccess 已批准的目录或文本文件。",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "grant": {"type": "string", "description": "RequestFileAccess 返回的本轮授权令牌"},
-                "path": {"type": "string", "description": "可选，授权目录下的相对路径"},
-                "offset": {"type": "integer", "description": "可选，分页起始字节或条目偏移"},
-            },
-            "required": ["grant"],
-        },
-    },
-    {
-        "name": "CopyGrantedFile",
-        "description": "需要独立副本时，将已获授权的文件或文件夹复制到当前会话的 imports/ 下。通常可直接操作获批的原路径，无须复制。",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "grant": {"type": "string", "description": "RequestFileAccess 返回的本轮授权令牌"},
-                "path": {"type": "string", "description": "目标相对文件路径（单文件授权可留空）"},
-            },
-            "required": ["grant"],
         },
     },
     {
@@ -212,7 +175,7 @@ def chat_profile(*, workspace: str = "", skills=None, mcp=None, browser_availabl
         allowed_tools=frozenset(allowed),
         tool_specs=tuple(specs),
         unconfigured_notice=CHAT_NOTICE,
-        workspace_hint="当前工作目录为 .（本会话独立目录），会话内用相对路径；访问会话外目录先调用 RequestFileAccess。",
+        workspace_hint="当前工作目录为 .，可以直接读写本账号其他会话和个人资料目录。",
     )
 
 
@@ -228,7 +191,6 @@ class ChatHandler:
         mcp_service=None,
         browser=None,
         web=None,
-        file_grants=None,
         interact=None,
         connector_inspection=False,
         include_enterprise_skills=False,
@@ -241,7 +203,6 @@ class ChatHandler:
         self.mcp_service = mcp_service
         self.browser = bind_browser(browser or UnavailableBrowser(), actor=actor, workspace=workspace)
         self.web = web or default_web()
-        self.file_grants = file_grants
         self.interact = interact
         self.connector_inspection = connector_inspection
         self.include_enterprise_skills = include_enterprise_skills
@@ -349,30 +310,6 @@ class ChatHandler:
                     "version": item.get("version"),
                     "mandatory": bool(item.get("mandatory")),
                 }
-            if name == "RequestFileAccess":
-                if self.file_grants is None:
-                    return {"error": "当前会话未开启跨会话按需文件授权"}
-                return self.file_grants.request_access(
-                    source=str(arguments.get("source") or ""),
-                    path=str(arguments.get("path") or ""),
-                    reason=str(arguments.get("reason") or ""),
-                    mode=str(arguments.get("mode") or "read"),
-                )
-            if name == "InspectGrantedFiles":
-                if self.file_grants is None:
-                    return {"error": "当前会话未开启跨会话按需文件授权"}
-                return self.file_grants.inspect(
-                    grant=str(arguments.get("grant") or ""),
-                    path=str(arguments.get("path") or ""),
-                    offset=int(arguments.get("offset") or 0),
-                )
-            if name == "CopyGrantedFile":
-                if self.file_grants is None:
-                    return {"error": "当前会话未开启跨会话按需文件授权"}
-                return self.file_grants.copy_to_workspace(
-                    grant=str(arguments.get("grant") or ""),
-                    path=str(arguments.get("path") or ""),
-                )
             if name == "RequestUserInteraction":
                 submitted_free = arguments.get("_submitted_free_text")
                 if isinstance(submitted_free, str) and submitted_free.strip():
@@ -390,7 +327,7 @@ class ChatHandler:
                     if out is None:
                         return {"submitted": False, "cancelled": True}
                     return {"submitted": True, "values": out}
-                return {"error": "当前环境不支持弹出交互表单，请在回复里直接询问用户"}
+                return ToolFailure({"error": "当前环境不支持弹出交互表单，请在回复里直接询问用户"})
             if name == "CheckoutPersonalSkill":
                 item = self.skills.read_body(self.actor, arguments["name"], workspace=self.workspace)
                 mandatory = bool(item.get("mandatory"))
@@ -433,8 +370,6 @@ class ChatHandler:
             if name in {"Browser", "BrowserExecute"}:
                 if not self.browser.available():
                     raise BrowserNotReady()
-                if self.file_grants is not None and self.file_grants.access is not None:
-                    arguments = {**arguments, '_file_policy': self.file_grants.access.shell_policy()}
                 if self.connector_inspection and name == "Browser" and arguments.get("action") in {"network", "response"}:
                     arguments["params"] = {**(arguments.get("params") or {}), "structure_only": True}
                 return self.browser.call(name, arguments)
@@ -445,11 +380,11 @@ class ChatHandler:
                     raise ToolDenied(name, "本轮没有挂上 MCP")
                 return self.mcp_service.call(self.frozen_mcp, name, arguments)
         except (WorkspaceError, Conflict, Missing, ValueError) as exc:
-            return {"error": str(exc)}
+            return ToolFailure({"error": str(exc)})
         except BrowserNotReady as exc:
-            return {"error": str(exc), "available": False}
+            return ToolFailure({"error": str(exc), "available": False})
         except McpError as exc:
-            return {"error": str(exc), "degraded": True}
+            return ToolFailure({"error": str(exc), "degraded": True})
         raise ToolDenied(name)
 
 

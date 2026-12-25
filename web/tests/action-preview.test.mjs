@@ -12,10 +12,6 @@ const { buildActionPreviewRows } = await import(
 );
 
 const zhLabels = {
-  targetKey: "目标单号",
-  comment: "处理说明",
-  status: "状态",
-  assignee: "处理人",
   summary: "摘要",
   sourceProposal: "本次提案填入",
   sourceProposalOverrodeScope: (orig) => `助手按资料修正（原开单预填：${orig}）`,
@@ -157,5 +153,26 @@ test("buildActionPreviewRows renders overrode_scope label when proposal override
       sourceOrigin: "proposal",
       sourceLabel: "本次提案填入",
     },
+  ]);
+});
+
+
+test("untyped previews include every submitted field, independent of order or truthiness", () => {
+  const values = { status: "done", amount: 3333, count: 0, confirmed: false, note: null };
+  const rows = buildActionPreviewRows({
+    change: { fields: { amount: 3333 } }, after: values,
+  }, undefined, zhLabels);
+  assert.deepEqual(Object.fromEntries(rows.map(row => [row.name, row.value])), {
+    fields: '{"amount":3333}', status: 'done', amount: '3333', count: '0', confirmed: 'false', note: 'null',
+  });
+});
+
+test("a partial parameter list cannot hide actual submitted values", () => {
+  const rows = buildActionPreviewRows({
+    parameters: [{ name: "a", label: "已声明" }, { name: "absent" }],
+    after: { count: 0, a: "text", value: false, last: null },
+  }, undefined, zhLabels);
+  assert.deepEqual(rows.map(row => [row.label, row.value]), [
+    ["已声明", "text"], ["count", "0"], ["value", "false"], ["last", "null"],
   ]);
 });

@@ -4,6 +4,7 @@ from pathlib import Path, PurePosixPath
 ROOT = '/pulla'
 SESSIONS = '/pulla/sessions'
 FILES = '/pulla/files'
+SHARED = '/pulla/shared'
 PROJECTS = '/pulla/projects'
 DOWNLOADS = '/pulla/downloads'
 HOME = '/pulla/home'
@@ -18,15 +19,28 @@ def mounts(data_dir, actor):
     account = account_root(data_dir, actor)
     state = Path(data_dir).resolve() / 'sdk-state' / 'docker' / actor_dirname(actor)
     return {SESSIONS: account_sessions_dir(data_dir, actor), FILES: account_shared_dir(data_dir, actor),
-            '/pulla/shared': account_shared_dir(data_dir, actor), PROJECTS: account / 'projects',
+            SHARED: account_shared_dir(data_dir, actor), PROJECTS: account / 'projects',
             DOWNLOADS: account / 'downloads', HOME: state / 'home', TRASH: account / '.trash', ROOT: account / 'drive'}
+
+
+def work_mounts(data_dir, actor):
+    """Do not expose the account parent, profile, configuration or service state."""
+    roots = mounts(data_dir, actor)
+    result = {}
+    for key in (SESSIONS, FILES, PROJECTS, DOWNLOADS, HOME, ROOT):
+        path = roots[key]
+        if path.resolve() != path:
+            raise ValueError('账号文件根目录不能是链接')
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        result[key] = path
+    return result
 
 
 def canonical(value):
     import posixpath
     value = posixpath.normpath(str(value))
-    if value == '/pulla/shared' or value.startswith('/pulla/shared/'):
-        value = FILES + value[len('/pulla/shared'):]
+    if value == SHARED or value.startswith(SHARED + '/'):
+        value = FILES + value[len(SHARED):]
     return value
 
 

@@ -9,7 +9,10 @@ PROGRESS_REL = Path(".pulla") / "progress.md"
 
 
 def progress_path(workspace: Path) -> Path:
-    return Path(workspace) / PROGRESS_REL
+    path = Path(workspace).absolute() / PROGRESS_REL
+    if path.resolve() != path:
+        raise ValueError("进度文件不能指向链接")
+    return path
 
 
 def write_progress(workspace: Path, *, text: str = "", work: dict | None = None) -> Path:

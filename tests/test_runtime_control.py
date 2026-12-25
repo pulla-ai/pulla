@@ -22,8 +22,8 @@ CRED = ModelCredential(api_key="ark-test-key-not-real", base_url="https://exampl
 
 
 def _request(tmp_path):
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
+    from pulla.accounts.paths import account_session_dir
+    workspace = account_session_dir(tmp_path, "alice", "ws", create=True)
     return TurnRequest(
         session_id=str(uuid.uuid4()),
         actor="alice",
@@ -184,8 +184,7 @@ def test_session_preview_is_only_the_users_first_sentence(tmp_path):
     assert len(listed["preview"]) <= 25
 
 
-def test_tool_preamble_is_not_shown_as_the_reply(tmp_path):
-    # r5: "I'll start by checking ..." leaked into the template assistant bubble.
+def test_text_before_a_tool_survives_in_the_live_and_final_reply(tmp_path):
     messages = [
         {"type": "stream_event", "event": {"delta": {"text": "I'll start by checking what materials "}}},
         {"type": "stream_event", "event": {"delta": {"text": "and draft state already exist."}}},
@@ -200,23 +199,20 @@ def test_tool_preamble_is_not_shown_as_the_reply(tmp_path):
     ]
     runtime = SdkRuntime(credential=CRED, client_factory=lambda options: _Client(messages))
     result, events = _run(runtime, _request(tmp_path))
-    assert result["text"] == "草稿已按请假申请写好："
-    assert "I'll" not in result["text"]
-    # The live bubble is folded back before the answer streams in.
+    assert result["text"] == messages[2]["content"][0]["text"] + "\n\n草稿已按请假申请写好："
     visible = ""
     for event in events:
         if event.type == "text_delta":
             visible += event.data["text"]
         elif event.type == "text":
             visible = event.data["text"]
-    assert visible == "草稿已按请假申请写好："
-    assert any(e.type == "text" and e.data["text"] == "" for e in events)
+    assert visible == result["text"]
 
 
-def test_chinese_narration_before_tool_is_dropped(tmp_path):
+def test_payment_warning_before_tool_is_preserved(tmp_path):
     messages = [
         {"type": "assistant", "content": [
-            {"type": "text", "text": "我先看看这场对话里有哪些文件。"},
+            {"type": "text", "text": "我先说明结论，已付款 3 万元，不能再付。"},
             {"type": "tool_use", "name": "ListWorkspace", "input": {}},
         ]},
         {"type": "user", "content": [{"type": "tool_result", "content": "[]"}]},
@@ -224,7 +220,7 @@ def test_chinese_narration_before_tool_is_dropped(tmp_path):
     ]
     runtime = SdkRuntime(credential=CRED, client_factory=lambda options: _Client(messages))
     result, _ = _run(runtime, _request(tmp_path))
-    assert result["text"] == "这场对话里还没有文件。"
+    assert result["text"] == "我先说明结论，已付款 3 万元，不能再付。\n\n这场对话里还没有文件。"
 
 
 def test_real_answer_before_tool_is_kept(tmp_path):

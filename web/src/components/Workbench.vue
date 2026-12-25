@@ -284,6 +284,7 @@ function updated(detail: ChatSessionDetail) {
     return;
   }
   const old = session.value;
+  if (old?.work?.revision !== detail.work?.revision || detail.active_turn_id) error.value = "";
   session.value = detail;
   if (!old && route.query.workOrder) resumeLinkedOrder();
   showFocusNotice(detail.work as Order | undefined);
@@ -327,6 +328,7 @@ async function continueWork(order: Order, step: string, text: string) {
 }
 
 async function onWorkChanged(relay?: string, focused?: Order) {
+  if (focused) pane.value?.applyWork(focused);
   showFocusNotice(focused);
   if (relay) await pane.value?.relayWork(relay, (focused as (Order & {relay_id?:string}) | undefined)?.relay_id);
   else await sync();
@@ -369,10 +371,11 @@ async function onOpeningCancel(msg?: string) {
 async function openWorkbench() {
   try {
     if (!props.sessionId) {
-      const created = await api.createSession();
-      await pane.value?.uploadPending(created.id);
+      if (!pane.value) return;
+      const sid = await pane.value.ensureDraftSession();
+      await pane.value.uploadPending(sid);
       queued = true;
-      emit("created", created.id);
+      emit("created", sid);
       return;
     }
     show("work");
@@ -561,7 +564,6 @@ onUnmounted(() => {
           @continue-work="continueWork"
           :waiting-for-user="!!session?.pending_permissions?.length || !!pendingSuggestion"
           :sid="sessionId"
-          :expanded="wide"
           :card="session?.work_card"
           @changed="onWorkChanged"
           @deleted="sync"
@@ -570,7 +572,7 @@ onUnmounted(() => {
           v-else-if="opening || session?.work_card?.type === 'opening'"
           :sid="sessionId"
           :card="session?.work_card"
-          :batch="queue.length > 1"
+          :batch="queue.length > 1" :running="!!session?.active_turn_id || continuing || selecting"
           :model-configured="hasModel"
           :initial-kind="preselectedTemplate" :key="session?.work_card?.id || launchKey || sessionId"
           :launch="Boolean(launchKind)" :parent-id="launchKind ? draft?.continues : undefined" :parent-kind="launchKind ? draft?.continues_kind : undefined"

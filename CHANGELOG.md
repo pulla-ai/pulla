@@ -2,6 +2,13 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.3.0] - 2026-12-26
+
+### Highlights
+
+- **Cross-Platform Local Account OS Sandbox**: Enforced OS-level file and network isolation for local mode without Docker (`src/pulla/container/local_sandbox.py`, `windows_sandbox.py`, `egress.py`, `software.py`, `pulla-sandbox` entrypoint): macOS `sandbox-exec`, Linux `bubblewrap` (system `/usr/bin/bwrap` or bundled `bubblewrap-bin==0.11.0`), and Windows AppContainer + Job Objects with verified PortableGit bootstrap and local HTTP(S) egress outlet; removed legacy `src/pulla/accounts/grants.py` and updated `install.sh`, `install.ps1`, `docker-compose.yml`, `.github/workflows/ci.yml`, `README.md`, `README_CN.md`, `docs/CONTAINER_AND_SECURITY.md`, `docs/QUICKSTART.md`, `SECURITY.md`, and `THIRD_PARTY_NOTICES.md`.
+- **Raw Receipts, Step Continuity & Version Diffs**: Added `ReceiptPanel.vue`, `VersionChanges.vue`, `web/src/utils/workStatus.ts` (`keepStepOpen`, `externalStateBadge`), `tests/receipt_support.py`, `tests/test_raw_receipts.py`, `tests/test_account_sandbox.py`, and frontend test suites (`browser-target.test.mjs`, `work-components.test.mjs`, `work-status.test.mjs`, `browser-performance.test.mjs`) covering external write/receipt separation, raw receipt inspection, and template version change comparison.
+
 ## [0.2.12] - 2026-12-23
 
 ### Highlights

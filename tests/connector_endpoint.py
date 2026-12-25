@@ -41,6 +41,25 @@ def external(tmp_path, monkeypatch):
                 result = {"access_token": "short-lived-fixture-credential"}
             elif self.path.endswith("/account"):
                 result = {"authenticated": self.headers.get("Authorization") == "Bearer short-lived-fixture-credential"}
+            elif self.path == "/mcp" and data.get("params", {}).get("name") == "lookup_receipt" and "request" not in data["params"]["arguments"]:
+                result = {"jsonrpc": "2.0", "id": data.get("id"), "error": {"code": -32602, "message": "request is required"}}
+            elif self.path == "/mcp" and data.get("params", {}).get("name") == "trial":
+                args = data["params"]["arguments"]
+                if args["sample"] == "html":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b"<html>Login</html>")
+                    return
+                result = {"jsonrpc": "2.0", "id": data["id"]}
+                if args["sample"] == "wrong-id":
+                    result["id"] = "another-request"
+                if args["sample"] == "rpc":
+                    result["error"] = {"code": -32602, "message": "bad arguments"}
+                else:
+                    result["result"] = {"isError": args["sample"] == "unavailable",
+                                        "content": [{"type": "text", "text": "original"}],
+                                        "structuredContent": {"ok": False, "isError": True, "status": "failed"}}
             elif self.path == "/mcp":
                 result = {"jsonrpc": "2.0", "id": data.get("id"), "result": {"structuredContent": {"echo": data["params"], "auth": token}}}
             else:
@@ -78,7 +97,27 @@ def external(tmp_path, monkeypatch):
                 else:
                     self.send_error(404)
                     return
-            self.send_response(202 if result.get("status") == "pending" else 200)
+            if self.path.endswith(("/forbidden", "/unavailable")):
+                self.send_error(403 if self.path.endswith("/forbidden") else 503)
+                return
+            if self.path.endswith("/truncated"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b'{"partial":')
+                return
+            if self.path.endswith("/blank"):
+                self.send_response(200)
+                self.end_headers()
+                return
+            if self.path.endswith("/zero"):
+                result = []
+            if self.path.endswith("/holds"):
+                result = {"holds": []}
+            if self.path.endswith("/business-fields"):
+                result = {"ok": False, "code": 503, "status": "failed", "isError": True, "error": "original"}
+            self.send_response(202 if isinstance(result, dict) and result.get("status") == "pending" else 200)
             if self.path.endswith("/login"):
                 self.send_header("Set-Cookie", "session=transient-session; Path=/; Secure; HttpOnly")
                 result["already_logged_in"] = bool(self.headers.get("Cookie"))

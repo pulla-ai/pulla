@@ -38,7 +38,7 @@
     {
       "id": "source_snapshot",
       "label": "账期快照",
-      "description": "自动读取核算主体历次已关账期基线与当期所需原始流水清单（后续可在模板中替换为企业 ERP 取数连接器）。",
+      "description": "读取核算主体最近六条本地关账记录。对账可参考银行对账单、业务明细台账、发票和报销汇总表。",
       "kind": "capture",
       "handler": "starters.finance.read_period_snapshot",
       "tool": "ReadPeriodSnapshot",

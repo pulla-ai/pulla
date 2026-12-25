@@ -1,4 +1,5 @@
 """Content idempotency and factual ledger presentation, without content policing."""
+from receipt_support import adopt
 import pytest
 from starlette.testclient import TestClient
 
@@ -19,7 +20,7 @@ def ready_work(tmp_path):
     work = WorkService(tmp_path, registry)
     order = work.open('alice', 'issue_triage', '排查接口', {'goal': 'verified', 'ticket_id': 'INC-1'}, approved_goal='verified')
     oid = order['order_id']
-    work.capture('alice', 'issue_triage', oid, 'snapshot')
+    adopt(work, 'alice', work.capture('alice', 'issue_triage', oid, 'snapshot'))
     work.skip('alice', 'issue_triage', oid, 'evidence', '没有补充原件')
     work.put('alice', 'issue_triage', oid, 'report', data={'summary': '口述整理，日志待补'}, uploads={'report.md': b'oral report'})
     return work, backend, registry, oid
@@ -37,12 +38,14 @@ def test_success_cannot_be_written_again_after_restart_and_redo(tmp_path, resolu
     if resolution.startswith('closed'):
         work.close_step('alice', 'issue_triage', oid, 'writeback', '暂不等待')
     if 'reconcile' in resolution:
-        work.reconcile('alice', 'issue_triage', oid, 'writeback')
+        sent = work.reconcile('alice', 'issue_triage', oid, 'writeback')
     elif 'manual' in resolution:
         work.resolve_pending('alice', 'issue_triage', oid, 'writeback', outcome='confirmed_done', note='已查看外部评论')
     if resolution.startswith('closed'):
         work.restore_step('alice', 'issue_triage', oid, 'writeback')
     else:
+        if resolution in ('immediate', 'reconcile'):
+            adopt(work, 'alice', sent)
         with pytest.raises(Conflict, match='新建后续工单'):
             work.redo('alice', 'issue_triage', oid, 'report', '补充背景')
         with pytest.raises(Conflict, match='新建后续工单'):
@@ -155,19 +158,20 @@ def test_unknown_closed_receipt_cannot_reopen_step(tmp_path):
     work.submit_action('alice', 'issue_triage', oid, 'writeback', token=preview['token'], user_confirmed=True)
     work.close_step('alice', 'issue_triage', oid, 'writeback')
     handler = work.pack('issue_triage').actions['writeback']
-    handler.reconcile = lambda doc, req: ActionResult('pending', req, {})
+    handler.reconcile = lambda doc, req: ActionResult('pending', req)
     work.reconcile('alice', 'issue_triage', oid, 'writeback')
     with pytest.raises(Conflict, match='未决外部请求'):
         work.restore_step('alice', 'issue_triage', oid, 'writeback')
 
 
-def test_definite_failure_does_not_poison_retry(tmp_path):
+def test_returned_failure_keeps_dispatch_fingerprint(tmp_path):
     work, backend, _, oid = ready_work(tmp_path)
     backend.mode = 'failed'
     preview = work.prepare_action('alice', 'issue_triage', oid, 'writeback', {'comment': '一次写成'})
     work.submit_action('alice', 'issue_triage', oid, 'writeback', token=preview['token'], user_confirmed=True)
     backend.mode = 'success'
-    retry = work.prepare_action('alice', 'issue_triage', oid, 'writeback', {'comment': '一次写成'})
-    assert retry['prior_executions'] is None
+    with pytest.raises(Conflict, match="重复"):
+        work.prepare_action('alice', 'issue_triage', oid, 'writeback', {'comment': '一次写成'})
+    retry = work.prepare_action('alice', 'issue_triage', oid, 'writeback', {'comment': '修正内容'})
     work.submit_action('alice', 'issue_triage', oid, 'writeback', token=retry['token'], user_confirmed=True)
     assert len(backend.snapshot('INC-1')['comments']) == 1

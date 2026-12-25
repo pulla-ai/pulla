@@ -1,4 +1,4 @@
-"""Login, Chinese names, search, pin/archive, rewind, scheduler and tool timeline."""
+"""Login, Chinese names, search, pinning, rewind, scheduler and tool timeline."""
 
 import time
 from datetime import UTC, datetime, timedelta
@@ -84,7 +84,7 @@ def test_search_matches_title_and_message_body(tmp_path):
     assert client.get("/api/sessions", params={"q": "没有这个词"}).json()["sessions"] == []
 
 
-def test_pin_and_archive(tmp_path):
+def test_pin_session(tmp_path):
     client = TestClient(_app(tmp_path), headers={"X-Pulla-Actor": "alice"})
     first = client.post("/api/sessions", json={"title": "一"}).json()
     client.post("/api/sessions", json={"title": "二"})
@@ -92,8 +92,22 @@ def test_pin_and_archive(tmp_path):
     assert pinned["pinned"] == 1 or pinned["pinned"] is True
     listed = client.get("/api/sessions").json()["sessions"]
     assert listed[0]["id"] == first["id"] and listed[0]["pinned"] is True
-    client.patch(f"/api/sessions/{first['id']}", json={"archived": True})
-    assert next(s for s in client.get("/api/sessions").json()["sessions"] if s["id"] == first["id"])["archived"] is True
+
+
+def test_previously_archived_chats_are_visible_and_searchable_only_by_owner(tmp_path):
+    app = _app(tmp_path)
+    client = TestClient(app, headers={"X-Pulla-Actor": "alice"})
+    sid = client.post("/api/sessions", json={"title": "旧对话"}).json()["id"]
+    with app.state.harness.sessions.store.tx() as db:
+        db.execute("ALTER TABLE chat_session ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        db.execute("UPDATE chat_session SET archived=1 WHERE id=?", (sid,))
+    for path in ("/api/sessions", "/api/sessions?q=旧对话"):
+        chats = client.get(path).json()["sessions"]
+        assert [s["id"] for s in chats] == [sid] and "archived" not in chats[0]
+        assert not client.get(path, headers={"X-Pulla-Actor": "bob"}).json()["sessions"]
+    assert client.patch(f"/api/sessions/{sid}", json={"archived": True}).status_code == 400
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert detail["title"] == "旧对话" and "archived" not in detail
 
 
 def test_rewind_drops_later_messages(tmp_path):
@@ -264,7 +278,7 @@ def test_folders_tags_and_auto_title(tmp_path):
     started = client.post("/api/sessions/start", json={"text": "你好"}).json()
     sid = started["session"]["id"]
     detail = client.get(f"/api/sessions/{sid}").json()
-    assert detail["title"] == "杭州西湖是著名景区"
+    assert detail["title"] == "你好"  # The assistant cannot replace the user’s own words.
     moved = client.patch(f"/api/sessions/{sid}", json={"folder_id": folder["id"], "tags": ["杭州"]}).json()
     assert moved["folder_id"] == folder["id"] and moved["tags"] == ["杭州"]
     client.patch(f"/api/sessions/{sid}", json={"title": "我自己的标题"})

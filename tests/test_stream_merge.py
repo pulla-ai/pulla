@@ -1,109 +1,80 @@
+"""Delta and snapshot are protocol events, never guesses based on the prose."""
 
-"""Visible stream text must stay a prefix of the final reply."""
+import pytest
 
-from pulla.harness.stream import merge_text_delta
-
-
-def play(chunks):
-    visible = ""
-    prefixes = []
-    for chunk in chunks:
-        visible = merge_text_delta(visible, chunk)
-        prefixes.append(visible)
-    return visible, prefixes
+from pulla.execution import ToolFailure
+from pulla.sdkhost.runtime import _consume
+from pulla.sdkhost.tools import _as_result
 
 
-def test_increments_append():
-    final, prefixes = play(["你好！有什么", "需要我帮忙的？", "\n\n比如：整理材料"])
-    assert final == "你好！有什么需要我帮忙的？\n\n比如：整理材料"
-    for item in prefixes:
-        assert final.startswith(item)
+def play(messages):
+    parts, events, state = [], [], {}
+    for message in messages:
+        _consume(message, parts, [], lambda name, **data: events.append((name, data)), None, state)
+    return state["visible"], parts, events
 
 
-def test_snapshot_does_not_duplicate():
-    # Regression: a snapshot of the sentence so far was appended twice.
-    final, prefixes = play(["你好！有什么", "你好！有什么需要我帮忙的？"])
-    assert final == "你好！有什么需要我帮忙的？"
-    assert "你好！有什么你好" not in final
-    for item in prefixes:
-        assert final.startswith(item)
+def delta(text, index=0):
+    return {"type": "stream_event", "event": {
+        "type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text},
+    }}
 
 
-def test_overlapping_paragraph_snapshot():
-    first = "比如：整理这场对话里的材料、起草一份文档。"
-    second = first + "你说说想做什么。"
-    final, prefixes = play([first, first, second])
-    assert final == second
-    assert final.count("比如：") == 1
-    for item in prefixes:
-        assert final.startswith(item)
+def snapshot(*texts):
+    return {"type": "assistant", "content": [{"type": "text", "text": t} for t in texts]}
 
 
-def test_stale_shorter_snapshot_is_ignored():
-    final, prefixes = play(["你好！有什么需要我帮忙的？", "你好！有什么"])
-    assert final == "你好！有什么需要我帮忙的？"
-    for item in prefixes:
-        assert final.startswith(item)
+@pytest.mark.parametrize("chunks", [
+    ["合计 10", "0 元"], ["0", "0", "0"], ["第一项", "第一项"], ["你好", "你好！"],
+    ["比如：", "比如：资料"], ["收据 1001", "1001"], ["🙂", "🙂"],
+])
+def test_all_delta_characters_survive_even_before_a_snapshot(chunks):
+    visible, parts, events = play(map(delta, chunks))
+    assert visible == "".join(chunks)
+    assert not parts
+    assert all(kind == "text_delta" for kind, data in events)
+    assert "".join(data["text"] for _, data in events) == visible
 
 
-def test_overlap_on_tail_only():
-    final, _ = play(["ABChello", "hello, world"])
-    assert final == "ABChello, world"
+def test_complete_blocks_replace_their_streamed_text_and_can_repeat():
+    visible, parts, events = play([
+        delta("合计 10"), delta("0 元"), delta("第二项", 2),
+        snapshot("合计 100 元", "第二项已核对"), snapshot("第二项已核对"),
+    ])
+    assert parts == ["合计 100 元", "第二项已核对", "第二项已核对"]
+    assert visible == "\n\n".join(parts)
 
 
-def test_empty_and_identical():
-    assert merge_text_delta("", "你好") == "你好"
-    assert merge_text_delta("你好", "") == "你好"
-    assert merge_text_delta("你好", "你好") == "你好"
+def test_shorter_complete_block_replaces_only_its_own_text():
+    visible, parts, events = play([snapshot("OK, 已付款。"), delta("暂定 1000"), snapshot("100")])
+    assert visible == "OK, 已付款。\n\n100"
+    assert events[-1] == ("text", {"text": visible})
 
 
-def test_mid_character_revision_is_not_appended():
-    # r4 / r5: the model first closed the sentence without 你, then sent the
-    # complete snapshot. Neither string is a prefix of the other.
-    early = "你好，很高兴见到。"
-    later = "你好，很高兴见到你。"
-    final, prefixes = play(["你好，很高兴", "见到", "。", later])
-    assert final == later
-    assert final.count("你好") == 1
-    assert any("见到。" in item and "见到你" not in item for item in prefixes)
-    for item in prefixes:
-        assert "见到。你好" not in item
-        assert item.count("很高兴") <= 1
+@pytest.mark.parametrize("failure", [False, True])
+def test_trace_uses_the_protocol_flag_not_supplier_keys(failure):
+    data = {"rejected": True, "error": "未付款", "ok": False, "status": "failed"}
+    result = _as_result(ToolFailure(data) if failure else data)
+    trace = [{"_id": "call", "name": "mcp__vendor__check"}]
+    _consume({"type": "user", "content": [{"type": "tool_result", "tool_use_id": "call", **result}]},
+             [], trace, lambda *args, **kwargs: None, None)
+    assert trace[0]["ok"] is (not failure)
 
 
-def test_emoji_greeting_revision_on_second_turn():
-    early = "你好！很高兴见到 😊 需要做点什么，随时说。"
-    later = "你好！很高兴见到你 😊 需要做点什么，随时说。"
-    final, prefixes = play([early, later])
-    assert final == later
-    assert "随时说。你好" not in final
-    for item in prefixes:
-        assert "随时说。你好" not in item
-        assert item.count("很高兴") <= 1
+def test_message_start_resets_indexes_without_losing_incomplete_text():
+    start = {"type": "stream_event", "event": {"type": "message_start"}}
+    visible, parts, _ = play([start, delta("已付 100"), start, delta("尚欠 0"), snapshot("尚欠 0")])
+    assert visible == "已付 100\n\n尚欠 0"
+    assert parts == ["已付 100", "尚欠 0"]
 
 
-def test_shorter_stale_revision_is_kept_as_complete():
-    complete = "你好，很高兴见到你。"
-    stale = "你好，很高兴见到。"
-    final, _ = play([complete, stale])
-    assert final == complete
+def test_no_business_failure_inferred_from_runtime_text_or_nested_image_fields():
+    from pulla.harness.failures import classify
+    from pulla.harness.sanitize import sanitize_tool_result
+    from pulla.sdkhost.runtime import _summarize_tool_output
 
-
-def test_following_paragraph_is_still_appended():
-    first = "你好！有什么我可以帮忙的吗？"
-    second = "比如整理这场对话里的材料。"
-    final, prefixes = play([first, "\n\n" + second])
-    assert final == first + "\n\n" + second
-    for item in prefixes:
-        assert final.startswith(item)
-
-
-def test_narration_detector():
-    from pulla.harness.stream import is_process_narration
-
-    assert is_process_narration("I'll start by checking what materials and draft state already exist.")
-    assert is_process_narration("Let me look at the draft.")
-    assert is_process_narration("我先看看已有材料。")
-    assert not is_process_narration("草稿已按请假申请写好，要交齐三项。")
-    assert not is_process_narration("The draft is ready with all three required deliverables.")
-    assert not is_process_narration("我先按最常见的请假申请来理解，" + "要交齐请假时间、事由和交接说明。" * 10)
+    assert classify("file does not exist") == "internal"
+    assert classify({"status_code": 401, "message": "timeout"}) == "auth"
+    data = {"raw_body": {"type": "image", "data": "original"}}
+    assert sanitize_tool_result(data) == data
+    assert _summarize_tool_output("TestConnectorCapability", {"ok": True, "http_status": 403}) == "已收到返回 · HTTP 403"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from receipt_support import adopt
 import pytest
 
 from pulla.harness.bindings import chat_request
@@ -89,6 +90,8 @@ def test_put_work_slot_accepts_workspace_files_and_refreshes_attention(tmp_path)
     opened = harness.sessions.workbench.open("admin", sid, card["id"])
     # Leading capture lamp auto-lights on open!
     assert opened["steps"][0]["id"] == "snapshot"
+    assert opened["steps"][0]["state"] == "todo"
+    opened = adopt(harness.work, "admin", opened)
     assert opened["steps"][0]["state"] == "done"
 
     req = chat_request(
@@ -128,7 +131,7 @@ def test_put_work_slot_accepts_workspace_files_and_refreshes_attention(tmp_path)
 
 
 @pytest.mark.anyio
-async def test_inline_edited_action_proposal_submits_and_auto_verifies(tmp_path):
+async def test_inline_edited_action_proposal_submits_and_explicitly_adopts(tmp_path):
     app, client = _client(tmp_path)
     headers = {"X-Pulla-Actor": "admin"}
     async with client:
@@ -144,6 +147,7 @@ async def test_inline_edited_action_proposal_submits_and_auto_verifies(tmp_path)
         order = (
             await client.post("/api/work/open", json={"session_id": sid, "card_id": preview["id"]}, headers=headers)
         ).json()
+        order = adopt(app.state.work, "admin", order)
         oid = order["order_id"]
         await client.post(
             f"/api/work/issue_triage/{oid}/steps/evidence/skip",
@@ -175,6 +179,9 @@ async def test_inline_edited_action_proposal_submits_and_auto_verifies(tmp_path)
                 headers=headers,
             )
         ).json()
+        assert not final_view["goal_met"] and final_view["receipt"]["kind"] == "action"
+        adopt(app.state.work, "admin", final_view)
+        final_view = adopt(app.state.work, "admin", app.state.work.advance_captures("admin", "issue_triage", oid))
         assert final_view["goal_met"] is True
         wb = next(s for s in final_view["steps"] if s["id"] == "writeback")
         assert wb["state"] == "done"
@@ -202,6 +209,7 @@ async def test_historical_time_travel_search_matches_and_file_tools(tmp_path):
         order = (
             await client.post("/api/work/open", json={"session_id": sid, "card_id": preview["id"]}, headers=headers)
         ).json()
+        order = adopt(app.state.work, "admin", order)
         oid = order["order_id"]
 
         # Upload a multi-page text artifact and deliver to evidence lamp (in-progress order!).
@@ -331,6 +339,7 @@ async def test_source_dialogue_preserved_on_session_delete_and_order_chaining(tm
         order1 = (
             await client.post("/api/work/open", json={"session_id": sid, "card_id": preview["id"]}, headers=admin_h)
         ).json()
+        order1 = adopt(app.state.work, "admin", order1)
         oid1 = order1["order_id"]
         await client.post(
             f"/api/work/issue_triage/{oid1}/steps/evidence/skip",
@@ -408,6 +417,7 @@ async def test_delete_order_blocks_when_pending_and_unbinds_session_when_safe(tm
         order = (
             await client.post("/api/work/open", json={"session_id": sid, "card_id": preview["id"]}, headers=headers)
         ).json()
+        order = adopt(app.state.work, "admin", order)
         oid = order["order_id"]
         await client.post(
             f"/api/work/issue_triage/{oid}/steps/evidence/skip",

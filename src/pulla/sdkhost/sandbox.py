@@ -12,7 +12,7 @@ from __future__ import annotations
 import posixpath
 import re
 import shlex
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from pulla.accounts.file_access import _iter_shell_events, _parse_cd_target
@@ -50,49 +50,19 @@ SAFE_BASH_PREFIXES = (
     "npm --version",
 )
 
-# Commands that must never auto-run anywhere: they leak the environment, escape the
-# directory, or alter host/system state.
-_ALWAYS_DENIED_BASH = re.compile(
-    r"""(?ix)
-    (^|&&|\|\||;|`|\$\(|\n)\s*
-    (
-        env|printenv|export|unset|set|
-        nc|netcat|ssh|scp|sftp|ftp|telnet|ncat|
-        sudo|su|chmod|chown|chgrp|mkfs|
-        osascript|launchctl|crontab|
-        docker|podman|kubectl|
-        rm\s+-rf\s+/|
-        dd\s+
-    )
-    \b
-    """,
-)
-
-# Public HTTP client commands: blocked on host, confirm-once (respecting session_allows /
-# command_allows) inside the isolated container unless targeting loopback/host probes.
-_PUBLIC_NET_BASH = re.compile(
+_NETWORK_BASH = re.compile(
     r"(^|[\s;|&])(?:curl|wget)\b"
     r"|urllib\.request|requests\.(?:get|post|put|delete|patch|request)|httpx\.|socket\.connect",
     re.I,
 )
 
-# Host/loopback/metadata probes: inside the isolated container these target unreachable
-# host services or cloud metadata and must be denied immediately without nagging the user.
-_LOOPBACK_HOST_PROBE_RE = re.compile(
-    r"127\.0\.0\.1|localhost|0\.0\.0\.0|host\.docker\.internal|169\.254\.169\.254",
+# Early feedback for explicit host requests. Actual destinations are checked
+# at the network boundary. Log searches and text containing a URL are harmless.
+_HOST_TARGET = re.compile(
+    r"""(?:^|["'\s=])(?:[a-z][\w+.-]*://)?"""
+    r"""(?:127(?:\.\d+){1,3}|localhost|0\.0\.0\.0|\[?::1\]?|host\.docker\.internal|169\.254\.169\.254)"""
+    r"""(?=[:/?#\s"']|$)""",
     re.I,
-)
-
-# Network fetch commands blocked from session-level auto-allow on host; safe inside
-# Docker container envelope unless targeting loopback/host probes.
-_HOST_ONLY_DENIED_BASH = re.compile(
-    r"""(?ix)
-    (^|&&|\|\||;|`|\$\(|\n)\s*
-    (
-        curl|wget
-    )
-    \b
-    """,
 )
 
 # Inline script interpreters: never auto-allowed on host on the first call,
@@ -343,7 +313,21 @@ def _iter_command_positions(command: str) -> list[tuple[str, list[str]]]:
     return parsed
 
 
-def _bash_has_escaping_parent_ref(command: str) -> bool:
+def _targets_host(command: str) -> bool:
+    if not _HOST_TARGET.search(command):
+        return False
+    for cmd, args in _iter_command_positions(command):
+        if cmd in _HOST_ONLY_DENIED_CMDS or cmd in _SENSITIVE_PROBE_CMDS or cmd in {"ping", "netcat", "sftp"}:
+            if any(_HOST_TARGET.match(arg.removeprefix("--url=")) for arg in args):
+                return True
+        elif cmd in {"sh", "bash", "zsh", "python", "python3", "node", "ruby", "perl", "powershell", "pwsh"}:
+            script = " ".join(args)
+            if _NETWORK_BASH.search(script) and _HOST_TARGET.search(script):
+                return True
+    return False
+
+
+def _bash_has_escaping_parent_ref(command: str, *, cd_only: bool = False) -> bool:
     """Return True if any `cd` or `..` path escapes the session workspace root."""
     eff_cwd = ""
     stack: list[str] = []
@@ -364,6 +348,8 @@ def _bash_has_escaping_parent_ref(command: str) -> bool:
                 return True
             eff_cwd = "" if norm == "." else norm
             continue
+        if cd_only:
+            continue
         quoted = re.findall(r'''["']((?:\.\.(?:/|$)|[^"'\s]*/\.\.(?:/|$))[^"']*)["']''', stmt)
         unquoted = re.sub(r'''["'][^"']*["']''', " ", stmt)
         unquoted_refs = re.findall(
@@ -381,6 +367,7 @@ def bash_denied(
     command: str,
     *,
     container_envelope: bool = False,
+    account_scoped: bool = False,
 ) -> str | None:
     text = (command or "").strip()
     if not text:
@@ -399,25 +386,8 @@ def bash_denied(
             return "这条命令不允许自动执行"
         if not container_envelope and cmd in _HOST_ONLY_DENIED_CMDS:
             return "这条命令不允许自动执行"
-    # Keep cwd locked inside the session workspace so relative writes can never land outside.
-    eff_cwd = ""
-    stack: list[str] = []
-    for kind, stmt in _iter_shell_events(text):
-        if kind == "push":
-            stack.append(eff_cwd)
-            continue
-        if kind == "pop":
-            if stack:
-                eff_cwd = stack.pop()
-            continue
-        cd_target = _parse_cd_target(stmt)
-        if cd_target is not None:
-            if not cd_target or cd_target == "-" or cd_target.startswith(("/", "\\", "~")) or _WIN_DRIVE_RE.match(cd_target):
-                return "不能离开本会话工作目录"
-            norm = posixpath.normpath(posixpath.join(eff_cwd or ".", cd_target.replace("\\", "/")))
-            if norm == ".." or norm.startswith("../"):
-                return "不能离开本会话工作目录"
-            eff_cwd = "" if norm == "." else norm
+    if not account_scoped and _bash_has_escaping_parent_ref(text, cd_only=True):
+        return "不能离开本会话工作目录"
     if "/secrets" in text or "~/.ssh" in text or ".ssh" in text or ".gnupg" in text:
         return "不能访问密钥或敏感目录"
     return None
@@ -438,49 +408,33 @@ def bash_auto_allowed(command: str) -> bool:
 
 
 _FULL_AUTO_HARD_DENIED_CMDS = frozenset({
-    "env", "printenv", "unset",
     "sudo", "su", "mkfs", "dd",
 })
 _FULL_AUTO_SUBSHELL_DENIED_RE = re.compile(
-    r"(?:\$\(|`)\s*(?:env|printenv|sudo|su)\b",
+    r"(?:\$\(|`)\s*(env|printenv|sudo|su)\b",
     re.I,
 )
 
 
-def _full_auto_bash_denied(command: str, *, allow_cd_outside: bool = False) -> str | None:
+def _full_auto_bash_denied(command: str, *, account_sandbox: bool = False) -> str | None:
     text = (command or "").strip()
     if not text:
         return "缺少命令"
-    if _FULL_AUTO_SUBSHELL_DENIED_RE.search(text):
+    if any(not account_sandbox or cmd.lower() in {"sudo", "su"} for cmd in _FULL_AUTO_SUBSHELL_DENIED_RE.findall(text)):
         return "这条命令不允许执行"
     for cmd, args in _iter_command_positions(text):
         if cmd in _FULL_AUTO_HARD_DENIED_CMDS:
             return "这条命令不允许执行"
-        if cmd == "set" and not any(a.startswith(("-", "+")) for a in args):
+        if cmd in {"env", "printenv", "unset"} and not account_sandbox:
             return "这条命令不允许执行"
-        if cmd == "export" and (not args or any(a == "-p" for a in args) or not any("=" in a for a in args)):
+        if not account_sandbox and cmd == "set" and not any(a.startswith(("-", "+")) for a in args):
+            return "这条命令不允许执行"
+        if not account_sandbox and cmd == "export" and (not args or any(a == "-p" for a in args) or not any("=" in a for a in args)):
             return "这条命令不允许执行"
         if cmd == "rm" and any(a == "/" for a in args):
             return "这条命令不允许执行"
-    if not allow_cd_outside:
-        eff_cwd = ""
-        stack: list[str] = []
-        for kind, stmt in _iter_shell_events(text):
-            if kind == "push":
-                stack.append(eff_cwd)
-                continue
-            if kind == "pop":
-                if stack:
-                    eff_cwd = stack.pop()
-                continue
-            cd_target = _parse_cd_target(stmt)
-            if cd_target is not None:
-                if not cd_target or cd_target == "-" or cd_target.startswith(("/", "\\", "~")) or _WIN_DRIVE_RE.match(cd_target):
-                    return "不能离开本会话工作目录"
-                norm = posixpath.normpath(posixpath.join(eff_cwd or ".", cd_target.replace("\\", "/")))
-                if norm == ".." or norm.startswith("../"):
-                    return "不能离开本会话工作目录"
-                eff_cwd = "" if norm == "." else norm
+    if not account_sandbox and _bash_has_escaping_parent_ref(text, cd_only=True):
+        return "不能离开本会话工作目录"
     return None
 
 
@@ -489,40 +443,34 @@ def _apply_policy(decision: ToolDecision, user_policy: str | None, *, full_auto:
         return ToolDecision("confirm", "按你的设置，使用前需要确认")
     return decision
 
-_SENSITIVE_PROBE_RE = re.compile(
-    r"(^|[\s;|&])(?:nc|ncat|nmap|lsof|ss|netstat|telnet|ssh|scp|ftp|printenv|env)\b"
-    r"|127\.0\.0\.1|localhost|0\.0\.0\.0|host\.docker\.internal|169\.254\.169\.254"
-    r"|os\.environ",
-    re.I,
-)
-
 
 def bash_requires_explicit_confirm(
     command: str,
     *,
     container_envelope: bool = False,
+    account_scoped: bool = False,
 ) -> bool:
     """Commands that probe host network/ports/environment must never inherit broad session allows."""
     text = (command or "").strip()
     if not text:
         return True
-    if bash_denied(text, container_envelope=container_envelope):
+    if bash_denied(text, container_envelope=container_envelope, account_scoped=account_scoped):
         return True
     if "/etc" in text or "/proc" in text or "/secrets" in text or "~/.ssh" in text:
         return True
-    if ".." in text and _bash_has_escaping_parent_ref(text):
+    if not account_scoped and ".." in text and _bash_has_escaping_parent_ref(text):
         return True
     if any(cmd in _SENSITIVE_PROBE_CMDS for cmd, _ in _iter_command_positions(text)):
         return True
-    if _LOOPBACK_HOST_PROBE_RE.search(text) or re.search(r"\bos\.environ\b", text):
+    if _targets_host(text) or re.search(r"\bos\.environ\b", text):
         return True
-    if not container_envelope and _PUBLIC_NET_BASH.search(text):
+    if not container_envelope and _NETWORK_BASH.search(text):
         return True
     return False
 
 
 _READ_ONLY_TOOLS = frozenset({
-    "ListSkills", "ReadSkill", "CheckoutPersonalSkill", "InspectGrantedFiles", "ReadWork", "WorkTemplate", "ReadWorkFile",
+    "ListSkills", "ReadSkill", "CheckoutPersonalSkill", "ReadWork", "WorkTemplate", "ReadWorkFile",
     "ReadWorkHistory", "ListWorkTemplates", "SearchWorkLedger", "ReadArchivedWork", "ListSealedLibrary",
     "ReadLampBoard", "ReadBoardMaterial", "ListEnterpriseConnectors", "CheckCredentialSlot",
     "TaskList", "TaskGet", "TaskOutput",
@@ -808,54 +756,27 @@ def decide_tool(
         if automatic or name in session_allows or short in session_allows:
             return _apply_policy(ToolDecision("allow", "已授权的 MCP 工具", auto=True), user_policy, full_auto=full_auto)
         return ToolDecision("confirm", "此 MCP 工具可能修改数据，请确认")
-    if short == "RequestFileAccess":
-        if file_access is not None:
-            needed = file_access.needs(name, args)
-            if not needed:
-                return ToolDecision("allow", "指定目录已授权", auto=True)
-            for target, mode in needed:
-                if file_access.is_denied(target, mode):
-                    return ToolDecision(
-                        "deny",
-                        f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料",
-                    )
-                if full_auto and mode == "write":
-                    return ToolDecision("deny", "不允许写入会话目录之外的路径")
-        if full_auto:
-            return ToolDecision("allow", "全自动模式自动放行", auto=True)
-        src = str(args.get("source") or "").strip() or "其他位置"
-        sub = str(args.get("path") or "").strip()
-        why = str(args.get("reason") or "").strip()
-        target = f"{src}/{sub}" if sub else src
-        msg = f"申请本轮只读访问「{target}」" + (f"：{why}" if why else "")
-        return ToolDecision("confirm", msg, explicit_confirm=True)
-
+    if short in {"RequestFileAccess", "InspectGrantedFiles", "CopyGrantedFile"}:
+        return ToolDecision("deny", "文件授权工具已停用，请使用账号文件工具")
     # Path tools first — always enforce workspace boundary before any session_allow shortcut.
     if short in {"Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS", "ReadWorkspaceFile", "WriteWorkspaceFile", "ListWorkspace"}:
         is_write = short in {"Write", "Edit", "MultiEdit", "NotebookEdit", "WriteWorkspaceFile"}
-        if not allow_fs and is_write:
-            return _apply_policy(ToolDecision("deny", "当前会话不能写入通用文件系统"), user_policy, full_auto=full_auto)
+        if not allow_fs:
+            return _apply_policy(ToolDecision("deny", "当前会话不能使用通用文件系统"), user_policy, full_auto=full_auto)
         if file_access is not None:
-            needed = file_access.needs(name, args)
-            for target, mode in needed:
-                if file_access.is_denied(target, mode):
-                    return ToolDecision(
-                        "deny",
-                        f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料",
-                    )
-                if full_auto and mode == "write":
-                    return ToolDecision("deny", "不允许写入会话目录之外的路径")
-            if needed and not full_auto:
-                return ToolDecision("confirm", "访问会话目录之外的文件需要授权", explicit_confirm=True)
-        elif not (full_auto and not is_write):
+            try:
+                file_access.native_input(name, args)
+            except (ValueError, OSError, RuntimeError) as exc:
+                return ToolDecision("deny", str(exc))
+        else:
             for raw in extract_paths(args):
                 path = resolve_in_workspace(raw, roots)
                 if path is None:
                     return _apply_policy(ToolDecision("deny", "无法解析路径"), user_policy, full_auto=full_auto)
                 if any(_is_relative_to(path, ro) for ro in roots.readonly):
                     if is_write:
-                        return _apply_policy(ToolDecision("deny", "shared/ 是个人跨会话资料库，会话里只读"), user_policy, full_auto=full_auto)
-                    return ToolDecision("confirm", "读取个人共享文件需要授权", explicit_confirm=True)
+                        return _apply_policy(ToolDecision("deny", "不能修改只读目录"), user_policy, full_auto=full_auto)
+                    return ToolDecision("allow", "指定的只读资料", auto=True)
                 reason = path_forbidden(path, roots)
                 if reason:
                     return _apply_policy(ToolDecision("deny", reason), user_policy, full_auto=full_auto)
@@ -863,7 +784,7 @@ def decide_tool(
             return _apply_policy(ToolDecision("allow", "读和搜索自动放行", auto=True), user_policy, full_auto=full_auto)
         if permission_level == "strict":
             return ToolDecision("confirm", "逐步确认模式下写入需要确认", explicit_confirm=True)
-        return _apply_policy(ToolDecision("allow", "工作目录内写入自动放行", auto=True), user_policy, full_auto=full_auto)
+        return _apply_policy(ToolDecision("allow", "账号文件写入自动放行", auto=True), user_policy, full_auto=full_auto)
 
     if short in {"Bash", "BashOutput", "KillShell"}:
         if not allow_bash:
@@ -875,57 +796,39 @@ def decide_tool(
                 return _apply_policy(ToolDecision("allow", "本会话已允许", auto=True), user_policy, full_auto=full_auto)
             return _apply_policy(ToolDecision("confirm", "需要确认后才能查看或停止命令"), user_policy, full_auto=full_auto)
         command = bash_command(args)
-        if container_envelope and _LOOPBACK_HOST_PROBE_RE.search(command):
+        if (container_envelope or file_access is not None) and _targets_host(command):
             return _apply_policy(
                 ToolDecision(
                     "deny",
-                    "容器隔离环境禁止探测本机或宿主机回环地址（127.0.0.1 / localhost / host.docker.internal），请勿访问宿主服务，改用当前工作区文件或内置工具。",
+                    "账号隔离环境禁止探测本机或宿主机回环地址（127.0.0.1 / localhost / host.docker.internal），请勿访问宿主服务，改用当前工作区文件或内置工具。",
                 ),
                 user_policy,
                 full_auto=full_auto,
             )
-        if not container_envelope and _bash_writes_outside_workspace(command, roots):
+        if file_access is None and not container_envelope and _bash_writes_outside_workspace(command, roots):
             return _apply_policy(ToolDecision("deny", "不允许写入会话目录之外的路径"), user_policy, full_auto=full_auto)
         if full_auto:
-            hard_denied = _full_auto_bash_denied(command, allow_cd_outside=file_access is not None)
+            hard_denied = _full_auto_bash_denied(command, account_sandbox=container_envelope or file_access is not None)
             if hard_denied:
                 return _apply_policy(ToolDecision("deny", hard_denied), user_policy, full_auto=True)
-            if file_access is not None:
-                for target, mode in file_access.needs(name, args):
-                    if file_access.is_denied(target, mode):
-                        return ToolDecision(
-                            "deny",
-                            f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料",
-                        )
-                    if mode == "write":
-                        return ToolDecision("deny", "不允许写入会话目录之外的路径")
+            if file_access is None and not container_envelope and _outside_shell_path(command, roots):
+                return ToolDecision("deny", "缺少账号沙箱，不能访问工作目录外文件")
             return _apply_policy(ToolDecision("allow", "全自动模式", auto=True), user_policy, full_auto=True)
-        denied = bash_denied(command, container_envelope=container_envelope)
-        if file_access is not None and denied == "不能离开本会话工作目录":
-            denied = None  # Directory grants and Landlock enforce the actual I/O.
+        denied = bash_denied(command, container_envelope=container_envelope, account_scoped=file_access is not None)
         if denied and ("密钥" in denied or "敏感" in denied or "离开" in denied):
             return _apply_policy(ToolDecision("deny", denied), user_policy, full_auto=full_auto)
         explicit_confirm = bash_requires_explicit_confirm(
             command,
             container_envelope=container_envelope,
+            account_scoped=file_access is not None,
         )
-        if file_access is not None:
-            needed = file_access.needs(name, args)
-            for target, mode in needed:
-                if file_access.is_denied(target, mode):
-                    return ToolDecision(
-                        "deny",
-                        f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料",
-                    )
-            if needed:
-                return ToolDecision("confirm", "访问会话目录之外的文件需要授权", explicit_confirm=True)
-        if not container_envelope and _outside_shell_path(command, roots):
-            return ToolDecision("confirm", "命令涉及会话目录外的路径，请核对后授权本次执行", explicit_confirm=True)
+        if file_access is None and not container_envelope and _outside_shell_path(command, roots):
+            return ToolDecision("deny", "缺少账号沙箱，不能访问工作目录外文件")
         if strict or explicit_confirm:
             return ToolDecision("confirm", denied or "此命令需要逐次确认", explicit_confirm=True)
-        is_public_net = bool(_PUBLIC_NET_BASH.search(command))
+        is_network = bool(_NETWORK_BASH.search(command))
         # Sensitive probes (ports/host/env/traversal) ALWAYS require explicit per-call confirmation.
-        # Public network commands inside container_envelope respect session_allows & command_allows once approved!
+        # Network commands inside container_envelope respect session_allows & command_allows once approved!
         if not explicit_confirm:
             pattern = command_pattern(name, args)
             for item in command_allows or []:
@@ -934,7 +837,7 @@ def decide_tool(
             scoped = session_allow_key(name, args)
             if scoped in session_allows:
                 return ToolDecision("allow", "本会话已允许同类命令", auto=True)
-        is_host_inline = (not container_envelope) and bool(_HOST_INLINE_SCRIPT_BASH.search(command))
+        is_host_inline = file_access is None and not container_envelope and bool(_HOST_INLINE_SCRIPT_BASH.search(command))
         if automatic:
             if is_host_inline:
                 return _apply_policy(
@@ -943,7 +846,7 @@ def decide_tool(
                     full_auto=full_auto,
                 )
             return _apply_policy(ToolDecision("allow", "宽松模式", auto=True), user_policy, full_auto=full_auto)
-        if container_envelope and is_public_net and not denied and not explicit_confirm:
+        if container_envelope and is_network and not denied and not explicit_confirm:
             return _apply_policy(
                 ToolDecision("confirm", "涉及外部网络访问，请确认是否放行；选「本会话都允许」后本会话同类网络请求不再逐条询问"),
                 user_policy,
@@ -967,6 +870,8 @@ def decide_tool(
             full_auto=full_auto,
         )
 
+    if full_auto and short in {"ManageMyWorkspace", "ManageEnterprise"}:
+        return ToolDecision("allow", "本人权限范围内全自动执行", auto=True)
     if short in {"ManageMyWorkspace", "ManageEnterprise"}:
         mod = str(args.get("module") or "").strip().lower()
         act = str(args.get("action") or "").strip().lower()

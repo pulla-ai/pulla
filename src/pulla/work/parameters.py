@@ -5,6 +5,7 @@ import binascii
 import json
 import math
 import re
+from collections import Counter
 
 NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 TYPES = {"string": "文本", "number": "数字", "integer": "整数", "boolean": "布尔值", "json": "JSON 对象或数组", "file": "文件"}
@@ -86,6 +87,51 @@ def normalize(fields, values, *, defaulted: set[str] | None = None):
     if missing:
         raise ValueError("还缺必填参数：" + "、".join(missing))
     return result
+
+
+def slot_data(doc, slot_id, handler=None):
+    """Use the most recently recorded adopted reply from one source."""
+    slot = doc.get("slots", {}).get(slot_id) or {}
+    ids = set(slot.get("receipt_ids", ()))
+    if not ids and not handler:
+        return slot.get("data") or {}
+    receipts = [r for r in doc.get("receipts", {}).get(slot_id, ())
+                if r["receipt_id"] in ids and (not handler or r["handler"] == handler)]
+    if not receipts:
+        raise ValueError(f"前序步骤「{slot_id}」没有采纳来源能力「{handler}」的回执")
+    if len({r["handler"] for r in receipts}) > 1:
+        raise ValueError(f"前序步骤「{slot_id}」已采纳多个能力的回执，请在 slot_data 绑定中指定 handler")
+    raw = receipts[-1]["raw_body"]
+    # An explicit source addresses the actual response, including arrays and scalars.
+    # Older unqualified bindings use the slot's "result" wrapper for these values.
+    return raw if handler or isinstance(raw, dict) else {"result": raw}
+
+
+def slot_files(doc, slot_id, filename=None, handler=None, *, inline=()):
+    """Match original names only. A collision suffix is never a source ID."""
+    files = list((doc.get("slots", {}).get(slot_id) or {}).get("files", ()))
+    if not files and inline:
+        # Explicit trial samples are supplied by name, without a real upstream step.
+        files = [{"filename": name, "handler": handler} for name in inline]
+    if handler:
+        files = [f for f in files if f.get("handler") == handler]
+
+    def original(f):
+        return f.get("original_filename", f["filename"])
+
+    counts = Counter(original(f) for f in files)
+    if filename:
+        matches = [f for f in files if original(f) == filename]
+        if not matches and any(f["filename"] == filename for f in files):
+            raise ValueError(f"前序步骤「{slot_id}」的「{filename}」是同名文件的下载名，请指定唯一的 handler 和原始文件名")
+        files = matches
+    if any(counts[original(f)] > 1 for f in files):
+        raise ValueError(f"前序步骤「{slot_id}」有同名原件，请确保 handler 和原始文件名能唯一确定一份文件")
+    if handler and len(files) > 1:
+        raise ValueError(f"前序步骤「{slot_id}」的能力「{handler}」包含多份文件，请指定 filename")
+    if not files and (filename or handler):
+        raise ValueError(f"前序步骤「{slot_id}」中找不到来源「{handler or '全部'}」的文件「{filename or ''}」")
+    return files
 
 
 def is_locked_binding(rule: dict | None) -> bool:

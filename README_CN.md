@@ -28,10 +28,10 @@
 
 ### 一行免 Docker 安装（个人与轻量小团队推荐）
 
-通过 `uv` 自动安装独立 Python 运行环境、预构建前端、`pulla` CLI、内置浏览器能力与完整连接器，支持 **macOS 11+（Apple Silicon / Intel）、Linux（glibc x86_64 / arm64）、原生 Windows x86_64（无需 WSL、无需 Docker）**：
+通过 `uv` 自动安装独立 Python 运行环境、预构建前端、`pulla` CLI、内置浏览器能力与完整连接器，支持 **macOS 11+（Apple Silicon / Intel）、Linux（glibc x86_64 / arm64）、Windows 10/11 x64**。
 
 > 首次 `pulla start` 会自动准备本地浏览器环境（本机已有 Chrome/Edge 时增加约 40–90 秒 / 80–120 MB 磁盘；无系统浏览器时自动下载 Chromium 约 2–4 分钟 / 350–450 MB 磁盘，已启用 `--no-shell` 省去冗余 headless shell；后续启动毫秒级跳过）。不需要浏览器工具可加 `--no-browser`。
-> Windows ARM64、Alpine/musl Linux 与 macOS 11 以下系统请直接使用下方 **Docker 模式**（上游 `claude-agent-sdk` 暂未发布对应平台预编译轮子）。
+> 普通模式新装和 `pulla upgrade` 后，Pulla 启动时都会自动检查账号隔离。macOS 使用系统的 sandbox-exec。Linux 优先使用系统的 bubblewrap，缺少时使用随依赖安装的版本，需要 Bash 和可用的用户命名空间。Windows 使用 AppContainer 和作业对象，免 Docker、免 WSL。已有 Git Bash 会直接复用，缺少时自动在后台下载并校验便携版。隔离未就绪时仍可查看工单和台账，本地执行暂停，可用 `pulla doctor` 查看原因。
 
 ```sh
 # macOS / Linux：
@@ -40,8 +40,9 @@ curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | sh
 curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | MIRROR=cn sh
 ```
 
+Windows PowerShell
+
 ```powershell
-# Windows（原生 PowerShell，无需 Docker 或 WSL）：
 irm https://raw.githubusercontent.com/pulla-ai/pulla/main/install.ps1 | iex
 ```
 
@@ -57,7 +58,7 @@ pulla setup-browser    # 修复或强制重装本地浏览器环境（--force）
 pulla upgrade          # 一键升级到最新版本
 ```
 
-> **安全边界说明**：本地模式按账号分目录存放文件，**不构成操作系统或容器级隔离**（Agent 命令与 `python_isolated` 连接器均与当前系统用户同权；连接器凭证仍留在主进程 RPC 桥内，可通过 `PULLA_ALLOW_HOST_PYTHON_ISOLATED=0` 关闭宿主机 Python 连接器），适合**个人桌面与无强隔离诉求的互信小团队**；**多人团队强隔离生产部署**请使用下方 Docker 容器模式（详见 [docs/CONTAINER_AND_SECURITY.md](docs/CONTAINER_AND_SECURITY.md)）。
+> **账号文件隔离**同时适用于本地和 Docker 模式。会话有各自的默认工作目录，同一账号可以直接复用其他会话的文件。删除会话会保留文件。全自动模式免权限弹窗，账号边界仍然生效。详见[运行要求与限制](docs/CONTAINER_AND_SECURITY.md)。
 
 ### 首次打开（3 分钟上手）
 
@@ -129,7 +130,7 @@ uv run --no-sync pulla start -f
 无论是 50 步月末结账、采购付款核对，还是版本发布材料交付：
 
 1. **按意图开单** —— 在工作台选用已发布模板，或由个人 Agent 识别业务意图后主动询问开单；开单范围与必交文件一目了然。
-2. **自由解题，交付原件** —— 在会话内查资料、写脚本、用内置浏览器，按约定提交文件。Docker 模式为每个账号提供独立容器，本机模式以系统用户身份运行。
+2. **自由解题，交付原件** —— 在会话内查资料、写脚本、用内置浏览器，按约定提交文件。Docker 模式为每个账号提供独立容器，本机模式通过系统沙箱隔离账号文件。
 3. **保留修改历史** —— 修订上游材料会重置受影响的后续步骤。已有不可逆写入时，先核实外部状态并按系统提示处理。
 4. **核对写入，归档交接** —— 默认在变更预览上确认后派发。归档会标明提前结束、跳过、自述替代及未决回执。有权查阅的人可查看原件和来源会话的完整用户与助手正文，详见[账号与权限](docs/ACCOUNTS_AND_PERMISSIONS.md)。
 

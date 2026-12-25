@@ -9,8 +9,8 @@ tools run in the Pulla service process instead:
 * plain HTTP(S) only, size / time limits, no cookies, no credentials;
 * every hop (including redirects) is checked against loopback, private,
   link-local and CGNAT ranges, so a page cannot steer the agent into the
-  local Pulla API or the office LAN (Clash-style fake-ip 198.18.0.0/15 is
-  allowed, it is how many proxies resolve public names);
+  local Pulla API or the office LAN (synthetic 198.18.0.0/15 answers from
+  a desktop DNS proxy are accepted for hostnames only);
 * proxies are read per request from the environment and macOS system
   settings (``urllib.request.getproxies``), so moving between networks /
   VPN on/off is picked up without a restart; a failed proxied attempt is
@@ -23,11 +23,12 @@ Pages that need login or scripts go through the built-in Browser instead.
 """
 
 from __future__ import annotations
+from pulla.execution import ToolFailure
+
 
 import base64
 import gzip
 import html
-import ipaddress
 import json
 import re
 import socket
@@ -44,15 +45,6 @@ UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 MAX_BYTES = 3 * 1024 * 1024
-FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
-BLOCKED = [
-    ipaddress.ip_network(n)
-    for n in (
-        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-        "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
-        "::1/128", "::/128", "fc00::/7", "fe80::/10", "ff00::/8",
-    )
-]
 
 NET_TOOLS = (
     {
@@ -94,24 +86,13 @@ class NetError(RuntimeError):
 
 
 def _host_allowed(host: str) -> None:
-    host = (host or "").strip("[]").lower()
-    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(".local") or host.endswith(".internal"):
-        raise NetError("不能访问本机或内网地址。")
+    from pulla.network import web_addresses
     try:
-        addresses = [ipaddress.ip_address(host)]
-    except ValueError:
-        try:
-            infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-        except socket.gaierror:
-            return  # Unresolvable locally; a proxy may still resolve it.
-        addresses = [ipaddress.ip_address(info[4][0].split("%")[0]) for info in infos]
-    for address in addresses:
-        if address.version == 6 and address.ipv4_mapped:
-            address = address.ipv4_mapped
-        if address in FAKE_IP:
-            continue
-        if any(address in net for net in BLOCKED if net.version == address.version):
-            raise NetError("不能访问本机或内网地址。")
+        web_addresses((host or "").strip("[]"), None)
+    except socket.gaierror:
+        return  # A configured proxy may resolve the hostname. Direct attempts check again.
+    except PermissionError as exc:
+        raise NetError("不能访问本机或内网地址。") from exc
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -121,7 +102,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _opener(proxies: dict) -> urllib.request.OpenerDirector:
     from pulla.network import cancellation_handlers
-    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect(), *cancellation_handlers())
+    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect(), *cancellation_handlers(public_only=True))
 
 
 def _decode_body(raw: bytes, encoding: str) -> bytes:
@@ -203,6 +184,8 @@ class Http:
             except NetError:
                 raise
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                if isinstance(getattr(exc, "reason", exc), PermissionError):
+                    raise NetError("不能访问本机或内网地址。") from exc
                 last = exc
                 if index == 0:
                     time.sleep(0.3)
@@ -363,10 +346,10 @@ class WebAccess:
             if name == "FetchWeb":
                 return self.fetch(str(arguments.get("url") or ""), max_chars=int(arguments.get("max_chars") or 12000))
         except NetError as exc:
-            return {"error": str(exc)}
+            return ToolFailure({"error": str(exc)})
         except (TypeError, ValueError) as exc:
-            return {"error": f"参数不对：{exc}"}
-        return {"error": f"未知联网工具：{name}"}
+            return ToolFailure({"error": f"参数不对：{exc}"})
+        return ToolFailure({"error": f"未知联网工具：{name}"})
 
     def search(self, query: str, *, limit: int = 8) -> dict:
         query = " ".join(query.split())
@@ -422,8 +405,8 @@ class WebAccess:
         elif lower.startswith("text/") or "json" in lower or "xml" in lower or "javascript" in lower:
             title, text = "", _text(body, content_type)
         else:
-            return {"url": final, "status": status, "content_type": content_type, "bytes": len(body),
-                    "error": "这不是文本网页，无法直接读取。需要下载文件请用内置浏览器。"}
+            return ToolFailure({"url": final, "status": status, "content_type": content_type, "bytes": len(body),
+                    "error": "这不是文本网页，无法直接读取。需要下载文件请用内置浏览器。"})
         truncated = len(text) > max_chars
         return {"url": final, "status": status, "title": title, "content_type": content_type,
                 "text": text[:max_chars], "truncated": truncated, "total_chars": len(text),

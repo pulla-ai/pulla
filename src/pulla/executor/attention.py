@@ -41,14 +41,12 @@ def evidence_context(view: dict) -> str:
         if row.get("provenance") != "system_issued":
             continue
         if row.get("kind") == "capture":
-            version = row.get("snapshot_version")
-            notes.append(f"{row['id']} 所据快照版本 {version if version is not None else '未知'}，"
-                         f"取得于 {row.get('captured_at') or '未知时间'}。")
+            notes.append(f"{row['id']} 快照取得于 {row.get('captured_at') or '未知时间'}。")
         elif row.get("kind") == "action":
             notes.append(f"{row['id']} 外部写入时间 {row.get('executed_at') or '未知'}，"
                          f"回查时间 {row.get('reconciled_at') or '未记录'}。")
     if notes:
-        notes.append("引用快照须带版本与取得时间。交接或建议当前无申请、可发起写入前，先用 RefreshWorkSnapshot 或授权只读查询核实。"
+        notes.append("引用快照须带取得时间。交接或建议当前无申请、可发起写入前，先用 RefreshWorkSnapshot 或授权只读查询核实。"
                      "查不到则说明所据时点和待核项。提交用的预期版本不能当作写入后的版本，回查时间不能当作登记时间。")
     return "".join(notes)
 
@@ -78,13 +76,7 @@ def _focus(view: dict) -> str:
             + (f"此修订记录为{state}。" if state else "")
         )
     if view.get("frozen"):
-        step_id = view["frozen"]["step"]
-        label = next(
-            (s.get("label") for s in view.get("steps", []) if s.get("id") == step_id),
-            step_id,
-        )
-        message = view["frozen"]["message"]
-        return f"当前工单已发出「{label}」（{step_id}），正在等待外部回执。{message}"
+        return f"当前步骤 {view['frozen']['step']} 等待核对。{view['frozen']['message']}"
     if view.get("goal_met"):
         return (
             f"工单 {view['order_id']} {archive_label(view.get('outcome'))}。"
@@ -118,12 +110,12 @@ def _focus(view: dict) -> str:
         cap_notice = view.get("capture_notice")
         if isinstance(cap_notice, dict) and cap_notice.get("step") == current.get("id") and cap_notice.get("message"):
             extra.append(f"外部接口提示：{cap_notice['message']}（可自行解决并用 PutWorkSlot 提交对应文件）")
-        unapplied = current.get("last_unapplied_action")
-        if isinstance(unapplied, dict):
-            stmt = unapplied.get("statement") or f"本人请求 {unapplied.get('request_id', '')} 未生效"
-            extra.append(
-                f"{stmt}仅凭金额或时间相近严禁将他人或已有单据归到本人名下，必须按请求号、外部申请号和经办人核对归属"
-            )
+        available = [r["receipt_id"] for r in current.get("receipts", ())
+                     if r["transport_status"] == "received" and not r["adopted"]]
+        if available and not current.get("waiting_confirm"):
+            extra.append(f"请核对原始回执 {available}，满足交付目标后用 CompleteWorkStep 的 receipt_ids 采纳有效原件")
+        elif unapplied := current.get("last_unapplied_action"):
+            extra.append(f"请求 {unapplied['request_id']} 状态 {unapplied['status']}，请核对原始回执")
         suffix = f"（{'；'.join(extra)}）" if extra else ""
         return (
             f"工单 {view['order_id']} 当前待办步骤「{current['label']}」（{current['id']}，"

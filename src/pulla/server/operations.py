@@ -134,6 +134,8 @@ def health(harness, *, deep=False, actor=None):
     from pulla.harness.factory import sdk_available, sdk_cli_available
     checks['sdk'] = 'ok' if sdk_available() else 'missing'
     if mode == 'local':
+        from pulla.container.local_sandbox import sandbox_status
+        checks['sandbox'] = sandbox_status()[0]
         checks['sdk_cli'] = 'ok' if sdk_cli_available() else 'missing'
     credential = harness.settings.credential(actor) if deep else None
     if deep:
@@ -142,7 +144,11 @@ def health(harness, *, deep=False, actor=None):
         from pulla.settings.presets import probe
         result = probe(credential.base_url, credential.model, credential.api_key, timeout=8)
         checks['model'] = 'ok' if result['ok'] else 'unreachable'
+    # A 0.2.12 upgrader polls this endpoint for gateway startup. Require the
+    # execution environment only on the authenticated, end-to-end check.
     required = ('database', 'docker', 'image', 'sdk') if mode == 'docker' else ('database', 'sdk', 'sdk_cli')
+    if deep and mode == 'local':
+        required += ('sandbox',)
     ready = all(checks[k] == 'ok' for k in required)
     if deep and checks['model'] != 'ok':
         ready = False

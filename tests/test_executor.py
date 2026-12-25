@@ -1,5 +1,6 @@
 """Executor surface: refusals pull attention back to whatever is still missing."""
 
+from receipt_support import adopt
 from pulla.executor import Delivery, EngineSurface, Rejection, focus
 from pulla.harness.adapter import HarnessAdapter, after_compaction
 from pulla.packs.issue_triage import MemoryTicket, issue_triage_pack
@@ -45,7 +46,7 @@ def test_read_and_compaction_hook_repeat_what_is_missing(tmp_path):
     handled = adapter.handle("alice", "ReadWork", {"order_id": oid, "kind": "issue_triage"})
     assert handled["attention"] == reminder
     # After the work order captures the ticket, attention moves to evidence.
-    svc.capture("alice", "issue_triage", oid, "snapshot")
+    adopt(svc, "alice", svc.capture("alice", "issue_triage", oid, "snapshot"))
     handled = adapter.handle(
         "alice",
         "PutWorkSlot",

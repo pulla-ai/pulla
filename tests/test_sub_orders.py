@@ -1,4 +1,5 @@
 """Nested orders preserve causal links and immutable attached file snapshots."""
+from receipt_support import adopt
 from dataclasses import replace
 
 import pytest
@@ -274,7 +275,9 @@ class Effect:
     def prepare(self, doc, proposal):
         return proposal
     def execute(self, doc, prepared, request):
-        return ActionResult("pending" if prepared.get("pending") else "done", request, {"receipt": "ok"})
+        if prepared.get("pending"):
+            return ActionResult("pending", request)
+        return ActionResult("received", request, {"receipt": "ok"})
     def reconcile(self, doc, request):
         return ActionResult("done", request, {"receipt": "ok"})
 
@@ -288,7 +291,8 @@ def with_action(w, kind):
 
 def execute(w, kind, oid, pending=False):
     preview = w.prepare_action("alice", kind, oid, "effect", {"pending": pending})
-    return w.submit_action("alice", kind, oid, "effect", token=preview["token"], user_confirmed=True)
+    reply = w.submit_action("alice", kind, oid, "effect", token=preview["token"], user_confirmed=True)
+    return reply if pending else adopt(w, "alice", reply)
 
 
 @pytest.mark.parametrize("mutation", ["put", "redo", "skip", "delete", "close_step", "restore_step", "confirm"])
@@ -330,7 +334,7 @@ def test_fallback_downstream_does_not_lock_and_pending_child_does(nested):
     for method in ("skip", "redo", "close_step"):
         with pytest.raises(Frozen):
             getattr(w, method)("alice", "mid", mid2, "part")
-    w.reconcile("alice", "leaf", child2, "effect")
+    adopt(w, "alice", w.reconcile("alice", "leaf", child2, "effect"))
     assert w.read("alice", "mid", mid2)["goal_met"]
 
 
@@ -528,8 +532,14 @@ def test_http_spawn_capture_child_returns_parent_focus(nested_site):
     assert result.is_success, result.text
     payload = result.json()
     assert payload["child"]["order_id"] != parent
-    assert payload["focus"]["order_id"] == parent and payload["focus"]["goal_met"]
-    assert payload["focus"]["popped_from_sub_order"]["order_id"] == payload["child"]["order_id"]
+    focus = payload["focus"]
+    assert focus["order_id"] == payload["child"]["order_id"] and not focus["goal_met"]
+    done = c.post(f"/api/work/leaf/{focus['order_id']}/steps/file/complete", json={
+        "session_id": sid, "receipt_ids": [focus["steps"][0]["receipts"][0]["receipt_id"]], "revision": focus["revision"],
+    })
+    assert done.is_success, done.text
+    assert done.json()["order_id"] == parent and done.json()["goal_met"]
+    assert done.json()["popped_from_sub_order"]["order_id"] == payload["child"]["order_id"]
     assert h.sessions.store.get("alice", sid)["work_id"] == parent
 
 
@@ -622,7 +632,10 @@ def test_sub_order_full_auto_authorizes_current_child(nested_site):
     tools = {t.name: t.handler for t in req.tools}
     child = tools["OpenSubOrder"]({"step": "part"})
     tools["PutWorkSlot"]({"slot": "file", "uploads": {"report.txt": b"complete"}})
-    done = tools["PrepareWorkAction"]({"order_id": child["order_id"], "step": "effect", "proposal": {}})
+    received = tools["PrepareWorkAction"]({"order_id": child["order_id"], "step": "effect", "proposal": {}})
+    assert not received["goal_met"] and received["active_order_id"] == child["order_id"]
+    done = tools["CompleteWorkStep"]({"order_id": child["order_id"], "step": "effect",
+                                      "receipt_ids": [received["receipt"]["receipt_id"]]})
     assert done["active_order_id"] == parent and done["goal_met"]
     assert row(w, "mid", parent)["sub_order"]["has_fallback"] is False
     effect = w.read("alice", "leaf", child["order_id"])["steps"][1]

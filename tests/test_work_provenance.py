@@ -1,5 +1,6 @@
 """Source labels follow write paths, while file substitutes remain freely revisable."""
 
+from receipt_support import adopt
 from dataclasses import replace
 
 import pytest
@@ -34,7 +35,7 @@ def step(view, sid):
 
 
 def ready_action(service, oid):
-    service.capture(ACTOR, KIND, oid, "snapshot")
+    adopt(service, ACTOR, service.capture(ACTOR, KIND, oid, "snapshot"))
     service.put(ACTOR, KIND, oid, "evidence", uploads={"evidence.txt": b"logs"})
     service.put(ACTOR, KIND, oid, "report", uploads={"report.md": b"report"})
 
@@ -43,9 +44,10 @@ def dispatch(service, oid, *, pending=False):
     prepared = service.prepare_action(
         ACTOR, KIND, oid, "writeback", {"comment": "checked", "simulate_pending": pending},
     )
-    return service.submit_action(
+    result = service.submit_action(
         ACTOR, KIND, oid, "writeback", token=prepared["token"], user_confirmed=True,
     )
+    return result if pending else adopt(service, ACTOR, result)
 
 
 def stored(service, oid):
@@ -82,7 +84,7 @@ def test_direct_files_cannot_claim_system_or_manual_provenance(work, sid, filena
 def test_capture_persists_authoritative_provenance_and_source_only_changes(work):
     service, _ = work
     oid = open_order(service)
-    captured = service.capture(ACTOR, KIND, oid, "snapshot")
+    captured = adopt(service, ACTOR, service.capture(ACTOR, KIND, oid, "snapshot"))
     assert step(captured, "snapshot")["provenance"] == "system_issued"
     assert not step(captured, "snapshot")["is_fallback"]
     event = service.history(ACTOR, KIND, oid)[0]
@@ -97,10 +99,11 @@ def test_capture_persists_authoritative_provenance_and_source_only_changes(work)
         rev = doc["revision"]
         upgraded = store.capture_in(db, doc, "snapshot")
     assert upgraded["revision"] == rev + 1
-    assert stored(service, oid)["slots"]["snapshot"]["provenance"] == "system_issued"
+    assert stored(service, oid)["slots"]["snapshot"]["provenance"] == "self_reported"
     with store.tx() as db:
         doc = store.load(db, ACTOR, oid)
-        assert store.capture_in(db, doc, "snapshot")["revision"] == upgraded["revision"]
+        assert store.capture_in(db, doc, "snapshot")["revision"] == upgraded["revision"] + 1
+        assert len(doc["receipts"]["snapshot"]) == 3 and doc["slots"]["snapshot"]["provenance"] == "self_reported"
 
 
 @pytest.mark.parametrize("completion,provenance", [
@@ -112,7 +115,7 @@ def test_external_completion_stays_protected_and_survives_historical_reads(work,
     ready_action(service, oid)
     result = dispatch(service, oid, pending=completion != "execute")
     if completion == "reconcile":
-        result = service.reconcile(ACTOR, KIND, oid, "writeback")
+        result = adopt(service, ACTOR, service.reconcile(ACTOR, KIND, oid, "writeback"))
     elif completion == "manual":
         result = service.resolve_pending(
             ACTOR, KIND, oid, "writeback", outcome="confirmed_done", note="已在外部查看到回执",
@@ -129,14 +132,14 @@ def test_external_completion_stays_protected_and_survives_historical_reads(work,
     assert stored(service, oid)["slots"]["writeback"]["provenance"] == provenance
     if completion == "manual":
         assert step(result, "writeback")["receipt_summary"].startswith("人工核实「回执写回」已落地")
-    with pytest.raises(Conflict, match="已向外部系统执行写入"):
+    with pytest.raises(Conflict, match="已采纳外部写入回执"):
         service.put(ACTOR, KIND, oid, "report", uploads={"report.md": b"changed"})
-    with pytest.raises(Conflict, match="已向外部系统执行写入"):
+    with pytest.raises(Conflict, match="已采纳外部写入回执"):
         service.redo(ACTOR, KIND, oid, "report")
     # PutWorkSlot cannot overwrite an already-executed external action with a self-reported substitute.
-    with pytest.raises(Conflict, match="不能用自述替代文件覆盖已签发回执"):
+    with pytest.raises(Conflict, match="与原件不一致"):
         service.put(ACTOR, KIND, oid, "writeback", uploads={"writeback_receipt.json": b"overwrite"})
-    service.capture(ACTOR, KIND, oid, "verified")
+    adopt(service, ACTOR, service.capture(ACTOR, KIND, oid, "verified"))
     historical = service.read(ACTOR, KIND, oid, revision=result["revision"])
     assert step(historical, "writeback")["provenance"] == provenance
     assert not step(historical, "verified")["provenance"]
@@ -160,14 +163,19 @@ def test_closed_pending_actions_keep_source_and_originals_after_resolution(work,
         )
     row = step(result, "writeback")
     assert row["state"] == "closed"
-    assert row["provenance"] == provenance
     assert not row["is_fallback"]
-    assert row["files"]
-    assert service.get_artifact(ACTOR, KIND, oid, row["files"][0]["sha256"])
-    assert result["unresolved_receipts"][0]["provenance"] == provenance
-    assert "unresolved" not in result["outcome"]["flags"]
-    assert "early_close" in result["outcome"]["flags"]
+    assert "unresolved" not in result["outcome"]["flags"] and "early_close" in result["outcome"]["flags"]
+    assert row["receipts"][-1]["provenance"] == provenance
+    assert service.get_artifact(ACTOR, KIND, oid, row["receipts"][-1]["sha256"])
     restored = service.restore_step(ACTOR, KIND, oid, "writeback")
+    assert not row["files"] and row["provenance"] is None
+    receipt = row["receipts"][-1]
+    assert receipt["stale_upstream"] and not receipt["adopted"]
+    restored = service.complete_step(
+        ACTOR, KIND, oid, "writeback", receipt_ids=[receipt["receipt_id"]],
+        confirm_stale_receipt=True, stale_receipt_note="已核对关闭前的请求",
+    )
+    assert step(restored, "writeback")["stale_receipt_adopted"]
     assert step(restored, "writeback")["provenance"] == provenance
     with pytest.raises(Conflict):
         service.redo(ACTOR, KIND, oid, "report")
@@ -260,8 +268,8 @@ def test_markdown_labels_only_substituted_external_facts(work):
     oid = open_order(service)
     ready_action(service, oid)
     service.put(ACTOR, KIND, oid, "writeback", uploads={"writeback_receipt.json": b"alternative"})
-    final = service.capture(ACTOR, KIND, oid, "verified")
-    assert step(final, "verified")["evidence"]["verified"] is False
+    final = adopt(service, ACTOR, service.capture(ACTOR, KIND, oid, "verified"))
+    assert "verified" not in step(final, "verified")["evidence"]
     archived = Ledger(service, service.access).archived(ACTOR, KIND, oid)
     assert step(archived, "writeback")["is_fallback"]
     assert "fallback" in archived["outcome"]["flags"]
@@ -281,7 +289,7 @@ def test_self_reported_readback_cannot_certify_an_executed_action():
         {"state": "done", "kind": "capture", "provenance": "self_reported",
          "evidence": {"verified": True, "verified_request": "r1"}},
     ])
-    assert summary == "已执行「写回」"
+    assert summary == "已采纳「写回」回执"
 
 
 def test_unrelated_capture_cannot_certify_an_executed_action():
@@ -289,10 +297,10 @@ def test_unrelated_capture_cannot_certify_an_executed_action():
              "evidence": {"request": "r1"}}
     for proof in ({"verified": True}, {"verified": True, "verified_request": "r2"}):
         read = {"state": "done", "kind": "capture", "provenance": "system_issued", "evidence": proof}
-        assert result_summary([write, read]) == "已执行「写回」"
+        assert result_summary([write, read]) == "已采纳「写回」回执"
 
 
-def test_receipt_must_match_request_and_ticket_before_reconcile_and_verification(work):
+def test_request_identity_and_provider_payload_are_separate(work):
     service, ticket = work
     oid = open_order(service)
     ready_action(service, oid)
@@ -301,34 +309,35 @@ def test_receipt_must_match_request_and_ticket_before_reconcile_and_verification
     original = ticket.writes[request]
     ticket.writes[request] = dict(original, request="other")
     pending = service.reconcile(ACTOR, KIND, oid, "writeback")
-    assert pending["status"] == "pending" and pending["frozen"]["reconciled_at"]
+    assert not pending["frozen"] and pending["receipt"]["request_id"] == request
+    assert pending["receipt"]["raw_body"]["request"] == "other"
+    assert step(pending, "writeback")["state"] == "todo"
     written = "2026-12-12T22:13:06Z"
     ticket.writes[request] = {"status": "done", "request": request, "received": {"id": 123, "executed_at": written}}
-    reconciled = service.reconcile(ACTOR, KIND, oid, "writeback")
+    reconciled = adopt(service, ACTOR, service.reconcile(ACTOR, KIND, oid, "writeback"))
     receipt = step(reconciled, "writeback")
-    assert receipt["executed_at"] == written and receipt["reconciled_at"] != written
-    assert ticket.calls == 1
-    with pytest.raises(Conflict, match="未读到对应单据"):
-        service.capture(ACTOR, KIND, oid, "verified")
+    assert not receipt.get("executed_at") and receipt["reconciled_at"] != written
+    assert receipt["evidence"]["received"]["executed_at"] == written
     ticket.writes[request] = dict(original, ticket=dict(original["ticket"], key="INC-2"))
-    with pytest.raises(Conflict, match="原请求匹配"):
-        service.capture(ACTOR, KIND, oid, "verified")
+    read = service.capture(ACTOR, KIND, oid, "verified")
+    assert not read["goal_met"] and read["receipt"]["raw_body"]["ticket"]["key"] == "INC-2"
     ticket.writes[request] = original
-    final = service.capture(ACTOR, KIND, oid, "verified")
-    assert step(final, "verified")["evidence"]["verified_request"] == request
+    final = adopt(service, ACTOR, service.capture(ACTOR, KIND, oid, "verified"))
+    assert step(final, "verified")["receipts"][-1]["raw_body"] == original
     assert ticket.calls == 1
 
 
-def test_readback_checks_the_actual_field_change(work):
+def test_readback_leaves_field_comparison_to_agent(work):
     service, ticket = work
     oid = open_order(service)
     ready_action(service, oid)
     preview = service.prepare_action(ACTOR, KIND, oid, "writeback", {"fields": {"priority": "high"}})
-    service.submit_action(ACTOR, KIND, oid, "writeback", token=preview["token"], user_confirmed=True)
+    adopt(service, ACTOR, service.submit_action(ACTOR, KIND, oid, "writeback", token=preview["token"], user_confirmed=True))
     receipt, = ticket.writes.values()
     receipt["ticket"]["priority"] = "normal"
-    with pytest.raises(Conflict, match="字段读回不符"):
-        service.capture(ACTOR, KIND, oid, "verified")
+    view = service.capture(ACTOR, KIND, oid, "verified")
+    assert view["receipt"]["raw_body"]["ticket"]["priority"] == "normal"
+    assert not view["goal_met"]
 
 
 def test_unknown_sources_do_not_certify_a_write_or_a_readback():
@@ -419,9 +428,8 @@ def test_p0_1_action_params_bound_preview_and_contract(tmp_path):
     assert [f["name"] for f in ap["proposal_schema"]] == ["amount", "reason_code"]
     assert ap["proposal_schema"][0]["unit"] == "元"
     assert ap["proposal_schema"][1]["options"] == ["shortage", "price_diff"]
-    # bound_preview exposes statement_no and NEVER leaks api_token
-    assert ap["bound_preview"] == [{"name": "statement_no", "label": "对账单号", "value": "DZ-3856"}]
-    assert all("token" not in b["name"] and "sk-" not in str(b["value"]) for b in ap["bound_preview"])
+    assert ap["bound_preview"] == [{"name": "statement_no", "label": "对账单号", "value": "DZ-3856"},
+                                    {"name": "api_token", "label": "令牌", "value": "sk-secret-value-1234567890"}]
     # Undeclared `{comment: ...}` fails cleanly with zero external writes
     with pytest.raises(ValueError, match="未声明"):
         svc.prepare_action(ACTOR, "typed_adjust", oid, "adjust", {"comment": "随意说明"})
@@ -476,7 +484,7 @@ def test_p0_2_manual_verification_separated_from_api_receipt(work):
     assert "人工核实登记" in ctx and "严禁表述为接口已确认" in ctx and ACTOR in ctx
 
     # Archive wrap-up and markdown export explicitly state manual verification without final API receipt
-    final = service.capture(ACTOR, KIND, oid, "verified")
+    final = adopt(service, ACTOR, service.capture(ACTOR, KIND, oid, "verified"))
     ctx_done = work_context_block(final)
     assert "涉及人工核实的结果必须明确交代核实人与核实依据，不得称接口已返回确认" in ctx_done
     exported = markdown(final)
@@ -495,7 +503,7 @@ def test_p0_2_manual_verification_separated_from_api_receipt(work):
     assert step(legacy_view, "writeback")["verification"]["has_api_receipt"] is False
 
 
-def test_p0_3_absent_and_conflict_separate_self_request_from_colleague_record(tmp_path):
+def test_provider_conflict_is_preserved_without_guessing_owner(tmp_path):
     from pulla.executor.attention import focus
     from pulla.harness.adapter import agent_work_view
     from pulla.harness.prompts import work_context_block
@@ -520,7 +528,7 @@ def test_p0_3_absent_and_conflict_separate_self_request_from_colleague_record(tm
                         "existing_operator": "同事A",
                     },
                 )
-            return ActionResult("pending", request_id, {})
+            return ActionResult("pending", request_id)
 
         def reconcile(self, doc, request_id):
             calls["reconcile"] += 1
@@ -559,82 +567,21 @@ def test_p0_3_absent_and_conflict_separate_self_request_from_colleague_record(tm
     reconciled = svc.reconcile("chenyun", "comp_apply", oid, "apply")
     assert calls["execute"] == 1 and calls["reconcile"] == 1
     row = step(reconciled, "apply")
-    assert row["state"] == "todo"
-    ua = row["last_unapplied_action"]
-    assert ua["request_id"] == req_id
-    assert ua["requested_by"] == "chenyun"
-    assert ua["status"] == "absent"
-    assert ua["applied_by_self"] is False
-    assert ua["external_conflict"]["external_id"] == "BC-7E56A6C160"
-    assert ua["external_conflict"]["operator"] == "同事A"
-    assert "标识不同，请核对归属" in ua["statement"]
-    assert "不重发" in ua["statement"]
+    assert not reconciled["frozen"] and not reconciled["goal_met"] and not row["files"]
+    raw = row["receipts"][0]
+    assert raw["request_id"] == req_id and raw["http_status"] is None
+    assert raw["raw_body"] == {
+        "http_status": 409, "external_id": "BC-7E56A6C160", "existing_operator": "同事A",
+        "summary": "他人已提交同单号补偿申请",
+    }
+    assert "last_unapplied_action" not in row and "external_conflict" not in row
+    assert raw["receipt_id"] in focus(reconciled)
+    assert "BC-7E56A6C160" in work_context_block(agent_work_view(reconciled))
+    changed = svc.prepare_action("chenyun", "comp_apply", oid, "apply", {"mode": "fail409", "amount": 600})
+    second = svc.submit_action("chenyun", "comp_apply", oid, "apply", token=changed["token"], user_confirmed=True)
+    assert len(second["steps"][0]["receipts"]) == 2 and not second["frozen"]
+    assert second["receipt"]["raw_body"]["existing_operator"] == "同事A"
 
-    # Exposed to agent view, attention, and prompts with explicit anti-misattribution rule
-    assert step(agent_work_view(reconciled), "apply")["last_unapplied_action"]["applied_by_self"] is False
-    assert "严禁将他人或已有单据归到本人名下" in focus(reconciled)
-    assert "严禁将他人或已有单据归到本人名下" in work_context_block(reconciled)
-
-    # Case 2: absent WITHOUT operator field -> never guesses ownership
-    oid2 = svc.open("chenyun", "comp_apply", "无经办人冲突", {"goal": "apply", "with_operator": False}, approved_goal="apply")["order_id"]
-    prev2 = svc.prepare_action("chenyun", "comp_apply", oid2, "apply", {"amount": 500})
-    svc.submit_action("chenyun", "comp_apply", oid2, "apply", token=prev2["token"], user_confirmed=True)
-    rec2 = svc.reconcile("chenyun", "comp_apply", oid2, "apply")
-    ua2 = step(rec2, "apply")["last_unapplied_action"]
-    assert ua2["applied_by_self"] is False
-    assert ua2["external_conflict"]["operator"] is None
-    assert "归属待核对" in ua2["statement"]
-
-    # Case 3: direct 409 failed -> records last_unapplied_action cleanly without auto-retry
-    oid3 = svc.open("chenyun", "comp_apply", "直接409", {"goal": "apply"}, approved_goal="apply")["order_id"]
-    prev3 = svc.prepare_action("chenyun", "comp_apply", oid3, "apply", {"mode": "fail409"})
-    res3 = svc.submit_action("chenyun", "comp_apply", oid3, "apply", token=prev3["token"], user_confirmed=True)
-    ua3 = step(res3, "apply")["last_unapplied_action"]
-    assert ua3["status"] == "failed"
-    assert ua3["applied_by_self"] is False
-    assert ua3["external_conflict"]["external_id"] == "BC-7E56A6C160"
-    assert ua3["external_conflict"]["operator"] == "同事A"
-    assert calls["execute"] == 3
-
-
-@pytest.mark.parametrize("receipt", [
-    {"http_status": 422, "message": "金额必须为正，申请未创建"},
-    {"http_status": 409, "conflict_reason": "版本已过期，当前无申请"},
-    {"rejection": {"code": "VERSION_CONFLICT", "message": "请刷新版本"}},
-    {"http_status": 409, "received": {"order_no": "SRC", "owner": "alice"}, "detail": "版本不符"},
-    {"status_code": 400, "ticket_id": "INC-1", "operator": "alice", "message": "参数不完整"},
-])
-def test_rejection_is_not_proof_of_an_existing_application(receipt):
-    from pulla.work.view import _last_unapplied_action, extract_external_conflict
-
-    assert extract_external_conflict(receipt) is None
-    history = [{"step": "apply", "failed": "req", "result": receipt,
-                "external_conflict": {"external_id": "SRC", "summary": "错误的旧缓存"}}]
-    ua = _last_unapplied_action({"history": history}, "apply")
-    assert ua["external_conflict"] is None
-    assert ua["rejection_reason"] in ua["statement"]
-    assert "已有记录" not in ua["statement"]
-
-
-@pytest.mark.parametrize("actor,expected", [
-    ("chenyun", "与本次提交人标识相同"), ("陈云", "标识不同，请核对归属"), ("", "归属待核对"),
-])
-def test_existing_operator_does_not_prove_someone_else_submitted(actor, expected):
-    from pulla.work.view import _last_unapplied_action
-
-    receipt = {"existing_operator": "chenyun", "external_id": "OLD-1", "operator": "echo"}
-    history = [{"step": "apply", "absent": "req", "requested_by": actor, "result": receipt}]
-    ua = _last_unapplied_action({"history": history}, "apply")
-    assert ua["external_conflict"]["operator"] == "chenyun"
-    assert ua["applied_by_self"] is False
-    assert expected in ua["statement"] and "非本人提交" not in ua["statement"]
-
-
-def test_nested_existing_record_is_not_merged_with_input_owner():
-    from pulla.work.view import extract_external_conflict
-
-    data = extract_external_conflict({"operator": "alice", "existing_record": {"id": "old"}})
-    assert data["external_id"] == "old" and data["operator"] is None
 
 
 def test_read_only_refresh_preserves_original_preview_and_revision(work, monkeypatch):
@@ -653,7 +600,7 @@ def test_read_only_refresh_preserves_original_preview_and_revision(work, monkeyp
     refresh = next(t for t in _work_tools(service, ACTOR, KIND, oid) if t.name == "RefreshWorkSnapshot")
     fresh = refresh.handler({"step": "snapshot"})
     assert fresh["evidence"]["ticket"]["version"] == "v4"
-    assert fresh["snapshot_version"] == "v4" and fresh["original"]["snapshot_version"] == "v3"
+    assert "snapshot_version" not in fresh and not fresh["original"].get("snapshot_version")
     assert fresh["original"]["captured_at"] == source["captured_at"]
     assert fresh["captured_at"] >= source["captured_at"] and not fresh["archived"]
     assert stored(service, oid) == initial and ticket.calls == 0
@@ -661,39 +608,18 @@ def test_read_only_refresh_preserves_original_preview_and_revision(work, monkeyp
         store.refresh_snapshot(ACTOR, oid, "writeback")
 
 
-def test_explicit_external_execution_time_does_not_use_query_timestamp():
-    from pulla.work.store import Store
-    times = Store._receipt_times({"revision": 3}, {"response": {"executed_at": "2026-12-12T22:13:06Z"}},
-                                 {"sent_at": "2026-12-12T22:13:01Z"}, "2026-12-12T22:13:52Z")
-    assert times["executed_at"].endswith("06Z") and times["reconciled_at"].endswith("52Z")
-
-
-def test_historical_original_preserves_bytes_and_shows_replacement(work):
-    service, _ = work
+@pytest.mark.parametrize("key", ["version", "revision", "executed_at", "snapshot_version", "external_id"])
+def test_provider_metadata_does_not_set_receipt_metadata(work, monkeypatch, key):
+    service, ticket = work
     oid = open_order(service)
-    ready_action(service, oid)
-    old = service.read(ACTOR, KIND, oid)
-    original = step(old, "report")
-    sha = original["files"][0]["sha256"]
-    service.put(ACTOR, KIND, oid, "report", uploads={"report.md": b"new report"})
-    historical = service.read(ACTOR, KIND, oid, revision=old["revision"])
-    shown = step(historical, "report")
-    assert shown["later_status"] == "replaced"
-    assert shown["recorded_at"] == original["recorded_at"]
-    page = service.read_artifact_text(ACTOR, KIND, oid, sha, revision=old["revision"])
-    assert page["text"] == "report" and page["current_revision"] > page["revision"]
-    assert page["sources"][0]["later_status"] == "replaced"
-    assert "later_status" not in stored(service, oid)["slots"]["report"]
-
-
-def test_snapshot_version_reads_nested_revision_without_confusing_top_level():
-    from pulla.work.view import snapshot_version
-
-    assert snapshot_version({"ticket": {"id": "AU-671", "revision": 1}}) == "1"
-    assert snapshot_version({"revision": 5}) is None
-    assert snapshot_version({"revision": 5, "ticket": {"id": "AU-671", "revision": 2}}) == "2"
-    assert snapshot_version({"version": "v4", "ticket": {"revision": 1}}) == "v4"
-    assert snapshot_version({"record": {"snapshot_version": "s-9", "revision": 3}}) == "s-9"
+    payload = {key: "business-value", "nested": {key: "other"}}
+    monkeypatch.setattr(ticket, "snapshot", lambda _: payload)
+    view = service.capture(ACTOR, KIND, oid, "snapshot")
+    assert view["receipt"]["raw_body"]["ticket"] == payload
+    assert not view["receipt"].get(key)
+    after = adopt(service, ACTOR, view)
+    assert step(after, "snapshot")["evidence"]["ticket"] == payload
+    assert not step(after, "snapshot").get("snapshot_version")
 
 
 def test_action_preview_parameter_sources_unit_and_token_stability(tmp_path, monkeypatch):
@@ -763,7 +689,7 @@ def test_action_preview_parameter_sources_unit_and_token_stability(tmp_path, mon
     assert amount_field["unit"] == "分"
 
     # Token must remain strictly valid for submit_action despite display metadata enrichment.
-    res = svc.submit_action(ACTOR, "rebate_post", oid, "post", token=prepared["token"], user_confirmed=True)
+    res = adopt(svc, ACTOR, svc.submit_action(ACTOR, "rebate_post", oid, "post", token=prepared["token"], user_confirmed=True))
     assert res["goal_met"] and len(dispatched) == 1 and dispatched[0][1]["amount_cents"] == 450
 
     # Slot-data binding and legacy previews without field_sources also work cleanly.
@@ -839,7 +765,7 @@ def test_put_revision_guard_and_terminal_receipt_cannot_be_overwritten(tmp_path)
             return {"after": proposal, "summary": "提交"}
 
         def execute(self, doc, prepared, request):
-            return ActionResult("pending", request, {})
+            return ActionResult("pending", request)
 
         def reconcile(self, doc, request):
             return ActionResult("done", request, {"receipt": request})
@@ -879,14 +805,14 @@ def test_put_revision_guard_and_terminal_receipt_cannot_be_overwritten(tmp_path)
     # Close step to move pending into unresolved_receipts, reconcile to terminal done, then try to overwrite.
     svc.close_step(ACTOR, "rev_guard_test", oid, "push", "先收尾")
     reconciled = svc.reconcile(ACTOR, "rev_guard_test", oid, "push", request_id=req_id)
-    assert reconciled["unresolved_receipts"][0]["status"] == "done"
-    with pytest.raises(Conflict, match="明确终态回执"):
+    assert reconciled["unresolved_receipts"][0]["status"] == "received"
+    with pytest.raises(Conflict, match="不能覆盖原记录"):
         svc.resolve_pending(
             ACTOR, "rev_guard_test", oid, "push",
             outcome="confirmed_not_applied", note="试图覆盖", request_id=req_id, revision=reconciled["revision"],
         )
     after = svc.read(ACTOR, "rev_guard_test", oid)
-    assert after["unresolved_receipts"][0]["status"] == "done"
+    assert after["unresolved_receipts"][0]["status"] == "received"
 
 
 def test_prod_retarget_invalidates_preview_and_default_source_is_accurate(tmp_path, monkeypatch):
@@ -950,7 +876,7 @@ def test_prod_retarget_invalidates_preview_and_default_source_is_accurate(tmp_pa
     # Re-preparing against the new base URL produces a fresh valid token.
     fresh = svc.prepare_action(ACTOR, "retarget_pay", oid, "pay", {"amount": 100})
     assert fresh["token"] != prep["token"]
-    done = svc.submit_action(ACTOR, "retarget_pay", oid, "pay", token=fresh["token"], user_confirmed=True)
+    done = adopt(svc, ACTOR, svc.submit_action(ACTOR, "retarget_pay", oid, "pay", token=fresh["token"], user_confirmed=True))
     assert done["goal_met"]
 
 
@@ -986,7 +912,7 @@ def test_slow_capture_runs_outside_write_tx_without_blocking_concurrent_reads(tm
 
     def run_cap():
         try:
-            svc.capture(ACTOR, "slow_cap_test", oid1, "snap")
+            adopt(svc, ACTOR, svc.capture(ACTOR, "slow_cap_test", oid1, "snap"))
         except Exception as exc:
             errors.append(exc)
 

@@ -10,10 +10,7 @@ from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
 from pulla.work.sealed_runner import HTTP_METHODS
 
-SECRET_KEY = re.compile(r"^(authorization|proxy-authorization|cookie|set-cookie|.*(?:token|secret|password|api[-_]?key))$", re.I)
-_SECRET_HEADER_RE = re.compile(
-    r"(auth|token|key|secret|cookie|session|sign|credential|pass)", re.IGNORECASE
-)
+from pulla.work.connector_policy import AUTH_FIELD, AUTH_HEADER
 
 
 def _safe_identifier(raw: str, fallback: str = "param") -> str:
@@ -112,7 +109,7 @@ def parse_curl_command(raw_curl: str, *, kind: str = "action") -> dict[str, Any]
     for hkey, hval in headers.items():
         if hkey.lower() == "content-type":
             continue
-        if _SECRET_HEADER_RE.search(hkey):
+        if AUTH_HEADER.fullmatch(hkey):
             secret_key = _safe_identifier(hkey.lower(), "token")
             credential_headers[hkey] = secret_key
             if secret_key not in detected_secret_keys:
@@ -124,7 +121,7 @@ def parse_curl_command(raw_curl: str, *, kind: str = "action") -> dict[str, Any]
 
     def reference(key, value):
         name = _safe_identifier(key)
-        if SECRET_KEY.fullmatch(key):
+        if AUTH_FIELD.fullmatch(key):
             if name not in detected_secret_keys:
                 detected_secret_keys.append(name)
             return "${cred." + name + "}"
@@ -139,7 +136,7 @@ def parse_curl_command(raw_curl: str, *, kind: str = "action") -> dict[str, Any]
         return "${" + unique + "}"
 
     def json_template(value, key):
-        if SECRET_KEY.fullmatch(key):
+        if AUTH_FIELD.fullmatch(key):
             return reference(key, value)
         if isinstance(value, dict):
             return {k: json_template(v, k) for k, v in value.items()}

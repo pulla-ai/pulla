@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from receipt_support import adopt
 import pytest
 from pulla.harness.bindings import chat_request
 from pulla.server.app import create_app
@@ -40,6 +41,35 @@ class _EchoAction:
 
     def reconcile(self, doc, request):
         return ActionResult("absent", request, {})
+
+
+def test_capture_cannot_hide_writes_in_a_mixed_step(tmp_path):
+    from pulla.templates.schema import draft_issues
+    from pulla.templates.service import TemplateService
+    from pulla.work.declaration import dump_declaration
+
+    read, sku, notify = _EchoCapture("query"), _EchoAction("sku"), _EchoAction("notify")
+    handlers = HandlerRegistry()
+    handlers.register_capture("srm.read", read)
+    handlers.register_action("srm.sku_upsert", sku)
+    handlers.register_action("srm.notify", notify)
+    body = dump_declaration(_multi_cap_pack(read, sku, notify))
+    templates = TemplateService(tmp_path / "templates.sqlite", access=Access(frozenset({"admin"}), designers={"lead"}),
+                                handlers=handlers, registry=Registry([]))
+    tid = templates.create("admin")["id"]
+    assert not draft_issues(body, handlers)
+    assert load_pack(body, handlers=handlers).slot("sync").kind == "action"
+    assert templates.save_draft("admin", tid, body)["ready"]
+    body["slots"][0]["kind"] = "capture"
+    issue, = draft_issues(body, handlers)
+    assert issue["code"] == "slot:sync" and "不能绑定外部写入能力" in issue["message"]
+    with pytest.raises(ValueError, match=issue["message"]):
+        load_pack(body, handlers=handlers)
+    for actor in ("admin", "lead"):
+        saved = templates.save_draft(actor, tid, body)
+        assert not saved["ready"] and issue in saved["issues"]
+        with pytest.raises(Conflict, match=issue["message"]):
+            templates.publish(actor, tid, confirmed=True)
 
 
 def _multi_cap_pack(cap_read, act_sku, act_notify):
@@ -98,7 +128,7 @@ def test_multi_capability_step_and_unlimited_unsealed_executions(tmp_path):
     assert "PrepareWorkAction" in order["actions"]
 
     # 1) Invoke bound capture capability (stays open by default on multi-cap step).
-    after_cap = work.capture("alice", "srm_batch_sync", oid, "sync", handler_name="srm.read")
+    after_cap = adopt(work, "alice", work.capture("alice", "srm_batch_sync", oid, "sync", handler_name="srm.read"), keep_open=True)
     assert after_cap["steps"][0]["state"] == "todo"
     assert after_cap["steps"][0]["step_open"] is True
     assert len(after_cap["steps"][0]["executions"]) == 1
@@ -108,7 +138,7 @@ def test_multi_capability_step_and_unlimited_unsealed_executions(tmp_path):
         prev = work.prepare_action("alice", "srm_batch_sync", oid, "sync", {"item": sku}, handler_name="srm.sku_upsert")
         assert prev["handler"] == "srm.sku_upsert"
         assert prev["keep_open"] is True
-        after_sku = work.submit_action("alice", "srm_batch_sync", oid, "sync", token=prev["token"], user_confirmed=True)
+        after_sku = adopt(work, "alice", work.submit_action("alice", "srm_batch_sync", oid, "sync", token=prev["token"], user_confirmed=True), keep_open=True)
         assert after_sku["steps"][0]["state"] == "todo"
         assert after_sku["steps"][0]["step_open"] is True
 
@@ -117,12 +147,12 @@ def test_multi_capability_step_and_unlimited_unsealed_executions(tmp_path):
         "alice", "srm_batch_sync", oid, "sync", {"item": "SKU-003"},
         handler_name="srm.sku_upsert", allow_repeat=True,
     )
-    work.submit_action("alice", "srm_batch_sync", oid, "sync", token=rep["token"], user_confirmed=True)
+    adopt(work, "alice", work.submit_action("alice", "srm_batch_sync", oid, "sync", token=rep["token"], user_confirmed=True), keep_open=True)
     assert len(act_sku.calls) == 4
 
     # 4) Invoke the 2nd action capability `srm.notify` on the SAME step.
     prev_n = work.prepare_action("alice", "srm_batch_sync", oid, "sync", {"item": "notify-buyers"}, handler_name="srm.notify")
-    after_n = work.submit_action("alice", "srm_batch_sync", oid, "sync", token=prev_n["token"], user_confirmed=True)
+    after_n = adopt(work, "alice", work.submit_action("alice", "srm_batch_sync", oid, "sync", token=prev_n["token"], user_confirmed=True), keep_open=True)
     assert len(act_notify.calls) == 1
     # All 6 executions (1 capture + 4 sku + 1 notify) are preserved along with distinct receipt files.
     assert len(after_n["steps"][0]["executions"]) == 6
@@ -159,7 +189,7 @@ def test_single_action_step_supports_keep_open_multi_run_and_protects_upstream(t
 
     # Run #1 with keep_open=True -> step stays todo.
     p1 = work.prepare_action("alice", "voucher_post", oid, "post", {"item": "V1"}, keep_open=True)
-    r1 = work.submit_action("alice", "voucher_post", oid, "post", token=p1["token"], user_confirmed=True)
+    r1 = adopt(work, "alice", work.submit_action("alice", "voucher_post", oid, "post", token=p1["token"], user_confirmed=True), keep_open=True)
     assert r1["steps"][1]["state"] == "todo" and r1["steps"][1]["step_open"] is True
 
     # Upstream step is already protected once an external write executed on the open downstream step.
@@ -168,7 +198,7 @@ def test_single_action_step_supports_keep_open_multi_run_and_protects_upstream(t
 
     # Run #2 with keep_open=False -> finishes step and completes order.
     p2 = work.prepare_action("alice", "voucher_post", oid, "post", {"item": "V2"}, keep_open=False)
-    r2 = work.submit_action("alice", "voucher_post", oid, "post", token=p2["token"], user_confirmed=True)
+    r2 = adopt(work, "alice", work.submit_action("alice", "voucher_post", oid, "post", token=p2["token"], user_confirmed=True))
     assert r2["goal_met"] is True
     assert len(r2["steps"][1]["executions"]) == 2
     assert len(act.calls) == 2
@@ -216,9 +246,9 @@ def test_step_skill_and_prompt_auto_injected_once_and_on_transition_and_redo(tmp
     assert '<step_skill name="srm-checklist"' not in req2.system_prompt
 
     # Mid-turn transition from step 1 -> step 2 (`archive_note`): tool return carries step 2's guidance ONCE!
-    h.work.capture("alice", "srm_batch_sync", oid, "sync", handler_name="srm.read")
+    reply = h.work.capture("alice", "srm_batch_sync", oid, "sync", handler_name="srm.read")
     tools = {t.name: t.handler for t in req2.tools}
-    advanced = tools["CompleteWorkStep"]({"order_id": oid, "step": "sync"})
+    advanced = tools["CompleteWorkStep"]({"order_id": oid, "step": "sync", "receipt_ids": [reply["receipt"]["receipt_id"]]})
     assert advanced["step_guidance"]["step"] == "archive_note"
     assert "归档说明必须列出所有新建 SKU 单号" in advanced["step_guidance"]["prompt"]
 
@@ -391,13 +421,13 @@ def test_full_auto_prepare_keep_open_then_complete_work_step_succeeds(tmp_path):
 
     # Execute 2 actions while keeping the step unsealed in full_auto mode.
     r1 = tools["PrepareWorkAction"]({"order_id": oid, "step": "sync", "handler": "srm.sku_upsert", "proposal": {"item": "SKU-A"}, "keep_open": True})
-    assert r1["steps"][0]["state"] == "todo" and r1["steps"][0]["step_open"] is True
+    assert r1["steps"][0]["state"] == "todo" and not r1["steps"][0]["files"]
     r2 = tools["PrepareWorkAction"]({"order_id": oid, "step": "sync", "handler": "srm.sku_upsert", "proposal": {"item": "SKU-B"}, "keep_open": True})
-    assert len(r2["steps"][0]["executions"]) == 2
+    assert len(r2["steps"][0]["receipts"]) == 2
     assert len(act_sku.calls) == 2
 
     # CompleteWorkStep must run cleanly ONCE and advance to step 2 (`archive_note`).
-    done = tools["CompleteWorkStep"]({"order_id": oid, "step": "sync", "summary": "已全自动同步 2 个 SKU"})
+    done = tools["CompleteWorkStep"]({"order_id": oid, "step": "sync", "receipt_ids": [r1["receipt"]["receipt_id"], r2["receipt"]["receipt_id"]], "summary": "已全自动同步 2 个 SKU"})
     assert done["steps"][0]["state"] == "done"
     assert done["steps"][1]["state"] == "todo"
     assert done["step_guidance"]["step"] == "archive_note"
@@ -474,10 +504,10 @@ def test_workspace_and_enterprise_tools_security_gates_and_sandbox(tmp_path):
         dec = decide_tool(tool_name, {"module": mod, "action": act}, roots, allow_bash=False, allow_fs=False, permission_level="default")
         assert dec.action == "allow", (tool_name, mod, act, dec)
 
-    # Normal write requires confirm even under permissive / full_auto, unless scoped session_allow matches.
+    # Full auto applies to management tools within the current account role.
     write_args = {"module": "mcp_pool", "action": "upsert", "payload": {"name": "x"}}
     dec_w = decide_tool("mcp__pulla__ManageEnterprise", write_args, roots, allow_bash=False, allow_fs=False, permission_level="full_auto")
-    assert dec_w.action == "confirm" and dec_w.explicit_confirm is False
+    assert dec_w.action == "allow" and dec_w.explicit_confirm is False
     scoped_key = session_allow_key("mcp__pulla__ManageEnterprise", write_args)
     assert scoped_key == "mgmt:ManageEnterprise:mcp_pool:upsert"
     dec_w_allowed = decide_tool(
@@ -486,7 +516,7 @@ def test_workspace_and_enterprise_tools_security_gates_and_sandbox(tmp_path):
     )
     assert dec_w_allowed.action == "allow"
 
-    # High-risk actions ALWAYS require explicit_confirm=True even under full_auto AND even if in session_allows!
+    # Session allows cannot replace explicit confirmation outside full auto.
     for mod, act in (
         ("settings", "update_account"),
         ("settings", "set_execution_policy"),
@@ -501,5 +531,37 @@ def test_workspace_and_enterprise_tools_security_gates_and_sandbox(tmp_path):
             allow_bash=False, allow_fs=False, permission_level="full_auto",
             session_allows={hi_key, "ManageEnterprise", "mcp__pulla__ManageEnterprise"},
         )
-        assert dec_hi.action == "confirm" and dec_hi.explicit_confirm is True, (mod, act, dec_hi)
+        assert dec_hi.action == "allow"
+        normal = decide_tool("mcp__pulla__ManageEnterprise", hi_args, roots, allow_bash=False, allow_fs=False,
+                             permission_level="default", session_allows={hi_key})
+        assert normal.action == "confirm" and normal.explicit_confirm
 
+
+
+@pytest.mark.parametrize("status", ["failed", "absent", "pending", "external_conflict"])
+def test_step_authorization_reverts_on_negative_or_uncertain_receipt(tmp_path, status):
+    first, second = _EchoAction("erp"), _EchoAction("srm")
+    pack = _multi_cap_pack(_EchoCapture("read"), first, second)
+    work = WorkService(tmp_path, Registry([pack]))
+    opened = work.open("alice", pack.kind, "预留后询价", {"goal": "full"}, approved_goal="full")
+    args = ("alice", pack.kind, opened["order_id"], "sync")
+    erp = work.prepare_action(*args, {"item": "erp"}, handler_name="srm.sku_upsert")
+    written = adopt(work, args[0], work.submit_action(*args, token=erp["token"], user_confirmed=True, keep_open=True, auto_step=True), keep_open=True)
+    assert written["external_write_count"] == 1 and work.is_step_auto(*args)
+    receipt = {"existing_record": {"id": "SRM-1"}} if status == "external_conflict" else {}
+    outcome = "failed" if receipt else status
+    second.execute = lambda doc, prepared, request: ActionResult(outcome, request, None if outcome == "pending" else receipt)
+    srm = work.prepare_action(*args, {"item": "srm"}, handler_name="srm.notify")
+    result = work.submit_action(*args, token=srm["token"], step_auto_authorized=True)
+    if outcome == "pending":
+        assert result["submission_status"] == "pending" and not work.is_step_auto(*args)
+        revoked = next(e for e in work.history(*args[:3]) if e["action"] == "step_auto_revoked")
+        assert revoked["reason"] == "action_pending"
+    else:
+        assert result["submission_status"] == "received" and work.is_step_auto(*args)
+        assert result["receipt"]["raw_body"] == receipt
+    if outcome == "failed":
+        next_action = work.prepare_action(*args, {"item": "revised"}, handler_name="srm.notify")
+        assert next_action.get("token")
+    assert result["external_write_count"] == 1 and not result["goal_met"]
+    assert len(first.calls) == 1

@@ -93,8 +93,8 @@ def test_https_preview_and_idempotent_receipt_use_environment_slots(tmp_path, mo
             doc = {"scope": {}, "slots": {}}
             preview = handler.prepare(doc, {"comment": "样例"})
             assert preview["summary"] == "提交 样例"
-            assert handler.execute(doc, preview, "local-request").data["note"] == "[已隐藏]"
-            assert handler.reconcile(doc, "local-request").status == "done"
+            assert handler.execute(doc, preview, "local-request").data["note"] == "fixture-" + env
+            assert handler.reconcile(doc, "local-request").status == "received"
         assert [(method, request, token) for method, _, request, token in calls] == [
             (method, "local-request", "fixture-" + env)
             for env in ["test", "prod"]

@@ -122,18 +122,6 @@ function Resolve-WheelUrl([bool]$UseCn) {
   return $rawUrl
 }
 
-function Test-GitBash {
-  if ($env:CLAUDE_CODE_GIT_BASH_PATH -and (Test-Path $env:CLAUDE_CODE_GIT_BASH_PATH)) { return $true }
-  foreach ($cand in @(
-    'C:\Program Files\Git\bin\bash.exe',
-    'C:\Program Files\Git\usr\bin\bash.exe',
-    'C:\Program Files (x86)\Git\bin\bash.exe'
-  )) {
-    if (Test-Path $cand) { return $true }
-  }
-  return [bool](Get-Command git -ErrorAction SilentlyContinue)
-}
-
 # Auto-detect existing Docker Compose installation unless -Local or -Docker was explicitly specified.
 if (-not $Docker -and -not $Local) {
   $existingCfg = Join-Path $PullaHome 'config.json'
@@ -167,10 +155,9 @@ $useCn = Test-UseCnMirror
 $effectiveMirror = if ($Mirror -eq 'auto' -and $useCn) { 'cn' } else { $Mirror }
 
 if (-not $Docker) {
-  if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
-    throw 'Local mode currently requires Windows x86_64 (claude-agent-sdk does not yet publish Windows ARM64 wheels). Please run with -Docker on Windows ARM64.'
-  }
-
+  # The SDK ships an x64 CLI. Use x64 CPython under Windows 11 on Arm emulation too.
+  $onArm = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64'
+  $python = if ($onArm) { 'cpython-3.12-windows-x86_64-none' } else { '3.12' }
   Ensure-Uv
   if ($useCn) {
     $env:UV_DEFAULT_INDEX = $CnPyPiIndex
@@ -217,7 +204,8 @@ if (-not $Docker) {
       Write-Host 'Installing Pulla (native Windows local mode, no Docker or WSL required)...'
     }
 
-    & uv tool install --force --python 3.12 $installSpec
+    & uv tool install --force --python $python $installSpec
+    if ($LASTEXITCODE -ne 0) { throw 'Pulla installation failed.' }
   } finally {
     if ($stagedStatic -and (Test-Path $stagedStatic)) {
       Remove-Item -Recurse -Force $stagedStatic -ErrorAction SilentlyContinue
@@ -228,10 +216,6 @@ if (-not $Docker) {
   Add-LocalBinToPath
   $browserCfg = if ($NoBrowser) { 'off' } else { 'auto' }
   Write-PullaConfig -Mode 'local' -ComposeDir '' -DataDir (Join-Path $PullaHome 'data') -EffectiveMirror $effectiveMirror -BrowserMode $browserCfg
-
-  if (-not (Test-GitBash)) {
-    Write-Warning 'Git Bash was not detected. Pulla works immediately, and installing Git for Windows enables the agent Bash tool: winget install Git.Git'
-  }
 
   if (-not $NoStart) {
     if ($NoBrowser) {

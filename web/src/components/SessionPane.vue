@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { externalStateBadge } from "../utils/workStatus";
 import { streamTurn } from "../api";
 import {relativeName, droppedFiles} from "../droppedFiles";
 import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
@@ -27,6 +28,7 @@ import { mergeTextDelta } from "../stream";
 import { toolsOpenDefault } from "../prefs";
 import { RouterLink, useRouter } from "vue-router";
 import { t } from "../i18n";
+import { zh, type MessageKey } from "../i18n/zh";
 
 const router = useRouter();
 const enteringStudio = ref(false);
@@ -82,32 +84,13 @@ const elapsedLabel = computed(() => {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 });
 
-function externalStateBadge(pendingExt?: PendingExternalState | null, hasWork = false): { cls: string; text: string } | null {
-  if (pendingExt?.state === "sent_pending_reconcile") {
-    const step = pendingExt.step_label || pendingExt.step || t("chat.externalAction");
-    const reqPart = pendingExt.request_id ? ` · ${pendingExt.request_id.slice(0, 8)}` : "";
-    return { cls: "pending", text: t("chat.progress.extPending", { step: step + reqPart }) };
-  }
-  if (pendingExt?.state === "preview_not_sent") {
-    const step = pendingExt.step_label || pendingExt.step || t("chat.externalAction");
-    return { cls: "preview", text: t("chat.progress.extPreview", { step }) };
-  }
-  if (hasWork) {
-    return { cls: "safe", text: t("chat.progress.extNone") };
-  }
-  return null;
-}
-
 const activeExternalBadge = computed(() =>
-  externalStateBadge(liveProgress.value?.pending_external, Boolean(detail.value?.work)),
+  externalStateBadge(t, liveProgress.value?.pending_external, detail.value?.work, undefined, liveProgress.value?.started_at),
 );
-
-const interruptExternalBadge = computed(() =>
-  interruptSummary.value
-    ? externalStateBadge(interruptSummary.value.pending_external, Boolean(detail.value?.work) || interruptSummary.value.external_state === "none")
-    : null,
-);
-const pendingWorkStep = computed(() => (detail.value?.work as import("../workApi").Order | undefined)?.steps?.find(s => s.waiting_confirm) ||
+const interruptExternalBadge = computed(() => interruptSummary.value
+  ? externalStateBadge(t, interruptSummary.value.pending_external, detail.value?.work, interruptSummary.value)
+  : null);
+const pendingWorkStep = computed(() => detail.value?.work?.goal_met ? undefined : (detail.value?.work as import("../workApi").Order | undefined)?.steps?.find(s => s.waiting_confirm) ||
   ((detail.value?.work as import("../workApi").Order | undefined)?.preview ? { label: t("chat.externalAction") } : undefined));
 const text = ref("");
 const pendingModel = ref("");
@@ -180,7 +163,7 @@ async function changeMode(mode: ExecutionMode | "", makeDefault = false, consent
   modeSaving.value = true;
   modeError.value = "";
   try {
-    if (!original && props.createOpeningSession && !draftModeSession) {
+    if (!original && !draftModeSession) {
       const prefs = mode === "full_auto" && consent ? await executionApi.validate(consent)
         : makeDefault && mode && mode !== "full_auto" ? await executionApi.defaultMode(mode) : await executionApi.preferences();
       if (generation !== modeGeneration) return false;
@@ -189,12 +172,7 @@ async function changeMode(mode: ExecutionMode | "", makeDefault = false, consent
       if (makeDefault) localStorage.setItem("pulla.execution.updated", String(Date.now()));
       return true;
     }
-    let sid = original || draftModeSession;
-    if (!sid) {
-      const created = await api.createSession("");
-      if (generation !== modeGeneration) return false;
-      draftModeSession = sid = created.id;
-    }
+    const sid = original || draftModeSession;
     if (!original && pendingModel.value) await modelApi.setSessionModel(sid, pendingModel.value);
     if (generation !== modeGeneration) return false;
     const updated = await executionApi.change(sid, mode, makeDefault, consent);
@@ -257,6 +235,13 @@ async function dismissTemplateDesignCard() {
 }
 
 let workSync = 0;
+function applyWork(order: import("../workApi").Order) {
+  if (!detail.value || detail.value.work_id !== order.order_id) return;
+  ++workSync;
+  detail.value = { ...detail.value, work: order, work_relay: undefined, work_card: undefined,
+    last_interrupt_summary: undefined, turn_progress: undefined };
+  emit("updated", detail.value);
+}
 async function syncWork(){
   if(!props.sessionId)return;
   const id = props.sessionId, generation = pumpGen.value, ticket = ++workSync;
@@ -275,6 +260,24 @@ async function importedMaterials(){
   if(busy.value && turnId.value) await api.supplementTurn(props.sessionId,turnId.value,instruction);
   else await api.sendChat(props.sessionId,instruction,true);
   await syncWork();
+}
+const credentialCards = computed(() => {
+  const card = detail.value?.work_card;
+  return card?.type === "credential_slot" ? [card, ...(card.pending_slots || [])] : [];
+});
+const credentialFeedback = ref<Record<string, string>>({});
+watch(() => props.sessionId, () => { credentialFeedback.value = {}; });
+async function credentialDone(card: import("../workApi").WorkCard, saved?: { keys: string[]; retest?: string[]; changed_keys?: string[] }) {
+  const env = t(card.environment === "prod" ? "chat.envProd" : "chat.envTest");
+  const slot = card.slot || "";
+  const label = env + " · " + slot;
+  credentialFeedback.value[label] = label + " · " + t(saved ? "work.cred.saved" : "work.cred.skipped")
+    + (saved?.retest?.length ? " · " + t("work.cred.retest", {
+      fields: saved.changed_keys?.join(", ") || "", names: saved.retest.join(", "),
+    }) : "");
+  await syncWork();
+  if (saved && props.sessionId === card.session_id)
+    await relayWork(t("chat.credentialSavedRelay", { env, slot, keys: saved.keys.join(t("chat.listSeparator")) }));
 }
 const actionBusy = ref(false);
 const relayUnknown = ref(false);
@@ -300,7 +303,19 @@ async function relayWork(instruction: string, relayId?: string, retryTurn?: stri
     }
   }
 }
-const workRelay = computed(() => detail.value?.work_relay);
+watch(() => detail.value?.work?.revision, (revision, previous) => {
+  if (revision === undefined || previous === undefined || revision === previous) return;
+  if (detail.value?.work?.goal_met || failed.value?.code === "confirmation_pending") failed.value = null;
+  error.value = "";
+  relayUnknown.value = false;
+  interruptSummary.value = detail.value?.last_interrupt_summary ?? null;
+  if (liveProgress.value) liveProgress.value.pending_external = detail.value?.turn_progress?.pending_external ?? null;
+});
+const workRelay = computed(() => {
+  const relay = detail.value?.work_relay;
+  if (detail.value?.active_turn_id || detail.value?.work?.goal_met || relay?.revision !== detail.value?.work?.revision) return;
+  return relay;
+});
 const suggestion = computed(() => detail.value?.work_suggestion);
 async function resolveSuggestion(confirm: boolean) {
   const sid = props.sessionId;
@@ -334,7 +349,7 @@ function focusWorkResponse(kind: "suggestion" | "relay") {
     panel?.focus({ preventScroll: true });
   });
 }
-defineExpose({focusWorkResponse,syncWork,mention,uploadPending,importedMaterials,relayWork,closeFiles,ensureDraftSession,cancelDraftOpening});
+defineExpose({applyWork,focusWorkResponse,syncWork,mention,uploadPending,importedMaterials,relayWork,closeFiles,ensureDraftSession,cancelDraftOpening});
 const error = ref("");
 const busy = ref(false);
 const status = ref("");
@@ -458,18 +473,20 @@ async function refreshFiles() {
   void fileManager.value?.refresh();
 }
 
+const failureLabels: Record<string, MessageKey> = {
+  auth: "chat.errAuth",
+  network: "chat.errNetwork",
+  internal: "chat.errServerRetry",
+  interrupted: "chat.errInterruptedRetry",
+  stopped: "chat.errStoppedRetry",
+};
+
 function savedFailure(last?: ChatTurn) {
   if (last?.role !== "assistant") return null;
   const code = last.body.error_code || last.body.status || "";
   if (!last.body.error_code && !["error", "paused", "stopped"].includes(code)) return null;
-  const labels: Record<string, string> = {
-    auth: t("chat.errAuth"),
-    network: t("chat.errNetwork"),
-    internal: t("chat.errInternalRetry"),
-    interrupted: t("chat.errInterruptedRetry"),
-    stopped: t("chat.errStopped"),
-  };
-  return { code, message: labels[code] || last.body.text || t("chat.errTurnRetry") };
+  const label = failureLabels[code];
+  return { code, message: label ? t(label) : last.body.text || t("chat.errTurnRetry") };
 }
 
 async function load() {
@@ -511,7 +528,7 @@ async function load() {
       status.value = "";
       liveProgress.value = null;
       stopElapsedTicker();
-      failed.value = savedFailure(detail.value.messages.at(-1));
+      failed.value = detail.value.work?.goal_met ? null : savedFailure(detail.value.messages.at(-1));
       interruptSummary.value = detail.value.last_interrupt_summary || null;
     }
   } catch (item) {
@@ -694,6 +711,7 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
         }
         if (event.type === "work_focus" && data.work && detail.value?.id === sessionId) {
           const nextWork = data.work as import("../workApi").Order;
+          ++workSync;
           detail.value = { ...detail.value, work: nextWork, work_kind: nextWork.kind, work_id: nextWork.order_id, work_card: undefined };
           emit("updated", detail.value);
         }
@@ -805,6 +823,8 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
               "AdoptSealedLibraryTool",
               "OpenWork",
               "PutWorkSlot",
+              "CaptureWorkSlot",
+              "CompleteWorkStep",
               "PrepareWorkAction",
               "ConfirmWorkEvidence",
               "SkipWorkStep",
@@ -898,8 +918,10 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
       if (finalStatus === "error" && !failed.value) failed.value = { message: t("chat.errServerRetry"), code: "internal" };
       if (finalStatus === "stopped" && !failed.value) failed.value = { message: t("chat.errStoppedRetry"), code: "stopped" };
       try {
+        // The final snapshot supersedes refreshes started by earlier tool events.
+        const ticket = ++workSync;
         const latest = await api.getSession(sessionId);
-        if (mine()) {
+        if (mine() && ticket === workSync) {
           detail.value = mergeHistory(detail.value, latest);
           titleDraft.value = latest.title;
           emit("updated", detail.value);
@@ -1119,7 +1141,7 @@ async function send() {
   try {
     await props.saveOpeningEdits?.();
     if (!stillPreparing()) return;
-    if (!props.sessionId && (props.createOpeningSession || draftModeSession || pendingFiles.value.length || uploadedDraftPaths.value.length || pendingModel.value)) {
+    if (!props.sessionId && (props.createOpeningSession || draftModeSession || draftPermission || pendingFiles.value.length || uploadedDraftPaths.value.length || pendingModel.value)) {
       // Apply draft settings before any first-turn model request.
       const created = { id: await ensureDraftSession() };
       if (!stillPreparing()) return;
@@ -1337,9 +1359,6 @@ async function preferFreeText(card: PermissionCard) {
   }
 }
 
-function isFileAccessCard(card: PermissionCard) {
-  return card.tool === "RequestFileAccess" || card.tool.endsWith("__RequestFileAccess");
-}
 
 function ensureFormDraft(card: PermissionCard) {
   if (formDrafts.value[card.request_id]) return;
@@ -1611,10 +1630,12 @@ function displayMessageText(item: ChatTurn): string {
   const raw = (item.body?.text || "").trim();
   if (!raw) return "";
   if (failed.value && !busy.value && item.role === "assistant" && item.seq === lastAssistantSeq.value) {
-    const errMsg = (failed.value.message || "").trim();
-    if (errMsg && raw === errMsg) return "";
-    if (errMsg && raw.endsWith("\n\n" + errMsg)) {
-      return raw.slice(0, -(errMsg.length + 2)).trim();
+    // Saved turns can include the server's original notice even in an English UI.
+    const label = failureLabels[failed.value.code];
+    for (const notice of [failed.value.message.trim(), label && zh[label]]) {
+      if (!notice) continue;
+      if (raw === notice) return "";
+      if (raw.endsWith("\n\n" + notice)) return raw.slice(0, -(notice.length + 2)).trim();
     }
   }
   return item.body?.text || "";
@@ -1744,16 +1765,8 @@ function outputSummary(step: ToolStep) {
   return textValue.length > 400 ? `${textValue.slice(0, 400)}…` : textValue;
 }
 
-function pullbackReason(step: ToolStep): string {
-  const raw = step.error || step.output || "";
-  const text = typeof raw === "string" ? raw : JSON.stringify(raw);
-  const hit = text.match(/\u8fd8\u6ca1\u653e\uff1a[^\n"'}]+/);
-  return hit ? hit[0] : "";
-}
-
 function stepState(step: ToolStep) {
   if (step.running) return t("chat.stepRunning");
-  if (pullbackReason(step)) return t("chat.stepMissingRequired");
   return step.ok === false ? t("chat.stepFailed") : t("chat.stepDone");
 }
 
@@ -2171,7 +2184,9 @@ function applyHandoff() {
 
 watch(() => props.openingLaunchKey, (key, previous) => {
   if (key === previous || props.sessionId) return;
-  draftPermission = undefined; draftModeSession = ""; materializing = undefined;
+  // Choosing a template on the empty chat page continues the same draft.
+  if (previous || draftModeSession) draftPermission = undefined;
+  draftModeSession = ""; materializing = undefined;
   modeGeneration++; modeSaving.value = false; modeError.value = ""; void refreshMode();
 });
 watch(
@@ -2372,12 +2387,11 @@ onUnmounted(() => {
         <details v-if="item.role === 'assistant' && item.body.tool_trace?.length" class="tool-timeline" @toggle="toggleTrace(item.seq, $event)">
           <summary>{{ summarizeToolTrace(item.body.tool_trace) }}</summary>
           <ol v-if="expandedTraces.has(item.seq)">
-            <li v-for="(step, index) in item.body.tool_trace" :key="index" :class="{ failed: step.ok === false && !pullbackReason(step), pullback: Boolean(pullbackReason(step)) }">
+            <li v-for="(step, index) in item.body.tool_trace" :key="index" :class="{ failed: step.ok === false }">
               <details>
                 <summary>
                   <strong>{{ toolTitle(step.name) }}</strong>
-                  <span v-if="pullbackReason(step)" class="pullback-pill">{{ t("chat.pullbackDetail", { reason: pullbackReason(step) }) }}</span>
-                  <span v-else-if="summarizeArgs(step.arguments || null)" class="muted"> · {{ summarizeArgs(step.arguments || null) }}</span>
+                  <span v-if="summarizeArgs(step.arguments || null)" class="muted"> · {{ summarizeArgs(step.arguments || null) }}</span>
                   <span class="step-state"> · {{ stepState(step) }}<template v-if="step.duration_ms != null"> · {{ durationLabel(step.duration_ms) }}</template></span>
                 </summary>
                 <pre v-if="outputSummary(step)" class="step-output">{{ outputSummary(step) }}</pre>
@@ -2428,19 +2442,16 @@ onUnmounted(() => {
         </template>
       </div>
       <OpeningCard
+        :running="busy || actionBusy || !!detail?.active_turn_id"
         v-if="!openingInPanel && detail?.work_card?.type==='opening'"
         :sid="sessionId"
         :card="detail.work_card"
         @changed="(msg) => (msg ? relayWork(msg) : syncWork())"
         @cancel="(msg) => (msg ? relayWork(msg) : syncWork())"
       />
-      <CredentialSlotCard
-        v-if="detail?.work_card?.type==='credential_slot'"
-        :session-id="sessionId"
-        :card="detail.work_card"
-        @saved="(info) => relayWork(t('chat.credentialSavedRelay', { env: info.environment === 'prod' ? t('chat.envProd') : t('chat.envTest'), slot: info.slot, keys: info.keys.join(t('chat.listSeparator')) }))"
-        @dismiss="() => { if (detail) detail = { ...detail, work_card: undefined }; void syncWork(); }"
-      />
+      <p v-for="(message, key) in credentialFeedback" :key="key" class="muted" role="status">{{ message }}</p>
+      <CredentialSlotCard v-for="card in credentialCards" :key="card.id" :session-id="sessionId" :card="card"
+        @saved="credentialDone(card, $event)" @dismiss="credentialDone(card)" />
       <section
         v-if="detail?.work_card?.type === 'template_design'"
         class="permission-card"
@@ -2480,10 +2491,9 @@ onUnmounted(() => {
         <details v-if="liveTools.length" class="tool-timeline" open>
           <summary>{{ t("chat.usingToolsCount", { count: liveTools.length }) }}</summary>
           <ol>
-            <li v-for="(step, index) in liveTools" :key="index" :class="{ failed: step.ok === false && !pullbackReason(step), pullback: Boolean(pullbackReason(step)) }">
+            <li v-for="(step, index) in liveTools" :key="index" :class="{ failed: step.ok === false }">
               <strong>{{ toolTitle(step.name) }}</strong>
-              <span v-if="pullbackReason(step)" class="pullback-pill">{{ t("chat.pullbackCompleting", { reason: pullbackReason(step) }) }}</span>
-              <span v-else-if="summarizeArgs(step.arguments || null)" class="muted"> · {{ summarizeArgs(step.arguments || null) }}</span>
+              <span v-if="summarizeArgs(step.arguments || null)" class="muted"> · {{ summarizeArgs(step.arguments || null) }}</span>
               <span class="step-state"> · {{ stepState(step) }}<template v-if="step.duration_ms != null"> · {{ durationLabel(step.duration_ms) }}</template></span>
             </li>
           </ol>
@@ -2539,22 +2549,6 @@ onUnmounted(() => {
             <span v-if="!progressExpanded && liveProgress.produced_files.length > 3" class="tp-more">
               +{{ liveProgress.produced_files.length - 3 }}
             </span>
-          </template>
-        </div>
-      </div>
-      <div v-else-if="interruptSummary" class="turn-progress-card interrupted" role="status">
-        <div class="tp-row">
-          <strong class="tp-action">
-            {{ interruptSummary.status === "stopped" ? t("chat.progress.stoppedTitle") : t("chat.progress.interruptedTitle") }}
-          </strong>
-          <span v-if="interruptSummary.last_action" class="tp-sub">{{ t("chat.progress.lastAction", { action: interruptSummary.last_action }) }}</span>
-          <button type="button" class="link-btn tp-toggle" :aria-label="t('chat.progress.dismiss')" @click="interruptSummary = null">✕</button>
-        </div>
-        <div v-if="interruptExternalBadge || interruptSummary.produced_files?.length" class="tp-meta">
-          <span v-if="interruptExternalBadge" class="tp-pill" :class="'ext-' + interruptExternalBadge.cls">{{ interruptExternalBadge.text }}</span>
-          <template v-if="interruptSummary.produced_files?.length">
-            <span class="tp-files-label">{{ t("chat.progress.producedFiles") }}:</span>
-            <span v-for="fn in interruptSummary.produced_files" :key="fn" class="tp-file-chip">{{ fn }}</span>
           </template>
         </div>
       </div>
@@ -2664,39 +2658,56 @@ onUnmounted(() => {
           </div>
           <pre v-if="cardCommand(card)" class="permission-cmd">{{ cardCommand(card) }}</pre>
           <p v-if="cardReason(card)" class="muted">{{ cardReason(card) }}</p>
-          <p v-if="!isFileAccessCard(card)" class="muted" style="font-size: 11.5px; margin: 4px 0 8px">
+          <p class="muted" style="font-size: 11.5px; margin: 4px 0 8px">
             {{ card.explicit_confirm ? t("chat.explicitConfirmScopeHint") : t("chat.permissionScopeHint") }}
           </p>
-          <p v-if="isFileAccessCard(card)" class="muted">{{ t("chat.fileAccessScopeHint") }}</p>
           <div class="composer-row wrap">
-            <button class="btn primary" type="button" @click="decide(card.request_id, 'allow')">{{ isFileAccessCard(card) ? t("chat.allowTurn") : t("chat.allowOnce") }}</button>
-            <button v-if="isFileAccessCard(card) || !card.explicit_confirm" class="btn" type="button" @click="decide(card.request_id, 'allow_session')">{{ isFileAccessCard(card) ? t("chat.allowSessionScope") : t("chat.allowSession") }}</button>
-            <button v-if="!isFileAccessCard(card) && !card.explicit_confirm" class="btn" type="button" :title="t('chat.allowAlwaysTitle')" @click="decide(card.request_id, 'allow_always')">{{ t("chat.allowAlways") }}</button>
+            <button class="btn primary" type="button" @click="decide(card.request_id, 'allow')">{{ t("chat.allowOnce") }}</button>
+            <button v-if="!card.explicit_confirm" class="btn" type="button" @click="decide(card.request_id, 'allow_session')">{{ t("chat.allowSession") }}</button>
+            <button v-if="!card.explicit_confirm" class="btn" type="button" :title="t('chat.allowAlwaysTitle')" @click="decide(card.request_id, 'allow_always')">{{ t("chat.allowAlways") }}</button>
             <button class="btn ghost danger" type="button" @click="decide(card.request_id, 'deny')">{{ t("chat.deny") }}</button>
           </div>
         </template>
       </div>
-      <div v-if="failed && !busy"  :class="['confirmation_pending', 'stopped'].includes(failed.code || '') ? 'notice-bar' : 'failure-card'" role="status">
-        <div>
-          <p>{{ failed.message }}</p>
-          <details v-if="failed.detail" class="failure-detail">
-            <summary>{{ t("chat.details") }}</summary>
-            <pre>{{ failed.detail }}</pre>
-          </details>
+      <div v-if="!busy && (failed || (!status && interruptSummary))" class="turn-outcome" role="status">
+        <div v-if="failed" class="failure-row" :class="{ neutral: ['confirmation_pending', 'stopped'].includes(failed.code || '') }">
+          <div>
+            <p>{{ failed.message }}</p>
+            <details v-if="failed.detail" class="failure-detail">
+              <summary>{{ t("chat.details") }}</summary>
+              <pre>{{ failed.detail }}</pre>
+            </details>
+          </div>
+          <div class="failure-actions">
+            <button v-if="failed.code === 'context'" class="btn primary" type="button" :disabled="compacting" @click="compactNow">{{ compacting ? t("chat.compacting") : t("chat.compactContext") }}</button>
+            <button v-else-if="failed.code === 'stream'" class="btn primary" type="button" @click="load">{{ t("chat.reconnect") }}</button>
+            <button v-else-if="failed.code === 'confirmation_pending'" class="btn" @click="relayWork(t('chat.reconfirmPrompt'))">{{ t("chat.reconfirmBtn") }}</button>
+            <button v-else-if="lastUserRelay || failed.code === 'stale_work'" class="btn" type="button" @click="load">{{ t("work.checkStatus") }}</button>
+            <template v-else-if="failed.code === 'budget'">
+              <button class="btn primary" type="button" @click="continueTurn">{{ t("chat.continueExec") }}</button>
+            </template>
+            <template v-else-if="canContinueFailed">
+              <button class="btn primary" type="button" @click="continueTurn">{{ t("chat.continueExec") }}</button>
+              <button class="btn ghost" type="button" @click="retry">{{ t("chat.retryFromScratch") }}</button>
+            </template>
+            <button v-else class="btn primary" type="button" @click="retry">{{ t("chat.retry") }}</button>
+          </div>
         </div>
-        <div class="failure-actions">
-          <button v-if="failed.code === 'context'" class="btn primary" type="button" :disabled="compacting" @click="compactNow">{{ compacting ? t("chat.compacting") : t("chat.compactContext") }}</button>
-          <button v-else-if="failed.code === 'stream'" class="btn primary" type="button" @click="load">{{ t("chat.reconnect") }}</button>
-          <button v-else-if="failed.code === 'confirmation_pending'" class="btn" @click="relayWork(t('chat.reconfirmPrompt'))">{{ t("chat.reconfirmBtn") }}</button>
-          <button v-else-if="lastUserRelay || failed.code === 'stale_work'" class="btn" type="button" @click="load">{{ t("work.checkStatus") }}</button>
-          <template v-else-if="failed.code === 'budget'">
-            <button class="btn primary" type="button" @click="continueTurn">{{ t("chat.continueExec") }}</button>
-          </template>
-          <template v-else-if="canContinueFailed">
-            <button class="btn primary" type="button" @click="continueTurn">{{ t("chat.continueExec") }}</button>
-            <button class="btn ghost" type="button" @click="retry">{{ t("chat.retryFromScratch") }}</button>
-          </template>
-          <button v-else class="btn primary" type="button" @click="retry">{{ t("chat.retry") }}</button>
+        <div v-if="interruptSummary" class="turn-progress-card interrupted">
+          <div class="tp-row">
+            <strong v-if="!failed" class="tp-action">
+              {{ interruptSummary.status === "stopped" ? t("chat.progress.stoppedTitle") : t("chat.progress.interruptedTitle") }}
+            </strong>
+            <span v-if="interruptSummary.last_action" class="tp-sub">{{ t("chat.progress.lastAction", { action: interruptSummary.last_action }) }}</span>
+            <button type="button" class="link-btn tp-toggle" :aria-label="t('chat.progress.dismiss')" @click="interruptSummary = null">✕</button>
+          </div>
+          <div v-if="interruptExternalBadge || interruptSummary.produced_files?.length" class="tp-meta">
+            <span v-if="interruptExternalBadge" class="tp-pill" :class="'ext-' + interruptExternalBadge.cls">{{ interruptExternalBadge.text }}</span>
+            <template v-if="interruptSummary.produced_files?.length">
+              <span class="tp-files-label">{{ t("chat.progress.producedFiles") }}:</span>
+              <span v-for="fn in interruptSummary.produced_files" :key="fn" class="tp-file-chip">{{ fn }}</span>
+            </template>
+          </div>
         </div>
       </div>
     </div>
@@ -2714,6 +2725,9 @@ onUnmounted(() => {
     </div>
     <div class="composer" :class="{ dragging }">
       <button v-if="pendingWorkStep" class="btn soft" @click="emit('workbench')">{{ t("chat.pendingWorkConfirm", { label: pendingWorkStep.label }) }}</button>
+      <button v-else-if="!busy && !detail?.work?.goal_met && detail?.work?.external_unadopted_count" class="btn soft" @click="emit('workbench')">
+        {{ t("chat.progress.extReceived", { count: detail.work.external_unadopted_count }) }}
+      </button>
       <slot name="quick-prompts" :busy="busy" />
       <p v-if="error" class="error">{{ error }}</p>
       <p v-if="editingSeq != null" class="hint">{{ t("chat.editingNotice") }}<button class="link-btn" type="button" @click="cancelEdit">{{ t("chat.cancelEdit") }}</button></p>
@@ -2875,10 +2889,20 @@ onUnmounted(() => {
   font-size: 12.5px;
   color: #3b3630;
 }
-.turn-progress-card.interrupted {
+.turn-outcome {
+  margin: 8px 0;
+  border: 1px solid #e4d4bd;
+  border-radius: 10px;
   background: #fcf8f1;
-  border-color: #e4d4bd;
+  overflow-wrap: anywhere;
 }
+.turn-outcome:has(.failure-row:not(.neutral)) { border-color: #efc2bc; background: #fff6f4; }
+.failure-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 12px; font-size: 13px; }
+.failure-row > div:first-child { flex: 1 1 170px; min-width: 0; }
+.failure-row p { margin: 0; }
+.failure-row .failure-actions { margin-left: auto; max-width: 100%; }
+.turn-progress-card.interrupted { border: 0; background: transparent; margin: 0; }
+.failure-row + .interrupted { padding-top: 0; }
 .tp-row {
   display: flex;
   align-items: center;

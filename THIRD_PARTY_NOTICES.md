@@ -19,6 +19,8 @@ Pulla incorporates or distributes the following major third-party open-source co
 | websockets | BSD-3-Clause | WebSocket transport for live browser VNC bridge |
 | python-multipart | Apache-2.0 | Multipart form/file upload parsing |
 | httpx | BSD-3-Clause | HTTP client |
+| certifi | MPL-2.0 | Public CA certificates for sandboxed commands on macOS and Linux |
+| [bubblewrap-bin](https://pypi.org/project/bubblewrap-bin/) | LGPL-2.0-or-later | Portable [bubblewrap](https://github.com/containers/bubblewrap) for Linux hosts without a system installation |
 | PyYAML | MIT | YAML pack/configuration parsing |
 | uv | Apache-2.0 / MIT | Python package installer in runner image |
 | pandas / openpyxl / pypdf / python-docx / Pillow / beautifulsoup4 / lxml / requests / curl_cffi | BSD-3-Clause / MIT / Apache-2.0 / HPND | Pre-installed runner container office and data libraries |

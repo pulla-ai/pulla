@@ -129,8 +129,7 @@ def test_chat_work_builder_connector_prompts_and_isolation(tmp_path):
 
 
 def test_local_mode_tools_and_skill_distill_hygiene():
-    rfa = next(spec for spec in CHAT_TOOL_SPECS if spec["name"] == "RequestFileAccess")
-    assert "/pulla/files" not in rfa["input_schema"]["properties"]["source"]["description"]
+    assert not {"RequestFileAccess", "InspectGrantedFiles", "CopyGrantedFile"} & {s["name"] for s in CHAT_TOOL_SPECS}
     assert "待提炼数据" in distill.SYSTEM
     assert "企业管控口径" in distill.SYSTEM
     assert "怎么做得更快" not in RESIDENT

@@ -1,8 +1,8 @@
 # Install and operate Pulla
 
-## Local Mode (Default — No Docker or WSL Required)
+## Local mode on Windows, macOS and Linux
 
-For personal desktops and fast evaluation on macOS, Linux, and native Windows:
+On Linux Pulla uses the system bubblewrap if installed. The runtime dependencies supply a portable copy and public CA certificates on both fresh installs and upgrades. Local execution needs working user namespaces and Bash. On minimal systems the installer can add a missing Bash when run as root. It never requests sudo or changes kernel policy.
 
 ```sh
 # macOS / Linux
@@ -11,17 +11,17 @@ curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | sh
 curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | MIRROR=cn sh
 ```
 
+On Windows, run PowerShell as your regular user. At startup Pulla reuses Git for Windows or prepares a verified portable copy under `~/.pulla/tools/git` in the background. No Docker, WSL, extra Windows user or firewall exception is required. From a source checkout, use `.\install.ps1 -Local`. To install the published build, run
+
 ```powershell
-# Windows (PowerShell)
 irm https://raw.githubusercontent.com/pulla-ai/pulla/main/install.ps1 | iex
 ```
 
 Manage the service with `pulla start`, `pulla stop`, `pulla restart`, `pulla status`, `pulla logs -f`, `pulla open`, `pulla doctor`, `pulla setup-browser`, `pulla upgrade`, and `pulla uninstall`. Data lives in `~/.pulla/data` (SQLite) by default.
 
-- **Supported platforms (Local Mode)**: macOS 11+ (`arm64`/`x86_64`), Linux glibc 2.17+ (`x86_64`/`arm64`), and Windows `x86_64`. **Windows ARM64, Alpine/musl Linux, and macOS < 11** should use Docker mode below.
+- **Supported platforms** include macOS 11+ with sandbox-exec and glibc Linux with bubblewrap. Native Windows 10/11 x64 uses AppContainer and Job Objects. Use a local NTFS data directory outside Program Files.
 - **Built-in browser (automatic on first `pulla start`)**: Local mode automatically downloads a verified portable Node LTS (`~/.pulla/browser/node`, `.tar.gz`/`.zip`), installs `playwright-core`, reuses system Chrome/Edge if present (total footprint ~600 MB with Pulla), or downloads Chromium with `--no-shell` into `~/.pulla/browser/browsers` (total footprint ~900 MB–1 GB). Subsequent starts skip in <1 ms. Use `--no-browser` (or `"browser": "off"` in `~/.pulla/config.json`) to skip, or `pulla setup-browser --force` to repair/reinstall. On headless Linux (no `DISPLAY`/`WAYLAND_DISPLAY`), Pulla automatically runs headless Chromium; minimal Linux servers missing shared libraries (`libnss3`, `libgbm1`, etc.) may need `sudo ~/.pulla/browser/node/bin/node ~/.pulla/browser/node_modules/playwright-core/cli.js install-deps chromium`.
-- **Security boundary & `python_isolated`**: Local mode is designed for personal desktops and trusted small teams without strict OS/container isolation. `python_isolated` connectors run in a host Python subprocess by default (credentials stay in the host RPC bridge; only import trusted connector packs). To disable host `python_isolated`, set `PULLA_ALLOW_HOST_PYTHON_ISOLATED=0` or `"allow_host_python_isolated": false` in `~/.pulla/config.json`.
-- **Native Windows note**: Installing Git for Windows (`winget install Git.Git`) provides Git Bash for the agent `Bash` tool; Pulla auto-detects and passes `CLAUDE_CODE_GIT_BASH_PATH` on startup (`pulla doctor` verifies this).
+- **Account isolation** is checked on local startup, including after `pulla upgrade` from 0.2.12. Work orders and the ledger stay available during setup. Local agent execution starts only after the check passes. If the check fails, use `pulla doctor` for the reason and `pulla restart` to retry. See [file access, browser isolation and connector settings](CONTAINER_AND_SECURITY.md).
 
 ## Docker Compose (Team / Multi-User Production)
 

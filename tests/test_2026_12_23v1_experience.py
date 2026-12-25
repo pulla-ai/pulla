@@ -143,7 +143,7 @@ class _BatchActionHandler:
         self.calls.append({"request_id": request_id, "sku": prepared["after"]["sku_code"]})
         if self.next_pending:
             self.next_pending = False
-            return ActionResult("pending", request_id, {"request": request_id, "status": "pending"})
+            return ActionResult("pending", request_id)
         return ActionResult("done", request_id, {"request": request_id, "sku": prepared["after"]["sku_code"]})
 
     def reconcile(self, doc, request_id):
@@ -196,10 +196,10 @@ def test_step_auto_batch_approval_and_fail_closed_boundaries(tmp_path):
     v1 = svc.submit_action(actor, "srm_batch", oid, "sku_step", token=p1["token"], user_confirmed=True, auto_step=True)
     assert len(h1.calls) == 1
     step1 = next(s for s in v1["steps"] if s["id"] == "sku_step")
-    assert step1["step_open"] is True
+    assert not step1["step_open"] and step1["state"] == "todo"
     assert step1["step_auto_active"] is True
     assert step1["step_auto_by"] == actor
-    assert step1["executions"][0]["confirmation_mode"] == "manual"
+    assert step1["receipts"][0]["confirmation_mode"] == "manual"
     assert "本步骤已获单步批量授权" in work_context_block(v1)
 
     # 2nd & 3rd PrepareWorkAction in default mode -> auto-dispatched immediately as step_authorized!
@@ -213,14 +213,14 @@ def test_step_auto_batch_approval_and_fail_closed_boundaries(tmp_path):
 
     v3 = svc.read(actor, "srm_batch", oid)
     step1_after = next(s for s in v3["steps"] if s["id"] == "sku_step")
-    assert [ex["confirmation_mode"] for ex in step1_after["executions"]] == [
+    assert [ex["confirmation_mode"] for ex in step1_after["receipts"]] == [
         "manual",
         "step_authorized",
         "step_authorized",
     ]
 
     # CompleteWorkStep -> clears step_auto; step 2 MUST require manual preview (zero cross-step bleed!)
-    _call_tool(tools, "CompleteWorkStep", {"step": "sku_step"})
+    _call_tool(tools, "CompleteWorkStep", {"step": "sku_step", "receipt_ids": [r["receipt_id"] for r in step1_after["receipts"]]})
     assert svc.is_step_auto(actor, "srm_batch", oid, "sku_step") is False
     assert svc.is_step_auto(actor, "srm_batch", oid, "inquiry_step") is False
 
@@ -491,7 +491,7 @@ def test_delete_session_handles_readonly_files_and_workspace_oserror_cleanly(tmp
 
     res = client.delete(f"/api/sessions/{sid}")
     assert res.status_code == 200, res.text
-    assert not ws.exists()
+    assert ws.is_dir() and ro_file.read_text() == "# readonly skill\n"
     assert shared_file.exists() and shared_file.read_text(encoding="utf-8") == "do not touch"
 
     # 2. Even if shutil.rmtree raises an unrecoverable OSError (e.g. locked file handle),
@@ -506,6 +506,6 @@ def test_delete_session_handles_readonly_files_and_workspace_oserror_cleanly(tmp
     monkeypatch.setattr(shutil, "rmtree", _boom)
     res2 = client.delete(f"/api/sessions/{sid2}")
     assert res2.status_code == 200, res2.text
-    assert ws2.exists()  # workspace removal was skipped safely
+    assert ws2.exists()  # workspace belongs to the account
     sessions = client.get("/api/sessions").json()["sessions"]
     assert all(s["id"] != sid2 for s in sessions)

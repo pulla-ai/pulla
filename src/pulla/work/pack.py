@@ -82,18 +82,19 @@ class Route:
 
 @dataclass(frozen=True)
 class ActionResult:
-    """Outcome of a pack-owned capture or action.
+    """Transport envelope. Legacy pack labels never determine business success.
 
-    status:
-        done     the result is the step content
-        pending  the action was sent; the order stays frozen until reconcile
-        failed   a definite failure; the step returns to todo, the attempt is kept
-        absent   reconcile found nothing yet; the order stays frozen, nothing changes
+    Only a pending dispatch without a response remains frozen. Even an empty
+    object or an acknowledgement with a pending label is an actual reply.
     """
 
-    status: Literal["done", "pending", "failed", "absent"]
+    status: Literal["done", "received", "pending", "failed", "absent"]
     request: str
-    data: dict[str, Any] = field(default_factory=dict)
+    data: Any = None
+
+    @property
+    def has_response(self) -> bool:
+        return self.data is not None or self.status != "pending"
 
 
 class ActionHandler(Protocol):

@@ -20,10 +20,6 @@ export interface ActionPreviewRow {
 }
 
 export interface ActionPreviewLabels {
-  targetKey: string;
-  comment: string;
-  status: string;
-  assignee: string;
   summary: string;
   sourceProposal: string;
   sourceProposalOverrodeScope?: (orig: string) => string;
@@ -83,55 +79,35 @@ export function buildActionPreviewRows(
       ? (prepared.field_sources as Record<string, ParameterSource>)
       : undefined);
   const rows: ActionPreviewRow[] = [];
-  if (Array.isArray(prepared.parameters)) {
-    for (const field of prepared.parameters) {
-      if (!Object.hasOwn(prepared.after || {}, field.name)) continue;
-      const value = prepared.after[field.name];
-      const src = resolvedSources?.[field.name];
-      const sourceLabel = formatSourceLabel(src, labels);
-      const unit = field.unit ? String(field.unit) : undefined;
-      const row: ActionPreviewRow =
-        field.type === "file"
-          ? {
-              name: field.name,
-              label: field.label,
-              value: value?.filename ?? "",
-              content: value?.content,
-            }
-          : {
-              name: field.name,
-              label: field.label,
-              value: typeof value === "string" ? value : JSON.stringify(value),
-            };
-      if (unit) row.unit = unit;
-      if (src?.origin) row.sourceOrigin = src.origin;
-      if (sourceLabel) row.sourceLabel = sourceLabel;
-      rows.push(row);
+  const payload = prepared.after && prepared.change
+    ? { ...prepared.change, ...prepared.after }
+    : prepared.after ?? prepared.change ?? prepared.proposal ?? prepared;
+  if (payload && typeof payload === "object") {
+    // Parameter declarations supply order and labels, never a filter on the proposal.
+    const fields = new Map<string, Record<string, any>>();
+    if (Array.isArray(prepared.parameters)) {
+      for (const field of prepared.parameters) {
+        if (field && Object.hasOwn(payload, field.name)) fields.set(field.name, field);
+      }
     }
-    return rows;
-  }
-  const change =
-    prepared.change && typeof prepared.change === "object"
-      ? prepared.change
-      : prepared;
-  if (prepared.key)
-    rows.push({ label: labels.targetKey, value: String(prepared.key) });
-  if (change.comment)
-    rows.push({ label: labels.comment, value: String(change.comment) });
-  if (change.status)
-    rows.push({ label: labels.status, value: String(change.status) });
-  if (change.assignee)
-    rows.push({ label: labels.assignee, value: String(change.assignee) });
-  if (!rows.length && prepared.after && typeof prepared.after === "object") {
-    for (const [key, value] of Object.entries(prepared.after)) {
+    for (const key of Object.keys(payload)) {
+      if (!fields.has(key)) fields.set(key, {});
+    }
+    for (const [key, field] of fields) {
+      const value = payload[key];
       const src = resolvedSources?.[key];
-      const sourceLabel = formatSourceLabel(src, labels);
       const row: ActionPreviewRow = {
         name: key,
-        label: key,
+        label: field.label || key,
         value: typeof value === "string" ? value : JSON.stringify(value),
       };
+      if (field.type === "file" && typeof value?.filename === "string") {
+        row.value = value.filename;
+        row.content = value.content;
+      }
+      if (field.unit) row.unit = String(field.unit);
       if (src?.origin) row.sourceOrigin = src.origin;
+      const sourceLabel = formatSourceLabel(src, labels);
       if (sourceLabel) row.sourceLabel = sourceLabel;
       rows.push(row);
     }

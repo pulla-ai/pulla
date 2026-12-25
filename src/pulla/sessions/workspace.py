@@ -1,11 +1,4 @@
-"""A session-owned working directory. Paths cannot escape the workspace.
-
-A session that lives at accounts/<actor>/sessions/<id> also sees the account
-library as a read-only mount at ``shared/`` (a relative symlink to
-``../../shared``, so it also works inside a container that mounts
-accounts/<actor>/). Writes and deletes under ``shared/`` are refused here; the
-library is managed from 「我的文件」.
-"""
+"""Session-relative uploads and deliveries, with an alias for the account library."""
 
 from __future__ import annotations
 
@@ -22,7 +15,6 @@ MAX_TEXT_READ = 8 * 1024 * 1024
 MAX_FILE = 64 * 1024 * 1024
 MAX_UPLOAD = 256 * 1024 * 1024
 SHARED_MOUNT = SHARED_DIR
-SHARED_READONLY = "shared/ 是账号共享资料库，会话里只读；请到「我的文件」里管理"
 
 
 def _legacy_redirect(root: Path) -> Path:
@@ -42,23 +34,32 @@ class WorkspaceError(ValueError):
 
 class Workspace:
     def __init__(self, root):
-        self.root = _legacy_redirect(Path(root).resolve())
+        raw = Path(root).absolute()
+        if raw.is_symlink() or (os.name == "nt" and raw.resolve() != raw) or (raw / ".pulla").resolve() != raw.resolve() / ".pulla":
+            raise WorkspaceError("工作目录和运行目录不能是链接")
+        self.root = _legacy_redirect(raw.resolve())
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / ".pulla").mkdir(parents=True, exist_ok=True)
         self.shared: Path | None = None
         account = session_account_root(self.root)
         if account is not None:
             shared = account / SHARED_DIR
+            if shared.resolve() != shared:
+                raise WorkspaceError("资料库不能是链接")
             shared.mkdir(parents=True, exist_ok=True)
             link = self.root / SHARED_MOUNT
             if not link.exists() and not link.is_symlink():
                 try:
-                    os.symlink(f"../../{SHARED_DIR}", link)
+                    os.symlink(f"../../{SHARED_DIR}", link, target_is_directory=True)
                 except OSError:
-                    pass
+                    # Windows can disallow symlinks for non-admin users.
+                    if os.name == "nt" and not link.exists():
+                        self.shared = shared
             # A real folder called shared/ inside the session wins over the mount.
             if link.is_symlink():
-                self.shared = shared.resolve()
+                if link.resolve() != shared:
+                    raise WorkspaceError("资料库链接无效")
+                self.shared = shared
 
     def _shared_target(self, parts) -> Path | None:
         if self.shared is None or not parts or parts[0] != SHARED_MOUNT:
@@ -81,18 +82,21 @@ class Workspace:
         return Path(path).relative_to(self.root).as_posix()
 
     def _writable(self, path: Path) -> None:
-        if self.in_shared(path):
-            raise WorkspaceError(SHARED_READONLY)
+        if self.shared and path == self.shared:
+            raise WorkspaceError("不能操作资料库根目录")
 
     def resolve(self, rel: str, *, exist_ok=True) -> Path:
         text = (rel or "").strip().lstrip("/")
         if not text or text in {".", ".."}:
             raise WorkspaceError("请给出工作目录内的相对路径")
         parts = Path(text).parts
-        if ".." in parts or any(part in RESERVED and i == 0 for i, part in enumerate(parts)):
+        if os.name == "nt" and (Path(text).anchor or ":" in text or Path(text).is_reserved()):
+            raise WorkspaceError("请使用工作目录内的本地相对路径")
+        if ".." in parts:
+            raise WorkspaceError("请使用工作目录内的相对路径")
+        if parts and parts[0] in RESERVED:
             # writing/reading reserved top-level is blocked for user tools; internal code uses raw paths
-            if parts and parts[0] in RESERVED:
-                raise WorkspaceError("不能直接改「.pulla」目录，那是系统放技能副本的地方")
+            raise WorkspaceError("不能直接改「.pulla」目录，那是系统放技能副本的地方")
         shared = self._shared_target(parts)
         if shared is not None:
             if not exist_ok and not shared.exists():
@@ -108,10 +112,13 @@ class Workspace:
         return target
 
     def skill_draft_path(self, name: str) -> Path:
-        return self.root / "skills" / name / "SKILL.md"
+        return self.resolve(f"skills/{name}/SKILL.md")
 
     def materialized_skill_path(self, name: str) -> Path:
-        return self.root / ".pulla" / "skills" / name / "SKILL.md"
+        target = self.root / ".pulla" / "skills" / name / "SKILL.md"
+        if target.resolve() != target:
+            raise WorkspaceError("技能目录不能包含链接")
+        return target
 
     def list(self, subdir: str = "") -> list[dict]:
         base = self.root
@@ -126,10 +133,12 @@ class Workspace:
             if path.name.startswith("."):
                 continue
             if base == self.root and path.name == SHARED_MOUNT and self.shared is not None:
-                # Show the read-only library mount only once it has something in it.
+                # Show the library mount only once it has something in it.
                 if not any(not c.name.startswith(".") for c in self.shared.iterdir()):
                     continue
                 rel = SHARED_MOUNT
+            elif path.is_symlink():
+                continue
             else:
                 rel = self._rel(path)
             item = {
@@ -139,7 +148,6 @@ class Workspace:
                 "size": path.stat().st_size if path.is_file() else 0,
             }
             if self.shared is not None and (rel == SHARED_MOUNT or rel.startswith(SHARED_MOUNT + "/")):
-                item["readonly"] = True
                 item["shared"] = True
             items.append(item)
         return items
@@ -269,10 +277,10 @@ class Workspace:
     def draft_skills(self) -> dict[str, str]:
         root = self.root / "skills"
         found = {}
-        if not root.is_dir():
+        if root.is_symlink() or not root.is_dir():
             return found
         for child in root.iterdir():
             skill = child / "SKILL.md"
-            if child.is_dir() and skill.is_file():
+            if skill.resolve().is_relative_to(self.root) and child.is_dir() and skill.is_file():
                 found[child.name] = skill.read_text(encoding="utf-8")
         return found

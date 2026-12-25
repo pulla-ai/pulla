@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from receipt_support import adopt_web
+from receipt_support import adopt
 import io
 import json
 import threading
@@ -178,17 +180,16 @@ def test_lesion4_expected_files_existence_pullback(tmp_path):
     assert done2["goal_met"] is True
 
 
-def test_lesion5b_dirty_unchanged_omitted_and_verify_diffs_changes(tmp_path):
+def test_explicit_values_are_written_literally_and_verified(tmp_path):
     ticket = MemoryTicket()
     ticket.ensure("INC-501", summary="登录报错", assignee=None, status="Open")
     svc = WorkService(tmp_path, Registry([issue_triage_pack(ticket)]))
     view = svc.open("alice", "issue_triage", "排查", {"ticket_id": "INC-501", "goal": "verified"}, approved_goal="verified")
     oid = view["order_id"]
-    svc.capture("alice", "issue_triage", oid, "snapshot")
+    adopt(svc, "alice", svc.capture("alice", "issue_triage", oid, "snapshot"))
     svc.skip("alice", "issue_triage", oid, "evidence", "skip")
     svc.put("alice", "issue_triage", oid, "report", data={"summary": "已排查"}, uploads={"report.md": b"# report"})
 
-    # Even if caller mistakenly sends assignee="unchanged" and status="保持不变", prepare strips them!
     prep = svc.prepare_action(
         "alice",
         "issue_triage",
@@ -196,14 +197,13 @@ def test_lesion5b_dirty_unchanged_omitted_and_verify_diffs_changes(tmp_path):
         "writeback",
         {"comment": "已核实根因", "assignee": "unchanged", "status": "保持不变"},
     )
-    assert "assignee" not in prep["prepared"]["change"]
-    assert "status" not in prep["prepared"]["change"]
+    assert prep["prepared"]["change"]["assignee"] == "unchanged"
+    assert prep["prepared"]["change"]["status"] == "保持不变"
 
-    svc.submit_action("alice", "issue_triage", oid, "writeback", token=prep["token"], user_confirmed=True)
-    # Ticket assignee stays None (NOT polluted with literal "unchanged"!) and status stays "Open".
-    assert ticket.issues["INC-501"]["assignee"] is None
-    assert ticket.issues["INC-501"]["status"] == "Open"
-    done = svc.capture("alice", "issue_triage", oid, "verified")
+    adopt(svc, "alice", svc.submit_action("alice", "issue_triage", oid, "writeback", token=prep["token"], user_confirmed=True))
+    assert ticket.issues["INC-501"]["assignee"] == "unchanged"
+    assert ticket.issues["INC-501"]["status"] == "保持不变"
+    done = adopt(svc, "alice", svc.capture("alice", "issue_triage", oid, "verified"))
     assert done["goal_met"] is True
 
 
@@ -291,7 +291,7 @@ def test_lesion5d_historical_export_freezes_revision_and_renders_clean_prose(tmp
             json={"session_id": sid, "kind": "issue_triage", "intent": "历史版本导出冻结核查", "scope": {"ticket_id": "INC-601"}},
         )
     )
-    order = _ok(alice.post("/api/work/open", json={"session_id": sid, "card_id": card["id"]}))
+    order = adopt_web(alice, _ok(alice.post("/api/work/open", json={"session_id": sid, "card_id": card["id"]})))
     oid = order["order_id"]
     root = f"/api/work/issue_triage/{oid}"
     ev_sha = _ok(alice.post(root + "/artifacts", content=b"gateway 403 log"))["sha256"]
@@ -315,7 +315,9 @@ def test_lesion5d_historical_export_freezes_revision_and_renders_clean_prose(tmp
 
     # Later owner prepares and submits writeback.
     prep = _ok(alice.post(root + "/actions/writeback/prepare", json={"proposal": {"comment": "最终写回"}}))
-    _ok(alice.post(root + "/actions/writeback/submit", json={"token": prep["token"]}))
+    response = _ok(alice.post(root + "/actions/writeback/submit", json={"token": prep["token"]}))
+    assert "writeback_receipt.json" not in alice.get(root + "/export").text
+    adopt_web(alice, response)
 
     hist = alice.get(root + "/export", params={"revision": rev_before_writeback}).text
     assert f"历史修订 r{rev_before_writeback}" in hist
@@ -380,12 +382,8 @@ def test_lesion5e_sealed_http_placeholder_interpolation_and_real_http_error(tmp_
             )
 
     monkeypatch.setattr("pulla.work.sealed_runner.build_opener", lambda *a, **kw: _FakeOpener403())
-    with pytest.raises(Conflict) as excinfo:
-        handler.invoke("capture", {"ticket_id": "INC-77"})
-    msg = str(excinfo.value)
-    assert "HTTP 403" in msg
-    assert "super-secret-token-999" not in msg
-    assert "[已隐藏]" in msg
+    reply = handler.invoke("capture", {"ticket_id": "INC-77"})
+    assert reply.http_status == 403 and reply.raw == "invalid token super-secret-token-999"
 
 
 def test_lesion6_early_supplement_queues_without_500_and_superseded_turn_blocked(tmp_path):

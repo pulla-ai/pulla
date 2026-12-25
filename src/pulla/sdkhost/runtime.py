@@ -1,9 +1,7 @@
 """Claude Agent SDK conversation runtime.
 
-Ordinary chat and the template assistant share this class. The SDK CLI is
-started as a subprocess with cwd = the session workspace (the same "container"
-boundary used for each session sandbox). A later
-in-Docker host can replace this class behind the same interface.
+Ordinary chat and the template assistant share this class. Each session
+starts in its own directory within the current account's file space.
 """
 
 from __future__ import annotations
@@ -12,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import threading
 import uuid
@@ -19,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from pulla.harness.adapter import TOOL_SPECS
 from pulla.harness.runtime import (
     ModelCredential,
     PermissionDecision,
@@ -32,7 +32,7 @@ from pulla.sdkhost.env import redact
 from pulla.sdkhost.native_session import NativeSession, TASK_SUBTYPES
 from pulla.sdkhost.options import build_options, workspace_roots
 from pulla.sdkhost.progress import after_compact_hint, write_progress
-from pulla.harness.stream import is_process_narration, merge_text_delta
+from pulla.harness.stream import update_text
 from pulla.sdkhost.sandbox import decide_tool
 from pulla.sdkhost.tools import build_mcp_servers
 
@@ -43,21 +43,16 @@ LOGGER = logging.getLogger("pulla.sdkhost")
 
 FIRST_RESPONSE_SECONDS = int(os.environ.get("PULLA_FIRST_RESPONSE_SECONDS") or 300)
 STREAM_IDLE_SECONDS = int(os.environ.get("PULLA_STREAM_IDLE_SECONDS") or 300)
-_READONLY_TOOLS = frozenset({
-    "Read",
-    "Glob",
-    "Grep",
-    "LS",
+_NATIVE_READONLY = frozenset({"Read", "Glob", "Grep", "LS"})
+_PULLA_READONLY = frozenset({
     "ListWorkspace",
     "ReadWorkspaceFile",
     "ReadWork",
     "ListWorkTemplates",
     "ListAvailableActions",
     "SearchWorkLedger",
-    "ReadArchivedWork",
     "ListSkills",
     "ReadSkill",
-    "InspectGrantedFiles",
     "CheckCredentialSlot",
     "ReadLampBoard",
     "ReadBoardMaterial",
@@ -75,22 +70,6 @@ def _shared_loop_jobs() -> ThreadPoolExecutor:
         if _LOOP_JOBS is None:
             _LOOP_JOBS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pulla-sdk")
         return _LOOP_JOBS
-
-
-def _emit_visible_text(emit, state, chunk: str, credential) -> None:
-    """Emit only the new suffix, or a replacement if the chunk is not an increment."""
-    text = redact(chunk, credential)
-    previous = state.get("visible") or ""
-    merged = merge_text_delta(previous, text)
-    if merged == previous:
-        return
-    if merged.startswith(previous):
-        emit("text_delta", text=merged[len(previous):])
-    else:
-        emit("text", text=merged)
-    state["visible"] = merged
-    state["saw_delta"] = True
-    state["partial"] = merged
 
 
 class SdkRuntime:
@@ -114,7 +93,7 @@ class SdkRuntime:
     def _build_options(self, request: TurnRequest, **kwargs):
         """Options for one turn. DockerRuntime overrides this to move the CLI."""
         options = build_options(request, **kwargs)
-        extra = _account_env(request)
+        extra = _account_env(request) if self.container_envelope else {}
         if extra:
             env = dict(getattr(options, "env", {}) or {})
             for key, value in extra.items():
@@ -189,13 +168,35 @@ class SdkRuntime:
     async def arun(self, request: TurnRequest, controller: TurnController) -> dict:
         from dataclasses import replace
         import random
+        if request.data_root is not None or not self._client_factory:
+            if request.data_root is None:
+                raise ValueError("缺少账号文件空间")
+            if not self.container_envelope:
+                from pulla.container.local_sandbox import sandbox_status
+                state, reason = sandbox_status()
+                if state != "ok":
+                    message = "本地执行暂不可用。" + reason
+                    controller.emit("error", code="sandbox", message=message)
+                    return {"status": "error", "text": message, "error_code": "sandbox", "runtime": self.name}
+            from pulla.accounts.file_access import FileAccess
+            access = FileAccess(request.data_root, request.actor, request.session_id,
+                                request.workspace, docker=self.container_envelope)
+            request = replace(request, file_access=access)
+            if request.allow_bash and not self.container_envelope:
+                from pulla.container.local_sandbox import run_shell
+                from pulla.harness.runtime import InProcessTool
+                shell = InProcessTool("Bash", "在本人账号内执行 Bash 命令，默认在当前会话目录。访问公网或企业内网优先使用支持 HTTP/HTTPS 代理的工具。超时单位为毫秒。",
+                    {"type": "object", "properties": {"command": {"type": "string"},
+                     "timeout": {"type": "integer"}}, "required": ["command"]},
+                    lambda args: run_shell(access, args))
+                request = replace(request, tools=[*request.tools, shell])
         pending = []
         def emit(event):
             if event.type in {"error", "done"}: pending.append(event)
             else: controller._emit(event)
         proxy = TurnController(emit=emit, decide=controller.decide, ask=controller.ask_question,
                                interact=controller.ask_form, should_stop=controller.stopped)
-        result = await self._arun_once(request, proxy, allow_retry=bool(request.sdk_session_id))
+        result = await self._arun_once(request, proxy, allow_retry=True)
         fresh = result.get("_retry_fresh")
         transient = result.get("retry_safe") and result.get("error_code") in {"rate_limit", "upstream", "network", "timeout"}
         if (fresh or transient) and not controller.stopped():
@@ -226,6 +227,8 @@ class SdkRuntime:
                 await asyncio.sleep(0.1)
             result = await self._arun_once(replace(request, sdk_session_id=None) if fresh else request,
                                            proxy, allow_retry=False)
+            if fresh and not result.get("sdk_session_id"):
+                result["reset_sdk_session"] = True
         for event in pending: controller._emit(event)
         return result
 
@@ -246,7 +249,7 @@ class SdkRuntime:
                 out = out.replace(host_ws_str, ".")
             if host_data_str and host_data_str in out:
                 out = out.replace(host_data_str, "/pulla")
-            return _strip_host_paths(out)
+            return out
 
         received_response = False
         last_activity = time.monotonic()
@@ -284,49 +287,12 @@ class SdkRuntime:
                 return await asyncio.to_thread(request.current_permission)
             return request.permission_level
 
-        async def authorize_files(name, arguments, *, eff_level: str):
-            nonlocal waiting_for_user, last_activity
+        def account_input(name, arguments):
             access = request.file_access
             if access is None:
                 return None
-            from pulla.harness.tools_catalog import policy_for
-            from pulla.accounts.file_access import WRITE_TOOLS
-            short = name.split('__')[-1]
-            if policy_for(name, request.tool_policy) == 'deny':
-                raise ValueError('你已关闭这个工具')
-            if short in WRITE_TOOLS and not request.allow_fs or short == 'Bash' and not request.allow_bash:
-                raise ValueError('当前会话未开放此工具')
-            for target, mode in access.needs(name, arguments):
-                if access.is_denied(target, mode):
-                    raise ValueError(
-                        f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料"
-                    )
-                if eff_level == "full_auto":
-                    if mode == "write":
-                        raise ValueError("不允许写入会话目录之外的路径")
-                    access.grant(target, mode, persistent=False)
-                    continue
-                if request.non_interactive:
-                    raise ValueError("此任务尚未获得会话外文件授权，请在对话中先批准指定目录")
-                rid = str(uuid.uuid4())
-                reason = f"申请{'修改' if mode == 'write' else '读取'}「{target}」" + (f"：{arguments['reason']}" if arguments.get('reason') else "，它位于当前会话目录之外")
-                args = {"source": "container", "path": target, "mode": mode}
-                emit_safe('permission', request_id=rid, tool='RequestFileAccess', arguments=args, reason=reason)
-                waiting_for_user += 1
-                try:
-                    choice = await asyncio.to_thread(controller.decide, rid, 'RequestFileAccess', args)
-                finally:
-                    waiting_for_user -= 1
-                    last_activity = time.monotonic()
-                if choice not in {PermissionDecision.ALLOW, PermissionDecision.ALLOW_SESSION, PermissionDecision.ALLOW_ALWAYS}:
-                    access.deny(target, mode)
-                    raise ValueError(
-                        f"用户已拒绝访问「{target}」，请勿重复申请，改用本会话已有文件或向用户说明缺少该材料"
-                    )
-                access.grant(target, mode, persistent=choice != PermissionDecision.ALLOW)
-            short = name.split('__')[-1]
-            updated = dict(arguments)
-            if short == 'Bash':
+            if name == "Bash" and self.container_envelope:
+                updated = dict(arguments)
                 from pulla.container import file_guard
                 import base64
                 import json
@@ -336,14 +302,8 @@ class SdkRuntime:
                 command = str(arguments.get('command') or '')
                 updated['command'] = 'python3 -I -c ' + shlex.quote(code) + ' ' + shlex.quote(policy) + ' ' + shlex.quote(command)
                 guarded_commands[updated['command']] = command
-            else:
-                from pulla.accounts.file_access import PATH_KEYS, READ_TOOLS
-                if short in (READ_TOOLS | WRITE_TOOLS) - {'ReadWorkspaceFile', 'WriteWorkspaceFile', 'ListWorkspace'}:
-                    base_dir = access.resolve(updated['cwd']) if isinstance(updated.get('cwd'), str) and updated['cwd'].strip() else None
-                    for key in PATH_KEYS:
-                        if isinstance(updated.get(key), str):
-                            updated[key] = access.resolve(updated[key], base=base_dir)
-            return updated
+                return updated
+            return access.native_input(name, arguments)
 
         async def evaluate_tool(name: str, args_dict: dict, *, emit_denial: bool) -> tuple[str, str, dict | None]:
             nonlocal waiting_for_user, last_activity
@@ -463,8 +423,8 @@ class SdkRuntime:
                 return "allow", "用户已提交表单", interaction_updated_input(args_dict, form, values)
 
             try:
-                updated_file_input = await authorize_files(name, args_dict, eff_level=eff_level)
-            except ValueError as exc:
+                updated_file_input = account_input(name, args_dict)
+            except (ValueError, OSError, RuntimeError) as exc:
                 return "deny", str(exc), None
             decision = decide_tool(
                 name,
@@ -568,7 +528,7 @@ class SdkRuntime:
             "PreToolUse": [_matcher(pre_tool_hook, timeout=CONFIRMATION_WAIT_SECONDS + 10)],
             "PreCompact": [_matcher(pre_compact_hook)],
         }
-        mcp_servers = build_mcp_servers(request.tools, credential=self.credential, controller=controller)
+        mcp_servers = build_mcp_servers(request.tools, credential=self.credential, controller=controller, workspace=request.workspace)
         options = self._build_options(
             request,
             credential=self.credential,
@@ -612,7 +572,7 @@ class SdkRuntime:
         stopped = False
         failed = False
         failure_code = "internal"
-        stream_state = {"saw_delta": False}
+        stream_state = {}
         known_window = _known_context_window(self.credential)
         if known_window:
             stream_state["context_limit"] = known_window
@@ -725,15 +685,8 @@ class SdkRuntime:
                 stopped = True
             else:
                 failed = True
-                LOGGER.warning(
-                    "SDK turn failed for session %s: %s",
-                    request.session_id,
-                    redact(str(exc) or exc.__class__.__name__, self.credential),
-                )
-                failure_code = classify_failure(exc)
-                if allow_retry and not text_parts and not tool_trace and not stopped and failure_code == "session":
-                    return {"_retry_fresh": True}
-                emit_safe("error", message=failure_message(failure_code), code=failure_code)
+                failure_code = stream_state.get("failure_code") or classify_failure(exc)
+                LOGGER.warning("SDK turn failed for session %s: %s", request.session_id, failure_code)
         finally:
             with self._lock:
                 self._session_phase[request.session_id] = "closing"
@@ -754,7 +707,9 @@ class SdkRuntime:
         if not failed and not stopped and stream_state.get("failure_code"):
             failed = True
             failure_code = stream_state["failure_code"]
-            if allow_retry and not text_parts and not tool_trace and failure_code == "session":
+        if failed:
+            if (allow_retry and not tool_trace and not text_parts and not stream_state.get("visible")
+                    and (failure_code == "protocol" or (failure_code == "session" and request.sdk_session_id))):
                 return {"_retry_fresh": True}
             emit_safe("error", message=failure_message(failure_code), code=failure_code)
         for item in tool_trace:
@@ -765,7 +720,7 @@ class SdkRuntime:
         final = "\n\n".join(part for part in text_parts if part.strip()).strip()
         status = "done"
         visible = stream_state.get("visible", "").strip()
-        if visible and (stopped or failed or not final):
+        if visible and (stopped or failed or not final or stream_state.get("pending_text")):
             # Streaming deltas can arrive even when the provider never emits its final text block.
             final = visible
             if not stopped and not failed and not stream_state.get("result_received"):
@@ -783,10 +738,10 @@ class SdkRuntime:
             if stream_state.get("compacted"):
                 final = "已整理上下文。"
             else:
-                final = "这一步已经处理完了，请看看结果。" if tool_trace else USER_ERROR
-                if not tool_trace:
-                    status = "error"
-        reset_sdk = bool(failed and not tool_trace and not text_parts and failure_code in {"session", "internal"})
+                final = "未收到助手结论。请先查看工具返回，核实已发生的操作。" if tool_trace else USER_ERROR
+                status = "error"
+                failure_code = "interrupted"
+        reset_sdk = bool(failed and not tool_trace and not text_parts and failure_code in {"session", "internal", "protocol"})
         emit_safe(
             "done",
             text=final,
@@ -795,9 +750,10 @@ class SdkRuntime:
             runtime=self.name,
             sdk_session_id=None if reset_sdk else sdk_session_id,
         )
-        only_readonly_tools = all(
-            (item.get("name") or "").split("__")[-1] in _READONLY_TOOLS for item in tool_trace
-        )
+        readonly = {f"mcp__pulla__{tool.name}" for tool in request.tools
+                    if tool.readonly or tool.name in _PULLA_READONLY}
+        only_readonly_tools = all(item.get("name") in _NATIVE_READONLY or item.get("name") in readonly
+                                  for item in tool_trace)
         return {
             "text": final,
             "status": status,
@@ -812,7 +768,7 @@ class SdkRuntime:
             "model_requests": len(stream_state.get("_req_usage") or {}) or None,
             "compacted": stream_state.get("compacted"),
             "tasks": list(native.tasks.values()),
-            "error_code": failure_code if failed else None,
+            "error_code": failure_code if status == "error" else None,
             "retry_safe": failed and only_readonly_tools and not text_parts and not stream_state.get("visible"),
             "stop_reason": stream_state.get("stop_reason"),
         }
@@ -913,8 +869,8 @@ def _extract_result_text(value) -> str:
 def _strip_host_paths(text: str) -> str:
     import re as _re
 
-    text = _re.sub(r"/(?:Users|home|var|private|tmp)/[^\s\"'<>]*?/sessions/[a-f0-9-]+/", "", text)
-    text = _re.sub(r"/(?:Users|home|var|private|tmp)/[^\s\"'<>]*?/shared/", "共享资料库/", text)
+    text = _re.sub(r"(?<![\w./:=-])/(?:Users|home|var|private|tmp)/[^\s\"'<>]*?/sessions/[a-f0-9-]+/", "", text)
+    text = _re.sub(r"(?<![\w./:=-])/(?:Users|home|var|private|tmp)/[^\s\"'<>]*?/shared/", "共享资料库/", text)
     return text
 
 
@@ -931,12 +887,23 @@ def _summarize_tool_output(name: str, value, *, ok: bool = True) -> str:
             parsed = json.loads(raw)
         except Exception:
             parsed = None
-    short = name.split("__")[-1] if name else ""
+    short = (name or "").removeprefix("mcp__pulla__")
     if isinstance(parsed, dict):
-        if parsed.get("error"):
-            return _strip_host_paths(str(parsed["error"]))[:240]
-        if parsed.get("rejected"):
-            return _strip_host_paths(str(parsed.get("message") or parsed.get("reason") or "交付未通过校验"))[:240]
+        if not ok:
+            return _strip_host_paths(str(parsed.get("message") or parsed.get("error") or raw))[:240]
+        if short in TOOL_SPECS and parsed.get("rejected") is True:
+            return _strip_host_paths(str(parsed.get("message") or parsed.get("error") or "未采纳"))[:240]
+        if short in {"CaptureWorkSlot", "PrepareWorkAction", "ReconcileWorkEffect", "RefreshWorkSnapshot",
+                     "ProbeConnector", "TestConnectorCapability"}:
+            if parsed.get("frozen"):
+                return "外部写入未收到回执，待核对"
+            if short == "PrepareWorkAction" and (parsed.get("token") or parsed.get("preview")):
+                return "已生成写回变更预览，等待本人确认执行"
+            receipt = parsed["receipt"] if isinstance(parsed.get("receipt"), dict) else parsed
+            if receipt.get("transport_status") == "received" or "http_status" in receipt:
+                status = receipt.get("http_status")
+                return "已收到返回" + (f" · HTTP {status}" if status is not None else "")
+            return "已更新调用记录"
         if short == "SearchWorkLedger":
             items = parsed.get("items") or []
             mine = parsed.get("scope") == "mine"
@@ -966,12 +933,6 @@ def _summarize_tool_output(name: str, value, *, ok: bool = True) -> str:
         if short == "PutWorkSlot":
             step = parsed.get("step") or parsed.get("label") or ""
             return f"已提交交付原件{('：' + str(step)) if step else ''}"
-        if short == "PrepareWorkAction":
-            if parsed.get("frozen"):
-                return "已发起外部写入，回执待对账"
-            if not parsed.get("token") and parsed.get("order_id"):
-                return "已自动执行外部写入"
-            return "已生成写回变更预览，等待本人确认执行"
         if short == "ReadWork":
             nxt = parsed.get("next") or ""
             return f"已读取工单状态{('：' + str(nxt)[:80]) if nxt else ''}"
@@ -1014,22 +975,13 @@ def _summarize_tool_output(name: str, value, *, ok: bool = True) -> str:
             if parsed.get("tool"):
                 return f"已查看 MCP 工具「{src_name}.{parsed['tool'].get('name', '')}」参数定义"
             return f"已检索 MCP 源「{src_name}」（命中 {parsed.get('matched_count', len(parsed.get('tools') or []))} / {parsed.get('tool_count', 0)} 个工具）"
-        if short == "ProbeConnector":
-            mode = parsed.get("mode") or "http"
-            return f"测试环境只读探针成功（{mode}）" if parsed.get("ok") else _strip_host_paths(str(parsed.get("error") or "探针未通过"))[:240]
         if short == "SaveConnectorCapability":
             cap_label = parsed.get("title") or parsed.get("name") or "连接器能力"
             return f"已保存连接器能力「{cap_label}」"
         if short == "BatchSaveConnectorCapabilities":
             return f"已批量保存 {parsed.get('saved_count', 0)} 项能力" + (f"（{parsed.get('failed_count')} 项失败）" if parsed.get("failed_count") else "")
-        if short == "TestConnectorCapability":
-            return "连接器能力试跑通过" if parsed.get("ok") else _strip_host_paths(str(parsed.get("error") or "试跑未通过"))[:240]
         if short == "BindConnectorCapability":
             return "已将企业连接器能力绑定到模板步骤"
-        if parsed.get("message"):
-            return _strip_host_paths(str(parsed["message"]))[:240]
-        if parsed.get("path"):
-            return f"文件：{_strip_host_paths(str(parsed['path']))}"
     cleaned = _strip_host_paths(raw)
     return cleaned if len(cleaned) <= 280 else cleaned[:280] + "…"
 
@@ -1081,32 +1033,8 @@ def _session_id_of(message) -> str | None:
     return None
 
 
-def _drop_preamble(emit, state, text_parts: list[str]) -> None:
-    """Before a tool call, fold away a short "I'll check ..." preamble.
-
-    The user only sees the answer, not the model narrating its next step.
-    A longer segment is a real answer and stays.
-    """
-    visible = state.get("visible") or ""
-    start = min(state.get("segment_start", 0), len(visible))
-    parts_start = min(state.get("parts_start", 0), len(text_parts))
-    segment = visible[start:]
-    if not segment.strip() and parts_start >= len(text_parts):
-        return
-    if is_process_narration(segment) and all(is_process_narration(p) for p in text_parts[parts_start:]):
-        kept = visible[:start].rstrip()
-        dropped = state.setdefault("dropped", [])
-        dropped.extend(part.strip() for part in text_parts[parts_start:])
-        dropped.append(segment.strip())
-        del text_parts[parts_start:]
-        if kept != visible:
-            emit("text", text=kept)
-            state["visible"] = kept
-            state["partial"] = kept
-        if not kept:
-            state.pop("_break", None)
-    state["segment_start"] = len(state.get("visible") or "")
-    state["parts_start"] = len(text_parts)
+# CLI synthetic API errors can contain the entire rejected messages payload.
+_CLI_422 = re.compile(r"^API Error:\s*422\b", re.I)
 
 
 def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, credential, state=None):
@@ -1117,6 +1045,8 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
         event = getattr(message, "event", None) or (message.get("event") if isinstance(message, dict) else None)
         if isinstance(event, dict):
             if event.get("type") == "message_start":
+                # A new provider message restarts block indexes even if a snapshot was missing.
+                text_parts.extend(state.pop("pending_text", {}).values())
                 state["_stream_start"] = time.monotonic()
             elif event.get("type") == "message_stop" and "_stream_start" in state:
                 ms = round((time.monotonic() - state.pop("_stream_start")) * 1000)
@@ -1129,12 +1059,19 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
                 emit("thinking", active=True)
             return
         delta = _delta_text(event)
-        if delta:
+        if delta and state.get("failure_code") != "protocol":
             state["in_thinking"] = False
-            if state.pop("_break", False) and state.get("visible"):
-                _emit_visible_text(emit, state, "\n\n" + delta, credential)
-            else:
-                _emit_visible_text(emit, state, delta, credential)
+            index = event.get("index", 0) if isinstance(event, dict) else getattr(event, "index", 0)
+            # The CLI can also stream its synthetic error. Hold only a possible prefix.
+            if index not in state.get("pending_text", {}):
+                delta = state.pop("cli_prefix", "") + delta
+                if _CLI_422.match(delta):
+                    state["failure_code"] = "protocol"
+                    return
+                if "api error: 422".startswith(delta.lower()):
+                    state["cli_prefix"] = delta
+                    return
+            update_text(emit, state, text_parts, delta=redact(delta, credential), index=index)
         return
     content = getattr(message, "content", None)
     if content is None and isinstance(message, dict):
@@ -1186,14 +1123,15 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
             if btype in {"text", "TextBlock", None} and (getattr(block, "text", None) or (isinstance(block, dict) and block.get("text"))):
                 state["in_thinking"] = False
                 text = getattr(block, "text", None) or block.get("text")
+                state.pop("cli_prefix", None)
+                sdk_error = message.get("error") if isinstance(message, dict) else getattr(message, "error", None)
+                if _CLI_422.match(text) or sdk_error:
+                    state["failure_code"] = classify_failure(text) if not sdk_error else classify_failure(f"{sdk_error} {text}")
+                    continue
                 text = redact(text, credential)
-                text_parts.append(text)
-                # A complete block is a snapshot of the same paragraph;
-                # merge so a second copy is never appended.
-                _emit_visible_text(emit, state, text, credential)
+                update_text(emit, state, text_parts, complete=text)
             elif btype in {"tool_use", "ToolUseBlock"} or getattr(block, "name", None):
                 state["in_thinking"] = False
-                _drop_preamble(emit, state, text_parts)
                 name = getattr(block, "name", None) or (block.get("name") if isinstance(block, dict) else "")
                 arguments = getattr(block, "input", None) or (block.get("input") if isinstance(block, dict) else {})
                 block_id = getattr(block, "id", None) or (block.get("id") if isinstance(block, dict) else None)
@@ -1208,9 +1146,6 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
                 }
                 tool_trace.append(item)
                 emit("tool", name=name, arguments=_public_args(arguments or {}, name), ok=True, phase="start", index=len(tool_trace) - 1)
-        # A later assistant message should start on a new paragraph.
-        # Keep visible/partial so a trailing snapshot cannot rewind the prefix.
-        state["_break"] = True
         return
     if typ in {"UserMessage", "user"}:
         for block in _blocks(content):
@@ -1232,18 +1167,11 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
                         if tool_trace[idx].get("_id") == tool_use_id:
                             target_idx = idx
                             break
-                if target_idx is None and tool_trace:
-                    for idx in range(len(tool_trace) - 1, -1, -1):
-                        if tool_trace[idx].get("output") is None:
-                            target_idx = idx
-                            break
-                    if target_idx is None:
-                        target_idx = len(tool_trace) - 1
+                if not tool_use_id:
+                    outstanding = [i for i, item in enumerate(tool_trace) if item.get("output") is None]
+                    if len(outstanding) == 1:
+                        target_idx = outstanding[0]
                 safe_out = _safe_output(output, credential)
-                if ok:
-                    raw_out = _extract_result_text(safe_out)
-                    if raw_out.startswith("{") and '"rejected": true' in raw_out.lower():
-                        ok = False
                 if target_idx is not None:
                     entry = tool_trace[target_idx]
                     name = entry.get("name") or ""
@@ -1257,7 +1185,11 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
                         duration = int((time.monotonic() - started) * 1000)
                         entry["duration_ms"] = duration
                 else:
+                    # Keep an orphan result separate, including in the streamed tool index.
                     readable = _summarize_tool_output(name, safe_out, ok=ok)
+                    target_idx = len(tool_trace)
+                    tool_trace.append({"_id": tool_use_id, "name": "", "arguments": {}, "ok": ok, "output": readable,
+                                       "error": None if ok else readable[:200]})
                 emit(
                     "tool",
                     name=name,
@@ -1265,7 +1197,7 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
                     output=readable,
                     phase="end",
                     duration_ms=duration,
-                    index=target_idx if target_idx is not None else len(tool_trace) - 1,
+                    index=target_idx,
                 )
         return
     if typ in {"ResultMessage", "result"}:
@@ -1300,13 +1232,16 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
         result_text = getattr(message, "result", None) or getattr(message, "error", None) or (message.get("result") if isinstance(message, dict) else None)
         errors = getattr(message, "errors", None) or (message.get("errors") if isinstance(message, dict) else None)
         blob = " ".join(str(part) for part in (subtype, result_text, errors) if part)
-        if is_error or str(subtype).lower() in {"error", "authentication_error", "auth_error"}:
+        if (is_error or str(subtype).lower() in {"error", "authentication_error", "auth_error"}
+                or (isinstance(result_text, str) and _CLI_422.match(result_text))):
             # Do not show raw provider text; classify and let the turn end as a failure.
-            state["failure_code"] = classify_failure(blob) if blob.strip() else "internal"
+            code = classify_failure(blob)
+            if code != "internal" or not state.get("failure_code"):
+                state["failure_code"] = code
             return
-        if isinstance(result_text, str) and result_text and not text_parts:
-            if result_text.strip() not in (state.get("dropped") or []):
-                text_parts.append(redact(result_text, credential))
+        if isinstance(result_text, str) and result_text and not text_parts and not state.get("failure_code"):
+            state.pop("pending_text", None)
+            update_text(emit, state, text_parts, complete=redact(result_text, credential))
         return
     if typ in {"SystemMessage", "system"}:
         data = getattr(message, "data", None) or (message.get("data") if isinstance(message, dict) else None)

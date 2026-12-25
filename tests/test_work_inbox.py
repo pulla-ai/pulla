@@ -1,4 +1,5 @@
 """End-to-end checks for the employee-facing work inbox and recovery paths."""
+from receipt_support import adopt
 import threading
 import time
 
@@ -48,7 +49,9 @@ def test_batch_independent_cards_rejection_retry_and_private_lookup(tmp_path, ba
     assert not (set(row) & {"messages", "files", "dialogue", "evidence", "scope"})
     assert not sessions.get("alice", other)["work_id"]
     assert not b.card("bob", _session(bob), "SearchWorkLedger", query)["items"]
-    assert not b.card("alice", other, "SearchWorkLedger", {"query": "DZ-4683"})["items"]
+    active, = b.card("alice", other, "SearchWorkLedger", {"query": "DZ-4683"})["items"]
+    assert active["status"] == "in_progress" and active["order_id"] == row["order_id"]
+    assert not b.card("alice", other, "SearchWorkLedger", {"query": "DZ-4683", "status": "goal_met"})["items"]
     b.select_opening("alice", sid, ids[0])
     assert sessions.get("alice", sid)["work_id"] == row["order_id"]
     b.delete_order("alice", row["kind"], row["order_id"])
@@ -395,9 +398,9 @@ def test_queue_summary_reflects_live_order_stages(tmp_path, backend, monkeypatch
     # 5. Opened order done (archived)
     c_done = _draft(b, sid, 104)
 
-    o_deliv = b.open("alice", sid, c_deliv["id"])
-    o_wait = b.open("alice", sid, c_wait["id"])
-    o_done = b.open("alice", sid, c_done["id"])
+    o_deliv = adopt(app.state.work, "alice", b.open("alice", sid, c_deliv["id"]))
+    o_wait = adopt(app.state.work, "alice", b.open("alice", sid, c_wait["id"]))
+    o_done = adopt(app.state.work, "alice", b.open("alice", sid, c_done["id"]))
 
     # Prepare action preview on o_wait -> waiting_confirm
     app.state.work.put("alice", "issue_triage", o_wait["order_id"], "evidence", uploads={"evidence.txt": b"e"})
@@ -435,7 +438,7 @@ def test_continue_button_pins_order_revision_step_and_request(tmp_path, backend,
     board = sessions.workbench
     sid = _session(alice)
     a, b = [_draft(board, sid, x) for x in (671, 672)]
-    first = board.open("alice", sid, a["id"])
+    first = adopt(app.state.work, "alice", board.open("alice", sid, a["id"]))
     second = board.open("alice", sid, b["id"])
     calls = []
 
@@ -669,3 +672,59 @@ def test_runtime_mode_enterprise_search_offset_and_job_error_semantics(tmp_path,
     job2 = jobs2.create("alice", {"title": "单次失败不重跑", "prompt": "测试", "schedule": "every 1h"})
     run2 = jobs2.run_one("alice", job2["id"])
     assert calls == 1 and run2["status"] == "error" and "internal type bug" in (run2["error"] or "")
+
+
+def test_switch_order_rotates_cli_and_enterprise_search_respects_scope(tmp_path, monkeypatch):
+    app, _, alice, _, _ = _setup(tmp_path)
+    sessions = app.state.harness.sessions
+    board = sessions.workbench
+    sid = _session(alice)
+    store = sessions.store
+    store.set_sdk_session("alice", sid, "before-preview")
+    store.record_turn("alice", sid, "select-template")
+    cards = [_draft(board, sid, i) for i in [9031, 9032]]
+    assert not store.get("alice", sid)["sdk_session_id"]
+    assert store.finish_turn("select-template", "done", session_update=({}, "sdk", "stale", None, False))
+    assert not store.get("alice", sid)["sdk_session_id"]
+    for card in cards:
+        store.set_sdk_session("alice", sid, "pre-open")
+        board.open("alice", sid, card["id"])
+        assert store.get("alice", sid)["sdk_session_id"] is None
+    store.set_sdk_session("alice", sid, "second")
+    board.select_opening("alice", sid, cards[0]["id"])
+    one = store.get("alice", sid)
+    assert one["work_id"] and not one["sdk_session_id"]
+    store.set_sdk_session("alice", sid, "first")
+    sessions.unbind_work("alice", sid)
+    assert not store.get("alice", sid)["sdk_session_id"]
+    store.set_sdk_session("alice", sid, "unbound")
+    sessions.bind_work("alice", sid, one["work_kind"], one["work_id"])
+    assert not store.get("alice", sid)["sdk_session_id"]
+    ledger = board.ledger
+    args = dict(scope="enterprise", q="INC-9031")
+    hit, = ledger.search("bob", **args)["items"]
+    assert hit["order_id"] == one["work_id"] and hit["status"] == "in_progress"
+    assert not hit["can_write"] and "origin_session_id" not in hit
+    assert ledger.search("bob", **args, status="active")["total"] == 1
+    assert not ledger.search("bob", **args, status="goal_met")["items"]
+    monkeypatch.setattr(type(ledger.access), "template_scope", lambda *_: {})
+    assert not ledger.search("bob", **args)["total"]
+
+
+def test_stopped_message_keeps_completed_tool_calls_in_original_order(tmp_path):
+    app, _, alice, _, _ = _setup(tmp_path)
+    store, sid = app.state.harness.sessions.store, _session(alice)
+    store.record_turn("alice", sid, "stop-trace")
+    for i in range(3):
+        store.append_event("stop-trace", "tool", {"index": i, "phase": "start", "name": "Bash",
+                                               "arguments": {"command": str(i), "token": "hidden"}})
+    for i in (1, 0):
+        store.append_event("stop-trace", "tool", {"index": i, "phase": "end", "ok": i == 0,
+                                               "output": str(i), "duration_ms": 20})
+    store.append_event("stop-trace", "text_delta", {"text": "进行中"})
+    assert store.finish_turn("stop-trace", "stopped", preserve_stream=True)
+    saved = store.get("alice", sid)["messages"][-1]["body"]
+    assert saved["status"] == "stopped" and saved["text"] == "进行中"
+    assert [t["arguments"] for t in saved["tool_trace"]] == [{"command": "0"}, {"command": "1"}]
+    assert [t["ok"] for t in saved["tool_trace"]] == [True, False]
+    assert saved["tool_trace"] == store.get_turn("alice", sid, "stop-trace")["result"]["tool_trace"]

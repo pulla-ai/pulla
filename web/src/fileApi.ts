@@ -12,7 +12,6 @@ export type FileContext = {
 };
 export type FileListing = { path: string; parent: string; files: FileEntry[]; total: number; next_offset: number | null; truncated: boolean; readonly: boolean };
 export type Preview = Omit<FileEntry, 'kind'> & { kind: string; text?: string; binary?: boolean; rows?: string[][]; sheets?: string[]; sheet?: string; truncated?: boolean; next_offset?: number | null; editable?: boolean };
-export type Grant = { key: string; path: string; mode: string };
 export type TrashEntry = { id: string; name: string; path: string; deleted_at: number };
 
 function query(values: Record<string, string | number | boolean | undefined>) {
@@ -26,9 +25,6 @@ export const fileApi = {
   preview: (path: string, options: Record<string, string | number> = {}) => request<Preview>('/api/filesystem/preview?' + query({ path, ...options })),
   operate: <T = FileEntry>(op: string, args: Record<string, unknown>) => request<T>('/api/filesystem/operation', { method: 'POST', body: JSON.stringify({ op, ...args }) }),
   trash: () => request<{ items: TrashEntry[] }>('/api/filesystem/trash'),
-  grants: (sid: string) => request<{ grants: Grant[] }>(`/api/filesystem/permissions/${encodeURIComponent(sid)}`),
-  revoke: (sid: string, key: string) => request(`/api/filesystem/permissions/${encodeURIComponent(sid)}`, { method: 'DELETE', body: JSON.stringify({ key }) }),
-  reference: (sid: string, path: string) => request(`/api/filesystem/permissions/${encodeURIComponent(sid)}`, { method: 'POST', body: JSON.stringify({ path }) }),
   url: (paths: string[], inline = false) => {
     const q = new URLSearchParams(); paths.forEach(path => q.append('path', path));
     if (inline) q.set('inline', '1');

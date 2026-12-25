@@ -163,7 +163,7 @@ class McpService:
 
     def register_connector_source(self, actor: str, payload: dict, *, directory=None, sync=True) -> dict:
         from urllib.parse import urlsplit
-        from pulla.work.connector_policy import SECRET_KEY, reject_literals, transport_url
+        from pulla.work.connector_policy import AUTH_FIELD, AUTH_HEADER, reject_literals, transport_url
         from pulla.work.connector_slots import slot_key
 
         self.access.require_connector_admin(actor)
@@ -192,7 +192,7 @@ class McpService:
                                                for k, v in headers.items()):
             raise ValueError("Headers 应为字符串键值对")
         reject_literals(headers, in_headers=True)
-        if any(k.lower() in reserved or SECRET_KEY.search(k) for k in headers):
+        if any(k.lower() in reserved or AUTH_HEADER.fullmatch(k) for k in headers):
             raise ValueError("不可覆盖连接级请求头")
         cfg_new["headers"] = headers
         for field in service["auth_schema"]:
@@ -224,7 +224,7 @@ class McpService:
             command, args = cfg_new["command"], cfg_new["args"]
             if not isinstance(command, str) or not all(isinstance(arg, str) for arg in args):
                 raise ValueError("请填写命令名和参数列表")
-            if any(SECRET_KEY.search(arg.split("=", 1)[0].lstrip("-")) for arg in args if arg.startswith("-")):
+            if any(AUTH_FIELD.fullmatch(arg.split("=", 1)[0].lstrip("-")) for arg in args if arg.startswith("-")):
                 raise ValueError("stdio 命令参数不能携带凭证")
             reject_literals([command, *args])
         same_target = prev.get("transport") == service["transport"] and target == previous.get("url") and (
@@ -613,7 +613,11 @@ class McpService:
             raise McpError("工具权限已更新，请刷新本轮可用工具")
         if live_tool.get("seal_for_work"):
             raise McpError("此工具已封印，仅由工单执行")
-        return connections[service].call(tool, arguments or {})
+        from pulla.network import HttpReply
+        result = connections[service].call(tool, arguments or {})
+        if isinstance(result, HttpReply):
+            return result.raw if getattr(result, "rpc_result", False) else result.as_dict()
+        return result
 
     def close_freeze(self, frozen: dict):
         for connection in (frozen.get("_connections") or {}).values():

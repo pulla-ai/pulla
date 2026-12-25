@@ -13,6 +13,38 @@ from pulla.work.errors import Conflict, Missing
 from pulla.work.hashing import fingerprint, pack
 from pulla.work.sealed_runner import SealedHandler
 from pulla.templates.schema import draft_issues, sub_order_audit
+from pulla.templates.store import now
+
+
+def trial_passed(spec, result, diagnostics):
+    """Trial eligibility uses the transport and MCP envelope, never vendor data."""
+    status = diagnostics.get("http_status")
+    if diagnostics.get("transport_status") != "received" or diagnostics.get("truncated"):
+        return False
+    if status is not None and not 200 <= status < 300:
+        return False
+    if spec["driver"] != "mcp_sealed":
+        return True
+    if diagnostics.get("mcp_envelope_ok") is False:
+        return False
+    raw = result["receipt"] if spec["kind"] == "action" else result
+    return not (isinstance(raw, dict) and (raw.get("isError") is True
+                or (raw.get("jsonrpc") == "2.0" and "error" in raw)))
+
+
+def readiness_summary(issues):
+    grouped = {}
+    for issue in issues:
+        system = issue.get("system") or issue["handler"]
+        key = (issue.get("connector_id") or system, issue["code"])
+        entry = grouped.setdefault(key, {"system": system, "code": issue["code"],
+                                         "connector_id": issue.get("connector_id"), "references": set()})
+        entry["references"].add(issue.get("reference") or issue["handler"])
+    result = []
+    for entry in grouped.values():
+        entry["count"] = len(entry.pop("references"))
+        result.append(entry)
+    return result
 
 
 class Forge:
@@ -144,17 +176,42 @@ class Forge:
             raise ValueError("请先保存封印配置")
         snapshots = self.snapshots(spec)
         requests = [] if requests is None else requests
-        result = self.run_sample(self.output_spec(body, name, spec), sample, snapshots, request_log=requests, actor=actor)
+        diagnostics = {}
         digest = self.test_digest(body, name, spec, snapshots)
+        try:
+            result = self.run_sample(self.output_spec(body, name, spec), sample, snapshots,
+                                     request_log=requests, diagnostics=diagnostics, actor=actor)
+        except (Conflict, ValueError):
+            self._record_trial(tid, name, spec, snapshots, digest, passed=False)
+            raise
+        passed = trial_passed(spec, result, diagnostics)
+        if not self._record_trial(tid, name, spec, snapshots, digest, passed=passed, result=result):
+            raise Conflict("处理器已更新，请重新测试")
+        return {"name": name, "sha256": digest, "passed": passed, "result": result, "request_preview": requests, **diagnostics}
+
+    def _record_trial(self, tid, name, spec, snapshots, digest, *, passed, result=None):
         with self.store.tx() as db:
             current_body = self.store.current_draft(db, tid)["body"]
             current = (current_body.get("forged_handlers") or {}).get(name)
             if not current or self.test_digest(current_body, name, current, self.snapshots(current)) != digest:
-                raise Conflict("处理器已更新，请重新测试")
-            db.execute(
-                "INSERT INTO handler_test(template_id,name,digest,receipt) VALUES(?,?,?,?) ON CONFLICT(template_id,name,digest) DO UPDATE SET receipt=excluded.receipt", (tid, name, digest, pack(result))
-            )
-        return {"name": name, "sha256": digest, "result": result, "request_preview": requests}
+                return False
+            if passed:
+                db.execute(
+                    "INSERT INTO handler_test(template_id,name,digest,receipt) VALUES(?,?,?,?) "
+                    "ON CONFLICT(template_id,name,digest) DO UPDATE SET receipt=excluded.receipt",
+                    (tid, name, digest, pack(result)),
+                )
+                db.execute("DELETE FROM handler_trial_failure WHERE template_id=? AND name=? AND digest=?",
+                           (tid, name, digest))
+            else:
+                # Invalidate both digest formats accepted by audit, including a prior successful run.
+                db.execute("DELETE FROM handler_test WHERE template_id=? AND name=? AND digest IN (?,?)",
+                           (tid, name, digest, fingerprint([spec, snapshots])))
+                if spec.get("connector_tool"):
+                    db.execute("INSERT INTO handler_trial_failure VALUES(?,?,?,?) "
+                               "ON CONFLICT(template_id,name,digest) DO UPDATE SET failed_at=excluded.failed_at",
+                               (tid, name, digest, now()))
+        return True
 
     def run_sample(self, spec, sample, snapshots, *, request_log=None, diagnostics=None, actor=""):
         handler = self._handler(
@@ -197,59 +254,57 @@ class Forge:
                 }
         slots_doc = {}
         for sid, val in (sample.get("slots") or {}).items():
-            if isinstance(val, dict) and ("data" in val or "files" in val):
+            if isinstance(val, dict) and ("data" in val or "files" in val or
+                                          ("receipt_ids" in val and sid in (sample.get("receipts") or {}))):
                 slots_doc[sid] = val
             elif isinstance(val, dict):
                 slots_doc[sid] = {"data": val, "files": []}
-        doc = {"owner": actor, "scope": sample.get("scope", {}), "slots": slots_doc, "revision": 1}
+        doc = {"owner": actor, "scope": sample.get("scope", {}), "slots": slots_doc, "revision": 1,
+               "receipts": sample.get("receipts", {})}
         if spec["driver"] == "demo_finance":
             doc["order_id"] = "sample-" + uuid4().hex
-        def summary(receipt, *, complete=True):
-            from pulla.work import connector_files
-            if "_files" not in receipt:
-                return receipt
-            files = connector_files.collect_files(receipt)
-            if files and complete:
-                step, expected = handler._output()
-                connector_files.json_names(expected, files, step)
-            return connector_files.slim_receipt(receipt, files)
+        def original(reply):
+            if diagnostics is not None:
+                diagnostics.update(transport_status="received", http_status=getattr(reply, "http_status", None))
+                if spec["driver"] == "mcp_sealed" and diagnostics["http_status"] is not None:
+                    diagnostics["mcp_envelope_ok"] = getattr(reply, "source", None) == "mcp_sealed"
+                if getattr(reply, "truncated", False):
+                    diagnostics.update(truncated=True, stored_bytes=len(reply.body))
+                if getattr(reply, "binary", False):
+                    diagnostics["raw_encoding"] = "base64"
+            return getattr(reply, "raw", reply)
 
         with handler.blob_context(None, inline_files):
             if spec["kind"] == "capture":
                 result = handler.capture(doc, sample.get("proposal"))
-                if not result:
-                    raise Conflict("读回结果为空")
-                result = summary(result)
+                result = original(result)
             else:
                 preview = handler.prepare(doc, sample.get("proposal", {}))
                 request = str(uuid4())
                 try:
+                    if diagnostics is not None:
+                        diagnostics["request_id"] = request
                     dispatch = handler.execute(doc, preview, request)
-                    skip_reconcile = bool(handler.spec.get("sync_receipt")) or (
-                        spec["driver"] == "mcp_sealed" and not spec.get("reconcile")
-                    )
-                    receipt = dispatch if skip_reconcile else handler.reconcile(doc, request)
                 except (Conflict, ValueError) as exc:
                     msg = str(exc)
                     if request not in msg:
                         msg = f"{msg}（request_id={request}，可凭此单号做只读核对）"
                     raise type(exc)(msg) from exc
-                if dispatch.status == "failed" or receipt.status != "done":
-                    snippet = json.dumps(summary(receipt.data or dispatch.data or {}, complete=False), ensure_ascii=False)[:320]
-                    raise Conflict(
-                        f"测试动作未获得成功回执（request_id={request}，"
-                        f"execute={dispatch.status}，reconcile={receipt.status}）：{snippet}"
-                    )
-                result = {"request_id": request, "preview": preview, "receipt": summary(receipt.data)}
+                if not dispatch.has_response:
+                    raise Conflict(f"测试请求未收到返回（request_id={request}）")
+                result = {"request_id": request, "preview": preview, "receipt": original(dispatch.data)}
         return result
 
     def audit(self, db, tid, body, *, seal=False, published=None):
         registry = self.registry(body, "test")
-        issues = draft_issues(body, registry)
         nested_issues, warnings = sub_order_audit(body, published)
+        issues = draft_issues(body, registry, warnings=warnings)
         issues.extend(nested_issues)
         from pulla.templates.connectors import Connectors, compile_spec
-        verified = set()
+        verified = {}
+        failed = {(r[0], r[1]): r[2] for r in db.execute(
+            "SELECT name,digest,failed_at FROM handler_trial_failure WHERE template_id=?", (tid,))}
+        references = {}
         prod_issues = []
         connector_names = {}
         capability_titles = {}
@@ -261,6 +316,8 @@ class Forge:
                 hname = cap.get("handler")
                 if not reference:
                     continue
+                if hname:
+                    references[hname] = reference
                 tool = None
                 try:
                     tool = self.store.get_library_tool(db, reference)
@@ -279,14 +336,11 @@ class Forge:
                     phases = ["capture"] if latest["kind"] == "capture" else (
                         ["execute"] if latest.get("sync_receipt") else ["execute", "reconcile"])
                     if latest["driver"] == "http_declarative" and any(not latest.get("prod", {}).get(p) for p in phases):
-                        prod_issues.append({"code":"prod_address","connector_id":system["id"],"message":system["name"] + " 尚未配置生产地址"})
+                        prod_issues.append({"code":"prod_address","connector_id":system["id"],"system": system["name"], "reference": reference, "handler": hname, "message":system["name"] + " 尚未配置生产地址"})
                     if seal and hname:
                         body["forged_handlers"][hname] = latest
-                    expected_json = any(all(p.lower().endswith(".json") for p in alternatives(group))
-                                        for group in slot.get("expected_files", []) if isinstance(group, str))
-                    checked_json = tool["default_output_file"].lower().endswith(".json")
-                    if self.verified_connector(tool) and (not expected_json or checked_json) and hname:
-                        verified.add(hname)
+                    if hname and self.verified_connector(tool):
+                        verified[hname] = tool["verified_at"]
                 except (ValueError, Missing) as exc:
                     issues.append({"code": "connector", "connector_id": tool["connector_id"] if tool and reference in connector_names else None, "handler": hname, "message": f"{slot.get('label') or reference} · {exc}"})
         manifest = {}
@@ -297,7 +351,7 @@ class Forge:
                 body.setdefault("sealed_services", {})[name] = snapshots
             digest = fingerprint([spec, snapshots])
             test_digest = self.test_digest(body, name, spec, snapshots)
-            tested = name in verified or db.execute(
+            tested = verified.get(name, "") > failed.get((name, test_digest), "") or db.execute(
                 "SELECT 1 FROM handler_test WHERE template_id=? AND name=? AND digest IN (?,?)",
                 (tid, name, test_digest, digest)
             ).fetchone()
@@ -337,6 +391,7 @@ class Forge:
                 bound_tool = (body.get("forged_handlers") or {}).get(name, {}).get("connector_tool")
                 if bound_tool in connector_names:
                     issue["connector_id"] = self.store.get_library_tool(db, bound_tool)["connector_id"]
+                    issue.update(system=connector_names[bound_tool], reference=bound_tool)
                 prod_issues.append(issue)
 
         checked = []
@@ -370,6 +425,10 @@ class Forge:
         for slot, ready in credential_slots.items():
             if not ready["test"]:
                 issues.append({"code":"test_credential", "slot":slot, "message":f"尚未配置测试环境凭证槽「{slot}」"})
+        for issue in issues + prod_issues:
+            if ref := references.get(issue.get("handler")):
+                issue.update(reference=ref, system=connector_names.get(ref, ref.split(".", 1)[0]),
+                             capability_title=capability_titles.get(ref) or ref)
         test_ready = all(v["test"] for v in credential_slots.values())
         prod_ready = not prod_issues
         return {
@@ -379,6 +438,7 @@ class Forge:
             "issues": issues,
             "warnings": warnings,
             "prod_issues": prod_issues,
+            "runtime_readiness": readiness_summary(prod_issues),
             "handlers": manifest,
             "credential_slots": credential_slots,
             "checked_routes": checked,

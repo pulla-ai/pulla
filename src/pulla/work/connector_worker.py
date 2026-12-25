@@ -65,14 +65,14 @@ def run():
         def call_mcp(self, service, tool, arguments=None):
             return rpc("call_mcp", service=service, tool=tool, arguments=arguments or {})
 
-        def slot_data(self, slot):
-            return rpc("slot_data", slot=slot)
+        def slot_data(self, slot, handler=None):
+            return rpc("slot_data", slot=slot, handler=handler)
 
         def slot_files(self, slot):
             return rpc("slot_files", slot=slot)["files"]
 
-        def read_slot_file(self, slot, filename):
-            return rpc("read_slot_file", slot=slot, filename=filename)
+        def read_slot_file(self, slot, filename, handler=None):
+            return rpc("read_slot_file", slot=slot, filename=filename, handler=handler)
 
     init = json.loads(sys.stdin.readline())
     try:

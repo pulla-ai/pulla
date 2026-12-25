@@ -17,7 +17,7 @@ from pulla import blobs
 from pulla.persist import table_columns
 from pulla.work import archive, connector_files, line, preview, view as policy
 from pulla.work.outcome import archive_label
-from pulla.work.errors import Conflict, OpeningConfirmationRequired
+from pulla.work.errors import Conflict, OpeningConfirmationRequired, ModifiedReceipt, NotDispatched, StaleReceipt
 from pulla.work.hashing import fingerprint, pack
 from pulla.work.file_contract import describe_files, require_files, missing_files as _missing_expected_files
 from pulla.work.pack import ActionResult, BusinessPack
@@ -103,6 +103,10 @@ class Store(RecordStore):
         detached = self.detach_sub_orders(doc, dict.fromkeys(affected))
         if detached:
             detail = {**detail, "detached_sub_orders": [*detail.get("detached_sub_orders", []), *detached]}
+        for step, receipts in doc.get("receipts", {}).items():
+            selected = set(doc["slots"].get(step, {}).get("receipt_ids", ()))
+            for receipt in receipts:
+                receipt["adopted"] = receipt["receipt_id"] in selected
         super().save(db, doc, kind, detail)
         index_order(db, doc, self.pack_for(doc), now())
 
@@ -137,7 +141,8 @@ class Store(RecordStore):
 
     @staticmethod
     def prior_executions(doc, step):
-        completed = [h for h in doc["history"] if h.get("step") == step and h.get("completed")]
+        completed = list({h.get("completed") or h.get("dispatched"): h for h in doc["history"]
+                          if h.get("step") == step and (h.get("completed") or h.get("dispatched"))}.values())
         return {"count": len(completed), "summary": completed[-1].get("summary", ""),
                 "at": completed[-1].get("at", "")} if completed else None
 
@@ -154,17 +159,15 @@ class Store(RecordStore):
         if allow_repeat:
             return
         for entry in doc["history"]:
-            if (entry.get("step") == step and entry.get("completed")
+            if (entry.get("step") == step and (entry.get("completed") or entry.get("dispatched"))
                     and entry.get("action_fingerprint") == details["action_fingerprint"]):
-                raise Conflict("本单已向外部系统执行过完全相同的写入（上次摘要："
+                raise Conflict("本单已尝试发送完全相同的写入请求（上次摘要："
                                + entry.get("summary", "") + "），已拦截重复写入；如需补充，请修改内容后再提交。")
 
     def remember_success(self, db, doc, step, request, **extra):
         if any(h.get("completed") == request for h in doc["history"]):
             return
-        row = db.execute("SELECT body FROM action_dispatch WHERE work_id=? AND request=?",
-                         (doc["order_id"], request)).fetchone()
-        dispatch = json.loads(row[0]) if row else {}
+        dispatch = self._dispatch_record(db, doc["order_id"], request)
         details = {k: dispatch[k] for k in ("action_fingerprint", "summary", "confirmation_mode", "by") if k in dispatch}
         doc["history"].append({"step": step, "completed": request, "at": now(), **details, **extra})
 
@@ -291,7 +294,7 @@ class Store(RecordStore):
         pack = opening_pack or self.pack
         for spec in pack.slots:
             if spec.kind != "sub_order":
-                require_files(spec.expected_files, spec.label)
+                require_files(spec.expected_files, spec.label, published=True)
         signature = fingerprint([intent, scope, str((origin or {}).get("continues") or "")])
         row = db.execute(
             "SELECT body FROM work WHERE owner=? AND request=?", (actor, str(request_id))
@@ -328,8 +331,8 @@ class Store(RecordStore):
             self.locations.opened(self.kind, doc["order_id"], actor, origin.get("continues"))
         return self.render(doc) | {"origin": origin}
 
-    def store_bytes(self, db, doc, body: bytes):
-        if not 0 < len(body) <= MAX_ARTIFACT:
+    def store_bytes(self, db, doc, body: bytes, *, response=False):
+        if not (0 if response else 1) <= len(body) <= MAX_ARTIFACT:
             raise ValueError("单份留档材料必须在 1 字节至 64 MiB 之间")
         sha = hashlib.sha256(body).hexdigest()
         db.execute(
@@ -337,19 +340,170 @@ class Store(RecordStore):
         )
         return sha
 
-    def _receipt_files(self, db, doc, step, data, *, receipt_document=False, complete=True):
-        files = connector_files.collect_files(data, lambda body: self.store_bytes(db, doc, body))
-        data = connector_files.slim_receipt(data, files)
-        if receipt_document:
-            data["receipt_document"] = self.store_bytes(db, doc, pack(data).encode())
-        if complete:
-            spec = self.pack_for(doc).slot(step)
-            names = connector_files.json_names(require_files(spec.expected_files, spec.label), files, step)
-            if names:
-                body = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode()
-                sha = self.store_bytes(db, doc, body)
-                files.extend({"filename": name, "sha256": sha, "size": len(body), "type": "application/json"} for name in names)
-        return data, files
+    def _record_receipt(self, db, doc, step, data, *, pending=None, handler=None,
+                        title="", reconciled_at=None, manual=False):
+        """Append an immutable reply. Adoption belongs to the slot, never to this record."""
+        source = pending or {}
+        request = source.get("request", "")
+        metadata = {"recorded_at": now(), "recorded_revision": doc["revision"] + 1}
+        if request:
+            revision = (source.get("dispatched_revision")
+                        or self._dispatch_record(db, doc["order_id"], request).get("dispatched_revision"))
+            if not revision:
+                prior = next((r for r in doc.get("receipts", {}).get(step, ())
+                              if r.get("request_id") == request), {})
+                revision = prior.get("dispatched_revision") or prior.get("recorded_revision")
+            if revision is not None:
+                metadata["dispatched_revision"] = revision
+        if source.get("sent_at"):
+            metadata["sent_at"] = source["sent_at"]
+        if reconciled_at:
+            metadata["reconciled_at"] = reconciled_at
+        spec = self.pack_for(doc).slot(step)
+        handler = handler or source.get("handler_name") or spec.handler or ""
+        raw = getattr(data, "raw", data)
+        body = getattr(data, "body", None)
+        if body is None:
+            body = (raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)).encode()
+        sha = self.store_bytes(db, doc, body, response=True)
+        mime = getattr(data, "mime", "text/plain" if isinstance(raw, str) else "application/json")
+        name = getattr(data, "filename", None)
+        files = []
+        # Only the declared adapter may issue attachments. HTTP JSON is opaque.
+        driver = getattr(data, "source", None)
+        if driver in {"mcp_sealed", "python_isolated"} and isinstance(raw, dict):
+            try:
+                attachments = (connector_files.mcp_files(raw, spec.expected_files, step)
+                               if driver == "mcp_sealed" else raw.get("_files", []))
+                files = connector_files.collect_files({"_files": attachments},
+                                                      lambda b: self.store_bytes(db, doc, b))
+            except (ValueError, TypeError, KeyError):
+                files = []
+        if not name:
+            name = connector_files.download_name(_missing_expected_files(spec.expected_files, files), step, mime)
+        files = self._merge_files(files, [{"filename": name, "sha256": sha, "size": len(body), "type": mime}])
+        receipt_id = "rcpt_" + uuid4().hex[:8]
+        for f in files:
+            f.update(handler=handler, receipt_id=receipt_id)
+            f.setdefault("original_filename", f["filename"])
+        entry = {
+            "receipt_id": receipt_id, "kind": "action" if request else "capture",
+            "handler": handler, "capability_title": title or source.get("capability_title") or handler,
+            "request_id": request, "http_status": getattr(data, "http_status", None),
+            "transport_status": "received", "adopted": False, "executed_at": None,
+            "confirmation_mode": source.get("confirmation_mode", ""),
+            "by": source.get("by") or doc.get("owner", ""), **metadata,
+            "provenance": "manual_verified" if manual else "system_issued",
+            "files": files, "raw_body": raw, "sha256": sha,
+            **({"raw_encoding": "base64"} if getattr(data, "binary", False) else {}),
+            **({"truncated": True, "stored_bytes": len(body)} if getattr(data, "truncated", False) else {}),
+        }
+        if not request:
+            entry["captured_at"] = metadata["recorded_at"]
+            if getattr(data, "effective_inputs", None) is not None:
+                entry.update(effective_inputs=data.effective_inputs, field_sources=data.field_sources)
+        doc.setdefault("receipts", {}).setdefault(step, []).append(entry)
+        return entry
+
+    @staticmethod
+    def _selected(doc, step, ids):
+        available = {r["receipt_id"]: r for r in doc.get("receipts", {}).get(step, ())
+                     if r["transport_status"] == "received"}
+        if (not isinstance(ids, list) or not ids or any(not isinstance(i, str) or i not in available for i in ids)
+                or len(ids) != len(set(ids))):
+            raise Conflict("请引用本步骤已收到且不重复的 receipt_ids")
+        return [available[i] for i in ids]
+
+    @staticmethod
+    def _stale_markers(doc, step, selected, confirmed, note):
+        prior = doc["slots"].get(step) or {}
+        old_ids = prior.get("stale_receipt_ids", []) if prior.get("_open") else []
+        stale = [r["receipt_id"] for r in selected
+                 if r["receipt_id"] not in old_ids and line.stale_receipt(doc, step, r)]
+        if stale and confirmed is not True:
+            raise StaleReceipt(step, stale, doc["step_baseline_revision"][step])
+        if not (old_ids or stale):
+            return {}
+        notes = [prior.get("stale_receipt_note") if old_ids else "", str(note or "").strip() if stale else ""]
+        return {"stale_receipt_adopted": True, "stale_receipt_ids": [*old_ids, *stale],
+                "stale_receipt_note": " / ".join(filter(None, notes))}
+
+    def _adopted_value(self, db, doc, step, selected, *, keep_open=False, summary=None,
+                       confirm_stale_receipt=False, stale_receipt_note=""):
+        markers = self._stale_markers(doc, step, selected, confirm_stale_receipt, stale_receipt_note)
+        prior = doc["slots"].get(step) or {}
+        prior = prior if prior.get("_open") else {}
+        ids = list(prior.get("receipt_ids", ()))
+        files = list(prior.get("files", ()))
+        executions = list(prior.get("executions", ()))
+        for r in selected:
+            if r["receipt_id"] in ids:
+                continue
+            ids.append(r["receipt_id"])
+            files = self._merge_files(files, [{**f, "handler": r["handler"], "receipt_id": r["receipt_id"],
+                                               "original_filename": f.get("original_filename", f["filename"])}
+                                              for f in r["files"]])
+            executions.append({k: r[k] for k in ("receipt_id", "kind", "handler", "capability_title", "request_id",
+                                                "confirmation_mode", "by", "recorded_at", "executed_at", "provenance",
+                                                "files") if k in r} | {"status": "done"})
+            if r["kind"] == "action":
+                self.remember_success(db, doc, step, r["request_id"], receipt_id=r["receipt_id"],
+                                      capability_title=r["capability_title"])
+        # Keep the single-source projection in recording order. Downstream bindings
+        # consult the actual adopted receipts, not the order of the selection.
+        adopted = [r for r in doc["receipts"][step] if r["receipt_id"] in ids]
+        last = adopted[-1]
+        raw = last["raw_body"]
+        data = {}
+        if len({r["handler"] for r in adopted}) == 1:
+            data = dict(raw) if isinstance(raw, dict) else {"result": raw}
+        value = {**markers, "data": data, "summary": str(summary if summary is not None else prior.get("summary", "")).strip(), "receipt_ids": ids, "files": files, "executions": executions,
+                 **policy.evidence_metadata(last), "recorded_revision": doc["revision"] + 1,
+                 "provenance": "manual_verified" if any(e.get("provenance") == "manual_verified"
+                                                        for e in executions) else "system_issued",
+                 "receipt_modified": False,
+                 "confirmation_mode": next((e["confirmation_mode"] for e in reversed(executions)
+                                            if e.get("confirmation_mode")), "")}
+        if keep_open:
+            value["_open"] = True
+        return value
+
+    @staticmethod
+    def _require_originals(spec, files):
+        missing = _missing_expected_files(spec.expected_files, files)
+        if missing:
+            names = "、".join(f["filename"] for f in files) or "无"
+            raise Conflict(f"本步收到的文件（{names}）仍缺少必交文件 {describe_files(missing)}。"
+                           "请保留 receipt_ids，并补充文件一同结步。")
+
+    def _adopt(self, db, doc, actor, step, selected, *, keep_open=False, summary=None, authorize_dispatch=None,
+               supplemental=(), confirm_stale_receipt=False, stale_receipt_note=""):
+        if line.current(doc) != step:
+            raise Conflict("只能采纳当前待办步骤的回执")
+        value = self._adopted_value(db, doc, step, selected, keep_open=keep_open, summary=summary,
+                                    confirm_stale_receipt=confirm_stale_receipt, stale_receipt_note=stale_receipt_note)
+        if supplemental:
+            value["files"] = self._merge_files(value["files"], [{**f, "file_source": "supplemental"} for f in supplemental])
+        if not keep_open:
+            self._require_originals(self.pack_for(doc).slot(step), value["files"])
+        cleared = line.put(doc, self.labels_for(doc), step, value)
+        if not keep_open:
+            self._clear_step_auto(doc, step)
+            if any(e.get("kind") == "action" for e in value["executions"]):
+                doc["confirmed"][step] = actor
+            elif authorize_dispatch and step in doc["needs_confirm"]:
+                with authorize_dispatch() as authorized:
+                    if authorized:
+                        doc["confirmed"][step] = actor
+                        value["confirmation_mode"] = "full_auto"
+        write = next((r for r in reversed(selected) if r["kind"] == "action"), None)
+        self.save(db, doc, "executed" if write else "slot_changed", {"stage": step, "by": actor, "cleared": cleared,
+                  "fallback": False, **({"request": write["request_id"], "confirmation_mode": write["confirmation_mode"],
+                                         "status": "adopted"} if write else {}),
+                  "receipt_ids": value["receipt_ids"], "files": value["files"], "provenance": value["provenance"],
+                  "slot_kind": self.pack_for(doc).slot(step).kind, "keep_open": keep_open})
+        return self.render(doc) | {"cleared": cleared, "states": line.states(doc),
+                                   "submitted_receipt": self._submission_receipt(doc, step)}
 
     @staticmethod
     def _submission_receipt(doc, step):
@@ -369,7 +523,9 @@ class Store(RecordStore):
         if revision is not None and (type(revision) is not int or revision != doc["revision"]):
             raise Conflict("工单已更新，请刷新核对最新修订后再提交")
 
-    def put(self, actor, order_id, slot, data=None, files=None, uploads=None, *, revision=None, create_only=False):
+    def put(self, actor, order_id, slot, data=None, files=None, uploads=None, *, revision=None, create_only=False,
+            receipt_ids=None, confirm_modified_receipt=False, modification_note="", keep_open=False,
+            confirm_stale_receipt=False, stale_receipt_note="", authorize_dispatch=None):
         files = list(files or [])
         provisional = (data or {}).get("provisional") is True
         note = str((data or {}).get("provisional_note") or "").strip()
@@ -400,7 +556,8 @@ class Store(RecordStore):
                     raise ValueError(
                         f"files[{idx}] 缺少 {missing_k}；会话工作区内的文件请优先直接传 workspace_files"
                     )
-                stored.append({**raw_item, "filename": PurePosixPath(fn).name, "sha256": sha, "size": len(self.blob(db, doc, sha))})
+                stored.append({"filename": PurePosixPath(fn).name, "sha256": sha, "size": len(self.blob(db, doc, sha)),
+                               **({"type": raw_item["type"]} if raw_item.get("type") else {})})
             for path, raw in (uploads or {}).items():
                 stored.append(
                     dict(
@@ -411,6 +568,45 @@ class Store(RecordStore):
                     )
                 )
             stored.sort(key=lambda f: f["filename"])
+
+            received = [r for r in doc.get("receipts", {}).get(slot, ()) if r["transport_status"] == "received"]
+            selected = self._selected(doc, slot, receipt_ids) if receipt_ids is not None else []
+            prior = doc["slots"].get(slot) or {}
+            prior_ids = prior.get("receipt_ids", []) if prior.get("_open") else []
+            if stored and received and not selected and not prior_ids:
+                hashes = {f["sha256"] for f in stored}
+                selected = [r for r in received if all(f["sha256"] in hashes for f in r["files"])]
+                if len({r["sha256"] for r in selected}) < len(selected):
+                    raise Conflict("多条原始回执内容相同，请明确传 receipt_ids 选择要采纳的回执")
+            if selected or (prior_ids and stored):
+                originals = [f for r in selected for f in r["files"]]
+                if prior_ids:
+                    originals.extend(prior["files"])
+                names = {}
+                for f in originals:
+                    for name in (f["filename"], f.get("original_filename", f["filename"])):
+                        names.setdefault(name.casefold(), set()).add(f["sha256"])
+                extra = []
+                for f in stored:
+                    matching = names.get(f["filename"].casefold())
+                    if matching and f["sha256"] not in matching:
+                        break  # Same name, different bytes: a replacement needs confirmation.
+                    if not matching:
+                        extra.append(f)
+                else:
+                    return self._adopt(db, doc, actor, slot, selected, keep_open=keep_open, summary=data.get("summary"),
+                                       supplemental=extra, authorize_dispatch=authorize_dispatch,
+                                       confirm_stale_receipt=confirm_stale_receipt, stale_receipt_note=stale_receipt_note)
+            modified = bool(received and stored)
+            if modified:
+                markers = self._stale_markers(doc, slot, selected, confirm_stale_receipt, stale_receipt_note)
+                if confirm_modified_receipt is not True:
+                    raise ModifiedReceipt(slot, [r["receipt_id"] for r in received])
+                if prior_ids:
+                    stored = self._merge_files(stored, prior["files"])
+                if receipt_ids:
+                    for r in selected:
+                        stored = self._merge_files(stored, r["files"])
 
             def read(sha):
                 return self.blob(db, doc, sha)
@@ -433,6 +629,10 @@ class Store(RecordStore):
                     raise ValueError("仅普通文件交付可标为暂用，请填写待补说明")
                 data = {**data, "provisional": True, "provisional_note": note}
             value = dict(data=data, files=stored, provenance="self_reported")
+            if modified:
+                value.update(**markers, provenance="modified_receipt", receipt_modified=True,
+                             modification_note=str(modification_note or "").strip(),
+                             original_receipt_ids=[r["receipt_id"] for r in received])
             old = doc["slots"].get(slot)
             if old and all(old.get(k) == v for k, v in value.items()):
                 value = old  # resubmitting unchanged files must not invalidate later steps
@@ -469,9 +669,11 @@ class Store(RecordStore):
                         "cleared": cleared,
                         "by": actor,
                         "source": data.get("source") if isinstance(data, dict) else None,
-                        "provenance": "self_reported",
+                        "provenance": value["provenance"],
                         "slot_kind": spec.kind,
-                        "fallback": spec.kind in {"capture", "action"},
+                        "fallback": not modified and spec.kind in {"capture", "action"},
+                        **{key: value[key] for key in ("receipt_modified", "original_receipt_ids", "modification_note")
+                           if key in value},
                         "detached_sub_orders": detached,
                     },
                 )
@@ -515,6 +717,7 @@ class Store(RecordStore):
             cleared_auto = self._clear_step_auto(doc)
             waiting = doc["pending"]
             prev_rev = doc["revision"]
+            prev_baseline = dict(doc.get("step_baseline_revision") or {})
             cleared = line.redo(doc, self.labels_for(doc), step, rehearsal=rehearsal)
             detached = self.detach_sub_orders(doc, doc["line"][doc["line"].index(step):])
             if cleared:
@@ -528,7 +731,8 @@ class Store(RecordStore):
                 }
             review = db.execute("DELETE FROM line_review WHERE work_id=? AND step=? AND revision=?",
                                 (order_id,step,doc["revision"]))
-            if cleared or detached or waiting != doc["pending"] or review.rowcount or cleared_auto:
+            if (cleared or detached or waiting != doc["pending"] or review.rowcount or cleared_auto
+                    or doc.get("step_baseline_revision") != prev_baseline):
                 self.save(
                     db, doc, "redo", {"stage": step, "reason": reason, "cleared": cleared, "by": actor, "detached_sub_orders": detached}
                 )
@@ -622,6 +826,13 @@ class Store(RecordStore):
             return rendered
 
     def artifact_filename(self, doc: dict, sha: str) -> str:
+        for receipts in doc.get("receipts", {}).values():
+            for r in receipts:
+                for f in r["files"]:
+                    if f["sha256"] == sha:
+                        return f["filename"]
+                if r["sha256"] == sha:
+                    return "receipt.json"
         for slot in (doc.get("slots") or {}).values():
             if not isinstance(slot, dict):
                 continue
@@ -629,7 +840,7 @@ class Store(RecordStore):
                 if item.get("sha256") == sha:
                     return str(item.get("filename") or "")
             data = slot.get("data") or {}
-            if isinstance(data, dict) and data.get("receipt_document") == sha:
+            if not slot.get("receipt_ids") and isinstance(data, dict) and data.get("receipt_document") == sha:
                 return "receipt.json"
         return ""
 
@@ -651,7 +862,7 @@ class Store(RecordStore):
             refs = [{"id": sid, "files": value.get("files", []), **policy.evidence_metadata(value)}
                     for sid, value in target["slots"].items()
                     if any(f.get("sha256") == sha for f in value.get("files", []))
-                    or (value.get("data") or {}).get("receipt_document") == sha]
+                    or (not value.get("receipt_ids") and (value.get("data") or {}).get("receipt_document") == sha)]
             if target is not doc:
                 policy.annotate_history({"steps": refs}, doc)
             page["sources"] = [{k: v for k, v in ref.items() if k != "files"} for ref in refs]
@@ -785,13 +996,13 @@ class Store(RecordStore):
     @staticmethod
     def _merge_files(existing_files: list[dict], new_files: list[dict]) -> list[dict]:
         merged = [dict(f) for f in (existing_files or ()) if isinstance(f, dict)]
-        seen_pairs = {(f.get("filename"), f.get("sha256")) for f in merged}
+        seen_pairs = {(f.get("filename"), f.get("sha256"), f.get("receipt_id")) for f in merged}
         used_names = {f.get("filename") for f in merged if f.get("filename")}
         for raw in new_files or ():
             if not isinstance(raw, dict):
                 continue
             item = dict(raw)
-            pair = (item.get("filename"), item.get("sha256"))
+            pair = (item.get("filename"), item.get("sha256"), item.get("receipt_id"))
             if pair in seen_pairs:
                 continue
             fname = str(item.get("filename") or "")
@@ -803,11 +1014,12 @@ class Store(RecordStore):
                 while cand in used_names:
                     idx += 1
                     cand = f"{stem}-{idx}{suffix}"
+                item.setdefault("original_filename", fname)
                 item["filename"] = cand
                 fname = cand
             if fname:
                 used_names.add(fname)
-            seen_pairs.add((item.get("filename"), item.get("sha256")))
+            seen_pairs.add((item.get("filename"), item.get("sha256"), item.get("receipt_id")))
             merged.append(item)
         return merged
 
@@ -827,26 +1039,22 @@ class Store(RecordStore):
             slot_spec = pack_obj.slot(step)
             expected_files = slot_spec.expected_files
             inline_files = self._preload_inline_files(db, doc, handler)
-            default_open = len(slot_spec.bound_capabilities()) > 1
             cap_title = pack_obj.capability_title(step, resolved_name or "", handler)
         ctx = (
             handler.blob_context(None, inline_files, output=(step, expected_files))
             if hasattr(handler, "blob_context")
             else nullcontext()
         )
+        proposal = proposal if hasattr(handler, "resolve_inputs") else None
         with ctx:
-            data = handler.capture(doc, proposal) if proposal and hasattr(handler, "resolve_inputs") else handler.capture(doc)
-        from pulla.work.file_contract import require_capture_data
-        require_capture_data(data)
-        stay_open = default_open if keep_open is None else bool(keep_open)
+            data = handler.capture(doc, proposal) if proposal else handler.capture(doc)
         with self.tx() as db:
             fresh = self.load(db, actor, order_id)
             if fresh["revision"] != base_revision or line.current(fresh) != step:
                 raise Conflict("工单在读取期间已更新，请重新读取")
-            view = self._save_captured(
-                db, fresh, step, data, handler_name=resolved_name, capability_title=cap_title, keep_open=stay_open
+            return self._save_captured(
+                db, fresh, step, data, proposal=proposal, handler_name=resolved_name, capability_title=cap_title
             )
-            return view | {"submitted_receipt": self._submission_receipt(fresh, step)}
 
     def capture_in(self, db, doc, step, proposal=None, *, handler_name: str | None = None, keep_open: bool = False):
         pack_obj = self.pack_for(doc)
@@ -855,51 +1063,53 @@ class Store(RecordStore):
             raise Conflict("此步骤不是由工单读取的事实")
         line.require(doc, pack_obj.labels(), step)
         ctx = handler.blob_context(lambda sha: self.blob(db, doc, sha), output=(step, pack_obj.slot(step).expected_files)) if hasattr(handler, "blob_context") else nullcontext()
+        proposal = proposal if hasattr(handler, "resolve_inputs") else None
         with ctx:
-            data = handler.capture(doc, proposal) if proposal and hasattr(handler, "resolve_inputs") else handler.capture(doc)
-        from pulla.work.file_contract import require_capture_data
-        require_capture_data(data)
+            data = handler.capture(doc, proposal) if proposal else handler.capture(doc)
         cap_title = pack_obj.capability_title(step, resolved_name or "", handler)
         return self._save_captured(
-            db, doc, step, data, handler_name=resolved_name, capability_title=cap_title, keep_open=keep_open
+            db, doc, step, data, proposal=proposal, handler_name=resolved_name, capability_title=cap_title
         )
 
-    def _save_captured(self, db, doc, step, data, *, handler_name=None, capability_title="", keep_open: bool = False):
-        pack_obj = self.pack_for(doc)
-        before = doc["slots"].get(step)
-        data, files = self._receipt_files(db, doc, step, data)
-        prior_open = isinstance(before, dict) and bool(before.get("_open"))
-        if (not prior_open and not keep_open and before and before.get("provenance") == "system_issued"
-                and before.get("data") == data and before.get("files") == files):
-            return self.render(doc)
-        stamp = now()
-        prior_execs = list(before.get("executions") or ()) if prior_open else []
-        exec_entry = {
-            "handler": handler_name or pack_obj.slot(step).handler,
-            "capability_title": capability_title or handler_name or "",
-            "kind": "capture",
-            "status": "done",
-            "recorded_at": stamp,
-            "files": [{"filename": f["filename"], "sha256": f["sha256"]} for f in files if f.get("filename")],
-        }
-        merged_files = self._merge_files(before.get("files") or [], files) if prior_open else files
-        executions = [*prior_execs, exec_entry] if (prior_open or keep_open) else []
-        value = {"data": data, "files": merged_files, "provenance": "system_issued",
-                 "captured_at": stamp, "snapshot_version": policy.snapshot_version(data),
-                 "recorded_at": stamp, "recorded_revision": doc["revision"] + 1}
-        if executions:
-            value["executions"] = executions
-        if keep_open:
-            value["_open"] = True
-        cleared = line.put(doc, pack_obj.labels(), step, value)
-        if before != value:
-            self.save(db, doc, "slot_changed", {
-                "stage": step, "result": data, "cleared": cleared, **policy.evidence_metadata(value),
-                "provenance": "system_issued", "slot_kind": "capture", "fallback": False,
-                **({"handler_name": handler_name} if handler_name else {}),
-                **({"keep_open": True} if keep_open else {}),
-            })
-        return self.render(doc)
+    def _matched_dispatch_revision(self, db, doc, step, inputs):
+        """Match only whole input values to writes from this step, never the reply."""
+        def strings(value):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, (dict, list)):
+                for item in value.values() if isinstance(value, dict) else value:
+                    yield from strings(item)
+
+        values = set(strings(inputs))
+        if not values:
+            return {}
+        writes = {r["request_id"]: r.get("dispatched_revision")
+                  for r in doc["receipts"].get(step, ()) if r["kind"] == "action"}
+        for entry in [doc.get("pending"), *doc.get("unresolved_receipts", ())]:
+            if entry and entry["step"] == step:
+                writes[entry["request"]] = entry.get("dispatched_revision")
+        # A dispatch can outlive a wait without ever having a response.
+        for event in doc["history"]:
+            if event["step"] == step and event.get("dispatched") in values:
+                writes.setdefault(event["dispatched"], None)
+        matches = []
+        for request in values.intersection(writes):
+            revision = writes[request]
+            if revision is None:
+                revision = self._dispatch_record(db, doc["order_id"], request).get("dispatched_revision")
+            if revision is not None:
+                matches.append((revision, request))
+        if not matches:
+            return {}
+        revision, request = min(matches)
+        return {"dispatched_revision": revision, "related_request_id": request}
+
+    def _save_captured(self, db, doc, step, data, *, proposal=None, handler_name=None, capability_title=""):
+        receipt = self._record_receipt(db, doc, step, data, handler=handler_name, title=capability_title)
+        receipt.update(self._matched_dispatch_revision(db, doc, step, receipt.get("effective_inputs", proposal)))
+        self.save(db, doc, "receipt_recorded", {"stage": step, "receipt_id": receipt["receipt_id"],
+                  "handler_name": handler_name, "by": receipt["by"], "status": "received"})
+        return self.render(doc) | {"receipt": policy.receipt_view(doc, step, receipt)}
 
     def refresh_snapshot(self, actor, order_id, step, *, handler_name: str | None = None):
         """Re-read a bound source for comparison, without reopening or editing the order."""
@@ -918,13 +1128,10 @@ class Store(RecordStore):
                                        output=(step, pack_obj.slot(step).expected_files)) if hasattr(handler, "blob_context") else nullcontext()
             with ctx:
                 data = handler.capture(doc)
-        from pulla.work.file_contract import require_capture_data
-        require_capture_data(data)
-        if "_files" in data:
-            data = {k: v for k, v in data.items() if k != "_files"}
-            require_capture_data(data)
-        return {"step": step, "captured_at": now(), "snapshot_version": policy.snapshot_version(data),
-                "evidence": data, "archived": False, "original": policy.evidence_metadata(slot),
+        return {"step": step, "captured_at": now(), "http_status": getattr(data, "http_status", None),
+                **({"truncated": True, "stored_bytes": len(data.body)} if getattr(data, "truncated", False) else {}),
+                **({"raw_encoding": "base64"} if getattr(data, "binary", False) else {}),
+                "evidence": getattr(data, "raw", data), "archived": False, "original": policy.evidence_metadata(slot),
                 "notice": "仅本次只读复查，原件和预览未变。若依据改变，先核实再办理。"}
 
     def current_snapshot(self, doc, step, *, handler_name: str | None = None):
@@ -1186,7 +1393,7 @@ class Store(RecordStore):
                 doc["step_auto"] = {"step": step, "by": actor, "at": now()}
             request = str(uuid4())
             line.begin(doc, pack_obj.labels(), step, request, sent_at=now())
-            doc["pending"].update(confirmation)
+            doc["pending"].update(confirmation, dispatched_revision=doc["revision"])
             if resolved_name:
                 doc["pending"]["handler_name"] = resolved_name
                 doc["pending"]["capability_title"] = pack_obj.capability_title(step, resolved_name, handler)
@@ -1197,7 +1404,8 @@ class Store(RecordStore):
                 if hasattr(handler, "dispatch_target_summary")
                 else None
             )
-            dispatch_meta = {"prepared": prepared, **details, **confirmation}
+            dispatched = dict(doc["pending"])
+            dispatch_meta = {"prepared": prepared, "dispatched_revision": doc["revision"], **details, **confirmation}
             if stay_open:
                 dispatch_meta["keep_open"] = True
             if auto_step:
@@ -1208,6 +1416,7 @@ class Store(RecordStore):
                 "INSERT INTO action_dispatch VALUES(?,?,?)",
                 (doc["order_id"], request, pack(dispatch_meta)),
             )
+            doc["history"].append({"step": step, "dispatched": request, "at": doc["pending"]["sent_at"], **details})
             self.save(
                 db,
                 doc,
@@ -1227,17 +1436,39 @@ class Store(RecordStore):
         try:
             with ctx:
                 result = execute(doc, prepared, request)
+        except NotDispatched:
+            # Undo only this reservation. Unknown post-send failures retain the freeze.
+            with self.tx() as db:
+                fresh = self.load(db, actor, order_id)
+                if (fresh.get("pending") or {}).get("request") == request:
+                    fresh["pending"] = None
+                    fresh["history"] = [h for h in fresh["history"] if h.get("dispatched") != request]
+                    self._clear_step_auto(fresh, step)
+                    db.execute("DELETE FROM action_dispatch WHERE work_id=? AND request=?", (order_id, request))
+                    self.save(db, fresh, "not_dispatched", {"stage": step, "request": request})
+            raise
         except Exception:
-            result = ActionResult("pending", request, {})
+            result = ActionResult("pending", request)
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
             cur_pending = doc.get("pending") or {}
             if cur_pending.get("step") != step or cur_pending.get("request") != request:
+                # A concurrent reconciliation may already have ended the wait. Append
+                # this response without touching a newer request or an accepted slot.
+                if result.has_response:
+                    return self._append_response(db, doc, step, dispatched, result, actor)
                 return self.render(doc)
             return self._apply_action(db, doc, step, request, result, by=actor)
 
-    def complete_step(self, actor, order_id, step, *, summary: str | None = None, revision=None, authorize_dispatch=None):
-        """Finish an unsealed step after one or more executions and advance the line."""
+    def complete_step(self, actor, order_id, step, *, summary: str | None = None, revision=None, authorize_dispatch=None,
+                      receipt_ids=None, confirm_stale_receipt=False, stale_receipt_note="", files=None, uploads=None,
+                      confirm_modified_receipt=False, modification_note=""):
+        """Finish an open step or accept selected receipts together with any additional files."""
+        if files or uploads:
+            return self.put(actor, order_id, step, data={"summary": summary}, files=files, uploads=uploads,
+                            receipt_ids=receipt_ids, revision=revision, authorize_dispatch=authorize_dispatch,
+                            confirm_modified_receipt=confirm_modified_receipt, modification_note=modification_note,
+                            confirm_stale_receipt=confirm_stale_receipt, stale_receipt_note=stale_receipt_note)
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
             self._check_revision(doc, revision)
@@ -1245,14 +1476,20 @@ class Store(RecordStore):
             labels = pack_obj.labels()
             if line.current(doc) != step:
                 raise Conflict("只能完成当前待办步骤")
+            if receipt_ids is not None:
+                line.require(doc, labels, step)
+                return self._adopt(db, doc, actor, step, self._selected(doc, step, receipt_ids),
+                                   summary=summary, authorize_dispatch=authorize_dispatch,
+                                   confirm_stale_receipt=confirm_stale_receipt, stale_receipt_note=stale_receipt_note)
             slot = doc["slots"].get(step)
             if not isinstance(slot, dict) or not slot.get("_open"):
                 raise Conflict(f"「{labels[step]}」尚未执行任何外部能力，请先执行后再完成本步骤")
+            self._require_originals(pack_obj.slot(step), slot["files"])
             cleared = line.complete_open(doc, labels, step)
             self._clear_step_auto(doc, step)
             sealed = doc["slots"][step]
-            if summary and isinstance(sealed.get("data"), dict):
-                sealed["data"] = {**sealed["data"], "summary": str(summary).strip()}
+            if summary:
+                sealed["summary"] = str(summary).strip()
             if step in doc["actions"]:
                 doc["confirmed"][step] = actor
                 if "confirmation_mode" not in sealed:
@@ -1303,6 +1540,15 @@ class Store(RecordStore):
                 req_handler_name = pending.get("handler_name")
             else:
                 unresolved = doc.get("unresolved_receipts") or []
+                if not request_id:
+                    candidates = {r["request_id"]: r.get("capability_title") or r["handler"]
+                                  for r in doc.get("receipts", {}).get(step, ()) if r["kind"] == "action"}
+                    candidates.update({u["request"]: u.get("capability_title") or u.get("handler_name") or step
+                                       for u in unresolved if u["step"] == step and u.get("status") == "unresolved"})
+                    if len(candidates) > 1:
+                        choices = "、".join(f"{key}（{title}）" for key, title in candidates.items())
+                        raise Conflict(f"本步骤有多笔外部写入，请指定 request_id，可选 {choices}")
+                    request_id = next(iter(candidates), None)
                 entry = next(
                     (
                         u
@@ -1312,12 +1558,19 @@ class Store(RecordStore):
                     None,
                 )
                 if entry is None:
-                    raise Conflict("没有等待核对的这次动作")
-                if entry.get("status") != "unresolved":
-                    return self.render(doc)
-                mode = "unresolved"
-                target_req = str(entry["request"])
-                req_handler_name = entry.get("handler_name")
+                    # Acknowledgements (including HTTP 202) can be followed up explicitly.
+                    prior = next((r for r in reversed(doc.get("receipts", {}).get(step, ()))
+                                  if r["kind"] == "action" and (not request_id or request_id == r["request_id"])), None)
+                    if not prior or pending or line.current(doc) != step:
+                        raise Conflict("没有等待核对的这次动作")
+                    mode = "followup"
+                    target_req, req_handler_name = prior["request_id"], prior["handler"]
+                else:
+                    if entry.get("status") != "unresolved":
+                        return self.render(doc)
+                    mode = "unresolved"
+                    target_req = str(entry["request"])
+                    req_handler_name = entry.get("handler_name")
             dispatch_rec = self._dispatch_record(db, doc["order_id"], target_req)
             req_handler_name = req_handler_name or dispatch_rec.get("handler_name")
             _, handler = pack_obj.resolve_action(step, req_handler_name)
@@ -1336,13 +1589,23 @@ class Store(RecordStore):
             if hasattr(handler, "reconcile_target_context")
             else nullcontext()
         )
-        with blob_ctx, target_ctx:
-            result = handler.reconcile(doc, target_req)
+        try:
+            with blob_ctx, target_ctx:
+                result = handler.reconcile(doc, target_req)
+        except (TimeoutError, ConnectionError):
+            result = ActionResult("pending", target_req)
         with self.tx() as db:
             fresh = self.load(db, actor, order_id)
+            if mode == "followup":
+                if not result.has_response:
+                    raise Conflict("未收到新的只读核对结果，原回执仍然保留")
+                source = {**prior, "request": target_req, "handler_name": req_handler_name}
+                return self._append_response(db, fresh, step, source, result, actor, reconciled_at=now())
             if mode == "pending":
                 cur_pending = fresh.get("pending")
                 if not cur_pending or cur_pending.get("step") != step or str(cur_pending.get("request")) != target_req:
+                    if result.has_response:
+                        return self._append_response(db, fresh, step, pending, result, actor, reconciled_at=now())
                     return self.render(fresh)
                 return self._apply_action(db, fresh, step, target_req, result, by=actor, reconciled_at=now())
             unresolved = fresh.setdefault("unresolved_receipts", [])
@@ -1352,38 +1615,13 @@ class Store(RecordStore):
             )
             if entry is None or entry.get("status") != "unresolved":
                 return self.render(fresh)
-            receipt = dict(result.data or {})
-            receipt, files = self._receipt_files(
-                db, fresh, step, receipt, receipt_document=result.status != "pending", complete=result.status == "done"
-            )
-            entry["status"] = "unresolved" if result.status == "pending" else result.status
-            entry["checked_at"] = entry["reconciled_at"] = now()
-            if receipt:
-                entry["receipt"] = receipt
-            if result.status == "done":
-                entry["files"] = files
-                entry["provenance"] = "system_issued"
-                value = {"data": receipt, "files": files, "confirmation_mode": entry.get("confirmation_mode", "manual"),
-                         "dispatched_by": entry.get("by"), "provenance": "system_issued"}
-                value.update(self._receipt_times(fresh, receipt, entry, entry["reconciled_at"]))
-                entry.update(policy.evidence_metadata(value))
-                self.remember_success(db, fresh, step, target_req, value=value)
-                if step not in fresh["line"]:
-                    fresh["slots"][step] = value
-            self.save(
-                db,
-                fresh,
-                "reconciled_unresolved",
-                {
-                    "stage": step,
-                    "request": target_req,
-                    "confirmation_mode": entry.get("confirmation_mode", "manual"), "dispatched_by": entry.get("by"),
-                    "status": result.status,
-                    "result": receipt,
-                    "by": actor,
-                },
-            )
-            return self.render(fresh)
+            if not result.has_response:
+                return self.render(fresh)
+            receipt = self._record_receipt(db, fresh, step, result.data, pending=entry, reconciled_at=now())
+            self._resolve_unresolved(entry, receipt)
+            self.save(db, fresh, "reconciled_unresolved", {"stage": step, "request": target_req, "by": actor,
+                      "status": "received", "receipt_id": receipt["receipt_id"]})
+            return self.render(fresh) | {"receipt": policy.receipt_view(fresh, step, receipt)}
 
     def resolve_pending(
         self, actor, order_id, step, *, outcome: str, note: str, request_id: str | None = None, revision=None
@@ -1410,16 +1648,17 @@ class Store(RecordStore):
                     "verified_at": ts,
                     "note": clean_note,
                 }
-                record["receipt_document"] = self.store_bytes(db, doc, pack(record).encode())
+                self._clear_step_auto(doc, step)
+                doc.pop("wait_recorded", None)
                 if clean_outcome == "confirmed_done":
-                    record, files = self._receipt_files(db, doc, step, record)
-                    value = {"data": record, "files": files, **policy.evidence_metadata(pending),
-                             "recorded_at": ts, "recorded_revision": doc["revision"] + 1,
-                             "confirmation_mode": pending.get("confirmation_mode", "manual"),
-                             "provenance": "manual_verified"}
-                    cleared = line.finish(doc, labels, step, value)
-                    doc["confirmed"][step] = pending.get("by") or actor
-                    self.remember_success(db, doc, step, req_id, manual_resolution=clean_outcome, value=value)
+                    receipt = self._record_receipt(db, doc, step, record, pending=pending, manual=True)
+                    keep_open = bool(pending.get("keep_open"))
+                    value = self._adopted_value(db, doc, step, [receipt], keep_open=keep_open)
+                    if _missing_expected_files(self.pack_for(doc).slot(step).expected_files, value["files"]):
+                        keep_open = True
+                    cleared = line.finish(doc, labels, step, value, keep_open=keep_open)
+                    if not keep_open:
+                        doc["confirmed"][step] = pending.get("by") or actor
                 else:
                     doc["pending"] = None
                     doc.pop("wait_recorded", None)
@@ -1453,7 +1692,7 @@ class Store(RecordStore):
             if entry is None:
                 raise Conflict("没有可登记核实结论的未决外部请求")
             if entry.get("status") != "unresolved":
-                raise Conflict("该外部请求已有明确终态回执，不能覆盖原记录")
+                raise Conflict("该请求已收到外部回执或已人工核实，不能覆盖原记录")
             req_id = str(entry["request"])
             entry["status"] = "done" if clean_outcome == "confirmed_done" else "absent"
             entry["verified_by"] = actor
@@ -1464,18 +1703,12 @@ class Store(RecordStore):
                     "manual_resolution": clean_outcome, "request": req_id,
                     "verified_by": actor, "verified_at": ts, "note": clean_note,
                 }
-                record, files = self._receipt_files(db, doc, step, record)
-                entry.update(recorded_at=ts, recorded_revision=doc["revision"] + 1)
-                value = {
-                    **policy.evidence_metadata(entry),
-                    "data": record, "files": files, "provenance": "manual_verified",
-                    "confirmation_mode": entry.get("confirmation_mode", "manual"),
-                    "dispatched_by": entry.get("by"),
-                }
-                entry.update(receipt=record, files=files, provenance="manual_verified")
-                self.remember_success(db, doc, step, req_id, manual_resolution=clean_outcome, value=value)
-                if step not in doc["line"]:
-                    doc["slots"][step] = value
+                receipt = self._record_receipt(db, doc, step, record, pending=entry, manual=True)
+                entry.update(receipt=record, files=receipt["files"], provenance="manual_verified",
+                             receipt_id=receipt["receipt_id"], **policy.evidence_metadata(receipt))
+                # Verification settles this request. Reusing it after a reset still requires explicit adoption.
+                if step not in doc["line"] and not line.stale_receipt(doc, step, receipt):
+                    doc["slots"][step] = self._adopted_value(db, doc, step, [receipt])
             self.save(
                 db,
                 doc,
@@ -1492,154 +1725,39 @@ class Store(RecordStore):
             return self.render(doc)
 
     @staticmethod
-    def _receipt_times(doc, receipt, pending, reconciled_at):
-        # Only a provider can attest when its write happened. Never substitute
-        # a dispatch time, document creation time, or the time we polled.
-        info = dict(recorded_at=now(), recorded_revision=doc["revision"] + 1)
-        if pending.get("sent_at"):
-            info["sent_at"] = pending["sent_at"]
-        if reconciled_at:
-            info["reconciled_at"] = reconciled_at
-        for obj in (receipt, receipt.get("received"), receipt.get("response")):
-            if isinstance(obj, dict) and isinstance(obj.get("executed_at"), str) and obj["executed_at"].strip():
-                info["executed_at"] = obj["executed_at"]
+    def _resolve_unresolved(entry, receipt):
+        entry.update(status="received", provenance=receipt["provenance"], checked_at=receipt["recorded_at"],
+                     reconciled_at=receipt.get("reconciled_at") or receipt["recorded_at"],
+                     receipt=receipt["raw_body"], files=receipt["files"], receipt_id=receipt["receipt_id"])
+
+    def _append_response(self, db, doc, step, source, result, actor, *, reconciled_at=None):
+        receipt = self._record_receipt(db, doc, step, result.data, pending=source, reconciled_at=reconciled_at)
+        for entry in doc.get("unresolved_receipts", ()):
+            if entry["step"] == step and entry["request"] == source["request"] and entry["status"] == "unresolved":
+                self._resolve_unresolved(entry, receipt)
                 break
-        return info
+        self.save(db, doc, "receipt_recorded", {"stage": step, "receipt_id": receipt["receipt_id"],
+                  "request": source["request"], "by": actor, **policy.evidence_metadata(receipt)})
+        return self.render(doc) | {"receipt": policy.receipt_view(doc, step, receipt), "submission_status": "received"}
 
     def _apply_action(self, db, doc, step, request, result: ActionResult, *, by: str | None = None, reconciled_at=None):
-        cur_pending = doc.get("pending") or {}
-        mode = cur_pending.get("confirmation_mode", "manual")
-        by = cur_pending.get("by") or by
-        if cur_pending.get("step") != step or cur_pending.get("request") != request:
+        pending = doc.get("pending") or {}
+        if pending.get("step") != step or pending.get("request") != request:
             raise Conflict("该请求已关闭或已核对")
-        if result.status == "pending":
-            self._clear_step_auto(doc, step)
+        detail = {"stage": step, "request": request, "by": pending.get("by") or by,
+                  "confirmation_mode": pending.get("confirmation_mode", "manual")}
+        # Only a transport with no response may leave the order frozen.
+        if not result.has_response:
+            if self._clear_step_auto(doc, step):
+                self.save(db, doc, "step_auto_revoked", {**detail, "reason": "action_pending"})
             if reconciled_at:
-                cur_pending["reconciled_at"] = reconciled_at
-            if doc.get("wait_recorded") != request or reconciled_at:
-                doc["wait_recorded"] = request
-                self.save(db, doc, "pending", {"stage": step, "request": request, "confirmation_mode": mode,
-                                               **policy.evidence_metadata(cur_pending), **({"by": by} if by else {})})
-            return self.render(doc)
-        receipt = dict(result.data or {})
-        receipt, files = self._receipt_files(db, doc, step, receipt, receipt_document=True, complete=result.status == "done")
-        times = self._receipt_times(doc, receipt, cur_pending, reconciled_at)
-        if result.status != "done":
-            times.pop("executed_at", None)
-        if result.status == "absent":
-            doc["pending"] = None
-            doc.pop("wait_recorded", None)
-            conflict = policy.extract_external_conflict(receipt)
-            hist_entry = {
-                "step": step,
-                "absent": request,
-                **times,
-                "request_id": request,
-                "requested_by": by or "",
-                "outcome": "rejected_or_absent",
-                "status": "absent",
-                "at": now(),
-                "result": receipt,
-            }
-            if conflict:
-                hist_entry["external_conflict"] = conflict
-            doc["history"].append(hist_entry)
-            self.save(
-                db,
-                doc,
-                "executed",
-                {
-                    "stage": step,
-                    "request": request,
-                    "request_id": request,
-                    "requested_by": by or "",
-                    **times,
-                    "outcome": "rejected_or_absent",
-                    "status": "absent",
-                    "confirmation_mode": mode,
-                    "result": receipt,
-                    "cleared": [],
-                    **({"external_conflict": conflict} if conflict else {}),
-                    **({"by": by} if by else {}),
-                },
-            )
-            return self.render(doc)
-        keep_open = bool(cur_pending.get("keep_open"))
-        req_handler = cur_pending.get("handler_name")
-        cap_title = cur_pending.get("capability_title") or req_handler or ""
-        prior_slot = doc["slots"].get(step)
-        prior_open = isinstance(prior_slot, dict) and bool(prior_slot.get("_open"))
-        prior_execs = list(prior_slot.get("executions") or ()) if prior_open else []
-        merged_files = self._merge_files(prior_slot.get("files") or [], files) if (prior_open and result.status == "done") else files
-        value = {"data": receipt, "files": merged_files, "confirmation_mode": mode, **times}
-        if result.status == "done":
-            value["provenance"] = "system_issued"
-            if prior_open or keep_open:
-                exec_entry = {
-                    "request_id": request,
-                    "handler": req_handler or self.pack_for(doc).slot(step).handler,
-                    "capability_title": cap_title,
-                    "kind": "action",
-                    "status": "done",
-                    "confirmation_mode": mode,
-                    "by": by or "",
-                    "recorded_at": times.get("recorded_at") or now(),
-                    "files": [{"filename": f["filename"], "sha256": f["sha256"]} for f in files if f.get("filename")],
-                    **({"executed_at": times["executed_at"]} if times.get("executed_at") else {}),
-                }
-                value["executions"] = [*prior_execs, exec_entry]
-        cleared = line.finish(doc, self.labels_for(doc), step, value, keep_open=(result.status == "done" and keep_open))
-        approver = by
-        if result.status == "done":
-            owner, = db.execute("SELECT owner FROM work WHERE id=?", (doc["order_id"],)).fetchone()
-            approver = by or owner
-            if not keep_open:
-                doc["confirmed"][step] = approver
-                self._clear_step_auto(doc, step)
-        if result.status == "done":
-            self.remember_success(db, doc, step, request, value=value)
-        conflict = None
-        if result.status == "failed":
-            conflict = policy.extract_external_conflict(receipt)
-            hist_entry = {
-                "step": step,
-                "failed": request,
-                **times,
-                "request_id": request,
-                "requested_by": by or "",
-                "outcome": "rejected_or_absent",
-                "status": "failed",
-                "at": now(),
-                "value": value,
-                "result": receipt,
-            }
-            if conflict:
-                hist_entry["external_conflict"] = conflict
-            doc["history"].append(hist_entry)
-            if prior_open and prior_slot is not None:
-                # Preserve already-succeeded open-step executions when a subsequent attempt fails.
-                doc["slots"][step] = prior_slot
-            else:
-                line.redo(doc, self.labels_for(doc), step)
-        self.save(
-            db,
-            doc,
-            "executed",
-            {
-                "stage": step,
-                "request": request,
-                "request_id": request,
-                "requested_by": approver or "",
-                **times,
-                "status": result.status,
-                "confirmation_mode": mode,
-                "result": receipt,
-                "cleared": cleared,
-                **({"handler_name": req_handler} if req_handler else {}),
-                **({"keep_open": True} if (result.status == "done" and keep_open) else {}),
-                **({"outcome": "rejected_or_absent"} if result.status == "failed" else {}),
-                **({"external_conflict": conflict} if conflict else {}),
-                **({"by": approver} if approver else {}),
-            },
-        )
-        return self.render(doc)
+                pending["reconciled_at"] = reconciled_at
+            self.save(db, doc, "pending", {**detail, **policy.evidence_metadata(pending)})
+            return self.render(doc) | {"submission_status": "pending"}
+        receipt = self._record_receipt(db, doc, step, result.data, pending=pending, reconciled_at=reconciled_at)
+        doc["pending"] = None
+        doc.pop("wait_recorded", None)
+        self.save(db, doc, "receipt_recorded", {**detail, "receipt_id": receipt["receipt_id"],
+                  "handler_name": receipt["handler"], "http_status": receipt["http_status"],
+                  **policy.evidence_metadata(receipt)})
+        return self.render(doc) | {"receipt": policy.receipt_view(doc, step, receipt), "submission_status": "received"}

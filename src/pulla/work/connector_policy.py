@@ -6,24 +6,25 @@ from urllib.request import HTTPRedirectHandler
 
 from pulla.network import cancellation_handlers
 
-SECRET_KEY = re.compile(r"authorization|cookie|(?:token|secret|password|passwd|api[_-]?key|private[_-]?key)$", re.I)
+AUTH_FIELD = re.compile(r"(?:password|passwd|token|secret|api[_-]?(?:key|secret)|private[_-]?key|access_token)", re.I)
+AUTH_HEADER = re.compile(r"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token|x-token|token)", re.I)
 REFERENCE = re.compile(r"\$\{cred\.[A-Za-z_][\w.-]*\}")
 TOKEN = re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9_+/=-]{6,}|\b(?:sk-(?:proj-)?|gh[pousr]_|pulla_pat_)[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----", re.I)
 
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parts = urlsplit(str(newurl or ""))
-        target = f"{parts.scheme}://{parts.netloc}{parts.path}" if parts.scheme and parts.netloc else parts.path
-        hint = f"（HTTP {code} → {target}）" if target else f"（HTTP {code}）"
-        raise ValueError(f"连接器请求不能自动重定向{hint}，请直接配置最终目标地址")
+        # Do not follow. urllib exposes this response as a readable HTTPError.
+        return None
 
 
 def redact_material(text):
     """Mask common credential forms before appending an uploaded excerpt to the user message."""
     text = TOKEN.sub("[已隐藏]", text)
-    return re.sub(r"""(?ix)(["']?(?:[\w-]*(?:token|secret|password|passwd|api[_-]?key)|authorization|cookie)["']?\s*[:=]\s*)("[^"\n]*"|'[^'\n]*'|[^\s&,;}]+)""",
-                  lambda m: m[1] + "[已隐藏]", text)
+    return re.sub(
+        rf"""(?i)(?<![\w.-])(["']?(?:{AUTH_FIELD.pattern}|{AUTH_HEADER.pattern})["']?\s*[:=]\s*)"""
+        r"""("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s&,;}]+)""",
+        lambda m: m[1] + '"[已隐藏]"', text)
 
 
 def transport_url(url, hosts, label, *, allow_http=False):
@@ -49,7 +50,7 @@ def reject_literals(value, *, known=(), fields=(), in_headers=False):
     3. Hardcoded sensitive header values (e.g. Authorization / Cookie) in declarative HTTP headers.
     """
     def sensitive(key):
-        return key in fields or SECRET_KEY.search(str(key))
+        return key in fields or AUTH_HEADER.fullmatch(str(key)) or AUTH_FIELD.fullmatch(str(key))
 
     def reject():
         raise ValueError("检测到明文凭据，请改用 ${cred.field} 并通过加密凭证表单录入")

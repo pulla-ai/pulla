@@ -95,7 +95,7 @@ def actual_endpoint(steps, closed, receipts, history):
     if actions:
         # Moving steps off the line never retracts historical external effects.
         if any(r.get("step") in actions for r in receipts) or any(
-                h.get("step") in actions and (h.get("value") or h.get("result") or h.get("closed")) for h in history):
+                h.get("step") in actions and (h.get("dispatched") or h.get("value") or h.get("result") or h.get("closed")) for h in history):
             return text + " · 已移出写回，请核对历史回执"
         return text + " · 本单未执行后续写回"
     return text

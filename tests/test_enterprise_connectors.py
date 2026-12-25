@@ -1,4 +1,5 @@
 """The directory is configuration. Only a test or an authorized work-order stage calls a system."""
+from receipt_support import adopt
 import json
 import os
 from pathlib import Path
@@ -38,6 +39,23 @@ def field(name, label, kind):
     return {"name": name, "label": label, "type": kind, "required": True, "description": "由办理人核对"}
 
 
+def test_trial_upgrade_keeps_existing_drafts_and_handles_both_previous_schemas(tmp_path):
+    from pulla.templates.store import TemplateStore
+
+    for has_status in (False, True):
+        legacy = TemplateStore(tmp_path / f"old-{has_status}.sqlite")
+        legacy.schema_upgrades = legacy.schema_upgrades[:2]
+        with legacy.tx() as db:
+            tid = legacy.create_template(db, "admin", "旧草稿")["id"]
+            if has_status:
+                db.execute("ALTER TABLE sealed_library ADD COLUMN http_status INTEGER")
+        upgraded = TemplateStore(legacy.path)
+        with upgraded.tx(False) as db:
+            assert upgraded.current_draft(db, tid)["body"]["title"] == "旧草稿"
+            assert db.execute("SELECT http_status FROM sealed_library").fetchone() is None
+            assert db.execute("SELECT failed_at FROM handler_trial_failure").fetchone() is None
+
+
 def test_settlement_lab_pack_roundtrip(tmp_path, external):
     base, calls = external
     pack = json.loads((Path(__file__).parents[1] / "docs/fixtures/settlement-lab.connector.json").read_text())
@@ -55,9 +73,9 @@ def test_settlement_lab_pack_roundtrip(tmp_path, external):
     good(client.post(trial + "statement/test", json={"parameters": {"statement_id": "ST-1127"}}))
     body = {"statement_id": "ST-1127", "return_id": "RT-90", "amount_fen": 218000, "expected_version": 7}
     result = good(client.post(trial + "claim/test", json={"parameters": body}))["result"]
-    assert result["receipt"]["received"] == body
+    assert result["receipt"] == {"status": "pending", "request": result["request_id"]} and calls[-1][1] == body
     assert [c[0] for c in calls] == [
-        "/test/v1/statements/ST-1127", "/test/v1/claims", "/test/v1/receipts/" + result["request_id"],
+        "/test/v1/statements/ST-1127", "/test/v1/claims",
     ]
 
 
@@ -88,8 +106,8 @@ def test_directory_boundary_pack_and_mcp(external, tmp_path):
     good(client.post(root + "/capabilities", json=cap))
     assert calls == []
     res = good(client.post(root + "/capabilities/read/test", json={"parameters": {"count": "0"}}))
-    assert res["result"]["echo"]["arguments"] == {"limit": 0, "category": "supplier"}
-    assert res["result"]["auth"] == "[已隐藏]" and calls[-1][2] == "fixture-secret-test"
+    assert res["result"]["structuredContent"]["echo"]["arguments"] == {"limit": 0, "category": "supplier"}
+    assert res["result"]["structuredContent"]["auth"] == calls[-1][2] == "fixture-secret-test"
     assert mcp.get_enterprise("native") == record and mcp.list_subscriptions("employee") == []
     lib = good(client.get("/api/sealed-library"))["tools"][0]
     assert lib["name"] == "erp.read" and lib["connector_name"] == "采购系统" and lib["verified_at"]
@@ -148,6 +166,7 @@ def test_bound_inputs_preview_human_dispatch_and_immutable_version(external, tmp
     sample = {"scope": {"vendor": "SUP"}, "proposal": {"amount": "0"}, "slot_files": {"material": {"original.txt": "原件"}}}
     assert not calls
     node_trial = good(client.post(tpl + "/handlers/local.pay/test", json=sample))
+    assert node_trial["transport_status"] == "received" and node_trial["http_status"] == 200
     trace = node_trial["request_preview"][0]
     assert trace["method"] == "POST" and trace["status_code"] == 200 and trace["latency_ms"] >= 0
     assert "fixture-secret" not in json.dumps(trace)
@@ -181,7 +200,7 @@ def test_bound_inputs_preview_human_dispatch_and_immutable_version(external, tmp
     assert client.post(tpl + "/publish", json={"confirmed": True}).status_code == 409
     good(client.post(tpl + "/handlers/local.pay/test", json=sample))
     assert good(client.post(tpl + "/publish", json={"confirmed": True}))["version"] == 2
-    work.submit_action(*args, "pay", token=check["token"], user_confirmed=True)
+    adopt(work, args[0], work.submit_action(*args, "pay", token=check["token"], user_confirmed=True))
     assert calls[-1][0:3] == ("/prod/payments/SUP-2", {"value": -70.6, "flag": False, "file": check["prepared"]["after"]["proof"]}, "fixture-secret-prod")
     result = work.read(*args)
     stored = result["steps"][1]["files"][0]
@@ -206,8 +225,8 @@ def test_python_connector_host_proxy_and_capture_proposal(external, tmp_path, mo
            "param_schema": [field("entries", "项目清单", "json")], "spec": {"source": code}}
     good(client.post(root + "/capabilities", json=cap))
     res = good(client.post(root + "/capabilities/lookup/test", json={"parameters": {"entries": "[1,2]"}}))
-    assert res["result"] == {"reply": {"echo": {"entries": [1, 2]}, "auth": "[已隐藏]", "endpoint": "/test/lookup",
-                                       "session": "session=[已隐藏]", "signed": True},
+    assert res["result"] == {"reply": {"echo": {"entries": [1, 2]}, "auth": "fixture-secret-test", "endpoint": "/test/lookup",
+                                       "session": "session=transient-session", "signed": True},
                              "secret_in_environment": False, "fresh": True}
     assert calls[-1][2] == "fixture-secret-test"
     spec = good(client.post(root + "/capabilities/lookup/binding", json={}))["spec"]
@@ -222,7 +241,7 @@ def test_python_connector_host_proxy_and_capture_proposal(external, tmp_path, mo
     oid = work.open("owner", "lookup", "取数", {"goal": "full"}, approved_goal="full")["order_id"]
     args = ("owner", "lookup", oid)
     assert "CaptureWorkSlot" in work.advance_captures(*args)["actions"] and len(calls) == 4
-    assert work.capture(*args, "proof", {"entries": []})["goal_met"]
+    assert adopt(work, args[0], work.capture(*args, "proof", {"entries": []}))["goal_met"]
     assert calls[-1] == ("/prod/lookup", {"entries": []}, "fixture-secret-prod")
 
 
@@ -257,7 +276,8 @@ def test_curl_preserves_query_and_nested_body_and_omits_absent_inputs(external, 
     actual = good(client.post(root + "/capabilities/call/test", json={"parameters": parsed["sample"]["proposal"]}))
     assert calls[-1][:2] == ("/test/new?region=z&token=fixture-secret-test",
                              {"order": {"amount": 0, "enabled": False, "password": "sample-pass"}})
-    assert "fixture-secret" not in str(actual) and "sample-pass" not in str(actual)
+    assert "fixture-secret" not in str(actual["request_preview"]) and "sample-pass" not in str(actual["request_preview"])
+    assert actual["result"]["receipt"]["echo"] == calls[-1][1]
 
 
 def test_ungrouped_capability_can_be_moved_without_replacing_another(tmp_path):
@@ -286,15 +306,16 @@ def test_designer_binds_verified_capability_without_access_to_implementation(ext
     it, lead, member = [TestClient(app, headers={"Authorization": "Bearer " + h.accounts.issue(name)})
                         for name in ("it", "lead", "member")]
     root = system(it, base)
+    good(it.put(root, json={"base_url_prod": ""}))
     cap = {"name": "lookup", "title": "采购回执", "kind": "capture", "driver": "http_declarative",
-           "default_output_file": "receipt.json", "param_schema": [field("number", "采购单", "string")],
+           "param_schema": [field("number", "采购单", "string")],
            "spec": {"method": "GET", "endpoint": "/lookup/${number}?token=${cred.token}"}}
     good(it.post(root + "/capabilities", json=cap))
     api = root + "/capabilities/lookup"
     trial = good(it.post(api + "/test", json={"parameters": {"number": "PO-20"}}))
     preview, = trial["request_preview"]
     assert preview["method"] == "GET" and "/test/lookup/PO-20?" in preview["url"]
-    assert preview["params"]["token"] == "[已隐藏]" and "fixture-secret" not in str(trial)
+    assert preview["params"]["token"] == "[已隐藏]" and "fixture-secret" not in str(preview)
     assert good(it.get("/api/connectors"))["connectors"][0]["verified_count"] == 1
     assert good(lead.get("/api/me"))["can_design_templates"] and not good(lead.get("/api/me"))["is_admin"]
     assert member.get(root).status_code == member.get("/api/templates").status_code == 403
@@ -310,6 +331,7 @@ def test_designer_binds_verified_capability_without_access_to_implementation(ext
     assert lead.post("/api/enterprise/skills", json=skill).status_code == 403
     catalog = good(lead.get(root))
     assert catalog["capabilities"][0]["verified_at"]
+    assert catalog["capabilities"][0]["default_output_file"] == "any_file"
     assert not ({"spec", "credential_fields", "base_url_prod"} & (catalog.keys() | catalog["capabilities"][0].keys()))
     target = "/api/templates/" + good(lead.post("/api/templates", json={}))["id"]
     bindings = {"number": {"from": "scope", "key": "po_id"}}
@@ -324,8 +346,21 @@ def test_designer_binds_verified_capability_without_access_to_implementation(ext
     body["opening_fields"] = [{"name": "po_id", "required": True}]
     saved = good(lead.put(target + "/draft", json={"draft": body}))
     assert saved["ready"]
+    supervisor = good(lead.post(target + "/verify"))
+    admin = good(it.post(target + "/verify"))
+    assert supervisor["runtime_readiness"] == admin["runtime_readiness"]
+    assert supervisor["runtime_readiness"][0]["system"] == "采购系统"
+    assert not supervisor["prod_ready"] and "prod_issues" not in supervisor
+    assert "fixture-secret" not in str(supervisor) and base not in str(supervisor)
+    good(it.put(root, json={"base_url_prod": base + "/prod"}))
     from pulla.templates.board import operate
     tid = target.split("/")[-1]
+    saved = operate(app.state.templates, "lead", tid, "AdoptSealedLibraryTool", {
+        "draft_no": saved["draft"]["draft_no"], "step": "receipt", "library_name": "erp.lookup", "input_bindings": bindings,
+    })
+    assert saved["audit"]["ok"] and not saved["issues"]
+    assert "forged_handlers" not in saved["draft"]["body"]
+    assert app.state.templates.get("it", tid)["audit"]["handlers"]["connector.receipt"]["tested"]
     for actor, action in (("it", "BindConnectorCapability"), ("lead", "AdoptSealedLibraryTool")):
         with pytest.raises(ValueError) as error:
             operate(app.state.templates, actor, tid, action, {
@@ -350,13 +385,230 @@ def test_designer_binds_verified_capability_without_access_to_implementation(ext
     good(it.put(account, json={"enabled": True}))
     assert good(lead.get(target))["pending_publication"]
 
+
+def test_mcp_receipt_mapping_error_shows_keys_and_reuses_request(external, tmp_path):
+    base, calls = external
+    client = client_at(tmp_path / "app")
+    root = system(client, base)
+    client.app.state.harness.mcp.store.upsert_enterprise("admin", {
+        "name": "srm", "transport": "http", "config": {"url": base + "/mcp"},
+        "tools": [{"name": "lookup_receipt", "readonly": True,
+                   "input_schema": {"type": "object", "properties": {"request": {"type": "string"}}}}],
+    })
+    spec = {"service": "srm", "capture": "lookup_receipt", "mcp_arg_map": {"request_no": "${number}"}}
+    cap = {"name": "lookup", "title": "查询回执", "kind": "capture", "driver": "mcp_sealed",
+           "default_output_file": "receipt.json", "param_schema": [field("number", "回执号", "string")], "spec": spec}
+    url = root + "/capabilities/lookup/test"
+    params = {"parameters": {"number": "SRM-421"}}
+    good(client.post(root + "/capabilities", json=cap))
+    bad = client.post(url, json=params)
+    assert good(bad)["result"]["error"] == {"code": -32602, "message": "request is required"}
+    assert not bad.json()["passed"] and not bad.json()["verified_at"]
+    assert bad.json()["expected_schema_keys"] == ["request"]
+    assert bad.json()["actual_sent_keys"] == ["request_no"]
+    spec["mcp_arg_map"] = {"request": "${number}"}
+    good(client.post(root + "/capabilities", json=cap))
+    assert good(client.post(url, json=params))["result"]["structuredContent"]["echo"]["arguments"] == {"request": "SRM-421"}
+    queries = [req["params"]["name"] for _, req, _ in calls if req["method"] == "tools/call"]
+    assert queries == ["lookup_receipt", "lookup_receipt"]
+
+
+def _bound_trial(client, base, driver, kind):
+    root = system(client, base)
+    if driver == "mcp_sealed":
+        client.app.state.harness.mcp.store.upsert_enterprise("admin", {
+            "name": "srm", "transport": "http", "config": {"url": base + "/mcp"},
+            "tools": [{"name": "trial", "readonly": kind == "capture"}],
+        })
+        spec = {"service": "srm", **({"capture": "trial"} if kind == "capture" else {"execute": "trial", "sync_receipt": True})}
+    else:
+        spec = {"endpoint": "lookup/${sample}"}
+    cap = {"name": "query", "title": "核对", "kind": kind, "driver": driver,
+           "param_schema": [field("sample", "样例", "string")], "spec": spec}
+    good(client.post(root + "/capabilities", json=cap))
+    api = root + "/capabilities/query"
+    bound = good(client.post(api + "/binding", json={}))["spec"]
+    tid = good(client.post("/api/templates", json={}))["id"]
+    tpl = f"/api/templates/{tid}"
+    draft = {"kind": "trial", "title": "核对", "goals": {"full": "核对"}, "routes": [{"id": "full", "steps": ["check"]}],
+             "slots": [{"id": "check", "kind": kind, "label": "核对", "description": "取得回执",
+                        "expected_files": ["any_file"], "handler": "query", "connector_tool": "erp.query"}],
+             "forged_handlers": {"query": bound}}
+    good(client.put(tpl + "/draft", json={"draft": draft}))
+    return root, api, tid, draft
+
+
+@pytest.mark.parametrize(("driver", "kind", "failure"), [
+    ("http_declarative", "capture", "unavailable"),
+    ("http_declarative", "capture", "truncated"),
+    ("mcp_sealed", "capture", "unavailable"),
+    ("mcp_sealed", "action", "unavailable"),
+    ("mcp_sealed", "capture", "rpc"),
+    ("mcp_sealed", "capture", "html"),
+    ("mcp_sealed", "action", "wrong-id"),
+])
+def test_protocol_failure_blocks_reuse_and_publication_but_preserves_reply(external, tmp_path, driver, kind, failure):
+    client = client_at(tmp_path / "app")
+    root, api, tid, draft = _bound_trial(client, external[0], driver, kind)
+    tpl = f"/api/templates/{tid}"
+
+    def run_trial(sample, *, enterprise=False):
+        url = api + "/test" if enterprise else tpl + "/handlers/query/test"
+        return good(client.post(url, json={"parameters" if enterprise else "proposal": {"sample": sample}}))
+
+    # Vendor fields and nested MCP data have no say in either test gate.
+    assert run_trial("business-fields", enterprise=True)["verified_at"]
+    valid = run_trial("business-fields")
+    assert valid["passed"]
+    if driver == "mcp_sealed":
+        raw = valid["result"] if kind == "capture" else valid["result"]["receipt"]
+        assert valid["mcp_envelope_ok"] and raw["structuredContent"]["ok"] is False
+    assert good(client.post(tpl + "/verify"))["ok"]
+    failed = run_trial(failure)
+    assert not failed["passed"]
+    with client.app.state.templates.store.tx(False) as db:
+        assert not db.execute("SELECT 1 FROM handler_test WHERE template_id=?", (tid,)).fetchone()
+    assert not good(client.post(tpl + "/verify"))["ok"]
+    # A bad step sample must not revoke the directory's proof for other templates.
+    other = "/api/templates/" + good(client.post("/api/templates", json={}))["id"]
+    assert good(client.put(other + "/draft", json={"draft": draft}))["ready"]
+    failed_cap = run_trial(failure, enterprise=True)
+    assert not failed_cap["verified_at"] and not good(client.get(root))["capabilities"][0]["verified_at"]
+    for trial in (failed, failed_cap):
+        assert not trial["passed"] and trial["transport_status"] == "received" and trial["request_preview"]
+        raw = trial["result"] if kind == "capture" else trial["result"]["receipt"]
+        if failure == "truncated":
+            assert trial["http_status"] == 200 and trial["truncated"] and raw == '{"partial":'
+        elif driver == "http_declarative":
+            assert trial["http_status"] == 503 and "503" in raw
+        elif failure in ("html", "wrong-id"):
+            assert trial["http_status"] == 200 and not trial["mcp_envelope_ok"]
+            assert raw == "<html>Login</html>" if failure == "html" else raw["id"] == "another-request"
+        elif failure == "rpc":
+            assert trial["http_status"] == 200 and raw["error"]["message"] == "bad arguments"
+        else:
+            assert trial["http_status"] == 200 and raw["isError"] and raw["content"][0]["text"] == "original"
+    audit = good(client.post(tpl + "/verify"))
+    assert not audit["handlers"]["query"]["tested"] and any(i["code"] == "test" for i in audit["issues"])
+    assert client.post(tpl + "/publish", json={"confirmed": True}).status_code == 409
+    assert run_trial("business-fields")["passed"]
+    assert good(client.post(tpl + "/publish", json={"confirmed": True}))["version"] == 1
+
+
+def test_template_retest_timeout_only_invalidates_the_current_binding(external, tmp_path, monkeypatch):
+    client = client_at(tmp_path / "app")
+    _, api, tid, draft = _bound_trial(client, external[0], "http_declarative", "capture")
+    tpl = f"/api/templates/{tid}"
+    url = tpl + "/handlers/query/test"
+    sample = {"sample": "business-fields"}
+    assert good(client.post(api + "/test", json={"parameters": sample}))["verified_at"]
+    assert good(client.post(url, json={"proposal": sample}))["passed"]
+    assert good(client.post(tpl + "/verify"))["ok"]
+
+    def timeout(*args):
+        raise TimeoutError
+
+    with monkeypatch.context() as m:
+        m.setattr("pulla.work.sealed_runner._open_response", timeout)
+        failed = client.post(url, json={"proposal": sample})
+    assert failed.status_code == 409 and "超时" in failed.json()["error"] and failed.json()["request_preview"]
+    with client.app.state.templates.store.tx(False) as db:
+        assert not db.execute("SELECT 1 FROM handler_test WHERE template_id=?", (tid,)).fetchone()
+    assert not good(client.post(tpl + "/verify"))["handlers"]["query"]["tested"]
+    assert client.post(tpl + "/publish", json={"confirmed": True}).status_code == 409
+    other = "/api/templates/" + good(client.post("/api/templates", json={}))["id"]
+    assert good(client.put(other + "/draft", json={"draft": draft}))["ready"]
+    assert good(client.post(url, json={"proposal": sample}))["passed"]
+    assert good(client.post(tpl + "/verify"))["ok"]
+
+
+def test_connector_stop_reports_prior_writes_without_counting_queries(external, tmp_path):
+    from pulla.harness.work_tools import connector_tools
+
+    base, calls = external
+    client = client_at(tmp_path / "app")
+    root = system(client, base)
+    sid = good(client.post("/api/connectors/studio", json={}))["id"]
+    sessions = client.app.state.harness.sessions
+    for name, kind in (("reserve", "action"), ("zero", "capture")):
+        good(client.post(root + "/capabilities", json={
+            "name": name, "title": name, "kind": kind, "driver": "http_declarative",
+            "default_output_file": "snapshot.json", "spec": {"endpoint": name},
+        }))
+        sessions.store.record_turn("admin", sid, name)
+        tools = {t.name: t.handler for t in connector_tools(sessions.workbench, "admin", sid, turn_id=name)}
+        result = tools["TestConnectorCapability"]({"connector_slug": "erp", "name": name, "parameters": {}})
+        assert result["ok"], result
+        summary = sessions._build_interrupt_summary("admin", sid, name, status="stopped")
+        assert summary["test_write_count"] == 1 and summary["test_unconfirmed"] == 0
+        assert summary["turn_test_attempts"] == int(kind == "action")
+        sessions.store.finish_turn(name, "stopped", {"interrupt_summary": summary})
+    assert len(calls) == 2
+    assert not sessions.store.connector_test_writes("other", sid, "zero")
+
+
+def test_connector_batch_exposes_http_response_and_local_rejection_is_distinct(external, tmp_path):
+    from pulla.harness.work_tools import connector_tools
+    from pulla.sdkhost.tools import _as_result
+
+    base, calls = external
+    client = client_at(tmp_path)
+    system(client, base)
+    sid = good(client.post("/api/connectors/studio", json={}))["id"]
+    tools = {t.name: t.handler for t in connector_tools(client.app.state.harness.sessions.workbench, "admin", sid)}
+    cap = {"name": "lookup", "title": "查账", "kind": "capture", "driver": "http_declarative",
+           "spec": {"endpoint": "forbidden", "method": "GET"}}
+    result = tools["BatchSaveConnectorCapabilities"]({"connector_slug": "erp", "capabilities": [cap],
+                                                      "test_readonly": True})
+    trial = result["saved"][0]["test"]
+    assert trial["http_status"] == 403 and "403" in trial["result"]
+    assert trial["transport_status"] == "received"
+    for name, args in [("ProbeConnector", {"mode": "invalid"}),
+                       ("TestConnectorCapability", {"name": "lookup", "parameters": {"x": 0}})]:
+        assert _as_result(tools[name]({"connector_slug": "erp", **args}))["is_error"]
+    assert len(calls) == 1
+
+
+def test_connector_empty_vs_no_response_and_credential_changes(external, tmp_path, backend):
+    base, calls = external
+    client = client_at(tmp_path / "app")
+    root = system(client, base)
+    errors = {"forbidden": 403, "unavailable": 503}
+    for name in ("zero", "holds", "blank", *errors):
+        good(client.post(root + "/capabilities", json={
+            "name": name, "title": "预留记录" + name, "kind": "capture", "driver": "http_declarative",
+            "description": "核对库存明细", "default_output_file": "snapshot.json", "spec": {"endpoint": name},
+        }))
+        response = client.post(f"{root}/capabilities/{name}/test", json={})
+        trial = good(response)
+        assert trial["ok"] and "empty_result" not in trial
+        assert bool(trial["verified_at"]) == (name not in errors)
+        assert trial["http_status"] == errors.get(name, 200)
+        cap = next(c for c in good(client.get(root))["capabilities"] if c["name"] == "erp." + name)
+        assert cap["http_status"] == trial["http_status"] and cap["verified_at"] == trial["verified_at"]
+        if name in errors:
+            assert str(errors[name]) in trial["result"]
+        else:
+            assert trial["result"] == {"zero": [], "holds": {"holds": []}, "blank": ""}[name]
+    for query in ("预留", "库存"):
+        matches = good(client.get("/api/connectors", params={"q": query}))["connectors"]
+        assert len(matches) == 1 and matches[0]["verified_count"] == 3
+    slot = "/api/work/credentials/test/erp"
+    assert not good(client.put(slot, json={"token": "fixture-secret-test"}))["retest"]
+    assert not good(client.put(slot, json={"other_key": "unused"}))["retest"]
+    assert good(client.get("/api/connectors"))["connectors"][0]["verified_count"] == 3
+    assert sorted(good(client.put(slot, json={"token": "replaced"}))["retest"]) == ["erp.blank", "erp.holds", "erp.zero"]
+    assert good(client.get("/api/connectors"))["connectors"][0]["verified_count"] == 0
+    assert len(calls) == 5
+
+
 def test_live_production_address_and_async_trial(external, tmp_path, backend):
     base, calls = external
     client = client_at(tmp_path / "app")
     root = system(client, base)
     good(client.put(root, json={"base_url_prod": ""}))
     cap = {"name": "read", "title": "读取订单", "kind": "capture", "driver": "http_declarative",
-           "default_output_file": "snapshot.json", "spec": {"endpoint": "lookup"}}
+           "default_output_file": "snapshot.json", "spec": {"endpoint": "zero"}}
     good(client.post(root + "/capabilities", json=cap))
     api = root + "/capabilities/read"
     verified = good(client.post(api + "/test", json={}))["verified_at"]
@@ -368,18 +620,35 @@ def test_live_production_address_and_async_trial(external, tmp_path, backend):
     good(client.put(tpl + "/draft", json={"draft":draft}))
     audit = good(client.post(tpl + "/verify"))
     assert audit["prod_issues"] and not audit["prod_ready"]
+    assert audit["runtime_readiness"][0]["count"] == 1 and "fixture-secret" not in str(audit["runtime_readiness"])
     good(client.post(tpl + "/publish", json={"confirmed":True}))
     work = client.app.state.work
     before = len(calls)
     oid = work.open("worker", "live_endpoint", "采购订单", {"goal":"full"}, approved_goal="full")["order_id"]
+
+    def counts():
+        item = next(t for t in good(client.get("/api/templates"))["templates"] if t["kind"] == "live_endpoint")
+        return item["active_count"], item["archived_count"]
+
+    def opening():
+        return client.app.state.harness.sessions.workbench.opening_details(
+            "worker", "live_endpoint", "采购订单", {"goal": "full"})["runtime_readiness"]
+
+    assert opening()[0]["code"] == "prod_address"
+    assert counts() == (1, 0)
     args = ("worker","live_endpoint",oid,"snapshot")
     with pytest.raises(Conflict, match="生产地址"):
         work.capture(*args)
     assert len(calls) == before
     updated = good(client.put(root, json={"base_url_prod":base+"/newprod","description":"生产系统"}))
     assert updated["capabilities"][0]["verified_at"] == verified
-    work.capture(*args)
-    assert calls[-1][0] == "/newprod/lookup" and good(client.post(tpl + "/verify"))["prod_ready"]
+    capture = adopt(work, args[0], work.capture(*args))
+    row = capture["steps"][0]
+    assert row["provenance"] == "system_issued" and row["files"] and row["receipts"][0]["raw_body"] == []
+    assert capture["external_write_count"] == 0 and not capture["external_attempted"]
+    assert not opening()
+    assert counts() == (0, 1)
+    assert calls[-1][0] == "/newprod/zero" and good(client.post(tpl + "/verify"))["prod_ready"]
     def warnings():
         return [next(t["connector_unverified"] for t in good(client.get(path))["templates"]
                      if t["kind"] == "live_endpoint") for path in ("/api/templates", "/api/work/templates")]
@@ -395,11 +664,114 @@ def test_live_production_address_and_async_trial(external, tmp_path, backend):
     cap["spec"]["endpoint"] = "plain"
     good(client.post(root + "/capabilities", json=cap))
     bad = client.post(api + "/test", json={})
-    assert bad.status_code == 400 and "JSON" in bad.json()["error"]
+    assert good(bad)["result"] == "not json"
     assert bad.json()["request_preview"][0]["status_code"] == 200
     cap.update(name="async", kind="action", spec={"endpoint":"queue","sync_receipt":False,
                "test":{"reconcile":base+"/test/poll"},"prod":{"reconcile":base+"/newprod/poll"}})
     good(client.post(root+"/capabilities", json=cap))
     trial = good(client.post(root+"/capabilities/async/test", json={}))
-    assert [r["status_code"] for r in trial["request_preview"]] == [202,200]
-    assert trial["result"]["receipt"]["received"] == {"amount":23}
+    assert [r["status_code"] for r in trial["request_preview"]] == [202]
+    assert trial["http_status"] == 202 and trial["result"]["receipt"] == {"status": "pending"}
+
+
+def test_contract_check_and_trial_use_the_chosen_upstream_capability(external, tmp_path):
+    from pulla.templates.board import operate
+
+    base, calls = external
+    client = client_at(tmp_path)
+    root = system(client, base)
+    good(client.post(root + "/capabilities", json=payment()))
+    tid = good(client.post("/api/templates", json={}))["id"]
+    templates = client.app.state.templates
+    body = {"kind": "sourcing", "title": "两份原件", "slots": [
+        {"id": "src", "kind": "capture", "label": "核对", "description": "读取两份原件",
+         "expected_files": ["res.json"], "capabilities": [{"handler": "erp"}, {"handler": "srm"}]},
+        {"id": "pay", "kind": "action", "label": "支付", "description": "提交付款",
+         "expected_files": ["invoice.pdf", "details.xlsx"]}],
+        "routes": [{"id": "full", "label": "支付", "steps": ["src", "pay"]}], "goals": {"full": "交付"}}
+    good(client.put(f"/api/templates/{tid}/draft", json={"draft": body}))
+    bindings = {"supplier": {"from": "slot_data", "slot": "src", "key": "vendor.id"},
+                "proof": {"from": "slot_files", "slot": "src", "filename": "res.json"}}
+
+    def bind():
+        return operate(templates, "admin", tid, "BindConnectorCapability", {
+            "draft_no": templates.get("admin", tid)["draft"]["draft_no"], "step": "pay",
+            "library_name": "erp.pay", "input_bindings": bindings, "replace": True,
+        })
+
+    bind()
+    warnings = operate(templates, "admin", tid, "RunTemplateContractCheck", {})["warnings"]
+    assert {w["code"] for w in warnings if "handler" in w["message"]} == {"binding:pay:proof", "binding:pay:supplier"}
+    for rule in bindings.values():
+        rule["handler"] = "erp"
+    saved = bind()
+    assert not saved["warnings"]
+    node = saved["draft"]["body"]["slots"][1]
+    assert node["expected_files"] == ["invoice.pdf", "details.xlsx"] and node["input_bindings"] == bindings
+    trial = {"proposal": {"amount": 1, "approved": True},
+             "slot_files": {"src": {"res.json": "other", "proof-res.json": "original"}},
+             "slots": {"src": {"receipt_ids": ["a", "b"], "files": [
+                 {"filename": "res.json", "handler": "srm"},
+                 {"filename": "proof-res.json", "original_filename": "res.json", "handler": "erp"}]}},
+             "receipts": {"src": [{"receipt_id": "a", "handler": "erp", "raw_body": {"vendor": {"id": "SUP"}}},
+                                  {"receipt_id": "b", "handler": "srm", "raw_body": {"vendor": {"id": "other"}}}]}}
+    good(client.post(f"/api/templates/{tid}/handlers/{node['handler']}/test", json=trial))
+    assert calls[-1][0] == "/test/payments/SUP"
+    assert calls[-1][1]["file"]["content"] == "original"
+    assert calls[-1][1]["file"]["filename"] == "res.json"
+
+
+def test_multi_source_board_edits_keep_route_membership_and_exact_capabilities(external, tmp_path):
+    from pulla.templates.board import operate
+    from pulla.templates.rehearsal import rehearsal_pack
+
+    base, _ = external
+    client = client_at(tmp_path)
+    erp = system(client, base)
+    crm = good(client.post("/api/connectors", json={"slug": "crm", "name": "客户系统",
+               "allowed_hosts": ["localhost"], "base_url_test": base + "/test", "base_url_prod": base + "/prod"}))
+    for root, title in ((erp, "查采购回执"), ("/api/connectors/" + crm["id"], "查客户回执")):
+        good(client.post(root + "/capabilities", json={"name": "query_receipt", "title": title,
+             "kind": "capture", "driver": "http_declarative", "spec": {"endpoint": "lookup"}}))
+    templates = client.app.state.templates
+    tid = templates.create("admin")["id"]
+    body = {"kind": "receipts", "title": "读取回执", "slots": [
+        {"id": key, "kind": "delivery", "label": key, "description": "交付", "expected_files": ["any_file"]}
+        for key in ("first", "lookup")],
+        "goals": {"a": "只读", "b": "核对"}, "routes": [
+            {"id": "a", "label": "只读", "steps": ["first"]}, {"id": "b", "label": "核对", "steps": ["lookup"]}]}
+    templates.save_draft("admin", tid, body)
+
+    def run(action, **args):
+        draft = templates.get("admin", tid)["draft"]
+        return operate(templates, "admin", tid, action, {"draft_no": draft["draft_no"], **args})
+
+    renamed = run("UpsertLamp", lamp={"id": "lookup", "label": "回执原件"})
+    assert [r["steps"] for r in renamed["draft"]["body"]["routes"]] == [["first"], ["lookup"]]
+    bad = run("UpdateBoardMeta", meta={"select": [{"when": {"x": 1}, "outcome": "b"}]})
+    message = next(item["message"] for item in bad["issues"] if item["code"] == "select")
+    assert '{"when": {"开单字段名": "值"}, "route": "路线ID"}' in message
+    run("UpdateBoardMeta", meta={"select": []})
+    names = ["erp.query_receipt", "crm.query_receipt"]
+    for name in names:
+        saved = run("BindConnectorCapability", step="lookup", library_name=name)
+    draft = saved["draft"]["body"]
+    caps = draft["slots"][1]["capabilities"]
+    handlers = {c["handler"] for c in caps}
+    assert [c["connector_tool"] for c in caps] == names and len(handlers) == 2
+    assert handlers == set(draft["forged_handlers"]) == set(rehearsal_pack(draft, "b").step_captures["lookup"])
+    issues = {i["handler"]: i for i in saved["audit"]["issues"] if i["code"] == "test"}
+    for cap, system_name in zip(caps, ["采购系统", "客户系统"]):
+        issue = issues[cap["handler"]]
+        assert issue["reference"] == cap["connector_tool"] and issue["system"] == system_name
+        assert issue["capability_title"] == cap["title"]
+    with pytest.raises(ValueError) as exc:
+        run("UnbindConnectorCapability", step="lookup", connector_tool="query_receipt")
+    assert all(key in str(exc.value) for key in [*names, *handlers])
+    assert templates.get("admin", tid)["draft"]["draft_no"] == saved["draft"]["draft_no"]
+    replaced = run("BindConnectorCapability", step="lookup", library_name=names[1], replace=True)
+    assert len(replaced["draft"]["body"]["forged_handlers"]) == 1
+    run("BindConnectorCapability", step="lookup", library_name=names[0])
+    removed = run("RemoveLamp", step="lookup")
+    assert not removed["draft"]["body"].get("forged_handlers")
+    assert not any(i["code"] == "test" for i in removed["issues"])

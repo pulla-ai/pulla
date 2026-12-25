@@ -18,7 +18,7 @@ from pulla.work.preview import action_target, current_snapshot
 from pulla.work.store import Store
 
 
-def test_action_snapshot_uses_the_source_of_the_write():
+def test_action_snapshot_and_target_require_an_explicit_link():
     def slot(id, kind, ref):
         return SlotSpec(id, id, "", kind, handler="connector." + id, connector_tool=ref, credential_slot="shared")
 
@@ -30,8 +30,9 @@ def test_action_snapshot_uses_the_source_of_the_write():
     doc = line.new_order(ids, (), ["write_a"])
     for s in slots[:2]:
         doc["slots"][s.id] = {"data": {"from": s.id}}
-    assert current_snapshot(pack, doc, "write_a") == {"from": "read_a"}
-    assert action_target(pack, "write_a", {"after": {"order_id": "ORD-123"}}) == {
+    assert current_snapshot(pack, doc, "write_a") is None
+    assert action_target(pack, "write_a", {"after": {"order_id": "ORD-123"}})["identifier"] == ""
+    assert action_target(pack, "write_a", {"target_identifier": "ORD-123"}) == {
         "system": "Orders API", "identifier": "ORD-123"}
 
     explicit = replace(pack, slots=(*slots[:2], replace(slots[2], compare_step="read_b")))
@@ -44,7 +45,7 @@ def test_action_snapshot_uses_the_source_of_the_write():
     assert current_snapshot(explicit, doc, "write_a") is None
 
 
-def test_snapshot_fallback_requires_a_shared_credential_or_builtin_namespace():
+def test_shared_credential_or_namespace_does_not_prove_a_shared_target():
     def source(name, kind, handler, credential=""):
         return SlotSpec(name, name, "", kind, handler=handler, credential_slot=credential)
 
@@ -55,9 +56,9 @@ def test_snapshot_fallback_requires_a_shared_credential_or_builtin_namespace():
     pack = BusinessPack("cases", "Cases", slots, (Route("all", "All", ids),), {"all": "Complete"})
     doc = line.new_order(ids, ())
     doc["slots"] = {s.id: {"data": {"id": s.id}} for s in slots[:2]}
-    assert current_snapshot(pack, doc, "write") == {"id": "first"}
+    assert current_snapshot(pack, doc, "write") is None
     doc["line"].remove("first")
-    assert current_snapshot(pack, doc, "write") == {"id": "recent"}
+    assert current_snapshot(pack, doc, "write") is None
 
 
 def test_required_proposal_rejects_trial_default_but_keeps_optional_defaults():

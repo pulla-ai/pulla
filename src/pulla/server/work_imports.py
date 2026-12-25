@@ -2,10 +2,9 @@
 from pathlib import Path
 
 from pulla.execution import check_active
-from pulla.sessions.workspace import Workspace
 from pulla.work.errors import Conflict, Missing
 from pulla.work.store import MAX_ARTIFACT
-from pulla.work.view import evidence_metadata
+from pulla.work.view import agent_receipts, evidence_metadata
 
 
 def _read(board, actor, session, args):
@@ -47,7 +46,7 @@ def _copy(ledger, actor, workspace, share, remaining):
                     **evidence_metadata(step)}
             if step.get("later_status"):
                 meta["later_status"] = step["later_status"]
-            if (step.get("evidence") or {}).get("provisional") is True:
+            if step.get("kind") == "delivery" and (step.get("evidence") or {}).get("provisional") is True:
                 meta["provisional"] = True
             try:
                 if not remaining or (file.get("size") or 0) > remaining:
@@ -74,12 +73,13 @@ def _copy(ledger, actor, workspace, share, remaining):
 
 def read_one(board, actor, sid, args):
     session = board.sessions.store.work_context(actor, sid) if sid else {}
-    share = _read(board, actor, session, args)
+    share = agent_receipts(_read(board, actor, session, args),
+                           read_with="ReadArchivedWork(kind, order_id, revision, copy_sha256)")
     if not (args.get("copy_files") or args.get("copy_sha256")):
         return share
     if not session:
         raise Missing("没有这个会话")
-    workspace = Workspace(session["workspace"])
+    workspace = board.sessions.workspace(actor, sid)
     if args.get("copy_files"):
         _copy(board.ledger, actor, workspace, share, MAX_ARTIFACT)
     if sha := args.get("copy_sha256"):
@@ -105,7 +105,7 @@ def import_batch(board, actor, sid, orders, turn_id):
                 or ("step" in order and not isinstance(order["step"], str))):
             raise ValueError("每张归档必须提供 kind 和 order_id，可指定整数 revision 和步骤 step")
     session = board.sessions.store.work_context(actor, sid)
-    workspace = Workspace(session["workspace"])
+    workspace = board.sessions.workspace(actor, sid)
     remaining = MAX_ARTIFACT
     results = []
     count = incomplete = 0

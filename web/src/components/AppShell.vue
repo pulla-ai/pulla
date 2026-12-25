@@ -327,7 +327,7 @@ const initial = computed(() => (actor.value || "?").slice(0, 1).toUpperCase());
       </section>
       <div v-else-if="waitingAdmin" class="empty">{{ t("shell.loading") }}</div>
       <router-view v-else v-slot="{ Component }">
-        <component :is="Component" @actor-change="refreshMe" @model-change="refreshMe" />
+        <component :is="Component" v-on="route.path.endsWith('/settings') ? { actorChange: refreshMe, modelChange: refreshMe } : {}" />
       </router-view>
     </div>
   </div>

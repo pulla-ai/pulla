@@ -104,7 +104,7 @@ async function chooseTool(cap: Capability) {
   draft.value.param_schema = cap.param_schema;
   service.value = cap.spec.service;
   tool.value = cap.spec[phase.value];
-  argMap.value = cap.spec.mcp_arg_map;
+  argMap.value = { ...cap.spec.mcp_arg_map };
   mapModes.value = Object.fromEntries(Object.keys(argMap.value).map((k) => [k, "field"]));
 }
 
@@ -242,7 +242,9 @@ async function save(trial: boolean) {
         if (!reconcileTool.value) throw new Error(t("connector.reconcileRequired"));
         implementation.reconcile = reconcileTool.value;
       }
-      Object.assign(implementation, { service: service.value, [phase.value]: tool.value, mcp_arg_map: argMap.value });
+      Object.assign(implementation, { service: service.value, [phase.value]: tool.value });
+      if (Object.keys(argMap.value).length) implementation.mcp_arg_map = argMap.value;
+      else delete implementation.mcp_arg_map;
       if (testService.value) implementation.test_service = testService.value;
       else delete implementation.test_service;
     }

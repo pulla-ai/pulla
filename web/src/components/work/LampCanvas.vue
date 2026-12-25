@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ReceiptPanel from "./ReceiptPanel.vue";
 import { validFiles } from "../../utils/fileContract";
 import { computed, nextTick, ref, watch } from "vue";
 import { t } from "../../i18n";
@@ -19,7 +20,7 @@ const emit = defineEmits<{
   move: [from: string, to: string];
   mention: [text: string];
   undo: [];
-  perform: [op: string, step: string, delayed?: boolean];
+  perform: [op: string, step: string, delayed?: boolean, handler?: string, selection?: import("../../workApi").ReceiptSelection];
   "apply-archetype": [name: "review" | "closed_loop"];
   "open-materials": [];
 }>();
@@ -205,7 +206,19 @@ function inspect(id: string) {
               <span v-if="sources?.[s.id]" class="badge source">{{ sources[s.id] }}</span>
             </div>
             <div v-else-if="state(s.id) === 'todo'" class="trial-box trial-btns">
-              <button v-if="s.kind === 'sub_order'" class="btn warm sm" :disabled="busy" @click="emit('perform', 'sub-order', s.id)">{{ t('work.sub.simulate') }}</button>
+              <ReceiptPanel v-if="rows[s.id]?.receipts?.length" :step="rows[s.id]" editable rehearsal :busy="busy"
+                @adopt="emit('perform', 'complete', s.id, false, undefined, $event)" />
+              <template v-if="(rows[s.id]?.capabilities?.length || 0) > 1">
+                <button v-for="cap in rows[s.id].capabilities" :key="cap.handler" class="btn warm sm"
+                  :disabled="busy"
+                  @click="emit('perform', cap.kind === 'capture' ? 'capture' : 'prepare', s.id, false, cap.handler)">
+                  {{ cap.title || cap.handler }} · {{ t(rows[s.id].receipts?.some(e => e.handler === cap.handler)
+                    ? "studio.canvas.attempted" : cap.kind === "capture" ? "studio.canvas.tryRead" : "studio.canvas.tryWrite") }}
+                </button>
+                <button v-if="rows[s.id].step_open && rows[s.id].executions?.length" class="btn primary sm"
+                  :disabled="busy" @click="emit('perform', 'complete', s.id)">{{ t("studio.canvas.endStep") }}</button>
+              </template>
+              <button v-else-if="s.kind === 'sub_order'" class="btn warm sm" :disabled="busy" @click="emit('perform', 'sub-order', s.id)">{{ t('work.sub.simulate') }}</button>
               <button
                 v-else-if="s.kind === 'capture'"
                 class="btn warm sm"
@@ -236,7 +249,7 @@ function inspect(id: string) {
             </div>
             <div v-else-if="state(s.id) === 'waiting'" class="trial-box">
               <template v-if="order.preview?.step === s.id"
-                ><p>{{ t("studio.canvas.trialPreviewLabel", { summary: String(order.preview?.prepared.summary || "") }) }}</p>
+                ><p>{{ order.preview?.capability_title || order.preview?.handler }} {{ t("studio.canvas.trialPreviewLabel", { summary: String(order.preview?.prepared.summary || "") }) }}</p>
                 <div class="trial-btns">
                   <button class="btn primary sm" :disabled="busy" @click="emit('perform', 'submit', s.id)">
                     {{ t("studio.canvas.trialConfirmRunBtn") }}

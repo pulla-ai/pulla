@@ -8,7 +8,7 @@ import ConnectorBinding from "../connectors/ConnectorBinding.vue";
 
 type Config = Record<string, any>;
 const props = defineProps<{ manage: boolean; tid: string; lamp: Config; editingCap?: Config | null; priorSlots: Config[]; openingFields: Config[];
-  persist: (change: ConnectorBindingChange & { title?: string }) => Promise<boolean> }>();
+  persist: (change: ConnectorBindingChange & { title?: string }) => Promise<string | false> }>();
 const emit = defineEmits<{ close: []; finished: [message: string]; mention: [text: string]; tested: []; busy: [value: boolean] }>();
 const tab = ref<"catalog" | "quick">("catalog");
 const systems = ref<System[]>([]), cid = ref(""), title = ref(""), input = ref("");
@@ -74,7 +74,7 @@ async function save() {
       </section>
       <fieldset v-if="manage" :disabled="busy || !!created">
         <h4>{{ t("studio.tool.quickHttpTitle") }}</h4>
-        <label class="field">{{ t("studio.tool.systemLabel") }}<select v-model="cid"><option v-for="s in systems" :key="s.id" :value="s.id">{{ s.name }}{{ s.test_system ? t("studio.tool.testSuffix") : "" }}</option></select></label>
+        <label class="field">{{ t("studio.tool.systemLabel") }}<select v-model="cid"><option v-for="s in systems" :key="s.id" :value="s.id">{{ s.name }}</option></select></label>
         <label class="field">{{ t("studio.tool.capNameLabel") }}<input v-model="title" :placeholder="t('studio.tool.capNamePlaceholder')" /></label>
         <label class="field">{{ t("studio.tool.modeLabel") }}<select v-model="kind"><option value="capture">{{ t("studio.tool.modeCapture") }}</option><option value="action">{{ t("studio.tool.modeAction") }}</option></select></label>
         <label class="field">{{ t("studio.tool.curlInputLabel") }}<textarea v-model="input" rows="3" placeholder="GET /orders" /></label>

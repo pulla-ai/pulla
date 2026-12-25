@@ -4,6 +4,7 @@ export interface BoundPreviewItem {
   name: string;
   label: string;
   value: unknown;
+  unresolved?: boolean;
   unit?: string;
 }
 

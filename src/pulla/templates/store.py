@@ -53,8 +53,17 @@ def add_connector_runtime_options(db):
             db.execute(f"ALTER TABLE enterprise_connector ADD COLUMN {name} {field}")
 
 
+def add_trial_diagnostics(db):
+    if "http_status" not in table_columns(db, "sealed_library"):
+        db.execute("ALTER TABLE sealed_library ADD COLUMN http_status INTEGER")
+    # A failed step trial supersedes an earlier shared verification only for this binding.
+    db.execute("""CREATE TABLE IF NOT EXISTS handler_trial_failure(
+                  template_id TEXT, name TEXT, digest TEXT, failed_at TEXT NOT NULL,
+                  PRIMARY KEY(template_id,name,digest))""")
+
+
 class TemplateStore(DatabaseStore):
-    schema_upgrades = (add_personal_credential_fields, add_connector_runtime_options)
+    schema_upgrades = (add_personal_credential_fields, add_connector_runtime_options, add_trial_diagnostics)
 
     def initialize(self, db):
         if self._ready:
@@ -487,6 +496,7 @@ class TemplateStore(DatabaseStore):
         db.execute("DELETE FROM template_draft WHERE template_id = ?", (template_id,))
         db.execute("DELETE FROM draft_cursor WHERE template_id = ?", (template_id,))
         db.execute("DELETE FROM handler_test WHERE template_id = ?", (template_id,))
+        db.execute("DELETE FROM handler_trial_failure WHERE template_id = ?", (template_id,))
         if include_versions:
             db.execute("DELETE FROM template_version WHERE template_id = ?", (template_id,))
         shas = [row["sha"] for row in db.execute(

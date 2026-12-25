@@ -9,7 +9,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from pulla.templates.board import operate
-from pulla.work.file_contract import sample_names
+from pulla.work.file_contract import missing_files, sample_names
 from pulla.templates.rehearsal import rehearsal_pack, sub_order_samples
 from pulla.work.declaration import load_pack
 from pulla.work.errors import Conflict
@@ -98,8 +98,22 @@ def run_trial(board, actor, tid, data):
         elif op == "deliver":
             uploads = {name: "工单模板预演示例".encode() for name in sample_names(pack.slot(step).expected_files, step)} if visual else {}
             svc.put(actor, pack.kind, oid, step, data=data.get("data"), uploads=uploads)
-        elif op == "capture" and visual:
-            svc.capture(actor, pack.kind, oid, step, data.get("proposal"))
+        elif op == "capture":
+            svc.capture(actor, pack.kind, oid, step, data.get("proposal"),
+                        handler_name=data.get("handler"), keep_open=data.get("keep_open"))
+        elif op == "complete":
+            ids = data.get("receipt_ids")
+            uploads = {}
+            if visual and ids and data.get("simulate_supplements") is True:
+                row = next((s for s in svc.read(actor, pack.kind, oid)["steps"] if s["id"] == step), None)
+                if not row:
+                    raise Conflict("预演中找不到此步骤")
+                files = row["files"] + [f for r in row["receipts"] if r["receipt_id"] in ids for f in r["files"]]
+                missing = missing_files(pack.slot(step).expected_files, files)
+                uploads = {name: "仅供工单模板预演的模拟补件".encode() for name in sample_names(missing, step)}
+            svc.complete_step(actor, pack.kind, oid, step, revision=data.get("revision"), receipt_ids=ids, uploads=uploads,
+                              confirm_stale_receipt=data.get("confirm_stale_receipt") is True,
+                              stale_receipt_note=data.get("stale_receipt_note", ""))
         elif op == "redo":
             svc.store(pack.kind).redo(actor, oid, step, "预演重做", rehearsal=visual)
         elif op == "confirm":
@@ -107,11 +121,13 @@ def run_trial(board, actor, tid, data):
         elif op == "skip":
             svc.skip(actor, pack.kind, oid, step, "预演跳过")
         elif op == "prepare":
-            svc.prepare_action(actor, pack.kind, oid, step, data.get("proposal"))
+            svc.prepare_action(actor, pack.kind, oid, step, data.get("proposal") or {},
+                               handler_name=data.get("handler"), keep_open=data.get("keep_open"))
         elif op == "submit":
-            svc.submit_action(actor, pack.kind, oid, step, token=data.get("token"), user_confirmed=True)
+            svc.submit_action(actor, pack.kind, oid, step, token=data.get("token"), user_confirmed=True,
+                              keep_open=data.get("keep_open"))
         elif op == "reconcile":
-            svc.reconcile(actor, pack.kind, oid, step)
+            svc.reconcile(actor, pack.kind, oid, step, request_id=data.get("request") or data.get("request_id"))
         else:
             raise ValueError("未知预演操作")
     if visual:
@@ -338,24 +354,17 @@ def builder_routes(board):
         with templates.store.tx() as db:
             previous = app.secrets.get_json(key) or {}
             merged = {**previous, **{k: v for k, v in values.items() if v}}
-            app.secrets.put_json(key, merged)
-            if env == "test" and merged != previous:
-                db.execute("""UPDATE sealed_library SET verified_at='' WHERE connector_id IN
-                              (SELECT id FROM enterprise_connector WHERE credential_slot=?)""", (name,))
+            changed = sorted(k for k in merged if previous.get(k) != merged[k])
+            affected = []
+            if changed:
+                app.secrets.put_json(key, merged)
+                if env == "test":
+                    affected = templates.connectors.recheck_credentials(db, name, changed)
         sid = request.query_params.get("session_id")
         if sid:
-            try:
-                sess = app.sessions.store.get(actor, sid)
-                card = sess.get("work_card") or {}
-                if (
-                    card.get("type") == "credential_slot"
-                    and card.get("slot") == name
-                    and card.get("environment") == env
-                ):
-                    app.sessions.store.set_work_card(actor, sid, None)
-            except Exception:
-                pass
-        return JSONResponse({"environment": env, "name": name, "configured": bool(merged), "keys": sorted(merged)})
+            app.sessions.store.credential_card(actor, sid, saved=(name, env))
+        return JSONResponse({"environment": env, "name": name, "configured": bool(merged), "keys": sorted(merged),
+                             "changed_keys": changed, "retest": affected})
 
     async def sealed_library(request):
         actor = templates.access.require_connector_admin(app._actor(request))

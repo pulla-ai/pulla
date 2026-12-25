@@ -1,5 +1,6 @@
 """Tool schemas shared by native, Docker and built-in model loops."""
 
+from pulla.execution import ToolFailure
 from pulla.harness.runtime import InProcessTool
 from pulla.templates.board import operate
 
@@ -25,8 +26,9 @@ DISCOVERY = {
         },
     ),
     "SearchWorkLedger": (
-        "找未交、在办、续办原单必须传 scope=mine 查本人在办摘要和直达链接。scope=enterprise（默认）只查可见的归档。",
-        {"query": "string", "domain": "string", "kind": "string", "scope": "string", "offset": "integer"},
+        "续办本人的工单用 scope=mine 获取在办摘要和直达链接。scope=enterprise（默认）按权限查在办和归档工单，可按业务号查找。仅 goal_met 可读取归档。",
+        {"query": "string", "domain": "string", "kind": "string", "scope": "string", "offset": "integer",
+         "status": {"type": "string", "description": "企业台账可筛选 in_progress、pending、active（全部在办）或 goal_met（归档）"}},
     ),
     "ImportArchivedFiles": (
         "把明确选定的多张归档原件复制到本会话 imports/。每批最多20张、合计64 MiB，按返回路径读取，逐张核对未导入项。无需猜测哈希。",
@@ -66,13 +68,19 @@ BUILDER = {
     ),
     "ReorderLamps": ("调整指定路线的步骤顺序", {"route": "string", "steps": "array"}),
     "RemoveLamp": ("移除指定步骤", {"step": "string"}),
-    "UpdateBoardMeta": ("配置名称、业务域、路线、开单条件与配套只读工具", {"meta": "object"}),
+    "UpdateBoardMeta": ("配置名称、业务域、路线、开单条件与配套只读工具", {
+        "meta": {"type": "object", "properties": {"select": {
+            "type": "array", "description": '每项只允许 when 和 route，例如 {"when": {"开单字段名": "值"}, "route": "路线ID"}',
+            "items": {"type": "object", "properties": {"when": {"type": "object"}, "route": {"type": "string"}},
+                      "required": ["route"], "additionalProperties": False},
+        }}},
+    }),
     "ForgeSealedHandler": (
         "登记或更新步骤的连接器能力。spec 支持 mcp_sealed / http_declarative / python_isolated，声明 kind(capture|action)、parameters、credential_slot；可选 reads_slots(前序步骤ID列表)、input_bindings(参数来源映射 scope/slot_data/slot_files/proposal/const)、sync_receipt(同步写入免写reconcile)。HTTP 支持 method/headers/allowed_hosts/test/prod；Python 支持双参函数 (payload, ctx) 调 ctx.http / ctx.call_mcp / ctx.read_slot_file。",
         {"name": "string", "spec": "object"},
     ),
     "TestSealedHandler": (
-        "使用测试凭证槽和样本 scope / proposal / slots / slot_files 实测联调并返回预览与回执",
+        "使用测试凭证槽和样本 scope / proposal / slots / slot_files 实测联调并返回预览与回执。passed 只表示传输与协议检查是否通过。",
         {"name": "string", "sample": "object"},
     ),
     "RunTemplateContractCheck": ("检查草稿和封印预演清单", {}),
@@ -106,7 +114,7 @@ CONNECTOR_TOOLS = {
         "connector_slug": "string", "readonly_tools": "array", "write_tools": "array", "tools": "array", "sync": "boolean"}),
     "InspectConnectorMcpSource": ("只读检索连接器专用 MCP 源的工具列表或按 tool_name 查看单个工具完整 input_schema（无需开启文件系统）", {
         "name": "string", "query": "string", "tool_name": "string", "readonly_only": "boolean", "offset": "integer", "limit": "integer"}),
-    "ProbeConnector": ("测试环境只读安全探针（不落库、不污染能力目录）。支持 mode=http/mcp/python，复用系统测试凭证槽与白名单并全链路脱敏返回状态与数据结构", {
+    "ProbeConnector": ("测试环境只读安全探针（不落库、不污染能力目录）。支持 mode=http/mcp/python，复用系统测试凭证槽与白名单，查看原始返回和通信状态", {
         "connector_slug": "string", "mode": "string", "method": "string", "endpoint": "string", "url": "string",
         "headers": "object", "credential_headers": "object", "params": "object", "json": "object", "body": "object",
         "service": "string", "tool": "string", "arguments": "object", "source": "string", "payload": "object", "timeout_seconds": "integer"}),
@@ -115,9 +123,9 @@ CONNECTOR_TOOLS = {
         "driver": "string", "default_output_file": "string", "param_schema": "array", "spec": "object", "timeout_seconds": "integer"}),
     "BatchSaveConnectorCapabilities": ("一次性批量保存最多 30 项正式能力；可选 test_readonly=true 自动试跑无必填参数的只读能力", {
         "connector_slug": "string", "capabilities": "array", "test_readonly": "boolean"}),
-    "TestConnectorCapability": ("使用测试凭证和样例参数真实运行。查看脱敏请求、回执及脚本日志", {
+    "TestConnectorCapability": ("使用测试凭证和样例参数真实运行。查看已脱敏的请求预览与脚本日志，以及未经改写的原始回执。passed 只表示传输与协议检查是否通过。", {
         "connector_slug": "string", "name": "string", "parameters": "object"}),
-    "BindConnectorCapability": ("把已试跑能力绑定到当前模板步骤（支持同一步骤追加封印多个能力，传 replace=true 可替换原有全部绑定），需提供刚读取的草稿版本。input_bindings 按参数名映射，from 取 scope、proposal、slot_files 或 const", {
+    "BindConnectorCapability": ("把已试跑能力绑定到当前模板步骤（支持同一步骤追加封印多个能力，传 replace=true 可替换原有全部绑定），需提供刚读取的草稿版本。input_bindings 按参数名映射，from 取 scope、proposal、slot_files、slot_data 或 const。前序步骤填 slot，文件填 filename，数据填 key，多能力时指定来源 handler", {
         "connector_slug": "string", "capability_name": "string", "step": "string", "input_bindings": "object", "draft_no": "integer", "replace": "boolean"}),
 }
 
@@ -154,7 +162,7 @@ REQUIRED_TOOL_ARGS = {
     "RegisterConnectorMcpSource": ["name"],
     "InspectConnectorMcpSource": ["name"],
     "ProbeConnector": ["connector_slug", "mode"],
-    "SaveConnectorCapability": ["connector_slug", "name", "kind", "driver", "default_output_file", "spec"],
+    "SaveConnectorCapability": ["connector_slug", "name", "kind", "driver", "spec"],
     "BatchSaveConnectorCapabilities": ["connector_slug", "capabilities"],
     "TestConnectorCapability": ["connector_slug", "name"],
     "BindConnectorCapability": ["connector_slug", "capability_name", "step", "draft_no"],
@@ -340,7 +348,7 @@ def builder_tools(board, actor, sid, tid):
     return tools
 
 
-def connector_tools(board, actor, sid, tid=None):
+def connector_tools(board, actor, sid, tid=None, *, turn_id=None):
     from pulla.work.errors import Missing
 
     templates = board.templates
@@ -404,7 +412,7 @@ def connector_tools(board, actor, sid, tid=None):
             try:
                 return directory.probe(actor, cid, args)
             except ValueError as exc:
-                return {"ok": False, "error": str(exc)}
+                return ToolFailure({"ok": False, "error": str(exc)})
         if name in CREDENTIAL_TOOLS:
             system = directory.get(cid) if cid else {}
             slot = system.get("credential_slot") or args.get("slot", "")
@@ -443,12 +451,17 @@ def connector_tools(board, actor, sid, tid=None):
                 result = directory.test(cid, args["name"], args.get("parameters", {}), actor=actor,
                                         requests=requests, diagnostics=diagnostics)
             except ValueError as exc:
-                result = {"ok": False, "error": str(exc), "request_preview": requests, **diagnostics}
+                result = ToolFailure({"ok": False, "error": str(exc), "request_preview": requests, **diagnostics})
+            finally:
+                if turn_id and diagnostics.get("request_id"):
+                    board.sessions.store.append_event(turn_id, "connector_test_write", {
+                        "request_id": diagnostics["request_id"], "received": diagnostics.get("transport_status") == "received",
+                    })
         else:
             system = directory.get(cid)
             tool = next((t for t in system["capabilities"] if t["name"] == slug + "." + args["capability_name"].removeprefix(slug + ".")), None)
             if not tool or not tool["verified_at"]:
-                raise ValueError("请先成功试跑目标能力")
+                raise ValueError("请先试跑目标能力")
             return operate(templates, actor, tid, "BindConnectorCapability", {**args, "library_name": tool["name"]}, editor="assistant")
         if not tid:
             board.sessions.store.focus_connector(actor, sid, cid, result.get("name") if name == "UpsertEnterpriseConnector" else None)

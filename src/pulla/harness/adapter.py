@@ -7,10 +7,12 @@ the SDK's tool decorator. Tests and the engine stay free of that dependency.
 
 from __future__ import annotations
 
+from pulla.execution import ToolFailure
 from pulla.executor.attention import focus
 from pulla.executor.protocol import Delivery, Rejection
 from pulla.executor.surface import EngineSurface
 from pulla.work.errors import Conflict, Missing
+from pulla.work.view import agent_receipts
 
 # Tools an executor may call. Core write/verify tools are on the work order, not here.
 TOOL_SPECS = {
@@ -19,17 +21,17 @@ TOOL_SPECS = {
     "WorkTemplate": "查看本模板的路线、步骤顺序与每步必交原件。",
     "OpenWork": "申请开一张工单，须本人在开单卡确认终点后才正式开出。",
     "ReadWork": "读取当前工单进度、缺项与可执行动作；传 revision 可读历史只读快照。压缩后先调此工具。",
-    "PutWorkSlot": "向当前待办步骤交付真实原件（会话内优先传 workspace_files）。修改已交原件须先 ReadWork 核对并传当前 revision；submitted_receipt 仅证本次收件。可标 provisional=true + provisional_note；data 仅放一句 summary。外部接口不可用时也可直接交文件推进。",
+    "PutWorkSlot": "用 receipt_ids 原样采纳本步回执，也可用 workspace_files 交文件。已有回执时改交其他内容会提醒，确需修改再传 confirm_modified_receipt=true 和 modification_note。修改已交原件先 ReadWork 核对并传 revision。submitted_receipt 仅证收件。可标 provisional=true + provisional_note，data 仅放一句 summary。",
     "SkipWorkStep": "提议跳过当前可选步骤（填 step、reason），须本人确认。",
-    "PrepareWorkAction": "按 proposal_schema 提交业务参数生成外部写入预览；多能力节点用 handler 指定能力；解封期间不限次数，传 keep_open=true 保持本步继续多次调用，最后传 keep_open=false 或调 CompleteWorkStep 结步。按当前授权返回待确认预览或执行回执，回执未知时冻结并只读对账。",
+    "PrepareWorkAction": "按 proposal_schema 生成外部写入预览，多能力用 handler。按当前授权返回预览或原始 receipt。亲自核实内容再采纳。冻结时只能只读对账。",
     "RefreshWorkSnapshot": "只读复查已完成的 capture 步骤（不替换原件、不改预览），多能力节点可传 handler 指定。",
-    "CaptureWorkSlot": "调用当前节点绑定的外部接口读取数据并归档；多能力节点用 handler 指定能力；解封期间不限次数，传 keep_open=true 保持本步继续多次读取；不可用或超时时可自行解决并改用 PutWorkSlot 提交。",
-    "CompleteWorkStep": "在当前解封步骤已完成一次或多次外部能力调用后，结束本步骤并推进到下一步。",
+    "CaptureWorkSlot": "读取本步外部数据，多能力用 handler。收到 receipt 后亲自判断业务含义，按需继续读取或调用其他能力。有效原件用 receipt_ids 采纳。",
+    "CompleteWorkStep": "传本步有效原始回执的 receipt_ids 一次采纳并结步。已经采纳并保持开放的步骤可省略 receipt_ids。补充文件可与原件一并交付。同名替换、沿用历史回执均需明确确认。",
     "ConfirmWorkEvidence": "请本人在右侧确认卡认可当前待确认内容。",
     "RedoWorkStep": "要求某一步重做。回执未知时先对账；下游已有真实外部写入时不能回退上游。",
     "CloseWorkStep": "仅向本人提议从指定 step 起移出后续步骤，须本人点击确认。",
     "RestoreWorkStep": "把已移出的步骤接回办理线。",
-    "ReconcileWorkEffect": "外部写入回执未知时只读查询远端状态，绝不重发。",
+    "ReconcileWorkEffect": "按 request_id 只读核对外部写入，同一步多笔请求时指定编号，绝不重发。",
     "PutWorkArtifact": "归档原始文件并返回 SHA-256（会话内文件优先直接传 PutWorkSlot.workspace_files）。",
     "ReadWorkFile": "按 sha256 或 step+filename 分页读取工单原件（支持 offset、limit、revision）。",
     "RestoreWorkFile": "将本单留档原件复制到会话工作区 imports/ 目录（按 sha256）。",
@@ -59,7 +61,9 @@ def agent_work_view(view):
             item.update(
                 {
                     k: row[k]
-                    for k in ("kind", "provenance", "is_fallback", "confirmation_mode", "verification", "last_unapplied_action")
+                    for k in ("kind", "provenance", "is_fallback", "confirmation_mode", "verification", "last_unapplied_action",
+                              "receipt_modified", "modification_note", "original_receipt_ids", "receipt_ids", "summary",
+                              "stale_receipt_adopted", "stale_receipt_ids", "stale_receipt_note")
                     if row.get(k)
                 }
             )
@@ -70,14 +74,15 @@ def agent_work_view(view):
             item["expected_files"] = row["expected_files"]
         return item
 
-    return {**view, **{key: [compact(row) for row in view[key]]
-                      for key in ("steps", "closed_steps", "not_reached_steps") if key in view}}
+    return agent_receipts({**view, **{key: [compact(row) for row in view[key]]
+                      for key in ("steps", "closed_steps", "not_reached_steps") if key in view}})
 
 
 class HarnessAdapter:
     """Dispatch executor tool calls onto a WorkService, with attention pull-back."""
 
-    def __init__(self, surface: EngineSurface, *, default_kind: str = "issue_triage"):
+    def __init__(self, surface: EngineSurface, *, default_kind: str = "issue_triage", authorize_dispatch=None):
+        self.authorize_dispatch = authorize_dispatch
         self.surface = surface
         self.default_kind = default_kind
 
@@ -85,13 +90,27 @@ class HarnessAdapter:
         return arguments.get("kind") or self.default_kind
 
     def handle(self, actor: str, name: str, arguments: dict | None = None, *, user_confirmed=False):
-        result = self._handle(actor, name, arguments, user_confirmed=user_confirmed)
+        try:
+            result = self._handle(actor, name, arguments, user_confirmed=user_confirmed)
+        except ValueError as exc:
+            if name not in {"CompleteWorkStep", "PutWorkSlot"}:
+                raise
+            detail = getattr(exc, "detail", {})
+            return ToolFailure({"rejected": True, "code": detail.get("reason", "conflict"),
+                                "message": str(exc), **detail})
         if result.get("rejected") and result.get("view"):
-            return {**result, "view": agent_work_view(result["view"])}
+            return ToolFailure({**result, "view": agent_work_view(result["view"])})
         return agent_work_view(result) if "order_id" in result else result
+
+    @staticmethod
+    def step_delivery(args):
+        """Use the same file validation and confirmation for both delivery tools."""
+        return "PutWorkSlot", {**args, "slot": args["step"], "data": {"summary": args.get("summary")}, "keep_open": False}
 
     def _handle(self, actor, name, arguments, *, user_confirmed):
         arguments = dict(arguments or {})
+        if name == "CompleteWorkStep" and (arguments.get("files") or arguments.get("uploads")):
+            name, arguments = self.step_delivery(arguments)
         service = self.surface.service
         kind = self._kind(arguments)
         if name == "OpenWork" or (name == "WorkTemplate" and not arguments.get("order_id")):
@@ -140,6 +159,11 @@ class HarnessAdapter:
                           **({"provisional": True, "provisional_note": arguments.get("provisional_note")}
                              if arguments.get("provisional") is True else {})},
                     files=arguments.get("files") or [],
+                    confirm_stale_receipt=arguments.get("confirm_stale_receipt") is True,
+                    stale_receipt_note=arguments.get("stale_receipt_note", ""),
+                    receipt_ids=arguments.get("receipt_ids"), keep_open=arguments.get("keep_open") is True,
+                    confirm_modified_receipt=arguments.get("confirm_modified_receipt") is True,
+                    modification_note=arguments.get("modification_note", ""),
                     uploads=arguments.get("uploads") or {},
                     kind=kind,
                     revision=arguments.get("revision"),
@@ -148,7 +172,7 @@ class HarnessAdapter:
             if isinstance(result, Rejection):
                 return {
                     "rejected": True,
-                    "reason": result.reason,
+                    "reason": result.reason, "code": result.reason,
                     "message": result.message,
                     "missing": result.missing,
                     "attention": result.attention,
@@ -187,7 +211,9 @@ class HarnessAdapter:
                 kind,
                 order_id,
                 arguments["step"],
-                summary=arguments.get("summary"),
+                authorize_dispatch=self.authorize_dispatch, summary=arguments.get("summary"), receipt_ids=arguments.get("receipt_ids"),
+                confirm_stale_receipt=arguments.get("confirm_stale_receipt") is True,
+                stale_receipt_note=arguments.get("stale_receipt_note", ""),
                 revision=arguments.get("revision"),
             )
         if name == "SkipWorkStep":
@@ -205,7 +231,7 @@ class HarnessAdapter:
             if isinstance(result, Rejection):
                 return {
                     "rejected": True,
-                    "reason": result.reason,
+                    "reason": result.reason, "code": result.reason,
                     "message": result.message,
                     "missing": result.missing,
                     "attention": result.attention,
@@ -219,7 +245,8 @@ class HarnessAdapter:
         if name == "RestoreWorkStep":
             return service.restore_step(actor, kind, order_id, arguments["step"], arguments.get("reason"), revision=arguments.get("revision"))
         if name == "ReconcileWorkEffect":
-            return service.reconcile(actor, kind, order_id, arguments["stage"])
+            return service.reconcile(actor, kind, order_id, arguments["stage"],
+                                     request_id=arguments.get("request_id") or arguments.get("request"))
         if name == "PutWorkArtifact":
             body = arguments["content"]
             if isinstance(body, str):

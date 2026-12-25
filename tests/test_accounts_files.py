@@ -58,19 +58,19 @@ def test_layout_helpers(tmp_path):
         account_session_dir(tmp_path, "admin", "../../etc")
 
 
-def test_session_sees_shared_read_only(tmp_path):
+def test_session_can_edit_shared_files(tmp_path):
     shared = account_shared_dir(tmp_path, "admin", create=True)
     (shared / "手册.md").write_text("共享", encoding="utf-8")
     ws = Workspace(account_session_dir(tmp_path, "admin", "s1"))
     assert (ws.root / "shared").is_symlink()
     names = {item["path"]: item for item in ws.list()}
-    assert names["shared"]["readonly"] is True
+    assert names["shared"]["shared"] is True
     assert [i["path"] for i in ws.list("shared")] == ["shared/手册.md"]
     assert ws.read("shared/手册.md")["text"] == "共享"
-    with pytest.raises(WorkspaceError):
-        ws.write("shared/new.txt", "x")
-    with pytest.raises(WorkspaceError):
-        ws.delete("shared/手册.md")
+    ws.write("shared/new.txt", "x")
+    assert (shared / "new.txt").read_text() == "x"
+    ws.delete("shared/手册.md")
+    assert not (shared / "手册.md").exists()
     with pytest.raises(WorkspaceError):
         ws.delete("shared")
     with pytest.raises(WorkspaceError):
@@ -79,13 +79,13 @@ def test_session_sees_shared_read_only(tmp_path):
     assert (ws.root / "own.txt").exists()
 
 
-def test_sandbox_allows_reading_shared_but_not_writing(tmp_path):
+def test_explicitly_readonly_sandbox_fixture(tmp_path):
     shared = account_shared_dir(tmp_path, "admin", create=True)
     (shared / "a.txt").write_text("a")
     ws = Workspace(account_session_dir(tmp_path, "admin", "s1"))
     roots = SandboxRoots(workspace=ws.root, data_root=tmp_path, readonly=(shared,))
     read = decide_tool("Read", {"file_path": "shared/a.txt"}, roots, allow_bash=False, allow_fs=True)
-    assert read.action == "confirm" and read.explicit_confirm
+    assert read.action == "allow"
     write = decide_tool("Write", {"file_path": "shared/b.txt"}, roots, allow_bash=False, allow_fs=True)
     assert write.action == "deny"
     other = decide_tool("Read", {"file_path": str(tmp_path / "accounts" / "admin" / "browser" / "x")}, roots, allow_bash=False, allow_fs=True)
@@ -101,7 +101,7 @@ def test_delete_session_keeps_shared(tmp_path):
     assert up.status_code == 201, up.text
     client.post(f"/api/sessions/{created['id']}/files", files={"file": ("tmp.txt", b"x")})
     assert client.delete(f"/api/sessions/{created['id']}").status_code == 200
-    assert not root.exists()
+    assert root.is_dir()
     assert (account_shared_dir(tmp_path, "admin") / "lib.txt").read_bytes() == b"keep me"
     assert not removable_session_dir(account_shared_dir(tmp_path, "admin"), tmp_path)
 
@@ -189,7 +189,7 @@ def test_legacy_path_falls_back_to_migrated_copy(tmp_path):
     assert not (tmp_path / "sessions" / "s1").exists()
 
 
-def test_delete_cannot_escape_or_reach_library_through_shared_mount(tmp_path):
+def test_delete_cannot_escape_or_remove_shared_mount(tmp_path):
     from urllib.parse import quote
 
     client = TestClient(_app(tmp_path), headers={"X-Pulla-Actor": "admin"})
@@ -200,7 +200,7 @@ def test_delete_cannot_escape_or_reach_library_through_shared_mount(tmp_path):
     outside = tmp_path / "secret.txt"
     outside.write_text("keep me", encoding="utf-8")
     ws = Workspace(root)
-    for rel in ("shared", "shared/keep.md", "shared/../../shared/keep.md", "../secret.txt", "shared/../../../../secret.txt"):
+    for rel in ("shared", "shared/../../shared/keep.md", "../secret.txt", "shared/../../../../secret.txt"):
         with pytest.raises(WorkspaceError):
             ws.delete(rel)
         resp = client.delete(f"/api/sessions/{sid}/files/{quote(rel, safe='')}")
@@ -208,9 +208,9 @@ def test_delete_cannot_escape_or_reach_library_through_shared_mount(tmp_path):
     assert (root / "shared").is_symlink()
     assert (library / "keep.md").read_text(encoding="utf-8") == "库"
     assert outside.read_text(encoding="utf-8") == "keep me"
-    # with a non-empty library the only thing left in the session is the read-only mount
+    # with a non-empty library the only thing left in the session is the account library mount
     listed = client.get(f"/api/sessions/{sid}/files").json()["files"]
-    assert [(i["path"], i.get("readonly")) for i in listed] == [("shared", True)]
+    assert [(i["path"], i.get("shared")) for i in listed] == [("shared", True)]
 
 
 def test_browser_usage_splits_login_state_from_cache(tmp_path):

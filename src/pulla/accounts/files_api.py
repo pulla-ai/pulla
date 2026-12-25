@@ -9,7 +9,6 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
 
-from pulla.accounts.file_access import FileAccess
 from pulla.container.files import ContainerFiles, ContainerFileError
 from pulla.container.files_worker import UPLOAD_LIMIT
 from pulla.container.docker import runtime_mode
@@ -100,32 +99,6 @@ def filesystem_routes(app):
     async def trash(request):
         return JSONResponse(await call(request, 'trash_list'))
 
-    async def permissions(request):
-        actor = app._actor(request)
-        sid = request.path_params['session_id']
-        app.sessions.store.get(actor, sid)
-        app.sessions.store.session_allows(actor, sid)  # initializes the optional grant table
-        if request.method == 'DELETE':
-            data = await request.json()
-            key = str(data.get('key') or '')
-            if not key.startswith('file:'):
-                raise ValueError('无效的目录授权')
-            with app.sessions.store.tx() as db:
-                db.execute('DELETE FROM session_allow WHERE actor=? AND session_id=? AND key=?', (actor, sid, key))
-        elif request.method == 'POST':
-            # An explicit user action in the session file manager, never a side
-            # effect of browsing or opening a preview.
-            data = await request.json()
-            session = app.sessions.store.get(actor, sid)
-            access = FileAccess(app.data_dir, actor, sid, session['workspace'], app.sessions.store)
-            access.grant(data.get('path'), 'read', persistent=True)
-        grants = []
-        for key in sorted(app.sessions.store.session_allows(actor, sid)):
-            if key.startswith('file:'):
-                _, mode, scope = key.split(':', 2)
-                grants.append({'key': key, 'path': scope, 'mode': mode})
-        return JSONResponse({'grants': grants})
-
     def wrap(fn):
         async def run(request):
             try:
@@ -137,5 +110,4 @@ def filesystem_routes(app):
     return [Route('/api/filesystem/context', wrap(context)), Route('/api/filesystem/list', wrap(listing)),
             Route('/api/filesystem/preview', wrap(preview)), Route('/api/filesystem/download', wrap(download)),
             Route('/api/filesystem/upload', wrap(upload), methods=['POST']),
-            Route('/api/filesystem/operation', wrap(operate), methods=['POST']), Route('/api/filesystem/trash', wrap(trash)),
-            Route('/api/filesystem/permissions/{session_id}', wrap(permissions), methods=['GET', 'POST', 'DELETE'])]
+            Route('/api/filesystem/operation', wrap(operate), methods=['POST']), Route('/api/filesystem/trash', wrap(trash))]

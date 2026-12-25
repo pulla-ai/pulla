@@ -5,7 +5,7 @@
     done  this step has content (and its confirmation, if it needs one)
 
 Changing a step clears everything after it from the current line. The files stay in the
-history. There is no per-step dependency list, no fingerprint comparison and no "stale".
+history. There is one revision baseline for the receipts of each reset step.
 
 One more rule covers outside systems: an action that has been sent and has no answer yet
 freezes the whole order. Nothing is accepted until the person or the Agent closes that action.
@@ -40,6 +40,7 @@ def new_order(line, needs_confirm, actions=(), *, plan=None, optional=()):
         actions=sorted(actions),
         optional=sorted(optional), skipped={},
         slots={},
+        receipts={},
         sub_orders={},
         confirmed={},
         history=[],
@@ -120,7 +121,7 @@ def put(doc, labels, step, value):
     if old == value:
         return []
     if value.get("provenance") == "self_reported" and _is_external_executed(doc, step):
-        raise Conflict(f"「{labels[step]}」已向外部系统执行写入，不能用自述替代文件覆盖已签发回执。如确实需要重办，请显式重做或基于此单新建后续工单。")
+        raise Conflict(f"「{labels[step]}」已采纳外部写入回执，不能用自述替代文件覆盖已签发回执。如确实需要重办，请显式重做或基于此单新建后续工单。")
     protect_downstream(doc, labels, step)
     doc.get("skipped", {}).pop(step, None)
     doc["slots"][step] = value
@@ -135,15 +136,15 @@ def _is_external_executed(doc, step):
     slot = doc["slots"].get(step) or {}
     if slot.get("provenance") == "self_reported":
         return False
-    if is_done(doc, step):
-        return True
-    return bool(slot.get("_open") and slot.get("executions"))
+    if "receipt_ids" in slot:
+        return any(e.get("kind") == "action" for e in slot.get("executions", ()))
+    return is_done(doc, step) or bool(slot.get("_open") and slot.get("executions"))
 
 
 def protect_downstream(doc, labels, step):
     for later in doc["line"][doc["line"].index(step) + 1:]:
         if _is_external_executed(doc, later):
-            raise Conflict(f"下游「{labels[later]}」已向外部系统执行写入，不能通过修改上游回退。请基于此单新建后续工单。")
+            raise Conflict(f"下游「{labels[later]}」已采纳外部写入回执，不能通过修改上游回退。请基于此单新建后续工单。")
 
 
 def clear_after(doc, step):
@@ -151,9 +152,15 @@ def clear_after(doc, step):
     return _clear(doc, doc["line"][doc["line"].index(step) + 1 :])
 
 
+def stale_receipt(doc, step, receipt):
+    baseline = doc.get("step_baseline_revision", {}).get(step, 0)
+    return (receipt.get("dispatched_revision") or receipt.get("recorded_revision") or 0) < baseline
+
+
 def _clear(doc, steps, *, archive_pending_unresolved: bool = False):
     cleared = []
     for later in steps:
+        doc.setdefault("step_baseline_revision", {})[later] = doc.get("revision", 0) + 1
         pending = doc.get("pending")
         if pending and pending["step"] == later:
             if archive_pending_unresolved:

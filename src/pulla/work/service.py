@@ -332,30 +332,23 @@ class WorkService(SubOrders):
         if not self.access.can_access_template(actor, kind):
             return self.read(actor, kind, order_id)
         store = self.store(kind)
-        capture_notice = None
-        while True:
-            doc = store.read(actor, order_id)
-            from pulla.work.line import current
-            step = current(doc)
-            if doc["pending"] or not step or step in doc["slots"]:
-                break
+        from pulla.work.line import current, stale_receipt
+        from pulla.work.parameters import proposal_fields
+        doc = store.read(actor, order_id)
+        step = current(doc)
+        if step and not doc["pending"] and step not in doc["slots"] and not any(
+            not stale_receipt(doc, step, r) for r in doc.get("receipts", {}).get(step, ())
+        ):
             pack_obj = store.pack_for(doc)
-            slot_spec = pack_obj.slot(step)
-            if slot_spec.kind != "capture" or len(slot_spec.bound_capabilities()) != 1:
-                break
-            from pulla.work.parameters import proposal_fields
-            spec = getattr(pack_obj.captures.get(step), "spec", {})
-            if any(f["required"] for f in proposal_fields(spec)):
-                break
-            try:
-                self.capture(actor, kind, order_id, step)
-            except Exception as exc:
-                capture_notice = {"step": step, "message": str(exc)}
-                break
-        view = self.read(actor, kind, order_id)
-        if capture_notice:
-            view["capture_notice"] = capture_notice
-        return view
+            slot = pack_obj.slot(step)
+            if slot.kind == "capture" and len(slot.bound_capabilities()) == 1:
+                spec = getattr(pack_obj.captures.get(step), "spec", {})
+                if not any(f["required"] for f in proposal_fields(spec)):
+                    try:
+                        self.capture(actor, kind, order_id, step, revision=doc["revision"])
+                    except Exception as exc:
+                        return self.read(actor, kind, order_id) | {"capture_notice": {"step": step, "message": str(exc)}}
+        return self.read(actor, kind, order_id)
 
     def skip(self, actor, kind, order_id, step, reason=None, revision=None):
         return self._mutate("skip", actor, kind, order_id, step, reason, revision=revision)
@@ -597,9 +590,13 @@ class WorkService(SubOrders):
             raise Forbidden("模板权限已变更，本人工单仅可查阅")
         return store
 
-    def put(self, actor, kind, order_id, slot, data=None, files=None, uploads=None, *, revision=None, create_only=False):
+    def put(self, actor, kind, order_id, slot, data=None, files=None, uploads=None, *, revision=None, create_only=False,
+            receipt_ids=None, confirm_modified_receipt=False, modification_note="", keep_open=False,
+            confirm_stale_receipt=False, stale_receipt_note=""):
         return self._mutate("put", actor, kind, order_id, slot, data=data, files=files, uploads=uploads,
-                            revision=revision, create_only=create_only)
+                            revision=revision, create_only=create_only, receipt_ids=receipt_ids, keep_open=keep_open,
+                            confirm_modified_receipt=confirm_modified_receipt, modification_note=modification_note,
+                            confirm_stale_receipt=confirm_stale_receipt, stale_receipt_note=stale_receipt_note)
 
     def rename(self, actor, kind, order_id, subject, *, revision=None):
         self._mutate("rename", actor, kind, order_id, subject, revision=revision)
@@ -660,8 +657,13 @@ class WorkService(SubOrders):
         except Exception:
             return False
 
-    def complete_step(self, actor, kind, order_id, step, *, summary: str | None = None, revision=None, authorize_dispatch=None):
-        return self._mutate("complete_step", actor, kind, order_id, step, summary=summary, revision=revision, authorize_dispatch=authorize_dispatch)
+    def complete_step(self, actor, kind, order_id, step, *, summary: str | None = None, revision=None, authorize_dispatch=None,
+                      receipt_ids=None, confirm_stale_receipt=False, stale_receipt_note="", files=None, uploads=None,
+                      confirm_modified_receipt=False, modification_note=""):
+        return self._mutate("complete_step", actor, kind, order_id, step, summary=summary, revision=revision,
+                            authorize_dispatch=authorize_dispatch, receipt_ids=receipt_ids, files=files, uploads=uploads,
+                            confirm_modified_receipt=confirm_modified_receipt, modification_note=modification_note,
+                            confirm_stale_receipt=confirm_stale_receipt, stale_receipt_note=stale_receipt_note)
 
     def reconcile(self, actor, kind, order_id, step, *, request_id: str | None = None):
         return self._mutate("reconcile", actor, kind, order_id, step, request_id=request_id)

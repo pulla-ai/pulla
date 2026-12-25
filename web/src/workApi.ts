@@ -118,6 +118,9 @@ export interface OrderBrief {
   owner?: string;
 }
 export interface WorkCard {
+  pending_slots?: WorkCard[];
+  session_id?: string;
+  runtime_readiness?: { system: string; code: string; count: number }[];
   allow_new_from_active?: boolean;
   workspace_files?: string[];
   visibility?: "enterprise_archive" | "private";
@@ -158,7 +161,17 @@ export interface WorkCard {
   configured_keys?: string[];
   description?: string;
 }
+export interface ReceiptSelection {
+  simulate_supplements?: boolean;
+  receipt_ids?: string[];
+  confirm_stale_receipt?: boolean;
+  stale_receipt_note?: string;
+}
 export interface Artifact {
+  original_filename?: string;
+  handler?: string;
+  receipt_id?: string;
+  file_source?: "supplemental";
   generated_summary?: boolean;
   filename: string;
   sha256: string;
@@ -175,31 +188,36 @@ export interface StepVerification {
   note?: string;
   statement?: string;
 }
-export interface ExternalConflictInfo {
-  external_id?: string | null;
-  operator?: string | null;
-  summary?: string;
-  http_status?: number | string;
-  conflict_reason?: string;
-}
 export interface EvidenceTimeFields {
   recorded_at?: string;
   recorded_revision?: number;
+  dispatched_revision?: number;
   captured_at?: string;
-  snapshot_version?: string | number | null;
   sent_at?: string;
   executed_at?: string;
   reconciled_at?: string;
   later_status?: "pending" | "replaced" | "removed";
 }
-export interface LastUnappliedAction extends EvidenceTimeFields {
+export interface OriginalReceipt extends EvidenceTimeFields {
+  stale_upstream?: boolean;
+  baseline_revision?: number;
+  dispatched_revision?: number;
+  related_request_id?: string;
+  receipt_id: string;
   request_id: string;
-  requested_by?: string;
-  status: "absent" | "failed" | string;
-  applied_by_self: false;
-  rejection_reason?: string | null;
-  external_conflict?: ExternalConflictInfo | null;
-  statement: string;
+  kind: "action" | "capture";
+  handler: string;
+  capability_title: string;
+  by: string;
+  adopted: boolean;
+  provenance: "system_issued" | "manual_verified";
+  files: Artifact[];
+  sha256: string;
+  raw_body: unknown;
+  truncated?: boolean;
+  stored_bytes?: number;
+  raw_encoding?: "base64";
+  http_status?: number | null;
 }
 export interface StepCapability {
   handler: string;
@@ -227,12 +245,20 @@ export interface Lamp extends EvidenceTimeFields {
   description: string;
   state: string;
   kind: string;
-  provenance?: "system_issued" | "manual_verified" | "self_reported" | "sub_order" | null;
+  provenance?: "system_issued" | "modified_receipt" | "manual_verified" | "self_reported" | "sub_order" | null;
   verification?: StepVerification | null;
-  last_unapplied_action?: LastUnappliedAction | null;
+  receipts?: OriginalReceipt[];
+  receipt_ids?: string[];
+  original_receipt_ids?: string[];
+  receipt_modified?: boolean;
+  stale_receipt_adopted?: boolean;
+  stale_receipt_ids?: string[];
+  stale_receipt_note?: string;
+  modification_note?: string;
   action_params?: StepActionParams | null;
   capabilities?: StepCapability[];
   executions?: StepExecution[];
+  write_count?: number;
   step_open?: boolean;
   step_auto_active?: boolean;
   step_auto_by?: string;
@@ -243,6 +269,7 @@ export interface Lamp extends EvidenceTimeFields {
   waiting_confirm: boolean;
   needs_confirm: boolean;
   missing: string;
+  summary?: string;
   receipt_summary?: string;
   evidence: Record<string, unknown>;
   files: Artifact[];
@@ -280,6 +307,11 @@ export interface Order {
   related_cases?: RelatedCase[];
   last_confirmed_at?: string | null;
   template_version: number;
+  external_write_count?: number;
+  external_receipt_count?: number;
+  external_unadopted_count?: number;
+  external_attempted?: boolean;
+  last_external_write?: string;
   goal_met: boolean;
   next: string;
   frozen?: EvidenceTimeFields & { step: string; request?: string; by?: string; confirmation_mode?: "manual" | "full_auto" | "step_authorized"; message: string };
@@ -294,8 +326,8 @@ export interface Order {
     reason?: string;
   } | null;
   unresolved_receipts?: (EvidenceTimeFields & {
-    step: string; request: string; sent_at?: string;
-    status: "unresolved" | "done" | "failed" | "absent";
+    step: string; request: string; receipt_id?: string; sent_at?: string;
+    status: "unresolved" | "received" | "done" | "failed" | "absent";
     provenance?: string; files?: Artifact[]; resolved_at?: string;
     verified_by?: string; verified_at?: string; note?: string;
     verification?: StepVerification | null;
@@ -340,6 +372,7 @@ export interface SearchMatch {
   snippet: string;
 }
 export interface LedgerRow {
+  read_only_completion?: boolean;
   outcome?: OrderOutcome;
   tags?: string[]; opening_values?: Record<string,unknown>;
   kind: string;
@@ -464,10 +497,6 @@ export function actionPreviewRows(
   sources?: Record<string, ParameterSource>,
 ): ActionPreviewRow[] {
   return buildActionPreviewRows(prepared, sources, {
-    targetKey: t("work.preview.targetKey"),
-    comment: t("work.preview.comment"),
-    status: t("work.preview.status"),
-    assignee: t("work.preview.assignee"),
     summary: t("work.preview.summary"),
     sourceProposal: t("work.compare.sourceProposal"),
     sourceProposalOverrodeScope: (orig) => t("work.compare.sourceProposalOverrodeScope", { orig }),

@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 
+from pulla.network import HttpReply
+
 MAX_MCP_MESSAGE_BYTES = 16 * 1024 * 1024
 
 
@@ -99,7 +101,7 @@ class ConnectorHub:
             raise McpError("Docker stdio 专用源不支持凭证映射")
         root = Path(self.data_dir) / "sealed-mcp"
         service = {**service, "_data_dir": root, "_actor": name + "-" + environment,
-                   "_local_sealed_dir": root / name if local else None}
+                   "_local_sealed_dir": root / name / environment if local else None}
         if name in self.injected:
             return self.injected[name].open(service, credentials)
         return self.factory(service, credentials)
@@ -210,7 +212,10 @@ class StdioConnection:
         limit = min(120, max(1, float(timeout or config.get("timeout") or 90)))
         if local_dir:
             local_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            env = {"PATH": os.environ.get("PATH", os.defpath)}
+            from pulla.container.local_sandbox import sandbox_command, tool_env
+            env = tool_env(local_dir)
+            env.pop("HOME", None)
+            argv = sandbox_command(argv, writable=[local_dir], network=True, loopback=True)
             for field in service.get("auth_schema") or []:
                 key = field["key"]
                 if key in credentials:
@@ -352,9 +357,7 @@ class StdioConnection:
                     pass
                 continue
             if message.get("id") == message_id:
-                if "error" in message:
-                    raise McpError(_redact(_error_text(message["error"]), self._secrets))
-                return message.get("result") or {}
+                return _rpc_result(method, message, self._secrets)
 
     def _exit_reason(self) -> str:
         code = self.process.poll()
@@ -434,6 +437,16 @@ class StdioConnection:
         self._inbox.put(_EOF)
 
 
+def _rpc_result(method, message, secrets):
+    if isinstance(message, HttpReply):
+        return message
+    if "error" in message:
+        if method == "tools/call":
+            return message
+        raise McpError(_redact(_error_text(message["error"]), secrets))
+    return message.get("result", message if method == "tools/call" else {})
+
+
 class HttpConnection:
     def __init__(self, url: str, headers: dict[str, str], timeout: float = 90, secrets=(), *, handlers=None):
         self._request_lock = threading.Lock()
@@ -492,9 +505,7 @@ class HttpConnection:
     def _request(self, method: str, params: dict | None = None) -> dict:
         self._id += 1
         message = self._post({"jsonrpc": "2.0", "id": self._id, "method": method, "params": params or {}})
-        if "error" in message:
-            raise McpError(_redact(_error_text(message["error"]), self._secrets))
-        return message.get("result") or {}
+        return _rpc_result(method, message, self._secrets)
 
     def _post(self, payload: dict) -> dict:
         request = urllib.request.Request(
@@ -504,8 +515,8 @@ class HttpConnection:
             headers=self.headers,
         )
         try:
-            from pulla.network import cancellation_handlers
-            opener = urllib.request.build_opener(*(self.handlers or cancellation_handlers()))
+            from pulla.work.connector_policy import transport_handlers
+            opener = urllib.request.build_opener(*(self.handlers or transport_handlers(False)))
             with opener.open(request, timeout=self.timeout) as response:
                 ctype = response.headers.get("content-type", "")
                 session_id = response.headers.get("mcp-session-id")
@@ -513,14 +524,25 @@ class HttpConnection:
                     self.headers["mcp-session-id"] = session_id
                 if "text/event-stream" in ctype:
                     return _sse_result(response, payload.get("id"))
+                if payload["method"] == "tools/call":
+                    reply = HttpReply(response, MAX_MCP_MESSAGE_BYTES)
+                    envelope = reply.raw
+                    if (isinstance(envelope, dict) and envelope.get("jsonrpc") == "2.0"
+                            and envelope.get("id") == payload["id"] and "result" in envelope and "error" not in envelope):
+                        # Expose the protocol result to callers, retaining the actual
+                        # response bytes and HTTP status for the work-order artifact.
+                        reply.raw = envelope["result"]
+                        reply.rpc_result = True
+                    return reply
                 raw_bytes = response.read(MAX_MCP_MESSAGE_BYTES + 1)
                 if len(raw_bytes) > MAX_MCP_MESSAGE_BYTES:
                     raise McpError("MCP 响应超过 16 MiB")
                 raw = raw_bytes.decode("utf-8")
         except urllib.error.HTTPError as exc:
-            exc.close()
-            hint = {401: "（未授权，检查凭据）", 403: "（无权限）", 404: "（地址不对）"}.get(exc.code, "")
-            raise McpError(f"MCP 接口返回 {exc.code}{hint}") from None
+            with exc:
+                if payload["method"] == "tools/call":
+                    return HttpReply(exc, MAX_MCP_MESSAGE_BYTES)
+            raise McpError(f"MCP 接口返回 HTTP {exc.code}") from None
         except urllib.error.URLError as exc:
             reason = getattr(exc, "reason", None)
             detail = reason.__class__.__name__ if isinstance(reason, Exception) else str(reason or "")
@@ -563,7 +585,8 @@ class SseConnection(HttpConnection):
 
     def __init__(self, url, headers, timeout=90, secrets=(), *, handlers=None):
         from pulla.execution import register_abort
-        self.opener = urllib.request.build_opener(*(handlers or ()))
+        from pulla.work.connector_policy import transport_handlers
+        self.opener = urllib.request.build_opener(*(handlers or transport_handlers(False)))
         self.stream = self.opener.open(urllib.request.Request(url, headers={**headers, "accept": "text/event-stream"}), timeout=timeout)
         register_abort(self.close)
         try:
@@ -585,8 +608,14 @@ class SseConnection(HttpConnection):
 
     def _post(self, payload):
         req = urllib.request.Request(self.endpoint, data=json.dumps(payload).encode(), headers=self.headers)
-        with self.opener.open(req, timeout=self.timeout):
-            pass
+        try:
+            with self.opener.open(req, timeout=self.timeout):
+                pass
+        except urllib.error.HTTPError as exc:
+            with exc:
+                if payload["method"] == "tools/call":
+                    return HttpReply(exc, MAX_MCP_MESSAGE_BYTES)
+            raise McpError(f"MCP 接口返回 HTTP {exc.code}") from None
         return _sse_result(self.stream, payload.get("id"))
 
     def close(self):

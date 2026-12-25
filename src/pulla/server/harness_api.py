@@ -327,7 +327,10 @@ class HarnessApp:
     def _error(self, exc, status=400):
         from starlette.responses import JSONResponse
 
-        return JSONResponse({"error": str(exc), **({"detail": exc.detail} if hasattr(exc, "detail") else {})}, status_code=status)
+        payload = {"error": str(exc), **({"detail": exc.detail} if hasattr(exc, "detail") else {})}
+        if code := getattr(exc, "code", None):
+            payload.update(rejected=True, code=code, message=str(exc))
+        return JSONResponse(payload, status_code=status)
 
     def _catch(self, handler):
         async def wrapped(request):
@@ -420,24 +423,18 @@ class HarnessApp:
         session_id = request.path_params["session_id"]
         if "folder_id" in payload or "tags" in payload:
             self.sessions.classify(actor, session_id, payload)
-            if (
-                "title" not in payload
-                and "pinned" not in payload
-                and "archived" not in payload
-                and "builder_sandbox" not in payload
-            ):
-                return _ok(self.sessions.get(actor, session_id))
-        if "pinned" in payload or "archived" in payload or "builder_sandbox" in payload:
+        if "pinned" in payload or "builder_sandbox" in payload:
             self.sessions.set_flags(
                 actor,
                 session_id,
                 pinned=payload.get("pinned"),
-                archived=payload.get("archived"),
                 builder_sandbox=payload.get("builder_sandbox"),
             )
-            if "title" not in payload:
-                return _ok(self.sessions.get(actor, session_id))
-        return _ok(self.sessions.rename(actor, session_id, payload.get("title") or ""))
+        if "title" in payload:
+            return _ok(self.sessions.rename(actor, session_id, payload["title"] or ""))
+        if not payload.keys() & {"folder_id", "tags", "pinned", "builder_sandbox"}:
+            raise ValueError("请指定要修改的会话信息")
+        return _ok(self.sessions.get(actor, session_id))
 
     async def list_folders(self, request):
         return _ok({"folders": self.sessions.list_folders(self._actor(request))})

@@ -38,6 +38,7 @@ def read_document(db, raw):
         raise Missing("此工单不使用当前办理方式")
     # An order saved before the full route was stored can only come back to what it ran to.
     doc.setdefault("plan", list(doc["line"]))
+    doc.setdefault("receipts", {})
     return doc
 
 

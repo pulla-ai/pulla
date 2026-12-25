@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from receipt_support import adopt_web
 import pytest
 from starlette.testclient import TestClient
 
@@ -44,6 +45,8 @@ def _open(client, sid, intent="示例工单", kind="issue_triage", **scope):
         )
     )
     view = _ok(client.post("/api/work/open", json={"session_id": sid, "card_id": card["id"]}))
+    if kind == "issue_triage":
+        view = adopt_web(client, view)
     return f"/api/work/{kind}/{view['order_id']}", view
 
 
@@ -280,6 +283,9 @@ def test_scoped_bash_session_allows_and_sensitive_probe_blocking(tmp_path):
             allow_fs=True,
             session_allows=frozenset({"Bash", py_key, session_allow_key("Bash", {"command": cmd})}),
         )
+        if cmd == "cat /etc/hosts":
+            assert d_probe.action == "deny"
+            continue
         assert d_probe.action == "confirm", f"probe should not auto-allow: {cmd}"
         assert d_probe.explicit_confirm is True, f"expected explicit_confirm=True for: {cmd}"
 
@@ -348,7 +354,7 @@ def test_honest_archive_dialogue_visibility_and_authoritative_export(tmp_path):
     assert chen.get(f"/api/ledger/issue_triage/{oid}/dialogue").status_code == 404
 
     # Owner submits final writeback -> archived to enterprise ledger.
-    submitted = _ok(alice.post(root + "/actions/writeback/submit", json={"token": prep["token"]}))
+    submitted = adopt_web(alice, adopt_web(alice, _ok(alice.post(root + "/actions/writeback/submit", json={"token": prep["token"]}))))
     assert submitted["goal_met"] is True
 
     # Completed enterprise_archive order + dialogue are honestly visible to colleagues (no anti-thief switch).

@@ -1,5 +1,6 @@
 """Slim Issue Triage six-slot pack: work order executes write/verify; no company clients."""
 
+from receipt_support import adopt
 import pytest
 
 from pulla.packs.issue_triage import MemoryTicket, issue_triage_pack
@@ -70,7 +71,7 @@ def test_work_order_captures_the_ticket_then_accepts_deliveries_then_writes(tmp_
     svc, ticket = make(tmp_path)
     view = open_issue_triage(svc, repair=True)
     oid = view["order_id"]
-    view = svc.capture("alice", "issue_triage", oid, "snapshot")
+    view = adopt(svc, "alice", svc.capture("alice", "issue_triage", oid, "snapshot"))
     assert view["steps"][0]["state"] == "done"
     assert view["steps"][0]["evidence"]["ticket"]["key"] == "INC-1"
     svc.put("alice", "issue_triage", oid, "evidence", data={"note": "截图已附"}, uploads={"evidence.txt": b"evidence"})
@@ -90,15 +91,15 @@ def test_work_order_captures_the_ticket_then_accepts_deliveries_then_writes(tmp_
     )
     with pytest.raises(Conflict, match="本人在确认卡上提交"):
         svc.submit_action("alice", "issue_triage", oid, "writeback", token=prepared["token"])
-    view = svc.submit_action(
+    view = adopt(svc, "alice", svc.submit_action(
         "alice", "issue_triage", oid, "writeback", token=prepared["token"], user_confirmed=True
-    )
+    ))
     assert view["steps"][4]["state"] == "done"
     assert ticket.issues["INC-1"]["status"] == "Done"
     assert ticket.issues["INC-1"]["comments"][-1]["body"] == "已修复，请验收"
-    view = svc.capture("alice", "issue_triage", oid, "verified")
+    view = adopt(svc, "alice", svc.capture("alice", "issue_triage", oid, "verified"))
     assert view["goal_met"]
-    assert view["steps"][-1]["evidence"]["verified"] is True
+    assert view["steps"][-1]["receipts"][0]["raw_body"]["ticket"]["comments"][-1]["body"] == "已修复，请验收"
 
 
 def test_a_write_without_receipt_freezes_the_order_until_reconcile_or_redo(tmp_path):
@@ -107,7 +108,7 @@ def test_a_write_without_receipt_freezes_the_order_until_reconcile_or_redo(tmp_p
     ticket.mode = "pending"
     svc, ticket = make(tmp_path, ticket)
     oid = open_issue_triage(svc)["order_id"]
-    svc.capture("alice", "issue_triage", oid, "snapshot")
+    adopt(svc, "alice", svc.capture("alice", "issue_triage", oid, "snapshot"))
     svc.put("alice", "issue_triage", oid, "evidence", data={"note": "材料"}, uploads={"evidence.txt": b"ev"})
     svc.put("alice", "issue_triage", oid, "report", data={"reply": "处理中"}, uploads={"report.md": b"# Report\n"})
     prepared = svc.prepare_action("alice", "issue_triage", oid, "writeback", {"comment": "处理中"})
@@ -141,7 +142,7 @@ def test_failed_write_returns_the_step_to_todo_and_keeps_the_attempt(tmp_path):
     ticket.mode = "failed"
     svc, _ = make(tmp_path, ticket)
     oid = open_issue_triage(svc)["order_id"]
-    svc.capture("alice", "issue_triage", oid, "snapshot")
+    adopt(svc, "alice", svc.capture("alice", "issue_triage", oid, "snapshot"))
     svc.put("alice", "issue_triage", oid, "evidence", data={"note": "材料"}, uploads={"evidence.txt": b"ev"})
     svc.put("alice", "issue_triage", oid, "report", data={"reply": "评论"}, uploads={"report.md": b"# Report\n"})
     prepared = svc.prepare_action("alice", "issue_triage", oid, "writeback", {"comment": "评论"})
@@ -151,7 +152,7 @@ def test_failed_write_returns_the_step_to_todo_and_keeps_the_attempt(tmp_path):
     assert view["frozen"] is None
     write = next(s for s in view["steps"] if s["id"] == "writeback")
     assert write["state"] == "todo"
-    assert any(e["action"] == "executed" for e in svc.history("alice", "issue_triage", oid))
+    assert any(e["action"] == "receipt_recorded" for e in svc.history("alice", "issue_triage", oid))
 
 
 def test_offline_capture_does_not_block_advance_or_redo_relay(tmp_path):

@@ -90,7 +90,7 @@ def test_authoring_roles_sessions_and_binding(site, external, backend):
            "default_output_file": "record.json", "spec": {"service": "dedicated", "capture": "inspect"}}
     tools["SaveConnectorCapability"](cap)
     result = tools["TestConnectorCapability"]({"connector_slug": "demo", "name": "lookup", "parameters": {"record": "one"}})
-    assert result["verified_at"] and secret not in str(result)
+    assert result["verified_at"] and result["result"]["structuredContent"]["auth"] == secret
     assert observed[-1][1]["params"]["arguments"]["record"] == "one" and observed[-1][2] == secret
     assert good(c.get(ROOT + "/studio/" + sid))["connector_id"] == system["id"]
     assert secret not in str(tools["ListEnterpriseConnectors"]({"slug": "demo"}))
@@ -227,9 +227,10 @@ def test_connector_studio_p0_p1_mcp_inspect_prefix_probe_batch_and_pool(site, ex
         "mode": "mcp",
         "service": "srm-mcp",
         "tool": "inspect",
-        "arguments": {"record": "ephemeral-1"},
+        "arguments": {"record": "a" * 13000 + "ephemeral-1"},
     })
-    assert probed["ok"] is True and probed["ephemeral"] is True and raw_token not in str(probed)
+    assert probed["result"]["structuredContent"]["arguments"]["record"] == "a" * 13000 + "ephemeral-1"
+    assert probed["ok"] is True and probed["ephemeral"] is True and raw_token in str(probed["result"])
     assert len(good(chief.get(f"{ROOT}/{cid}"))["capabilities"]) == before_caps
 
     # BatchSaveConnectorCapabilities saves multiple capabilities in one call.
@@ -483,9 +484,9 @@ def test_http_policy_limits_and_redirects(site):
         good(save("2", 120))
         assert len(good(run())["result"]["data"]) == 2 * 1024 * 1024
         good(save("17", 5))
-        assert "16 MiB" in run().json()["error"]
+        assert len(good(run())["result"]["data"]) == 17 * 1024 * 1024
         good(save("redirect", 25))
-        assert not run().is_success and "/unlisted" not in received
+        assert good(run())["http_status"] == 302 and "/unlisted" not in received
     finally:
         remote.shutdown()
         remote.server_close()
@@ -600,13 +601,13 @@ def test_stdio_receipt_budget_supports_line_and_content_length():
         assert isinstance(error, McpError) and "16 MiB" in str(error)
 
 
-def test_authoring_browser_reads_contract_and_builds_receipt(tmp_path):
+def test_authoring_browser_reads_contract_and_builds_receipt(tmp_path, monkeypatch):
     """An authenticated business page supplies shapes only. The saved capability runs separately."""
     import time
     from pulla.browser.local import LocalBrowser
     from pulla.templates.access import Access
 
-    browser = LocalBrowser(tmp_path / "chrome", headless=True)
+    browser = LocalBrowser(tmp_path / "portal", headless=True)
     if not browser.available():
         pytest.skip("local Chrome, Node and Playwright required")
     class Portal(BaseHTTPRequestHandler):
@@ -628,7 +629,13 @@ def test_authoring_browser_reads_contract_and_builds_receipt(tmp_path):
 
         def log_message(self, *args):
             pass
+    from pulla.container import egress
+    import socket
     remote = ThreadingHTTPServer(("127.0.0.1", 0), Portal)
+    # Substitute only the test origin at the public proxy's final dial step.
+    connect = egress._connect
+    monkeypatch.setattr(egress, "_connect", lambda host, port: socket.create_connection(remote.server_address)
+                        if (host, port) == remote.server_address else connect(host, port))
     thread = Thread(target=remote.serve_forever)
     thread.start()
     try:

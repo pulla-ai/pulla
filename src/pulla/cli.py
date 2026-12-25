@@ -91,7 +91,7 @@ def installed_version() -> str:
     try:
         return importlib.metadata.version("pulla")
     except importlib.metadata.PackageNotFoundError:
-        return "0.2.12-dev"
+        return "0.3.0-dev"
 
 
 def _pid_alive(pid: int) -> bool:
@@ -191,6 +191,11 @@ def _wait_ready(host: str, port: int, *, proc: subprocess.Popen | None = None, t
             return False
         code, payload = _http_get_json(url, timeout=1.5)
         if code == 200 and isinstance(payload, dict) and payload.get("status") == "ok":
+            sandbox = (payload.get("checks") or {}).get("sandbox")
+            if sandbox == "preparing":
+                print("正在后台准备 Git Bash，完成后自动启用本地执行。")
+            elif sandbox == "unavailable":
+                print("本地执行已暂停，工单和台账仍可用。请运行 pulla doctor 查看原因。", file=sys.stderr)
             return True
         time.sleep(0.4)
     return False
@@ -266,24 +271,8 @@ def _resolve_static_dir() -> Path | None:
 
 
 def _find_git_bash() -> str | None:
-    explicit = os.environ.get("CLAUDE_CODE_GIT_BASH_PATH")
-    if explicit and Path(explicit).is_file():
-        return explicit
-    for candidate in (
-        r"C:\Program Files\Git\bin\bash.exe",
-        r"C:\Program Files\Git\usr\bin\bash.exe",
-        r"C:\Program Files (x86)\Git\bin\bash.exe",
-    ):
-        if Path(candidate).is_file():
-            return candidate
-    git_bin = shutil.which("git")
-    if git_bin:
-        root = Path(git_bin).resolve().parent.parent
-        for rel in ("bin/bash.exe", "usr/bin/bash.exe"):
-            cand = root / rel
-            if cand.is_file():
-                return str(cand)
-    return None
+    from pulla.sdkhost.env import _detect_windows_git_bash
+    return _detect_windows_git_bash(os.environ)
 
 
 # -- Subcommands -------------------------------------------------------------
@@ -576,7 +565,7 @@ def cmd_doctor(args, home: Path) -> int:
             "Claude Code CLI",
             str(cli_path)
             if has_cli
-            else "缺失（当前平台缺少 SDK 内置 CLI，Windows ARM64 / Alpine / macOS<11 请改用 --docker 模式）",
+            else "缺少 SDK 内置 CLI，请检查平台兼容性。Windows 11 ARM64 请通过 install.ps1 -Local 安装 x64 版 Python。",
         )
         if not has_cli:
             ok_all = False
@@ -589,7 +578,7 @@ def cmd_doctor(args, home: Path) -> int:
             if git_bash:
                 row("OK", "Git Bash", git_bash)
             else:
-                row("WARN", "Git Bash", "未检测到 Git Bash（Windows 下 Agent 执行 Bash 工具需要它，可运行：winget install Git.Git）")
+                row("WARN", "Git Bash", "本地服务启动时会自动准备便携 Git Bash")
 
         b_info = probe_browser({**os.environ, "PULLA_HOME": str(home)})
         if cfg.get("browser") == "off" or str(os.environ.get("PULLA_BROWSER", "")).strip().lower() in {"off", "0", "false", "none"}:
@@ -612,13 +601,22 @@ def cmd_doctor(args, home: Path) -> int:
         else:
             row("WARN", "Local Browser", f"未就绪（缺少：{'、'.join(b_info['missing'])}）")
 
+        from pulla.container.local_sandbox import validate_local_sandbox
         from pulla.work.sealed_runner import host_python_isolated_allowed
+
+        try:
+            data = Path(cfg.get("data_dir") or (home / "data")).expanduser()
+            validate_local_sandbox(data if data.is_dir() else None)
+            row("OK", "Account sandbox", "本地账号文件隔离自检通过")
+        except RuntimeError as exc:
+            row("FAIL", "Account sandbox", str(exc))
+            ok_all = False
 
         py_iso = host_python_isolated_allowed({**os.environ, "PULLA_HOME": str(home)})
         row(
             "INFO",
             "Host python_iso",
-            "enabled (no container isolation; disable with PULLA_ALLOW_HOST_PYTHON_ISOLATED=0)"
+            "enabled (OS sandbox, disable with PULLA_ALLOW_HOST_PYTHON_ISOLATED=0)"
             if py_iso
             else "disabled (python_isolated requires Docker mode)",
         )
@@ -788,7 +786,10 @@ def cmd_upgrade(args, home: Path) -> int:
     if mirror == "cn":
         env.setdefault("UV_PYTHON_INSTALL_MIRROR", f"{CN_GH_PROXY}https://github.com/astral-sh/python-build-standalone/releases/download")
     if uv_bin:
-        cmd = [uv_bin, "tool", "install", "--force", "--python", "3.12", spec]
+        python = "3.12"
+        if os.name == "nt" and os.environ.get("PROCESSOR_ARCHITEW6432", platform.machine()).upper() == "ARM64":
+            python = "cpython-3.12-windows-x86_64-none"
+        cmd = [uv_bin, "tool", "install", "--force", "--python", python, spec]
         if mirror == "cn":
             cmd.extend(["--default-index", CN_PYPI_INDEX])
     else:
@@ -911,7 +912,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="pulla",
         description="Pulla CLI — 管理本地运行或 Docker 容器模式的 Pulla 服务",
     )
-    parser.add_argument("-V", "--version", action="store_true", help="显示当前版本号")
+    parser.add_argument("-V", "--version", dest="show_version", action="store_true", help="显示当前版本号")
     sub = parser.add_subparsers(dest="command")
 
     p_start = sub.add_parser("start", help="启动 Pulla 服务")
@@ -976,7 +977,7 @@ def main(argv=None) -> int:
     _ensure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.version or args.command == "version":
+    if args.show_version or args.command == "version":
         print(f"pulla {installed_version()}")
         return 0
     if not args.command:

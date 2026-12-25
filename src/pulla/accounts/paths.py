@@ -3,7 +3,7 @@
     <data>/accounts/<actor_dirname>/
         .actor                  original account name (utf-8), for listing
         shared/                 account library, kept across sessions,
-                                mounted read-only into every session as ./shared
+                                available in every session as ./shared
         sessions/<session_id>/  one session's working directory
         browser/                persistent Browser Profile (login state)
         config/env.json         account environment variables (0600)
@@ -43,7 +43,7 @@ def actor_dirname(actor: str) -> str:
     text = " ".join(str(actor or "").split())
     if not text:
         raise ValueError("缺少账号名")
-    if _PLAIN.fullmatch(text):
+    if _PLAIN.fullmatch(text) and not (os.name == "nt" and Path(text).is_reserved()):
         return text
     slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:24]
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
@@ -58,6 +58,8 @@ def _session_name(session_id: str) -> str:
 
 
 def _mk(path: Path, create: bool, mode: int = 0o755) -> Path:
+    if path.resolve() != path:
+        raise ValueError("账号目录不能是链接")
     if create:
         path.mkdir(parents=True, exist_ok=True)
         try:

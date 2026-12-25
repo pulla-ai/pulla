@@ -1,4 +1,5 @@
 """One authorized revision and one receipt per submission, across client surfaces."""
+from receipt_support import adopt
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
@@ -184,6 +185,6 @@ def test_dispatch_and_reconciliation_use_the_same_checked_base(tmp_path, backend
     assert calls == []
     base[0] = "https://one.example"
     pending = w.submit_action(*args, token=preview["token"], user_confirmed=True)
-    assert w.reconcile(*args, request_id=pending["frozen"]["request"])["goal_met"]
+    assert adopt(w, args[0], w.reconcile(*args, request_id=pending["receipt"]["request_id"]))["goal_met"]
     assert calls == ["https://one.example/notes", "https://one.example/status"]
     assert handler._http_url(handler.spec, "execute") == "https://two.example/notes"

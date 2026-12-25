@@ -105,17 +105,17 @@ async function save(action: string) {
         <button v-for="m in members" :key="m.name" class="directory-row member-row" @click="editMember(m)">
           <span class="member-ident">
             <span class="member-avatar" aria-hidden="true">{{ (m.name[0] || "?").toUpperCase() }}</span>
-            <span class="member-name">{{ m.name }}</span>
+            <span class="member-info">
+              <span class="member-name" :title="m.name">{{ m.name }}</span>
+              <span v-for="r in m.roles" :key="r" class="role-chip admin-chip">{{ roleLabel(r) }}</span>
+              <span v-if="!m.roles.length" class="role-chip muted-chip">{{ t("admin.regularMember") }}</span>
+              <span v-if="m.groups.length" class="member-groups">{{ m.groups.map(g => teamNames[g]).filter(Boolean).join(t("admin.listSep")) }}</span>
+            </span>
           </span>
-          <span class="member-roles">
-            <span v-for="r in m.roles" :key="r" class="role-chip admin-chip">{{ roleLabel(r) }}</span>
-            <span v-if="!m.roles.length" class="role-chip muted-chip">{{ t("admin.regularMember") }}</span>
-          </span>
-          <span class="member-groups">{{ m.groups.map(g => teamNames[g]).filter(Boolean).join(t("admin.listSep")) }}</span>
           <span class="member-action">{{ t("admin.manageArrow") }}</span>
         </button>
       </div>
-      <footer class="toolbar member-pager"><button class="btn compact" :disabled="!page" @click="page--">{{ t("admin.prevPage") }}</button><span class="member-muted">{{ page+1 }} / {{ Math.max(1, Math.ceil(total/size)) }}</span><button class="btn compact" :disabled="(page+1)*size >= total" @click="page++">{{ t("admin.nextPage") }}</button></footer>
+      <footer v-if="page || total > size" class="toolbar member-pager"><button class="btn compact" :disabled="!page" @click="page--">{{ t("admin.prevPage") }}</button><span class="member-muted">{{ page+1 }} / {{ Math.max(1, Math.ceil(total/size)) }}</span><button class="btn compact" :disabled="(page+1)*size >= total" @click="page++">{{ t("admin.nextPage") }}</button></footer>
     </template>
   </section>
   <DetailDrawer v-if="group || member" :title="member?.name || group?.name || t('admin.newGroup')" @close="group=undefined;member=undefined">
@@ -137,16 +137,18 @@ async function save(action: string) {
 <style scoped>
 .member-filter-bar {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   align-items: center;
   margin: 14px 0 8px;
 }
 .member-filter-bar .filter-search {
-  flex: 1 1 220px;
+  flex: 5 1 150px;
   min-width: 0;
 }
 .member-filter-bar .filter-select {
-  flex: 0 0 auto;
+  flex: 1 1 138px;
+  max-width: 180px;
   min-width: 138px;
 }
 .directory-list {
@@ -160,7 +162,7 @@ async function save(action: string) {
   background: transparent;
   color: inherit;
   display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.35fr) minmax(0, 0.9fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 12px;
   align-items: center;
   padding: 11px 10px;
@@ -204,10 +206,11 @@ async function save(action: string) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.member-roles {
+.member-info {
+  min-width: 0;
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 4px 8px;
   align-items: center;
 }
 .role-chip {

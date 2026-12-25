@@ -18,6 +18,7 @@ from pulla.work.errors import Missing
 def files_app(tmp_path, monkeypatch):
     import pulla.accounts.files_api as api
 
+    monkeypatch.setattr(files_worker, 'ROOT', tmp_path)
     class Files:
         def __init__(self, root, actor): self.root, self.actor = root, actor
         def call(self, op, **args):

@@ -39,7 +39,7 @@ async function fileChanged(event: Event) {
     <option v-for="opt in field.options" :key="opt" :value="opt">{{ opt }}</option>
   </select>
   <textarea v-else-if="field.type === 'json'" rows="3" :aria-label="field.label" :value="text()" :placeholder="t('connector.jsonPlaceholder')"
-    @input="updateText" />
+    @input="updateText" @compositionend="updateText" @change="updateText" />
   <template v-else-if="field.type === 'file'">
     <span class="btn file-choice">{{ t("connector.chooseFile") }}<input type="file" :aria-label="field.label" @change="fileChanged" /></span><small v-if="modelValue?.filename">{{ modelValue.filename }}</small>
     <small v-if="error" class="error">{{ error }}</small>
@@ -51,7 +51,7 @@ async function fileChanged(event: Event) {
       @wheel.passive="($event.currentTarget as HTMLInputElement).blur()" />
     <span v-if="field.unit" class="param-unit">{{ field.unit }}</span>
   </div>
-  <input v-else type="text" :aria-label="field.label" :value="modelValue ?? ''" @input="updateText" />
+  <input v-else type="text" :aria-label="field.label" :value="modelValue ?? ''" @input="updateText" @compositionend="updateText" @change="updateText" />
 </template>
 <style scoped>
 .param-num-wrap { display: flex; align-items: center; gap: 6px; width: 100%; }

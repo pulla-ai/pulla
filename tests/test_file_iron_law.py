@@ -1,4 +1,5 @@
 """File contracts specify deliverables, never judge their contents or format quality."""
+from receipt_support import adopt
 from dataclasses import replace
 
 import pytest
@@ -35,14 +36,14 @@ def test_real_files_complete_all_six_nodes_and_remain_in_history(tmp_path):
     service = WorkService(tmp_path, Registry([issue_triage_pack(backend)]))
     order = service.open('alice', 'issue_triage', '交付', {'goal': 'verified', 'ticket_id': 'INC-1', 'with_fix': True}, approved_goal='verified')
     oid = order['order_id']
-    snapshot = service.capture('alice', 'issue_triage', oid, 'snapshot')
+    snapshot = adopt(service, 'alice', service.capture('alice', 'issue_triage', oid, 'snapshot'))
     service.put('alice', 'issue_triage', oid, 'evidence', uploads={'evidence.pdf': b'arbitrary bytes; no format policing'})
     report = service.put('alice', 'issue_triage', oid, 'report', data={'summary': '已核对', 'materials': [{'note': 'do not render this'}]}, uploads={'report.md': b'# Actual report'})
     assert 'materials' not in next(s for s in service.read('alice', 'issue_triage', oid)['steps'] if s['id'] == 'report')['evidence']
     service.put('alice', 'issue_triage', oid, 'fix_log', uploads={'fix_log.txt': b'actual repair notes'})
     preview = service.prepare_action('alice', 'issue_triage', oid, 'writeback', {'comment': '处理完成'})
-    service.submit_action('alice', 'issue_triage', oid, 'writeback', token=preview['token'], user_confirmed=True)
-    finished = service.capture('alice', 'issue_triage', oid, 'verified')
+    adopt(service, 'alice', service.submit_action('alice', 'issue_triage', oid, 'writeback', token=preview['token'], user_confirmed=True))
+    finished = adopt(service, 'alice', service.capture('alice', 'issue_triage', oid, 'verified'))
     assert finished['goal_met']
     assert len(finished['steps']) == 6
     for step in finished['steps']:
@@ -61,8 +62,13 @@ def test_sealed_output_names_are_not_restricted_to_json(tmp_path):
     slots = tuple(replace(s, expected_files=('snapshot.pdf',)) if s.id == 'snapshot' else s for s in pack.slots)
     service = WorkService(tmp_path, Registry([replace(pack, slots=slots)]))
     order = service.open('alice', pack.kind, '读取', {'goal': 'report', 'ticket_id': 'INC-1'}, approved_goal='report')
-    result = service.capture('alice', pack.kind, order['order_id'], 'snapshot')
-    assert result['steps'][0]['files'][0]['filename'] == 'snapshot.pdf'
+    received = service.capture('alice', pack.kind, order['order_id'], 'snapshot')
+    assert [(f["filename"], f["type"]) for f in received["receipt"]["files"]] == [("snapshot.json", "application/json")]
+    with pytest.raises(ValueError, match="snapshot.pdf"):
+        adopt(service, 'alice', received)
+    result = service.complete_step('alice', pack.kind, order['order_id'], 'snapshot',
+                                   receipt_ids=[received["receipt"]["receipt_id"]], uploads={"snapshot.pdf": b"pdf"})
+    assert [f["filename"] for f in result["steps"][0]["files"]] == ["snapshot.json", "snapshot.pdf"]
     assert output_filename('snapshot', 'slot') == 'snapshot.json'
     assert output_filename('*.json', 'slot') == 'slot.json'
 
@@ -72,7 +78,7 @@ def test_manual_completion_also_archives_a_receipt(tmp_path):
     service = WorkService(tmp_path, Registry([issue_triage_pack(backend)]))
     order = service.open('alice', 'issue_triage', '交付', {'goal': 'verified', 'ticket_id': 'INC-2'}, approved_goal='verified')
     oid = order['order_id']
-    service.capture('alice', 'issue_triage', oid, 'snapshot')
+    adopt(service, 'alice', service.capture('alice', 'issue_triage', oid, 'snapshot'))
     service.put('alice', 'issue_triage', oid, 'evidence', uploads={'evidence.txt': b'logs'})
     service.put('alice', 'issue_triage', oid, 'report', uploads={'report.md': b'report'})
     preview = service.prepare_action('alice', 'issue_triage', oid, 'writeback', {'comment': 'done', 'simulate_pending': True})

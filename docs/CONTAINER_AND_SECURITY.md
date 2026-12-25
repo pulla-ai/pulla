@@ -6,20 +6,36 @@ The server authenticates account tokens and checks permissions on every business
 
 | Dimension | Local Mode (`PULLA_RUNTIME=local`) | Docker Mode (`PULLA_RUNTIME=docker`) |
 | :--- | :--- | :--- |
-| **Intended use** | Personal desktops & trusted small teams (no strict isolation) | Multi-user production & shared deployments requiring strong isolation |
-| **Agent command execution** | Runs directly under the host OS user (same host permissions) | Runs inside per-account non-root Docker container with Landlock `file_guard` |
-| **Account directories** | Separated by folder (`accounts/<actor>/`) — **organizational only, not an isolation boundary** | Mounted exclusively into each account's own container (`/pulla/*`) |
-| **Enterprise connectors** | `http_declarative`, `mcp_sealed`, and host-subprocess `python_isolated` (credentials stay in host RPC bridge; disable via `PULLA_ALLOW_HOST_PYTHON_ISOLATED=0` or `config.json`) — only import trusted connector packs | Full support including disposable `--network=none` `python_isolated` containers |
+| **Intended use** | Personal desktops and small teams | Multi-user production & shared deployments requiring strong isolation |
+| **Agent command execution** | Account file sandbox via Windows AppContainer, macOS Seatbelt or Linux bubblewrap | Runs inside per-account non-root Docker container with Landlock `file_guard` |
+| **Account directories** | Only the active account’s work directories are writable by shell commands | Mounted exclusively into each account's own container (`/pulla/*`) |
+| **Enterprise connectors** | `http_declarative`, `mcp_sealed`, and sandboxed `python_isolated` (credentials stay in host RPC bridge; disable via `PULLA_ALLOW_HOST_PYTHON_ISOLATED=0` or `config.json`) — only import trusted connector packs | Full support including disposable `--network=none` `python_isolated` containers |
 | **Browser runtime** | Auto-bootstrapped portable Node + `playwright-core` + Chrome/Edge or bundled Chromium (`--no-browser` to skip) | Containerized Chromium + Xvfb + noVNC (`--with-browser`) or browser-free `:slim` |
-| **Python packages** | Shared local venv (core Pulla/server packages protected from UI overwrite) | Isolated per-account `--user` site inside container |
+| **Python packages** | Per-account Python packages over a read-only runtime | Isolated per-account `--user` site inside container |
 
 ## File access and chat permissions
 
-Full Auto applies to one authorized chat. It does not grant access to other chats’ files. In local mode, Pulla checks file tools and recognizable paths in shell commands. Request read access to personal or other session files before inspecting or copying them into the current workspace. A script still runs with the host OS user's permissions. Use Docker mode when you need OS-enforced separation.
+Each account has one file space. Chat folders set the starting directory and keep uploads and output organized. A chat can read and write the same account’s personal files, projects, downloads and other chats’ work files. Deleting a chat retains its files. Delete unwanted files in the file manager. Chat history, runtime credentials and business access rules remain separate.
+
+Full Auto skips permission prompts for enabled tools. Out-of-scope paths and disabled tools are denied. Requests for missing business information and reconciliation of an unknown write result still apply.
+
+At startup Pulla checks that a process can write to its own folder and cannot read or overwrite a sibling file. The CLI, browser, shell and Python connectors require a successful check. The web app, work orders and ledger remain available if local execution is paused. Check `checks.sandbox` on `/readyz` for `preparing`, `ok` or `unavailable`. The authenticated `/readyz?deep=1` returns HTTP 503 when execution is unavailable.
+
+- On macOS, Chromium inherits the outer Seatbelt profile and runs without an additional renderer sandbox. Use the Docker browser when that extra layer is required.
+- On Linux, Pulla prefers the distribution's `/usr/bin/bwrap` and otherwise uses the binary installed with the harness. Bash and working user namespaces are required. Pulla leaves system security policy unchanged.
+- On Windows 10/11 x64, Pulla uses native AppContainer profiles and kill-on-close Job Objects. Use a local NTFS data directory outside shared software locations. Existing permissions granted to all application packages also apply to AppContainers. No administrative firewall exception is installed.
+
+The shell uses a dedicated home, temporary directory and account variables. Pulla discovers standard software installations and shares their binaries and runtime libraries read-only. An account can install a different version of a Python dependency for its shell without replacing the service’s copy. Pulla does not import a login shell, arbitrary PATH folders, proxy passwords, SSH keys or personal browser profiles. GUI apps, drivers and per-user installations outside recognized directories may be unavailable. Account variables are visible to commands in Full Auto. Keep credentials that scripts must never see in sealed connectors.
+
+### Local network access
+
+- On Windows, the account shell and built-in browser receive `internetClient` and `privateNetworkClientServer` in their AppContainer tokens. The latter permits outbound and inbound traffic on private networks, subject to Windows network classification, firewall rules and enterprise policy. Pulla adds no firewall rule, listener or loopback exemption. The model CLI and sealed stdio MCP processes retain `internetClient` only. A model on host loopback remains unavailable to the Windows SDK.
+- On macOS and Linux, the built-in browser and shell can reach public websites and enterprise sites on other machines (RFC 1918 and IPv6 unique-local addresses) through a temporary HTTP/HTTPS proxy. The Pulla server must be able to reach the site. The proxy checks all DNS answers, connects to the checked address and blocks the host’s own addresses, loopback, link-local and metadata destinations. Desktop DNS proxies may return synthetic addresses in `198.18.0.0/15` for domain names. The DNS service is trusted for that mapping. Shell clients need HTTP proxy support. Local Chrome uses an inherited pipe for browser control.
+- SearchWeb and FetchWeb remain public-web tools. The SDK model connection and enterprise connectors have separate network policies. Connectors still use their registered hosts. Isolated Python connectors have no network capability.
 
 ## Docker Mode Details
 
-Each account gets a reusable runner. The active directory is under `/pulla/sessions`. Account files live in `/pulla/shared`, `/pulla/projects` and `/pulla/downloads`. Agent access outside a session requires approval. Users can browse their own container and session files in the file manager. Browser profiles and agent runtime state use dedicated account mounts. The server performs Docker operations via its socket. That socket and other accounts’ mounts must stay out of the runner.
+Each account gets a reusable runner. The active directory is under `/pulla/sessions`. Account files live in `/pulla/shared`, `/pulla/projects` and `/pulla/downloads`. Users can browse their own container and session files in the file manager. Browser profiles and agent runtime state use dedicated account mounts. The server performs Docker operations via its socket. That socket and other accounts’ mounts must stay out of the runner.
 
 The server and Docker daemon need paths to the same files. Set `PULLA_HOST_DATA_DIR` to a writable absolute directory on the daemon host. The server maps it to `/data/pulla`. Compose keeps PostgreSQL on a private network; the default runner uses Docker's bridge for outbound calls. Publishing the server port on loopback limits access to the host until a reverse proxy is configured.
 
@@ -30,5 +46,5 @@ Keys for models, connector slots and MCP subscriptions are encrypted on disk. Pr
 If you expose Pulla beyond loopback (`PULLA_BIND=127.0.0.1` by default) to a team VPC or public network, apply these three hardening controls:
 
 1. **Docker socket isolation**: Prefer placing `tecnativa/docker-socket-proxy` (allowing `CONTAINERS`, `EXEC`, and `IMAGES` only) on an internal network and setting `PULLA_DOCKER_HOST=tcp://docker-proxy:2375` instead of mounting `/var/run/docker.sock` directly into the `pulla` container.
-2. **Runner outbound allowlist & host isolation**: Keep `PULLA_RUNNER_NETWORK` isolated from the database network. Set `PULLA_RUNNER_ALLOW_HOST_GATEWAY=0` so containers do not receive `--add-host host.docker.internal:host-gateway`, attach an outbound firewall or allowlisted HTTP proxy (blocking `169.254.169.254` cloud metadata and RFC1918 LAN ranges), and rely on `allowed_hosts` on every enterprise connector.
+2. **Runner outbound allowlist & host isolation**: Keep `PULLA_RUNNER_NETWORK` isolated from the database network. Keep the default `PULLA_RUNNER_ALLOW_HOST_GATEWAY=0` so containers do not receive `--add-host host.docker.internal:host-gateway`. Use an outbound firewall or HTTP proxy to allow required business systems and block host services and cloud metadata. Configure `allowed_hosts` on every enterprise connector.
 3. **Resource caps & TTLs**: Every account container starts with `--cap-drop ALL`, `--security-opt no-new-privileges`, memory/CPU caps, and `--pids-limit 256` (`PULLA_DOCKER_PIDS_LIMIT`). Idle containers stop automatically after `PULLA_DOCKER_IDLE_SECONDS=1800`; for shared demos, also set `PULLA_DOCKER_MAX_AGE_SECONDS=3600` to force hard container recycling.

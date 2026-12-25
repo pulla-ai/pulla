@@ -183,6 +183,7 @@ async function preview() {
     <div class="artifact-row">
       <span class="artifact-icon" aria-hidden="true">📎</span>
       <button type="button" class="artifact-name resource-title" :title="file.filename" @click.stop="preview">{{ file.filename }}</button>
+      <span v-if="file.file_source === 'supplemental'" class="tag">{{ t("work.receipts.supplemental") }}</span>
       <span v-if="file.generated_summary" class="tag">{{ t("work.outcome.summary") }}</span>
       <button type="button" class="btn ghost compact" @click.stop="preview">
         {{ visible ? t("work.collapse") : t("work.artifact.preview") }}

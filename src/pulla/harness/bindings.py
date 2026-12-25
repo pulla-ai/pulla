@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from pulla.browser.runtime import BROWSER_TOOLS, UnavailableBrowser
 from pulla.executor.surface import EngineSurface
+from pulla.work.view import agent_receipts
 from pulla.harness.adapter import after_compaction, agent_work_view, TOOL_SPECS, HarnessAdapter
 from pulla.harness.chat import CHAT_NOTICE, CHAT_TOOL_SPECS, ChatHandler, chat_profile, skill_catalogue
 from pulla.harness.prompts import (
@@ -37,7 +38,7 @@ CONNECTOR_AUTHORING_PROMPT = """
 - **无污染探针（HTTP / Python / MCP）**：探查真实接口返回字段、状态码或登录态时，优先调用 `ProbeConnector`（测试环境只读、不落库），探清后再正式调用 `SaveConnectorCapability` / `BatchSaveConnectorCapabilities`，不要创建 `xxx_probe` 临时垃圾能力。
 - **旧脚本 / cURL / API 文档抽离**：提取接口结构与鉴权方式，将密钥替换为 `${cred.field}` 或 `credential_headers`（支持 `{"field": "access_token", "prefix": "Bearer "}`）；不得复述密钥、写入代码或传给工具。
 - **凭证安全录入**：先声明共享或个人凭证字段，再调 `RequestCredentialSlot(connector_slug, environment)` 请管理员在加密卡片录入；已在对话中粘贴过的测试密钥应提醒轮换。
-- **脚本复用与文件 I/O**：共用登录和签名函数写入 `common_source`；脚本用 `ctx.sign` 在宿主签名，用 `ctx.cache_get` / `ctx.cache_set` 短期复用登录态。下载原件用 `ctx.http(..., raw=True)` 并以 `_files` 返回 `filename`、`content_base64`、`content_type`；上传用 `ctx.http(..., files={"file": {"slot": 前序步骤, "filename": 文件名}})`。
+- **脚本复用与文件 I/O**：共用登录和签名函数写入 `common_source`；脚本用 `ctx.sign` 在宿主签名，用 `ctx.cache_get` / `ctx.cache_set` 短期复用登录态。`ctx.http` 的 `ok` 仅表示 HTTP 2xx。保留状态码和响应正文供办理时判断。下载原件用 `ctx.http(..., raw=True)` 并以 `_files` 返回 `filename`、`content_base64`、`content_type`；上传用 `ctx.http(..., files={"file": {"slot": 前序步骤, "filename": 文件名}})`。
 - **实测验收**：凭试跑返回的脱敏请求、日志与错误行号修正实现；测试环境写操作须先向管理员确认目标和样例，真正跑通后才能报告通过。
 - **文档与浏览器探路**：只有系统名时直接用 `SearchWeb` / `FetchWeb` 查公开文档并列出所需字段；只有后台账号时使用内置浏览器，调 `Browser(action='handoff')` 请管理员自行登录及完成 2FA，再观察业务页面与脱敏请求结构；严禁提取口令、Cookie 或认证头。
 """.strip()
@@ -164,15 +165,19 @@ _BUILDER_CODE_SUFFIXES = {
 }
 
 _CURRENT_FILES_NOTICE = '文件状态以每条输入附带的 current_session_files 和实际文件工具结果为准，不沿用此前目录为空的结论。'
-_LOCAL_FILES_NOTICE = (
-    "本机模式下脚本以系统用户身份运行，没有容器隔离。全自动执行也不代表获得会话外文件授权。"
-    "需要本人其他目录的文件时，用 RequestFileAccess 申请本轮只读授权，source 可填 personal、sessions 或本人会话 ID/标题。"
-    "获批后用 InspectGrantedFiles 查阅，或用 CopyGrantedFile 复制到当前会话。未获授权时请用户提供文件，不得用脚本绕过。"
+_ACCOUNT_FILES_NOTICE = (
+    "会话目录只是默认工作目录。本人其他会话的业务文件、个人资料、项目、下载均可直接读写，不需要目录授权。"
+    "按需查找，优先将新成果放在当前目录。工单交付从当前目录选取真实文件。"
+    "会话标题和编号可通过 ManageMyWorkspace 的 sessions.list 查询。禁止访问其他账号、宿主私人文件或服务内部状态。"
+)
+_LOCAL_FILES_NOTICE = _ACCOUNT_FILES_NOTICE + (
+    "本机命令从默认会话目录出发，其他会话用 ../<id>/，个人资料用 ../../shared/，项目用 ../../projects/，下载用 ../../downloads/。"
+    "访问企业内网页面时可用内置浏览器，具体取决于部署环境的网络权限。Bash 联网优先使用支持 HTTP/HTTPS 代理的客户端。使用本账号的主目录、环境变量和 Python 依赖。"
 )
 
 
 def _desktop_files_summary(workspace, *, limit: int = 20) -> str:
-    """Only list this session: outside filenames also require a directory grant."""
+    """Keep prompt context focused on the current working directory."""
     root = Path(workspace if isinstance(workspace, (str, Path)) else workspace.root)
     ws_names: list[str] = []
     skip = {".pulla", "skills", "shared"}
@@ -340,22 +345,10 @@ def chat_request(
                     initial["full_auto_accepted_at"],
                 )
     browser = browser or UnavailableBrowser()
-    file_grants = None
     file_access = None
-    if data_root is not None and session_store is not None:
-        from pulla.accounts.grants import SessionFileGrantBox
+    if data_root is not None and runtime_name in {"sdk", "docker"}:
         from pulla.accounts.file_access import FileAccess
-
-        if runtime_name == "docker":
-            file_access = FileAccess(data_root, actor, session_id, workspace.root, session_store)
-
-        file_grants = SessionFileGrantBox(
-            data_dir=data_root,
-            session_store=session_store,
-            actor=actor,
-            workspace=workspace,
-            access=file_access,
-        )
+        file_access = FileAccess(data_root, actor, session_id, workspace.root, docker=runtime_name == "docker")
     handler = ChatHandler(
         workspace=workspace,
         skills=skills,
@@ -364,7 +357,6 @@ def chat_request(
         frozen_mcp=frozen_mcp,
         mcp_service=mcp_service,
         browser=browser,
-        file_grants=file_grants,
         connector_inspection=bool(connector_studio or (builder_id and board and board.templates.access.can_manage_connectors(actor))),
         include_enterprise_skills=bool(builder_id),
     )
@@ -392,11 +384,11 @@ def chat_request(
             conn_parts.append(f"<connector_context>\n{conn_ctx}\n</connector_context>")
         if allow_fs:
             conn_parts.append(
-                "当前已开启探路环境。工作目录为 .（本会话独立目录），可用 Read、Write、Edit、Glob、Grep 处理脚本和样例。\n"
+                "当前已开启探路环境。默认工作目录为 .，可用 Read、Write、Edit、Glob、Grep 处理脚本和样例。\n"
                 f"{_CURRENT_FILES_NOTICE if use_native_fs else _desktop_files_summary(workspace)}"
             )
             if runtime_name == "docker":
-                conn_parts.append("当前运行在云电脑容器中，个人容器文件须申请授权后访问，网页探路统一走内置浏览器。")
+                conn_parts.append("当前运行在云电脑容器中，本账号工作文件可直接读写，网页探路统一走内置浏览器。")
             else:
                 conn_parts.append(_LOCAL_FILES_NOTICE)
             if not sandbox_ok:
@@ -455,13 +447,13 @@ def chat_request(
         prompt = "\n\n".join(builder_env_parts)
         if allow_fs:
             prompt += (
-                "\n\n当前已开启探路环境。工作目录为 .（本会话独立目录），可使用 Read、Write、Edit、Glob、Grep 处理脚本和样例。"
+                "\n\n当前已开启探路环境。默认工作目录为 .，可使用 Read、Write、Edit、Glob、Grep 处理脚本和样例。"
                 "需要一次向管理员确认多个选项时，可用 RequestUserInteraction 弹出表单，简单选择优先用 AskUserQuestion。"
                 f"\n{_CURRENT_FILES_NOTICE if use_native_fs else _desktop_files_summary(workspace)}"
             )
             if runtime_name == "docker":
                 prompt += (
-                    "\n当前运行在构建云电脑容器中。个人容器文件位于 /pulla，首次访问会话外文件须申请授权。网页探路统一走内置浏览器。"
+                    "\n当前运行在构建云电脑容器中。个人容器文件位于 /pulla，本账号工作文件可直接读写。网页探路统一走内置浏览器。"
                 )
             else:
                 prompt += _LOCAL_FILES_NOTICE
@@ -470,15 +462,7 @@ def chat_request(
                     CHAT_TOOL_SPECS,
                     handler.handle,
                     auto_allow=True,
-                    names={"ListSkills", "ReadSkill", "RequestUserInteraction", "InspectGrantedFiles", "CopyGrantedFile"},
-                )
-            )
-            tools.extend(
-                _as_tools(
-                    CHAT_TOOL_SPECS,
-                    handler.handle,
-                    auto_allow=False,
-                    names={"RequestFileAccess"},
+                    names={"ListSkills", "ReadSkill", "RequestUserInteraction"},
                 )
             )
             if not sandbox_ok:
@@ -509,8 +493,9 @@ def chat_request(
         if use_native_fs:
             if runtime_name == "docker":
                 prompt += (
-                    "\n\n工作目录为 .（本会话独立目录），会话内用相对路径，可使用 Read、Write、Edit、Glob、Grep。"
-                    "个人容器目录为 /pulla/files、/pulla/projects、/pulla/downloads、/pulla/sessions/<id>；访问会话外文件前调 RequestFileAccess(source='container', path='具体绝对路径', mode='read'/'write', reason='用途')，批准后直接操作原路径；遇到 Permission denied 不得绕过，也勿未授权宣称看过其他会话。"
+                    "\n\n默认工作目录为 .，会话内用相对路径，可使用 Read、Write、Edit、Glob、Grep。"
+                    "个人容器目录为 /pulla/files、/pulla/projects、/pulla/downloads、/pulla/sessions/<id>。"
+                    f"{_ACCOUNT_FILES_NOTICE}"
                     "技能用 ListSkills / ReadSkill，改个人技能用 CheckoutPersonalSkill / SavePersonalSkill（勿用 SDK 自带 Skill）。"
                     "多字段收集用 RequestUserInteraction，简单选择用 AskUserQuestion。"
                     "容器已预装办公/数据 Python 库、Node/npm、uv、poppler、jq、rg、sqlite3；环境/网络异常可运行 pulla-doctor / pulla-netcheck（勿打印代理或凭据）。"
@@ -518,9 +503,9 @@ def chat_request(
                 )
             else:
                 prompt += (
-                    "\n\n工作目录为 .（本会话独立目录），会话内用相对路径，可使用 Read、Write、Edit、Glob、Grep。"
+                    "\n\n默认工作目录为 .，会话内用相对路径，可使用 Read、Write、Edit、Glob、Grep。"
                     f"{_LOCAL_FILES_NOTICE}"
-                    "所有新建、修改、删除与临时依赖仅限本会话目录 . 内（临时装包用 `python3 -m pip install --target .pulla/libs ...` 并配 `PYTHONPATH=.pulla/libs python3 ...`）。工单交付须用本会话真实文件。"
+                    "需要额外 Python 依赖时通过账号的 Python 包设置安装。工单交付须用本会话真实文件。"
                     "技能用 ListSkills / ReadSkill，改个人技能用 CheckoutPersonalSkill / SavePersonalSkill（勿用 SDK 自带 Skill）。"
                     "多字段收集用 RequestUserInteraction，简单选择用 AskUserQuestion。"
                 )
@@ -534,18 +519,8 @@ def chat_request(
                         "ReadSkill",
                         "CheckoutPersonalSkill",
                         "SavePersonalSkill",
-                        "InspectGrantedFiles",
-                        "CopyGrantedFile",
                         "RequestUserInteraction",
                     },
-                )
-            )
-            tools.extend(
-                _as_tools(
-                    CHAT_TOOL_SPECS,
-                    handler.handle,
-                    auto_allow=False,
-                    names={"RequestFileAccess"},
                 )
             )
             if sandbox_ok:
@@ -558,15 +533,7 @@ def chat_request(
                     CHAT_TOOL_SPECS,
                     handler.handle,
                     auto_allow=True,
-                    names={spec["name"] for spec in CHAT_TOOL_SPECS if spec["name"] != "RequestFileAccess"},
-                )
-            )
-            tools.extend(
-                _as_tools(
-                    CHAT_TOOL_SPECS,
-                    handler.handle,
-                    auto_allow=False,
-                    names={"RequestFileAccess"},
+                    names={spec["name"] for spec in CHAT_TOOL_SPECS},
                 )
             )
 
@@ -591,7 +558,7 @@ def chat_request(
                     description=spec.get("description") or name,
                     input_schema=spec.get("input_schema") or {"type": "object", "additionalProperties": True},
                     handler=lambda arguments, _name=name, _handler=handler.handle: _handler(_name, arguments or {}),
-                    auto_allow=name in mcp_readonly,
+                    auto_allow=name in mcp_readonly, readonly=name in mcp_readonly,
                 )
             )
     if board is not None:
@@ -599,7 +566,7 @@ def chat_request(
         if (connector_studio or builder_id) and board.templates.access.can_manage_connectors(actor):
             prompt += "\n\n" + CONNECTOR_AUTHORING_PROMPT
         if connector_studio:
-            tools.extend(connector_tools(board, actor, session_id))
+            tools.extend(connector_tools(board, actor, session_id, turn_id=turn_id))
         elif builder_id:
             tools.extend(builder_tools(board, actor, session_id, builder_id))
             try:
@@ -889,7 +856,7 @@ def chat_request(
         file_access=file_access,
         file_context=(lambda: workspace_context(
             workspace, store=session_store, actor=actor, session_id=session_id,
-            cwd=file_access.cwd if file_access else '.',
+            cwd=file_access.cwd if file_access and file_access.docker else '.',
         )) if use_native_fs and allow_fs else None,
     )
 
@@ -967,7 +934,7 @@ def _work_tools(
 
     active = active if active is not None else {}
     active.update(kind=kind, order_id=order_id)
-    adapter = HarnessAdapter(EngineSurface(work_service), default_kind=kind)
+    adapter = HarnessAdapter(EngineSurface(work_service), default_kind=kind, authorize_dispatch=authorize_dispatch)
     fields = {
         "OpenSubOrder": {"step": {"type": "string"}, "intent": {"type": "string"}, "scope": {"type": "object"}},
         "SwitchWorkOrder": {"kind": {"type": "string"}, "order_id": {"type": "string"}},
@@ -978,6 +945,10 @@ def _work_tools(
             "provisional": {"type": "boolean", "description": "本次普通交付是否暂用待补"},
             "provisional_note": {"type": "string", "description": "暂用时说明后续要补什么"},
             "slot": {"type": "string", "description": "要交付的当前待办步骤编号"},
+            "receipt_ids": {"type": "array", "items": {"type": "string"}, "description": "本步要原样采纳的回执 ID"},
+            "keep_open": {"type": "boolean", "description": "采纳后继续办理本步骤"},
+            "confirm_modified_receipt": {"type": "boolean", "description": "收到修改提醒后，确认交付修改版"},
+            "modification_note": {"type": "string", "description": "修改或补充原始回执的原因"},
             "data": {"type": "object", "properties": {"summary": {"type": "string", "description": "可选的一句简短摘要"}}, "additionalProperties": False, "description": "仅可填写一句 summary；交付正文、明细和结构化数据必须写入文件"},
             "files": {
                 "type": "array",
@@ -1017,7 +988,7 @@ def _work_tools(
             "step": {"type": "string"},
             "proposal": {"type": "object"},
             "handler": {"type": "string", "description": "可选：节点封印多个能力时指定要调用的能力名"},
-            "keep_open": {"type": "boolean", "description": "可选：传 true 表示本次读取后保持本步处于解封态，可继续多次读取或执行其他能力；全部完成后传 false 或调 CompleteWorkStep"},
+            "keep_open": {"type": "boolean", "description": "读取只记录回执，采纳用 CompleteWorkStep(receipt_ids)"},
         },
         "PrepareWorkAction": {
             "step": {"type": "string"},
@@ -1026,10 +997,11 @@ def _work_tools(
                 "description": "按当前工单列出的 proposal_schema 提供参数，自动绑定的参数无需提供；全部已绑定时传 {}",
             },
             "handler": {"type": "string", "description": "可选：节点封印多个能力时指定要执行的写入能力名"},
-            "keep_open": {"type": "boolean", "description": "可选：传 true 表示本次执行后保持本步解封态，可继续多次执行（不限次数）；全部完成后传 false 或调 CompleteWorkStep"},
+            "keep_open": {"type": "boolean", "description": "多能力步骤传 true 使人工核实后保持开放。收到回执后用 CompleteWorkStep(receipt_ids) 采纳"},
             "allow_repeat": {"type": "boolean", "description": "可选：解封期间确需以完全相同参数再次执行时传 true"},
         },
         "CompleteWorkStep": {
+            "receipt_ids": {"type": "array", "items": {"type": "string"}, "description": "核实有效后，一次采纳这些本步原始回执"},
             "step": {"type": "string", "description": "已完成一次或多次外部能力调用的当前步骤 ID"},
             "summary": {"type": "string", "description": "可选：本步骤多次执行结果的简短汇总说明"},
         },
@@ -1037,9 +1009,17 @@ def _work_tools(
         "RedoWorkStep": {"step": {"type": "string"}, "reason": {"type": "string"}},
         "CloseWorkStep": {"step": {"type": "string"}, "reason": {"type": "string"}},
         "RestoreWorkStep": {"step": {"type": "string"}, "reason": {"type": "string"}},
-        "ReconcileWorkEffect": {"stage": {"type": "string"}},
+        "ReconcileWorkEffect": {"stage": {"type": "string"},
+                                "request_id": {"type": "string", "description": "同一步存在多笔外部写入时指定目标 request_id"}},
         "ReadWorkHistory": {"before": {"type": "integer"}},
     }
+    fields["PutWorkSlot"].update(
+        confirm_stale_receipt={"type": "boolean", "description": "已核对上游变更，确认沿用历史回执"},
+        stale_receipt_note={"type": "string", "description": "沿用历史回执的原因"},
+    )
+    for field in ("files", "workspace_files", "confirm_modified_receipt", "modification_note",
+                  "confirm_stale_receipt", "stale_receipt_note"):
+        fields["CompleteWorkStep"][field] = fields["PutWorkSlot"][field]
     for name in ("PutWorkSlot", "CaptureWorkSlot", "PrepareWorkAction", "CompleteWorkStep", "RedoWorkStep", "CloseWorkStep", "RestoreWorkStep"):
         fields[name]["revision"] = {
             "type": "integer", "description": "最近一次核对的当前工单修订号；替换原件必须提供，冲突时先用 ReadWork 复核",
@@ -1174,17 +1154,8 @@ def _work_tools(
                 )
                 if confirmed is not None:
                     return focus_result(refresh_active(kind, order_id))
-            if _name == "CompleteWorkStep" and authorize_dispatch:
-                work_service.complete_step(
-                    actor,
-                    kind,
-                    order_id,
-                    args["step"],
-                    summary=args.get("summary"),
-                    revision=args.get("revision"),
-                    authorize_dispatch=authorize_dispatch,
-                )
-                return focus_result(refresh_active(kind, order_id))
+            if _name == "CompleteWorkStep" and (args.get("files") or args.get("workspace_files") or args.get("uploads")):
+                _name, args = _adapter.step_delivery(args)
             if _name == "OpenSubOrder":
                 result = work_service.spawn_sub_order(actor, kind, order_id, args["step"],
                     intent=args.get("intent"), scope=args.get("scope"), session_id=session_id)
@@ -1207,7 +1178,9 @@ def _work_tools(
                 )
                 if rev is not None and not matched:
                     receipt_hit = any(
-                        (s.get("evidence") or {}).get("receipt_document") == sha
+                        (not s.get("receipts") and (s.get("evidence") or {}).get("receipt_document") == sha)
+                        or any(r["sha256"] == sha or any(f["sha256"] == sha for f in r["files"])
+                               for r in s.get("receipts", ()))
                         for s in view.get("steps") or []
                     )
                     if not receipt_hit:
@@ -1271,11 +1244,11 @@ def _work_tools(
                 else:
                     dispatched = None
                 if dispatched is not None:
-                    dispatched = refresh_active(kind, order_id)
-                    result = focus_result(dispatched)
+                    result = focus_result(refresh_active(kind, order_id))
+                    result.update({k: dispatched[k] for k in ("receipt", "submission_status") if k in dispatched})
                     if dispatched.get("frozen"):
                         result["notice"] = "外部回执未知，工单已冻结。请核对原请求，禁止重新发送。"
-                    return result
+                    return agent_receipts(result)
             if board and _name == "SkipWorkStep":
                 board.sessions.store.set_work_card(actor, session_id, result)
             if (
@@ -1285,7 +1258,7 @@ def _work_tools(
                 refreshed = refresh_active(kind, order_id)
                 result = {
                     **focus_result(refreshed),
-                    **{k: result[k] for k in ("cleared", "rejected", "submitted_receipt") if k in result},
+                    **{k: result[k] for k in ("cleared", "rejected", "submitted_receipt", "receipt", "submission_status") if k in result},
                 }
             if _name in {"ReadWork", "PutWorkSlot"}:
                 if _name == "ReadWork" and not result.get("historical") and on_focus:
@@ -1298,7 +1271,7 @@ def _work_tools(
                 rec_names = [s["name"] for s in (recommended_skills or []) if s.get("name")]
                 if rec_names and not result.get("goal_met") and not result.get("historical"):
                     result.setdefault("recommended_skills", rec_names)
-            return result
+            return agent_receipts(result) if result.get("receipt") else result
 
         schema = {"type": "object", "properties": fields.get(name, {})}
         if name in required_fields:

@@ -3,90 +3,25 @@
 from __future__ import annotations
 
 import importlib.metadata
-import json
 import platform
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from pulla.container.docker import ContainerError, validate_python_specs
-
-_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
-
-_CORE_PROTECTED_PACKAGES = frozenset({
-    "pulla",
-    "starlette",
-    "uvicorn",
-    "cryptography",
-    "pyyaml",
-    "python-multipart",
-    "websockets",
-    "claude-agent-sdk",
-    "anyio",
-    "httpx",
-    "httpcore",
-    "h11",
-    "pydantic",
-    "pydantic-core",
-    "psycopg",
-    "psycopg-binary",
-    "psycopg-pool",
-    "pip",
-    "setuptools",
-    "wheel",
-    "uv",
-    "cffi",
-    "sniffio",
-    "idna",
-    "certifi",
-    "click",
-    "typing-extensions",
-})
+from pulla.container.egress import outlet
+from pulla.container.local_sandbox import sandbox_command, sandbox_status, tool_env
 
 
-def _protected_packages() -> set[str]:
-    protected = set(_CORE_PROTECTED_PACKAGES)
-    try:
-        reqs = importlib.metadata.requires("pulla") or []
-    except importlib.metadata.PackageNotFoundError:
-        reqs = []
-    for req in reqs:
-        head = req.split(";", 1)[0].strip()
-        if head:
-            protected.add(_normalize_pkg_name(head))
-    return protected
-
-
-def _normalize_pkg_name(spec: str) -> str:
-    match = _PKG_NAME_RE.match(spec.strip())
-    if not match:
-        return spec.strip().lower()
-    return re.sub(r"[-_.]+", "-", match.group(0)).lower()
-
-
-def _user_pkgs_file(data_dir: Path) -> Path:
-    return Path(data_dir) / "local-user-packages.json"
-
-
-def _load_user_pkgs(data_dir: Path) -> set[str]:
-    path = _user_pkgs_file(data_dir)
-    if not path.is_file():
-        return set()
-    try:
-        items = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return set()
-    if not isinstance(items, list):
-        return set()
-    return {_normalize_pkg_name(str(item)) for item in items if isinstance(item, str) and item.strip()}
-
-
-def _save_user_pkgs(data_dir: Path, names: set[str]) -> None:
-    path = _user_pkgs_file(data_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(sorted(names), ensure_ascii=False, indent=2), encoding="utf-8")
+def package_dir(data_dir, actor):
+    from pulla.accounts.paths import actor_dirname
+    root = Path(data_dir).resolve() / "sdk-state" / "local" / actor_dirname(actor) / "packages"
+    if root.resolve() != root:
+        raise ContainerError("账号依赖目录不能是链接")
+    return root
 
 
 def status(data_dir: Path | str, actor: str, *, sessions=None) -> dict:
@@ -107,29 +42,32 @@ def status(data_dir: Path | str, actor: str, *, sessions=None) -> dict:
     }
 
 
-def python_packages(data_dir: Path | str) -> dict:
-    """List installed packages in the active Pulla Python environment."""
-    user_set = _load_user_pkgs(Path(data_dir))
+def python_packages(data_dir: Path | str, actor: str) -> dict:
+    """The account overlay takes precedence over read-only runtime packages."""
+    from itertools import chain
+    root = package_dir(data_dir, actor)
     seen: dict[str, dict] = {}
-    for dist in importlib.metadata.distributions():
+    overlay = importlib.metadata.distributions(path=[str(root)])
+    for dist in chain(overlay, importlib.metadata.distributions()):
         name = (dist.metadata.get("Name") or getattr(dist, "name", "") or "").strip()
         if not name:
             continue
-        norm = _normalize_pkg_name(name)
+        norm = re.sub(r"[-_.]+", "-", name).lower()
         if norm in seen:
             continue
         seen[norm] = {
             "name": name,
             "version": str(dist.version or ""),
-            "user": norm in user_set,
+            "user": Path(dist.locate_file("")).resolve() == root,
         }
     packages = sorted(seen.values(), key=lambda item: item["name"].lower())
     user_count = sum(1 for item in packages if item["user"])
+    state, reason = sandbox_status()
     return {
         "mode": "local",
-        "available": True,
-        "running": True,
-        "reason": "",
+        "available": state == "ok",
+        "running": state == "ok",
+        "reason": reason,
         "python_version": platform.python_version(),
         "python_executable": sys.executable,
         "packages": packages,
@@ -138,36 +76,49 @@ def python_packages(data_dir: Path | str) -> dict:
     }
 
 
-def install_python_packages(data_dir: Path | str, packages) -> dict:
-    """Install validated PEP-508 packages into the active local Pulla environment."""
+def install_python_packages(data_dir: Path | str, packages, actor: str) -> dict:
+    """Install validated PEP-508 packages into this account’s library."""
     specs = validate_python_specs(packages)
-    protected = _protected_packages()
-    for spec in specs:
-        norm = _normalize_pkg_name(spec)
-        if norm in protected:
-            raise ValueError(
-                f"不允许在本地模式修改 Pulla 核心依赖（{spec}）；如需自定义系统级依赖请切换到 Docker 模式"
-            )
+    # Only the account's shell loads this overlay. The service never adds
+    # it to sys.path, so the same dependency can safely have another version.
+    root = package_dir(data_dir, actor)
+    state, reason = sandbox_status()
+    if state != "ok":
+        raise ContainerError(reason)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     uv_bin = shutil.which("uv")
-    if uv_bin:
-        cmd = [uv_bin, "pip", "install", "--no-upgrade", "--python", sys.executable, *specs]
-    else:
-        cmd = [sys.executable, "-m", "pip", "install", "--upgrade-strategy", "only-if-needed", *specs]
+    cmd = ([str(Path(uv_bin).resolve()), "pip", "install", "--python", sys.executable] if uv_bin
+           else [sys.executable, "-m", "pip", "install", "--upgrade"])
+    cmd.extend(["--target", str(root), *specs])
+    # Source builds execute third-party code. Give them only the package target
+    # and a fresh build directory, never the account home or server credentials.
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        with tempfile.TemporaryDirectory(dir=root.parent) as work:
+            import certifi
+            env = tool_env(work)
+            env.update(SSL_CERT_FILE=certifi.where(), PIP_CERT=certifi.where(), UV_CACHE_DIR=work + "/cache",
+                       UV_NO_CONFIG="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
+            read = [Path(cmd[0]).resolve(), Path(certifi.where())]
+            if sys.platform == "win32":
+                read.extend([Path(sys.prefix), Path(sys.base_prefix)])
+            with outlet(env) as endpoint:
+                argv = sandbox_command(cmd, writable=[root, Path(work)], read=read, network=True,
+                                       allow_lan=True, outlet=endpoint)
+                proc = subprocess.run(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                      capture_output=True, text=True, errors="replace", timeout=300)
     except subprocess.TimeoutExpired as exc:
         raise ContainerError("安装 Python 包超时（300 秒），请检查网络连接或镜像配置") from exc
     except OSError as exc:
         raise ContainerError(f"无法启动包安装工具：{exc}") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-        tail = detail[-1] if detail else f"exit {proc.returncode}"
-        raise ContainerError(f"安装 Python 包失败：{tail}")
-    root = Path(data_dir)
-    user_set = _load_user_pkgs(root)
-    for spec in specs:
-        user_set.add(_normalize_pkg_name(spec))
-    _save_user_pkgs(root, user_set)
-    result = python_packages(root)
+        text = " ".join(detail).lower()
+        if any(x in text for x in ("compiler", "gcc", "clang", "visual c++", "rustc")):
+            raise ContainerError("安装 Python 包失败，缺少编译工具，请选择提供预编译包的版本或安装对应工具链")
+        if any(x in text for x in ("connect", "timed out", "certificate", "dns", "network")):
+            raise ContainerError("无法连接 Python 包源，请检查网络、证书和镜像配置")
+        tail = detail[-1][:220] if detail else f"exit {proc.returncode}"
+        raise ContainerError(f"安装 Python 包失败，请检查包名和版本是否适配当前 Python。{tail}")
+    result = python_packages(data_dir, actor)
     result["installed"] = specs
     return result

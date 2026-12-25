@@ -96,9 +96,10 @@ def browser_routes(app) -> list:
     async def preview(request):
         actor = app._actor(request)
         start = request.query_params.get("start") in {"1", "true"}
-        params = {"start": start}
-        if request.query_params.get("tab"):
-            params["tab"] = request.query_params["tab"]
+        params: dict = {"start": start}
+        for key in ("tab", "width", "height"):
+            if request.query_params.get(key):
+                params[key] = request.query_params[key]
         try:
             result = await run_in_threadpool(_view, actor, "preview", params)
         except BrowserNotReady as exc:

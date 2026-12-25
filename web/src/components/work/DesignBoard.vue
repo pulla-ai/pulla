@@ -9,6 +9,7 @@ import OpeningCard from "./OpeningCard.vue";
 import { post, type Order, type CatalogueItem } from "../../workApi";
 import TemplateAccess from "../TemplateAccess.vue";
 import LampCanvas from "./LampCanvas.vue";
+import VersionChanges from "./VersionChanges.vue";
 import LampTrack from "./LampTrack.vue";
 import SealedToolModal from "./SealedToolModal.vue";
 
@@ -108,15 +109,10 @@ function capabilityEntryName(cap?: Config) {
   if (ref) return ref;
   return cap.handler || (cap.kind === "action" ? t("studio.board.capAction") : t("studio.board.capCapture"));
 }
-function capabilityName(slot?: Config) {
-  if (!slot) return "";
-  const caps = lampCapabilities(slot);
-  if (caps.length) return capabilityEntryName(caps[0]);
-  return t("studio.board.capUnselected");
-}
 function auditLabel(name: string) {
-  const steps = draft.value.slots.filter((s: Config) => s.handler === name || lampCapabilities(s).some((c: Config) => c.handler === name));
-  return [...steps.map((s: Config) => s.label), capabilityName(steps[0])].filter(Boolean).join(" · ") || t("studio.board.capExternal");
+  const steps = draft.value.slots.filter((s: Config) => lampCapabilities(s).some(c => c.handler === name));
+  const cap = lampCapabilities(steps[0]).find(c => c.handler === name);
+  return [...steps.map((s: Config) => s.label), capabilityEntryName(cap)].filter(Boolean).join(" · ") || t("studio.board.capExternal");
 }
 const editingCap = computed<Config | null>(() => {
   if (!lamp.value || editingCapIndex.value === null) return null;
@@ -447,10 +443,10 @@ function fixIssue(issue: Config) {
     return;
   }
   if (issue.handler) {
-    const ownerLamp = draft.value.slots.find((s: Config) => s.handler === issue.handler);
+    const ownerLamp = draft.value.slots.find((s: Config) => lampCapabilities(s).some(c => c.handler === issue.handler));
     if (ownerLamp) {
       selected.value = ownerLamp.id;
-      forge();
+      forge(lampCapabilities(ownerLamp).findIndex(c => c.handler === issue.handler));
       return;
     }
   }
@@ -458,8 +454,11 @@ function fixIssue(issue: Config) {
     openMeta();
     return;
   }
-  drawer.value = "";
-  emit("mention", t("studio.board.fixIssueMention", { message: issue.message }));
+  const node = draft.value.slots.find((s: Config) => s.id === issue.step || issue.message?.includes(s.label));
+  if (node) {
+    selected.value = node.id;
+    drawer.value = "lamp";
+  } else openMeta();
 }
 
 function openCredentialSlot(slot: string, env: "test" | "prod") {
@@ -520,7 +519,7 @@ function move(from: string, to: string) {
 
 function remove() {
   const id = selected.value;
-  if (lamp.value?.connector_tool) changeHandler("");
+  if (lamp.value) changeHandler("");
   draft.value.slots = draft.value.slots.filter((s: Config) => s.id !== id);
   for (const r of draft.value.routes) {
     r.steps = r.steps.filter((x: string) => x !== id);
@@ -631,6 +630,8 @@ function removeCapability(index: number) {
   if (!node) return;
   const caps = [...lampCapabilities(node)];
   const [removed] = caps.splice(index, 1);
+  editingCapIndex.value = null;
+  note.value = error.value = "";
   syncNodeCapabilities(node, caps);
   if (!caps.length) node.kind = "delivery";
   const prevHandler = removed?.handler;
@@ -683,7 +684,7 @@ async function undoEdit(reverse = false) {
   }
 }
 
-async function rehearse(op = "open", step = "", delayed = false) {
+async function rehearse(op = "open", step = "", delayed = false, handler?: string, selection?: import("../../workApi").ReceiptSelection) {
   if (busy.value || !(await save())) return;
   busy.value = true;
   error.value = "";
@@ -692,9 +693,12 @@ async function rehearse(op = "open", step = "", delayed = false) {
     const before = trial.value;
     const data = await post<Order>(base + "/trial", {
       mode: "rehearsal",
+      handler,
+      keep_open: (before?.steps.find(s => s.id === step)?.capabilities?.length || 0) > 1,
       op,
       step,
       delayed,
+      ...selection,
       scope: { route: route.value.id },
       draft_no: detail.value.draft?.draft_no,
       order_id: before?.order_id,
@@ -726,14 +730,10 @@ async function saveForgedTool(payload: { name: string; spec: Config; output?: st
   const targetIdx =
     editIdx !== null && editIdx >= 0 && editIdx < existing.length
       ? editIdx
-      : existing.findIndex(
-          (c) =>
-            (payload.spec.connector_tool && c.connector_tool === payload.spec.connector_tool) ||
-            (payload.name && c.handler === payload.name),
-        );
+      : existing.findIndex(c => payload.spec.connector_tool && c.connector_tool === payload.spec.connector_tool);
   const previous = targetIdx >= 0 ? existing[targetIdx]?.handler : undefined;
-  let handlerName = payload.name;
-  if (targetIdx < 0 && existing.length > 0 && existing.some((c) => c.handler === handlerName)) {
+  let handlerName = previous || payload.name;
+  if (targetIdx < 0 && (existing.some(c => c.handler === handlerName) || draft.value.forged_handlers?.[handlerName])) {
     const short = String(payload.spec.connector_tool || "cap").split(".").pop() || "cap";
     handlerName = `connector.${node.id}.${short}`;
     let seq = 2;
@@ -757,20 +757,12 @@ async function saveForgedTool(payload: { name: string; spec: Config; output?: st
   } else {
     existing.push(entry);
   }
-  const same = existing.length === 1 && targetIdx === 0 && node.connector_tool === payload.spec.connector_tool;
   syncNodeCapabilities(node, existing);
-  if (payload.spec.connector_tool && payload.output && (!same || !node.expected_files?.length)) {
-    if (!node.expected_files?.length) node.expected_files = [payload.output];
-  }
-  if (
-    previous &&
-    previous !== handlerName &&
-    !draft.value.slots.some((s: Config) => s.handler === previous || lampCapabilities(s).some((c: Config) => c.handler === previous))
-  ) {
-    delete draft.value.forged_handlers?.[previous];
+  if (payload.spec.connector_tool && payload.output && !node.expected_files?.length) {
+    node.expected_files = [payload.output];
   }
   editingCapIndex.value = null;
-  return save();
+  return await save() ? handlerName : false;
 }
 
 function forge(index: number | null = null) {
@@ -905,6 +897,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
       </div>
     </header>
 
+    <VersionChanges v-if="detail.draft_diff && !trial && !dirty" :diff="detail.draft_diff" :version="detail.current_version" />
     <p v-if="detail.pending_publication" class="notice" role="status">{{ t("studio.board.pendingPubNotice", { next: detail.current_version + 1, current: detail.current_version }) }}</p>
     <div v-if="saveToast" class="draft-toast" role="status">{{ t("studio.board.savedToast") }}</div>
     <div
@@ -913,6 +906,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
       :class="{ frozen: trial.frozen, done: trial.goal_met }"
       role="status"
     >
+      <span>{{ t("studio.canvas.simulationOnly") }}</span>
       <strong>{{ trial.frozen ? t("studio.board.trialFrozenTitle") : trial.goal_met ? t("studio.board.trialDoneTitle") : t("studio.board.trialActiveTitle") }}</strong>
       <span>{{
         trial.frozen
@@ -1361,15 +1355,17 @@ const switchOptions = computed<Record<string, string>>(() => ({
               </p>
             </div>
 
+            <p>{{ detail.access_mode === "scoped" ? t("studio.board.accessScoped", { groups: detail.access_groups, users: detail.access_members }) : t("studio.board.accessAll") }}</p>
+            <VersionChanges v-if="detail.draft_diff" open :diff="detail.draft_diff" :version="detail.current_version" />
             <ul v-if="!detail.ready || !audit?.ok" class="issue-list">
               <li
                 v-for="(issue, idx) in [...(detail.issues || []), ...(audit?.issues || [])].filter(
-                  (item, pos, arr) => arr.findIndex((x) => x.message === item.message) === pos,
+                  (item, pos, arr) => arr.findIndex((x) => x.message === item.message && x.handler === item.handler) === pos,
                 )"
                 :key="idx"
                 class="issue-action-row"
               >
-                <span>{{ issue.message }}</span>
+                <span><strong v-if="issue.system">{{ issue.system }} · {{ issue.capability_title || issue.reference }} · </strong>{{ issue.message }}</span>
                 <button type="button" class="btn ghost compact" @click="fixIssue(issue)">
                   {{ issue.handler || ["kind", "title", "routes"].includes(issue.code) ? t("studio.board.fixNowBtn") : t("studio.board.askAssistantFixBtn") }}
                 </button>
@@ -1377,7 +1373,14 @@ const switchOptions = computed<Record<string, string>>(() => ({
             </ul>
 
             <section v-if="subWarnings.length" class="meta-section" role="status"><strong>{{ t('work.sub.warning') }}</strong><ul><li v-for="issue in subWarnings" :key="issue.message">{{ issue.message }}</li></ul></section>
-            <div v-if="audit?.prod_issues?.length" class="meta-section"><strong>{{ t("studio.board.prodIssuesTitle") }}</strong><p v-for="issue in audit.prod_issues" :key="issue.message">{{ issue.message }} <button class="btn ghost compact" @click="fixIssue(issue)">{{ t("studio.board.fixNowBtn") }}</button></p></div>
+            <section v-if="audit?.runtime_readiness?.length" class="meta-section" role="status">
+              <strong>{{ t("studio.board.prodIssuesTitle") }}</strong>
+              <p v-for="issue in audit.runtime_readiness" :key="issue.code + issue.system">
+                {{ t(issue.code === 'prod_address' ? 'studio.board.missingAddress' : 'studio.board.missingCredentials',
+                    { name: issue.system, count: issue.count }) }}
+                <button v-if="detail.manage_connectors && issue.connector_id" class="btn ghost compact" @click="fixIssue(issue)">{{ t("studio.board.fixNowBtn") }}</button>
+              </p>
+            </section>
             <div v-if="audit?.handlers && Object.keys(audit.handlers).length" class="meta-section">
               <strong>{{ t("studio.board.handlersAuditTitle") }}</strong>
               <ul class="material-list">

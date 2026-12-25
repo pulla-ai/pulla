@@ -1,6 +1,5 @@
 """Chat sessions can be listed, opened and continued on the harness."""
 
-from datetime import UTC, datetime
 from pathlib import Path
 import sys
 from urllib.parse import quote
@@ -143,7 +142,20 @@ def test_workspace_cannot_escape(tmp_path):
     assert bad.status_code == 400
 
 
-def test_delete_session_clears_workspace_and_is_scoped_to_actor(tmp_path):
+def test_stale_workspace_cannot_expose_another_account_in_list_or_detail(tmp_path):
+    app = _app(tmp_path)
+    sessions = app.state.harness.sessions
+    alice = sessions.create("alice")
+    bob = sessions.create("bob")
+    (Path(bob["workspace"]) / "private.txt").write_text("bob only")
+    sessions.store.set_workspace("alice", alice["id"], bob["workspace"])
+    assert sessions.list("alice")[0]["workspace"] == alice["workspace"]
+    detail = sessions.get("alice", alice["id"])
+    assert detail["workspace"] == alice["workspace"]
+    assert "private.txt" not in str(detail["files"])
+
+
+def test_delete_session_keeps_workspace_and_is_scoped_to_actor(tmp_path):
     app = _app(tmp_path)
     alice = TestClient(app, headers={"X-Pulla-Actor": "alice"})
     bob = TestClient(app, headers={"X-Pulla-Actor": "bob"})
@@ -164,7 +176,7 @@ def test_delete_session_clears_workspace_and_is_scoped_to_actor(tmp_path):
     assert removed.json()["ok"] is True
     assert alice.get(f"/api/sessions/{session['id']}").status_code == 404
     assert alice.get("/api/sessions").json()["sessions"] == []
-    assert not root.exists()
+    assert (root / "note.txt").read_bytes() == b"hello"
     assert alice.delete(f"/api/sessions/{session['id']}").status_code == 404
     assert bob.get("/api/sessions").json()["sessions"] == []
 

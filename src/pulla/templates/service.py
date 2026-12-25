@@ -23,6 +23,62 @@ from pulla.work.registry import Registry
 RESERVED_KINDS = frozenset({"issue_triage", "general_delivery"})
 
 
+def _editable(body):
+    """A connector's live production address is not a change to the template."""
+    from pulla.templates.forge import Forge
+
+    result = {k: v for k, v in body.items() if k not in {"audit_summary", "sealed_services", "version"}}
+    if result.get("forged_handlers"):
+        result["forged_handlers"] = {
+            name: Forge.test_definition(spec) if isinstance(spec, dict) and spec.get("connector_tool") else spec
+            for name, spec in result["forged_handlers"].items()
+        }
+    return result
+
+
+def draft_diff(previous: dict, current: dict) -> dict:
+    """Compare editable business fields only. Runtime implementations may contain private settings."""
+    def steps(body):
+        result = {}
+        for slot in body.get("slots", []):
+            if not isinstance(slot, dict) or not slot.get("id"):
+                continue
+            sid = slot["id"]
+            result[sid] = {**slot, "confirm": [r["id"] for r in body.get("routes", [])
+                                                if isinstance(r, dict) and sid in (r.get("confirm") or [])]}
+        return result
+
+    def changes(before, after):
+        return [{"field": key, "before": before.get(key), "after": after.get(key)}
+                for key in sorted(before.keys() | after.keys()) if before.get(key) != after.get(key)]
+
+    old, new = steps(previous), steps(current)
+    changed = []
+    for sid, slot in new.items():
+        if sid in old and (fields := changes(old[sid], slot)):
+            changed.append({"id": sid, "label": slot.get("label", sid), "fields": fields})
+
+    def routes(body):
+        return {r["id"]: r.get("steps", []) for r in body.get("routes", []) if isinstance(r, dict) and r.get("id")}
+
+    def metadata(body):
+        fields = ("title", "description", "trigger_hint", "visibility", "domain", "tags",
+                  "opening_fields", "starter_skills", "readonly_tools", "goals", "select")
+        result = {k: body[k] for k in fields if k in body}
+        for route in body.get("routes", []):
+            if isinstance(route, dict) and route.get("id"):
+                for key in ("label", "goal", "select", "stoppable", "available_when"):
+                    if key in route:
+                        result[f"routes.{route['id']}.{key}"] = route[key]
+        return result
+
+    return {"meta": changes(metadata(previous), metadata(current)),
+            "added": [s for k, s in new.items() if k not in old],
+            "removed": [s for k, s in old.items() if k not in new],
+            "changed": changed, "order": changes(routes(previous), routes(current)),
+            "unchanged": len(old.keys() & new.keys()) - len(changed)}
+
+
 class TemplateService:
     def __init__(
         self,
@@ -121,6 +177,8 @@ class TemplateService:
                             raise Forbidden("请选择同类型的企业连接器能力")
                         short = ref.split(".", 1)[-1] if "." in ref else ref
                         target_h = "connector." + slot["id"] if len(raw_caps) == 1 else f"connector.{slot['id']}.{short}"
+                        if hname and old_caps.get(hname, {}).get("connector_tool") == ref:
+                            target_h = hname  # Existing downstream bindings refer to this identity.
                         if target_h in used_local or target_h in handlers:
                             target_h = f"{target_h}_{idx + 1}"
                         if target_h in handlers:
@@ -140,7 +198,9 @@ class TemplateService:
                 slot["capabilities"] = compiled_caps
                 if compiled_caps:
                     has_action = any(c.get("kind") == "action" for c in compiled_caps)
-                    slot["kind"] = "action" if has_action else "capture"
+                    # Keep an explicit read-only declaration for the same draft checks as an admin.
+                    if slot.get("kind") != "capture":
+                        slot["kind"] = "action" if has_action else "capture"
                     primary = next((c for c in compiled_caps if c.get("kind") == slot["kind"]), compiled_caps[0])
                     slot["handler"] = primary.get("handler", "")
                     if primary.get("connector_tool"):
@@ -265,10 +325,11 @@ class TemplateService:
                 # change also invalidates the board without replacing unsaved edits.
                 marker = db.execute(
                     "SELECT (SELECT count(*) FROM handler_test WHERE template_id=?),"
+                    "(SELECT max(failed_at) FROM handler_trial_failure WHERE template_id=?),"
                     "(SELECT max(published_at) FROM template_version),"
                     "(SELECT max(updated_at) FROM enterprise_connector),"
                     "(SELECT count(*) FROM sealed_library),(SELECT max(updated_at) FROM sealed_library),"
-                    "(SELECT max(verified_at) FROM sealed_library)", (template_id,),
+                    "(SELECT max(verified_at) FROM sealed_library)", (template_id, template_id),
                 ).fetchone()
                 token = fingerprint([template_id, draft_no, item["updated_at"], item["current_version"],
                                      item["status"], self.access.can_manage_connectors(actor), *marker])
@@ -411,8 +472,7 @@ class TemplateService:
                 raise Conflict("发布预览已过期，请重新核对")
             if once and item["current_version"]:
                 published = self.store.version(db, item["kind"], item["current_version"])
-                ignored = {"audit_summary", "sealed_services", "version"}
-                if {k:v for k,v in published["body"].items() if k not in ignored} == {k:v for k,v in body.items() if k not in ignored}:
+                if _editable(published["body"]) == _editable(body):
                     raise Conflict("此草稿已发布")
             if self.forge:
                 body.pop("sealed_services",None)
@@ -539,7 +599,7 @@ class TemplateService:
         with self.store.tx() as db:
             self.store.touch(db, kind)
 
-    def _order_counts(self, kind: str) -> dict[int, int]:
+    def _order_counts(self, kind: str, *, by_status=False) -> dict:
         if not kind or self.work_service is None:
             return {}
         try:
@@ -548,9 +608,8 @@ class TemplateService:
             return {}
         # The ledger removes deleted orders in the same transaction as the revision.
         with store.tx(False) as db:
-            return {version: count for version, count in db.execute(
-                "SELECT version,count(*) FROM work_ledger_index GROUP BY version"
-            )}
+            key = "status" if by_status else "version"
+            return dict(db.execute(f"SELECT {key},count(*) FROM work_ledger_index GROUP BY {key}").fetchall())
 
     def _preview_body(self, db, item: dict) -> dict:
         if item.get("kind") and item.get("current_version"):
@@ -615,7 +674,7 @@ class TemplateService:
         body = {}
         domain = "general"
         route_count = 0
-        order_count = 0
+        counts = {}
         lamps: list[dict] = []
         if db is not None:
             body = self._preview_body(db, item)
@@ -623,7 +682,7 @@ class TemplateService:
                 verified = self._verified_tools(db)
             domain, route_count, lamps = self._lamp_preview(body)
             if item.get("kind") and item.get("current_version") and (populated is None or item["kind"] in populated):
-                order_count = sum(self._order_counts(item["kind"]).values())
+                counts = self._order_counts(item["kind"], by_status=True)
         from pulla.work.declaration import slot_capabilities
 
         handlers = body.get("forged_handlers", {})
@@ -643,6 +702,8 @@ class TemplateService:
         return {
             "tags": policy.get("tags", body.get("tags", [])),
             "access_mode": policy.get("access_mode", "all"),
+            "access_groups": len(policy.get("allowed_groups", [])),
+            "access_members": len(policy.get("allowed_actors", [])),
             "id": item["id"],
             "kind": kind,
             "title": item["title"] or "未命名模板",
@@ -652,7 +713,9 @@ class TemplateService:
             "domain": domain,
             "route_count": route_count,
             "connector_unverified": bool(refs - {None, ""} - (verified or set())),
-            "order_count": order_count,
+            "order_count": sum(counts.values()),
+            "archived_count": counts.get("goal_met", 0),
+            "active_count": counts.get("in_progress", 0) + counts.get("pending", 0),
             "lamps": lamps,
             "created_at": item["created_at"],
             "updated_at": item["updated_at"],
@@ -674,9 +737,9 @@ class TemplateService:
             data["manage_connectors"] = self.access.can_manage_connectors(actor)
             version = item.get("current_version")
             published = self.store.version(db, item["kind"], version)["body"] if version else {}
-            def editable(value):
-                return {k: v for k, v in value.items() if k not in {"audit_summary", "sealed_services", "version"}}
-            data["pending_publication"] = bool(version and editable(body) != editable(published))
+            data["pending_publication"] = bool(version and _editable(body) != _editable(published))
+            if data["pending_publication"]:
+                data["draft_diff"] = draft_diff(published, body)
             undo, redo = self.store.cursor(db,item["id"])
             data.update(can_undo=bool(undo), can_redo=bool(redo))
         if self.forge:
@@ -690,7 +753,7 @@ class TemplateService:
             from pulla.templates.schema import sub_order_audit
             with self.store.tx(False) as db:
                 nested_issues, warnings = sub_order_audit(body, self.published_graph(db))
-            data.update(issues=self.issues(body) + nested_issues, warnings=warnings)
+            data.update(issues=draft_issues(body, self.handlers, warnings=warnings) + nested_issues, warnings=warnings)
         data["ready"] = not data["issues"]
         data["focus"] = data["issues"][0]["message"] if data["issues"] else "草稿已齐，可以发布。"
         if conversation is not None:
@@ -718,7 +781,7 @@ class TemplateService:
         if not data["manage_connectors"]:
             data["draft"]["body"] = self._business_body(body)
             if "audit" in data:
-                data["audit"] = {k: data["audit"][k] for k in ("ok", "issues", "warnings", "prod_ready", "test_ready", "checked_routes") if k in data["audit"]}
+                data["audit"] = {k: data["audit"][k] for k in ("ok", "issues", "warnings", "prod_ready", "test_ready", "checked_routes", "runtime_readiness") if k in data["audit"]}
             data.pop("turns", None)
             if "materials" in data:
                 data["materials"] = [m for m in data["materials"] if m.get("uploaded_by") == actor]

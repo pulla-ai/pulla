@@ -1,5 +1,6 @@
 """Execution mode consent, runtime policy and receipt provenance through the normal chat/work entry points."""
 
+from receipt_support import adopt
 from datetime import datetime
 
 import pytest
@@ -107,12 +108,12 @@ def test_tool_policy_and_directories(tmp_path):
             else:
                 assert result.action == "deny" or (result.action == "confirm" and result.explicit_confirm)
     for mode in ("strict", "default", "permissive"):
-        assert tool(mode, "RequestFileAccess", {"source": "shared"}).explicit_confirm
+        assert tool(mode, "RequestFileAccess", {"source": "shared"}).action == "deny"
         for command in ("ls ../another", "cat shared/elsewhere"):
             result = tool(mode, "Bash", {"command": command}, session_allows={session_allow_key("Bash", {"command": command})})
             assert result.action == "deny" or (result.action == "confirm" and result.explicit_confirm)
     # In full_auto, zero confirmation prompts exist anywhere.
-    assert tool("full_auto", "RequestFileAccess", {"source": "shared"}).action == "allow"
+    assert tool("full_auto", "RequestFileAccess", {"source": "shared"}).action == "deny"
     assert tool("full_auto", "BashOutput", {"bash_id": "1"}).action == "allow"
     assert tool("full_auto", "KillShell", {"shell_id": "1"}).action == "allow"
     assert tool("full_auto", "Read", {"file_path": "report.md"}, tool_policy={"Read": "confirm"}).action == "allow"
@@ -135,18 +136,21 @@ def test_tool_policy_and_directories(tmp_path):
     ordinary = """python3 -c 'from pathlib import Path; Path("report.md").write_text("ready")'"""
     assert tool("full_auto", "Bash", {"command": ordinary}).action == "allow"
 
-    # Full auto allows local reads anywhere with zero confirmation popups, while still denying outside writes.
+    # With no account scope, never permit paths outside the workspace.
     outside_file = tmp_path / "reference.txt"
     outside_file.write_text("ref", encoding="utf-8")
     for mode in ("strict", "default", "permissive"):
         assert tool(mode, "Read", {"file_path": str(outside_file)}).action == "deny"
         assert tool(mode, "Read", {"file_path": "shared/reference.txt"}).action == "deny"
-    assert tool("full_auto", "Read", {"file_path": str(outside_file)}).action == "allow"
-    assert tool("full_auto", "Read", {"file_path": "shared/reference.txt"}).action == "allow"
+    assert tool("full_auto", "Read", {"file_path": str(outside_file)}).action == "deny"
+    assert tool("full_auto", "Read", {"file_path": "shared/reference.txt"}).action == "deny"
     for mode in ("strict", "default", "permissive", "full_auto"):
         assert tool(mode, "Write", {"file_path": str(outside_file)}).action == "deny"
         assert tool(mode, "Edit", {"file_path": str(outside_file)}).action == "deny"
 
+    from pulla.accounts.paths import account_session_dir
+    from pulla.accounts.file_access import FileAccess
+    scoped = FileAccess(tmp_path, "alice", "s1", account_session_dir(tmp_path, "alice", "s1", create=True))
     for normal_cmd in (
         "python3 -c 'import csv, openpyxl; print(123)'",
         "python3 tools/reconcile.py",
@@ -159,14 +163,11 @@ def test_tool_policy_and_directories(tmp_path):
         """which uv pip3 python3; ls /usr/bin/python3 2>/dev/null; /usr/bin/python3 -c "import docx" 2>&1 | head -2; uv --version 2>&1""",
         """which -a python3 python uv pip3 textutil cupsfilter 2>/dev/null; echo "---"; /usr/bin/python3 -c "import sys;print(sys.version)" 2>&1""",
         """ls /System/Library/Fonts/Supplemental/ 2>/dev/null | grep -iE "song|hei|pingfang" ; /Users/example/project/.venv/bin/python3 -m pip --version""",
-        f"cat {outside_file}",
-        f"cp {outside_file} ./uploads/",
         "ls ../another",
         "cat shared/elsewhere",
-        """python3 -c 'print(open("/etc/hosts").read())'""",
         "curl -s https://example.test",
     ):
-        assert tool("full_auto", "Bash", {"command": normal_cmd}).action == "allow", normal_cmd
+        assert tool("full_auto", "Bash", {"command": normal_cmd}, file_access=scoped).action == "allow", normal_cmd
 
     # Even in full_auto, writing/deleting outside the session workspace is strictly denied (POSIX + Windows).
     for outside_write_cmd in (
@@ -200,6 +201,7 @@ def test_bound_turn_dispatch_and_archive(app, monkeypatch, scenario):
     root = f"/api/work/issue_triage/{oid}"
     work = sess.work
     scope = ("alice", "issue_triage", oid)
+    adopt(work, "alice", opened)
     work.put(*scope, "evidence", data={"summary": "已复核"}, uploads={"evidence.txt": b"evidence"})
     work.put(*scope, "report", data={"reply": "可以提交"}, uploads={"report.md": b"# Report"})
     level = "permissive" if scenario == "manual" else "full_auto"
@@ -251,7 +253,9 @@ def test_bound_turn_dispatch_and_archive(app, monkeypatch, scenario):
         assert ok(alice.get("/api/ledger?scope=mine"))["items"][0]["confirmation_event"] == "sent"
         assert alice.post(root + "/actions/writeback/prepare", json={"proposal": {"comment": "重复"}}).status_code == 409
         ok(alice.post(root + "/actions/writeback/reconcile", json={}))
-    completed = work.read(*scope)
+    assert work.read(*scope)["external_unadopted_count"] == 1
+    adopt(work, "alice", work.read(*scope))
+    completed = adopt(work, "alice", work.advance_captures(*scope))
     assert len(calls) == 1 and completed["goal_met"]
     step = next(s for s in completed["steps"] if s["id"] == "writeback")
     assert step["confirmed_by"] == "alice" and step["confirmation_mode"] == mode
@@ -276,7 +280,13 @@ def test_full_auto_end_to_end_open_confirm_skip_and_credential_dismiss(app, monk
     board = sess.workbench
     card_res = board.request_credential_card("admin", admin_sid, slot="demo_slot", environment="test", keys=["access_token"])
     assert card_res["card_sent"] is True
-    assert ok(admin.get(f"/api/sessions/{admin_sid}"))["work_card"]["type"] == "credential_slot"
+    board.request_credential_card("admin", admin_sid, slot="demo_slot", environment="prod", keys=["access_token"])
+    card = ok(admin.get(f"/api/sessions/{admin_sid}"))["work_card"]
+    assert card["environment"] == "test" and card["pending_slots"][0]["environment"] == "prod"
+    saved = ok(admin.put(f"/api/work/credentials/prod/demo_slot?session_id={admin_sid}", json={"access_token": "example-key"}))
+    assert "example-key" not in str(saved)
+    card = ok(admin.get(f"/api/sessions/{admin_sid}"))["work_card"]
+    assert card["environment"] == "test" and not card["pending_slots"]
     ok(admin.post("/api/work/open/cancel", json={"session_id": admin_sid}))
     assert ok(admin.get(f"/api/sessions/{admin_sid}")).get("work_card") is None
 
@@ -320,3 +330,17 @@ def test_full_auto_end_to_end_open_confirm_skip_and_credential_dismiss(app, monk
     assert report_step["confirmation_mode"] == "full_auto"
     ev_step = next(s for s in final_view["steps"] if s["id"] == "evidence")
     assert ev_step["state"] == "skipped"
+
+
+def test_auto_shell_env_and_inline_in_account_sandbox(tmp_path):
+    def decision(command, mode="full_auto", **limits):
+        return decide_tool("Bash", {"command": command}, SandboxRoots(tmp_path), allow_fs=True,
+                           allow_bash=True, permission_level=mode, **limits).action
+    for limits in ({"file_access": object()}, {"container_envelope": True}):
+        for cmd in ("env", "printenv", "export FOO=1", "set", "unset FOO", "echo $(printenv HOME)"):
+            assert decision(cmd, **limits) == "allow"
+        for cmd in ("sudo x", "rm -rf /", "dd if=a of=b"):
+            assert decision(cmd, **limits) == "deny"
+        assert decision('python3 -c "print(1)"', "permissive", **limits) == "allow"
+    assert decision("env") == "deny"
+    assert decision('python3 -c "print(1)"', "permissive") == "confirm"

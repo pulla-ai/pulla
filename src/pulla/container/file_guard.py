@@ -1,7 +1,7 @@
 """Linux Landlock launcher for every SDK shell tool and all its descendants.
 
-No capabilities, user namespaces or second container are needed. Require ABI 3
-so truncate/rename/write cannot escape a read-only file grant. Fail closed.
+Apply all filesystem restrictions supported by the kernel. Refuse to run
+without Landlock. Account separation also depends on the container mounts.
 Kernel ABI: https://docs.kernel.org/userspace-api/landlock.html
 """
 import base64
@@ -86,19 +86,15 @@ def restrict(policy):
 def main():
     policy = json.loads(base64.urlsafe_b64decode(sys.argv[1]))
     cwd = Path(policy['cwd']).resolve()
-    tmp = cwd / '.pulla' / 'tmp'
-    tmp.mkdir(parents=True, exist_ok=True)
-    # Keep tool caches and temporary outputs in this session. Account HOME
-    # stays outside the grant until explicitly approved.
-    tool_home = cwd / '.pulla' / 'home'
-    tool_home.mkdir(parents=True, exist_ok=True)
-    os.environ.update(TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp), HOME=str(tool_home),
-                      XDG_CACHE_HOME=str(tool_home / '.cache'))
+    os.chdir(cwd)
+    restrict(policy)
+    for name in list(os.environ):
+        if name.startswith(('ANTHROPIC_', 'CLAUDE_', 'PULLA_', 'OTEL_')):
+            del os.environ[name]
+    os.environ.update(TMPDIR='/pulla/home', TMP='/pulla/home', TEMP='/pulla/home', HOME='/pulla/home')
     libraries = [str(p) for p in Path('/pulla/home/.local/lib').glob('python*/site-packages')]
     if libraries:
         os.environ['PYTHONPATH'] = os.pathsep.join(libraries)
-    os.chdir(cwd)
-    restrict(policy)
     os.execv('/bin/bash', ['/bin/bash', '--noprofile', '--norc', '-c', sys.argv[2]])
 
 
@@ -106,5 +102,5 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as exc:
-        print(f'文件访问隔离：{exc}。需要会话目录外的文件时，请先用 RequestFileAccess 申请指定目录的 read 或 write 授权。', file=sys.stderr)
+        print(f'文件访问隔离：{exc}。仅可访问本人账号的文件。', file=sys.stderr)
         sys.exit(126)

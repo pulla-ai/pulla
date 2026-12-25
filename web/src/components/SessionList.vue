@@ -18,14 +18,12 @@ const loading = ref(false);
 const query = ref("");
 const editingId = ref("");
 const titleDraft = ref("");
-const showArchived = ref(false);
 const menuId = ref("");
+const menuAbove = ref(false);
 const confirmDeleteId = ref("");
 const deletingId = ref("");
 let timer: ReturnType<typeof setTimeout> | null = null;
 
-const active = computed(() => items.value.filter((item) => !item.archived));
-const archived = computed(() => items.value.filter((item) => item.archived));
 const emptyLabel = computed(() => (query.value.trim() ? t("chat.emptySearch") : t("chat.emptyList")));
 
 function previewOf(item: ChatSessionSummary) {
@@ -104,7 +102,11 @@ async function saveRename(item: ChatSessionSummary) {
   }
 }
 
-function toggleMenu(id: string) {
+function toggleMenu(id: string, event: MouseEvent) {
+  const button = event.currentTarget as HTMLElement;
+  const pane = button.closest(".session-sidebar")?.getBoundingClientRect();
+  const rect = button.getBoundingClientRect();
+  menuAbove.value = !!pane && pane.bottom - rect.bottom < 240 && rect.top - pane.top > pane.bottom - rect.bottom;
   error.value = "";
   menuId.value = menuId.value === id ? "" : id;
   confirmDeleteId.value = "";
@@ -151,11 +153,10 @@ async function remove(item: ChatSessionSummary) {
   }
 }
 
-async function toggleFlag(item: ChatSessionSummary, flag: "pinned" | "archived") {
-  const next = { [flag]: !item[flag] };
+async function togglePin(item: ChatSessionSummary) {
   try {
-    const updated = await api.setSessionFlags(item.id, next);
-    items.value = items.value.map((row) => (row.id === item.id ? { ...row, ...updated } : row));
+    await api.setSessionFlags(item.id, { pinned: !item.pinned });
+    await load();
   } catch (err) {
     error.value = err instanceof Error ? err.message : t("chat.updateSessionFailed");
   }
@@ -197,12 +198,12 @@ defineExpose({ load });
       </button>
     </div>
     <template v-if="!collapsed">
-      <input v-model="query" class="search" type="search" :placeholder="t('chat.searchPlaceholder')" @input="onQuery" />
+      <input v-model="query" class="search" type="search" :aria-label="t('chat.searchPlaceholder')" :placeholder="t('chat.searchPlaceholder')" @input="onQuery" />
       <p v-if="error" class="error">{{ error }}</p>
       <p v-else-if="loading" class="muted">{{ t("chat.loading") }}</p>
       <ul class="session-list">
-        <li v-if="!active.length && !loading" class="muted empty-hint">{{ emptyLabel }}</li>
-        <li v-for="item in active" :key="item.id" :class="{ active: item.id === activeId, pinned: item.pinned }">
+        <li v-if="!items.length && !loading" class="muted empty-hint">{{ emptyLabel }}</li>
+        <li v-for="item in items" :key="item.id" :class="{ active: item.id === activeId, pinned: item.pinned }">
           <div v-if="editingId === item.id" class="rename-box">
             <input v-model="titleDraft" class="title-edit" @keydown.enter.prevent="saveRename(item)" @keydown.escape="cancelRename" />
             <div class="rename-actions">
@@ -216,12 +217,11 @@ defineExpose({ load });
               <span v-if="item.work_brief" class="session-business" :title="sessionBusiness(item)">{{ sessionBusiness(item) }}</span>
               <span v-if="item.match || !item.work_brief" class="muted session-meta">{{ previewOf(item) }}</span>
             </button>
-            <div class="session-menu">
-              <button class="session-menu-btn" type="button" :aria-label="t('chat.moreActionsFor', { title: item.title })" :aria-expanded="menuId === item.id" @click.stop="toggleMenu(item.id)">⋯</button>
-              <div v-if="menuId === item.id" class="chat-more-menu session-menu-list" role="menu">
-                <button type="button" role="menuitem" @click="act(() => toggleFlag(item, 'pinned'))">{{ item.pinned ? t("chat.unpin") : t("chat.pin") }}</button>
+            <div class="session-menu" @keydown.esc="menuId = ''">
+              <button class="session-menu-btn" type="button" :aria-label="t('chat.moreActionsFor', { title: item.title })" :aria-expanded="menuId === item.id" @click.stop="toggleMenu(item.id, $event)">⋯</button>
+              <div v-if="menuId === item.id" class="chat-more-menu session-menu-list" :class="{ 'open-up': menuAbove }" role="menu">
+                <button type="button" role="menuitem" @click="act(() => togglePin(item))">{{ item.pinned ? t("chat.unpin") : t("chat.pin") }}</button>
                 <button type="button" role="menuitem" @click="act(() => startRename(item))">{{ t("chat.rename") }}</button>
-                <button type="button" role="menuitem" @click="act(() => toggleFlag(item, 'archived'))">{{ t("chat.archive") }}</button>
                 <div v-if="confirmDeleteId === item.id" class="menu-confirm-box" @click.stop>
                   <p>{{ t("chat.deleteSessionConfirmMsg", { title: item.title }) }}</p>
                   <div class="menu-confirm-actions">
@@ -235,34 +235,6 @@ defineExpose({ load });
           </template>
         </li>
       </ul>
-      <div v-if="archived.length" class="archive-group">
-        <button class="link-btn" type="button" @click="showArchived = !showArchived">
-          {{ showArchived ? t("chat.hideArchived") : t("chat.archivedCount", { count: archived.length }) }}
-        </button>
-        <ul v-if="showArchived" class="session-list archived">
-          <li v-for="item in archived" :key="item.id" :class="{ active: item.id === activeId }">
-            <button class="session-item" type="button" @click="openHit(item)">
-              <strong>{{ item.title }}</strong>
-              <span v-if="item.work_brief" class="session-business" :title="sessionBusiness(item)">{{ sessionBusiness(item) }}</span>
-              <span v-if="item.match || !item.work_brief" class="muted session-meta">{{ previewOf(item) }}</span>
-            </button>
-            <div class="session-menu">
-              <button class="session-menu-btn" type="button" :aria-label="t('chat.moreActionsFor', { title: item.title })" :aria-expanded="menuId === item.id" @click.stop="toggleMenu(item.id)">⋯</button>
-              <div v-if="menuId === item.id" class="chat-more-menu session-menu-list" role="menu">
-                <button type="button" role="menuitem" @click="act(() => toggleFlag(item, 'archived'))">{{ t("chat.unarchive") }}</button>
-                <div v-if="confirmDeleteId === item.id" class="menu-confirm-box" @click.stop>
-                  <p>{{ t("chat.deleteSessionConfirmMsg", { title: item.title }) }}</p>
-                  <div class="menu-confirm-actions">
-                    <button type="button" class="btn ghost compact" @click="confirmDeleteId = ''">{{ t("chat.cancel") }}</button>
-                    <button type="button" class="btn danger compact" :disabled="deletingId === item.id" @click="remove(item)">{{ t("chat.confirmDelete") }}</button>
-                  </div>
-                </div>
-                <button v-else type="button" role="menuitem" class="danger" @click.stop="confirmDeleteId = item.id">{{ t("chat.delete") }}</button>
-              </div>
-            </div>
-          </li>
-        </ul>
-      </div>
     </template>
   </aside>
   <section v-else class="page">

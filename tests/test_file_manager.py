@@ -1,10 +1,10 @@
-"""Unified files: filesystem behavior, ownership, and persistent tool grants."""
-import asyncio
+"""Account files, ownership and runtime isolation."""
 import base64
 import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import zipfile
@@ -25,47 +25,102 @@ def access_fixture(tmp_path):
     store.set_workspace('alice', session['id'], str(ws))
     external = account_shared_dir(tmp_path, 'alice', create=True)
     (external / '预算 #1.txt').write_text('outside')
-    return FileAccess(tmp_path, 'alice', session['id'], ws, store), external
+    return FileAccess(tmp_path, 'alice', session['id'], ws, docker=True), external
 
 
-def test_grants_persist_are_session_scoped_and_can_be_revoked(tmp_path):
-    access, _ = access_fixture(tmp_path)
+@pytest.mark.parametrize("docker", [False, True])
+def test_account_scope_blocks_escapes_and_accepts_quoted_names(tmp_path, docker):
+    original, library = access_fixture(tmp_path)
+    ws = original.workspace
+    access = FileAccess(tmp_path, 'alice', ws.name, ws, docker=docker)
     path = '/pulla/files/预算 #1.txt'
-    assert access.permitted('local.txt', 'write')
-    assert access.needs('Read', {'file_path': path}) == [(path, 'read')]
-    key = access.grant(path, persistent=True)
-    resumed = FileAccess(tmp_path, 'alice', access.session_id, access.workspace, SessionStore(access.store.path))
-    assert resumed.permitted(path) and not resumed.permitted(path, 'write')
-    assert not resumed.permitted('/pulla/files/another.txt')
-    other = access.store.create('alice', title='另一会话', workspace=str(tmp_path))
-    assert not FileAccess(tmp_path, 'alice', other['id'], tmp_path, access.store).permitted(path)
-    with access.store.tx() as db:
-        db.execute('DELETE FROM session_allow WHERE key=?', (key,))
-    assert not resumed.permitted(path)
-    resumed.grant('/pulla/files', 'write')
-    assert resumed.permitted(path, 'write')
-    assert not access.permitted(path)  # temporary approvals stay in their own turn
+    assert access.resolve(path) == (path if docker else str(library / '预算 #1.txt'))
+    other = account_session_dir(tmp_path, 'bob', 'other', create=True)
+    (ws / 'link').symlink_to(other)
+    for key in ('link/private', str(other), '/etc/passwd', '/pulla/../outside', '/pulla/.trash'):
+        with pytest.raises(ValueError):
+            access.resolve(key)
+    with pytest.raises(ValueError):
+        FileAccess(tmp_path, 'alice', 'bad', other, docker=docker)
 
 
-def test_native_and_shell_paths_resolve_links_and_quoted_names(tmp_path):
-    access, external = access_fixture(tmp_path)
-    (access.workspace / 'relative').symlink_to('../../shared')
-    (access.workspace / 'absolute').symlink_to('/pulla/files')
-    for alias in ('relative', 'absolute'):
-        assert access.needs('Read', {'file_path': alias + '/预算 #1.txt'}) == [('/pulla/files/预算 #1.txt', 'read')]
-    assert access.needs('Bash', {'command': 'cat "/pulla/files/预算 #1.txt"'}) == [('/pulla/files/预算 #1.txt', 'read')]
-    assert access.needs('Write', {'file_path': '/pulla/files/new.txt'}) == [('/pulla/files', 'write')]
-    assert access.needs('NotebookEdit', {'notebook_path': '/pulla/files/example.ipynb'}) == [('/pulla/files', 'write')]
-    assert access.needs('Glob', {'path': '.', 'pattern': '/pulla/files/*.txt'}) == [('/pulla/files', 'read')]
-    access.grant('/pulla/files', persistent=True)
-    assert access.permitted('absolute/预算 #1.txt')
-    for forbidden in ('/var/lib/pulla-runtime/claude/key', str(tmp_path / 'accounts/bob/sessions/a/file')):
-        with pytest.raises(ValueError): access.grant(forbidden)
-    (access.workspace / 'runtime').symlink_to('/pulla/.runtime')
-    with pytest.raises(ValueError): access.permitted('runtime/claude/key')
+def test_local_shell_uses_real_account_boundary(tmp_path, monkeypatch):
+    import sys
+    from pulla.container.local_sandbox import run_shell
+    from pulla.container.env import AccountEnv
+    if sys.platform not in {'darwin', 'linux'}:
+        pytest.skip('requires macOS sandbox-exec or Linux bubblewrap')
+    ws = account_session_dir(tmp_path, 'alice', 'a', create=True)
+    sibling = account_session_dir(tmp_path, 'alice', 'b', create=True)
+    other = account_session_dir(tmp_path, 'bob', 'c', create=True)
+    (other / 'secret').write_text('FOREIGN')
+    (sibling / 'report').write_text('OWN')
+    (tmp_path / 'service').write_text('HOST')
+    (ws / 'link').symlink_to(other / 'secret')
+    monkeypatch.setenv('PULLA_TEST_SECRET', 'PRIVATE')
+    AccountEnv(tmp_path).put("alice", "ERP_TOKEN", "alice-test")
+    access = FileAccess(tmp_path, 'alice', 'a', ws)
+    result = run_shell(access, {"command": f"""
+        cat ../b/report
+        echo "$ERP_TOKEN" > ../b/copy
+        test -z "$PULLA_TEST_SECRET" || exit 1
+        cat link 2>/dev/null && exit 2
+        cat '{tmp_path}/service' 2>/dev/null && exit 3
+        echo X > '{other}/new' 2>/dev/null && exit 4
+        python3 -c 'import pathlib; print(pathlib.Path("../b/copy").read_text())'
+    """})
+    assert result['exit_code'] == 0, result
+    assert 'OWN' in result['output'] and 'alice-test' in result['output']
+    assert not (other / 'new').exists()
+
+
+def test_networked_shell_has_tls_and_only_account_variables(tmp_path, monkeypatch):
+    from pulla.container.env import AccountEnv
+    from pulla.container.local_sandbox import run_shell
+
+    if os.name == 'nt':
+        pytest.skip('requires macOS sandbox-exec or Linux bubblewrap')
+    monkeypatch.setenv("HTTPS_PROXY", "http://server-only.invalid")
+    AccountEnv(tmp_path).put("alice", "DEMO_REGION", "east")
+    AccountEnv(tmp_path).put("bob", "DEMO_REGION", "west")
+    ws = account_session_dir(tmp_path, "alice", "a", create=True)
+    access = FileAccess(tmp_path, "alice", "a", ws)
+    # Exercise the real OS sandbox without depending on a public test service.
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+        result = run_shell(access, {"command": f"""python3 - <<'PY'
+import os, socket, ssl
+assert ssl.create_default_context().get_ca_certs()
+assert os.environ["DEMO_REGION"] == "east" and "server-only" not in os.environ.get("HTTPS_PROXY", "")
+try:
+    socket.create_connection(("127.0.0.1", {port}), timeout=2)
+except OSError:
+    pass
+else:
+    raise AssertionError("direct access to host")
+import urllib.request
+try:
+    urllib.request.urlopen("http://127.0.0.1:{port}/", timeout=2)
+except OSError:
+    pass
+else:
+    raise AssertionError("proxy access to host")
+PY"""})
+        assert result["exit_code"] == 0, result
+        listener.settimeout(0.1)
+        with pytest.raises(TimeoutError):
+            listener.accept()
+
+
+def test_missing_local_sandbox_fails_closed(tmp_path, monkeypatch):
+    from pulla.container import local_sandbox
+    monkeypatch.setattr(local_sandbox.sys, "platform", "unsupported")
+    with pytest.raises(RuntimeError, match="沙箱"):
+        local_sandbox.sandbox_command(["/bin/true"], writable=[tmp_path])
 
 
 def test_file_operations_conflicts_trash_restore_and_unicode(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, 'ROOT', tmp_path)
     monkeypatch.setattr(worker, 'TRASH', tmp_path / '.trash')
     folder = tmp_path / '项目 #一'
     worker.run({'op': 'mkdir', 'path': str(folder)})
@@ -132,18 +187,15 @@ def test_api_owns_container_context_and_permissions(tmp_path, monkeypatch):
     path = '/pulla/files/预算 #?.txt'
     alice.get('/api/filesystem/list', params={'path':path})
     assert calls[-1] == ('alice', 'list', path)
-    assert alice.get(f'/api/filesystem/permissions/{sid}').json()['grants'] == []
-    assert alice.post(f'/api/filesystem/permissions/{sid}', json={'path':path}).status_code == 200
-    grant = alice.get(f'/api/filesystem/permissions/{sid}').json()['grants'][0]
-    assert alice.delete(f'/api/filesystem/permissions/{sid}', params={}).status_code == 400
-    assert alice.request('DELETE', f'/api/filesystem/permissions/{sid}', json={'key':grant['key']}).json()['grants'] == []
+    assert alice.get(f'/api/filesystem/permissions/{sid}').status_code == 404
+    assert alice.post(f'/api/filesystem/permissions/{sid}', json={'path':path}).status_code == 404
     upload = alice.post('/api/filesystem/upload', data={'path':path}, files={'file':('large.txt', b'x' * (9*1024*1024))})
     assert upload.status_code == 201 and upload.json()['size'] == 9*1024*1024
     assert calls[-1][0] == 'alice'
     assert TestClient(app).get('/api/filesystem/list').status_code == 401
 
 
-def test_sdk_hooks_ask_once_and_reapply_scope_after_revocation(tmp_path):
+def test_sdk_hooks_never_ask_to_cross_account_boundary(tmp_path):
     from pulla.harness.runtime import TurnRequest, TurnController, ModelCredential
     from pulla.sdkhost.runtime import SdkRuntime
     from pulla.harness.runtime import PermissionDecision
@@ -162,8 +214,7 @@ def test_sdk_hooks_ask_once_and_reapply_scope_after_revocation(tmp_path):
             updated = result['hookSpecificOutput']['updatedInput']
             result2 = await self.options.can_use_tool('Bash', updated, None)
             assert result2.updated_input['command'] == updated['command']  # no nested wrappers
-            with access.store.tx() as db: db.execute('DELETE FROM session_allow')
-            result = await hook({'tool_name':'Read','tool_input':{'file_path':'/pulla/files/预算 #1.txt'}})
+            result = await hook({'tool_name':'Read','tool_input':{'file_path':str(tmp_path / 'service.db')}})
             outcomes.append(result['hookSpecificOutput']['permissionDecision'])
         async def receive_response(self):
             yield {'type':'assistant','content':[{'type':'text','text':'ok'}]}
@@ -171,14 +222,14 @@ def test_sdk_hooks_ask_once_and_reapply_scope_after_revocation(tmp_path):
     def decide(rid, name, args):
         prompts.append((name,args))
         return PermissionDecision.ALLOW_SESSION if len(prompts) == 1 else PermissionDecision.DENY
-    req = TurnRequest(session_id=access.session_id, actor='alice', text='test', workspace=access.workspace,
+    req = TurnRequest(session_id=access.workspace.name, permission_level="full_auto", actor='alice', text='test', workspace=access.workspace,
         profile='chat', system_prompt='', allow_fs=True, allow_bash=True, data_root=tmp_path, file_access=access)
     runtime = SdkRuntime(credential=ModelCredential(api_key='test'), client_factory=Client)
     runtime.container_envelope = True
     result = runtime.run(req, TurnController(emit=lambda _:None, decide=decide))
     assert result.get('status') != 'error', json.dumps(result, ensure_ascii=False)
     assert outcomes == ['allow','allow','deny']
-    assert len(prompts) == 2 and all(name == 'RequestFileAccess' for name, _ in prompts)
+    assert prompts == []
 
 
 @pytest.mark.skipif(os.environ.get('PULLA_REAL_FILES_TEST') != '1', reason='requires real Docker runner')
@@ -225,8 +276,7 @@ def test_real_container_io_and_kernel_file_boundary():
             policy['write'] = ['/pulla']
             assert run('echo allowed > /pulla/root.txt').returncode == 0
             assert 'Permission denied' in run('cat /var/lib/pulla-runtime/claude/private.txt').stderr
-            # The real Chrome REPL has the same grants, including computed fs
-            # paths; it cannot be used as another way around shell approval.
+            # The server derives the account roots even if a tool supplies a forged policy.
             from pulla.browser.local import DockerBrowser
             browser = DockerBrowser(data, manager=mgr, headless=False)
             policy = {'read':[], 'write':['/pulla/sessions/current']}
@@ -237,11 +287,9 @@ def test_real_container_io_and_kernel_file_boundary():
             try:
                 result = browser_code('await page.goto("data:text/html,<h1>FILE_BROWSER_OK</h1>"); await page.locator("h1").innerText()')
                 assert result.get('output', {}).get('text') == 'FILE_BROWSER_OK', result
-                assert 'RequestFileAccess' in browser_code(code).get('error', '')
-                policy['read'] = [source]
                 assert browser_code(code)['output']['text'] == str(len(body))
-                policy['read'] = []
-                assert 'RequestFileAccess' in browser_code(code).get('error', '')
+                policy['read'] = ['/']
+                assert browser_code('await require("fs/promises").readFile("/etc/passwd")').get('error')
             finally:
                 browser.shutdown()
         finally:

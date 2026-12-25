@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from receipt_support import adopt
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
@@ -727,77 +728,24 @@ def test_browser_api_accepts_right_click_and_drag_inputs(tmp_path):
     assert received[1][2] == {"kind": "drag", "x": 10, "y": 20, "x2": 210, "y2": 22, "steps": 14}
 
 
-def test_cross_session_file_grants_and_sandbox_confirmation(tmp_path):
-    from pulla.accounts.grants import SessionFileGrantBox
-    from pulla.accounts.paths import account_session_dir, account_shared_dir
-    from pulla.harness.chat import ChatHandler
-    from pulla.sessions.store import SessionStore
-    from pulla.sessions.workspace import Workspace
+def test_account_file_scope_applies_in_every_mode(tmp_path):
+    from pulla.accounts.file_access import FileAccess
+    from pulla.accounts.paths import account_session_dir
+    from pulla.sdkhost.sandbox import SandboxRoots, decide_tool
 
-    store = SessionStore(tmp_path / "harness.sqlite")
-    ws1 = account_session_dir(tmp_path, "alice", "s1", create=True)
-    ws2 = account_session_dir(tmp_path, "alice", "s2", create=True)
-    ws_bob = account_session_dir(tmp_path, "bob", "sb", create=True)
-    s1 = store.create("alice", title="当前对话", workspace=str(ws1))
-    s2 = store.create("alice", title="历史分析", workspace=str(ws2))
-    sb = store.create("bob", title="Bob私密", workspace=str(ws_bob))
-
-    (ws2 / "report.md").write_text("一季度销售额 1200 万", encoding="utf-8")
-    (ws_bob / "secret.txt").write_text("bob-only", encoding="utf-8")
-    shared = account_shared_dir(tmp_path, "alice", create=True)
-    (shared / "handbook.txt").write_text("公司报销标准", encoding="utf-8")
-
-    box = SessionFileGrantBox(data_dir=tmp_path, session_store=store, actor="alice", workspace=Workspace(ws1))
-
-    # 1. List own sessions (never includes Bob)
-    listed = box.request_access(source="sessions", reason="查找之前的报告")
-    assert listed["kind"] == "sessions"
-    ids = {item["id"] for item in listed["sessions"]}
-    assert {s1["id"], s2["id"]} <= ids
-    assert sb["id"] not in ids
-
-    # 2. Access own other session, inspect directory & file, and copy to imports/
-    grant = box.request_access(source=s2["id"], reason="需要核对一季度数据")
-    assert grant["kind"] == "dir"
-    entries = box.inspect(grant=grant["grant"])
-    assert any(e["name"] == "report.md" for e in entries["entries"])
-    content = box.inspect(grant=grant["grant"], path="report.md")
-    assert "1200 万" in content["text"]
-    copied = box.copy_to_workspace(grant=grant["grant"], path="report.md")
-    assert copied["ok"] is True and copied["path"] == "imports/report.md"
-    assert (ws1 / "imports" / "report.md").read_text(encoding="utf-8") == "一季度销售额 1200 万"
-    copied2 = box.copy_to_workspace(grant=grant["grant"], path="report.md")
-    assert copied2["path"] == "imports/report-1.md"
-
-    # 3. Access personal shared library
-    personal = box.request_access(source="personal", path="handbook.txt", reason="查阅报销制度")
-    assert personal["kind"] == "file"
-    assert "公司报销标准" in box.inspect(grant=personal["grant"])["text"]
-
-    # 4. Block other account and traversal
-    with pytest.raises(ValueError):
-        box.request_access(source=sb["id"], reason="偷看")
-    with pytest.raises(ValueError):
-        box.inspect(grant=grant["grant"], path="../s1")
-
-    # 5. Sandbox ALWAYS requires explicit confirm for RequestFileAccess (even in permissive mode)
-    roots = SandboxRoots(workspace=ws1)
-    dec = decide_tool(
-        "mcp__pulla__RequestFileAccess",
-        {"source": s2["id"], "reason": "核对数据"},
-        roots,
-        allow_bash=True,
-        allow_fs=True,
-        permission_level="permissive",
-    )
-    assert dec.action == "confirm"
-    assert "核对数据" in dec.reason
-
-    # 6. ChatHandler routes grant tools cleanly
-    skills = SkillService(SkillStore(tmp_path / "skills.sqlite"), Access(admins=frozenset({"admin"})))
-    handler = ChatHandler(workspace=Workspace(ws1), skills=skills, actor="alice", session_id=s1["id"], file_grants=box)
-    res = handler.handle("RequestFileAccess", {"source": "personal", "reason": "查制度"})
-    assert res["grant"]
+    ws = account_session_dir(tmp_path, "alice", "a", create=True)
+    sibling = account_session_dir(tmp_path, "alice", "b", create=True)
+    foreign = account_session_dir(tmp_path, "bob", "a", create=True)
+    for docker in (True, False):
+        access = FileAccess(tmp_path, "alice", "a", ws, docker=docker)
+        for mode in ("strict", "default", "permissive", "full_auto"):
+            def check(name, path):
+                return decide_tool(name, {"file_path": str(path)}, SandboxRoots(ws), allow_bash=True,
+                    allow_fs=True, permission_level=mode, file_access=access, container_envelope=docker).action
+            assert check("Read", sibling / "data") == "allow"
+            assert check("Write", "../b/data") == ("confirm" if mode == "strict" else "allow")
+            for path in (foreign / "data", tmp_path / "service.db", ws.parents[1] / "config/env.json"):
+                assert check("Read", path) == check("Write", path) == "deny"
 
 
 def test_skill_usage_tracking_and_api_counts(tmp_path):
@@ -933,6 +881,9 @@ def test_python_package_spec_validation_and_runtime_python_routes(tmp_path, monk
         if "version" in cmd:
             return SimpleNamespace(returncode=0, stdout="27.0.0\n", stderr="")
         if "container" in cmd and "inspect" in cmd:
+            if any(".HostConfig.Binds" in part for part in cmd):
+                binds = mgr._account_binds(mgr.paths("alice"))
+                return SimpleNamespace(returncode=0, stdout=json.dumps(binds), stderr="")
             return SimpleNamespace(returncode=0, stdout="running|2026-11-30T00:00:00Z||0|pulla-runner:latest|false\n", stderr="")
         if "pip" in cmd and "install" in cmd:
             return SimpleNamespace(returncode=0, stdout="Successfully installed scipy\n", stderr="")
@@ -1083,6 +1034,27 @@ def test_builder_phased_sandbox_and_error_taxonomy_and_tool_result_capture(tmp_p
     assert any(t == "tool" and kw.get("phase") == "end" and "命中 1 条" in str(kw.get("output")) for t, kw in emitted)
 
 
+def test_business_id_outranks_later_reference_before_pagination(tmp_path, backend):
+    from pulla.work.ledger import Ledger
+    from pulla.work.registry import Registry
+    from pulla.work.service import WorkService
+    from pulla.packs.issue_triage import issue_triage_pack
+    from pulla.packs.issue_triage.backend import MemoryTicket
+
+    work = WorkService(tmp_path / "work", Registry([issue_triage_pack(MemoryTicket())]))
+    ledger = Ledger(work, Access(admins=frozenset({"admin"})))
+    ids = []
+    for ticket_id, title in (("HJ-424", "采购申请"), ("HJ-425", "复核采购申请")):
+        order = work.open("alice", "issue_triage", title, {"ticket_id": ticket_id, "goal": "report"}, approved_goal="report")
+        ids.append(order["order_id"])
+        adopt(work, "alice", work.capture("alice", "issue_triage", ids[-1], "snapshot"))
+    work.put("alice", "issue_triage", ids[1], "evidence", data={"summary": "参考前单"},
+             uploads={"evidence.log": b"Related work HJ-424\n"})
+    for offset, expected in enumerate(ids):
+        page = ledger.search("alice", scope="mine", q="HJ-424", limit=1, offset=offset)
+        assert page["items"][0]["order_id"] == expected
+
+
 def test_tolerant_ledger_search_and_zero_hit_guidance(tmp_path):
     from pulla.work.ledger import Ledger, parse_search_tokens
     from pulla.work.registry import Registry
@@ -1099,7 +1071,7 @@ def test_tolerant_ledger_search_and_zero_hit_guidance(tmp_path):
     ledger = Ledger(work, Access(admins=frozenset({"admin"})))
     order = work.open("alice", "issue_triage", "海辰科技 API 超时排查（INC-QH-1001）", {"ticket_id": "INC-QH-1001", "goal": "report"}, approved_goal="report")
     oid = order["order_id"]
-    work.capture("alice", "issue_triage", oid, "snapshot")
+    adopt(work, "alice", work.capture("alice", "issue_triage", oid, "snapshot"))
     work.put(
         "alice",
         "issue_triage",
@@ -1172,98 +1144,16 @@ def test_sdk_resume_failure_auto_rotates_to_fresh_session(tmp_path):
     assert any(e.type == "status" and e.data.get("phase") == "recovering" for e in events)
 
 
-def test_p1_1_effective_cwd_relative_paths_and_denied_scope_memory(tmp_path):
+def test_account_cwd_resolves_aliases_and_glob(tmp_path):
     from pulla.accounts.file_access import FileAccess
     from pulla.accounts.paths import account_session_dir
-    from pulla.sdkhost.sandbox import SandboxRoots, bash_requires_explicit_confirm, decide_tool
-    from pulla.sessions.store import SessionStore
-
-    store = SessionStore(tmp_path / "sessions.db")
-    created = store.create("alice", title="p1-1", workspace=str(tmp_path))
-    sid = created["id"]
-    ws = account_session_dir(tmp_path, "alice", sid, create=True)
-    store.set_workspace("alice", sid, str(ws))
-    (ws / "work").mkdir(parents=True, exist_ok=True)
-    (ws / "uploads").mkdir(parents=True, exist_ok=True)
-    (ws / "uploads" / "a.csv").write_text("col\n1\n")
-    other = account_session_dir(tmp_path, "alice", "other_session", create=True)
-    (other / "secret.txt").write_text("top-secret")
-
-    access = FileAccess(tmp_path, "alice", sid, ws, store)
-    roots = SandboxRoots(workspace=ws, data_root=tmp_path)
-
-    # 1. `cd work && python3 run.py ../uploads/a.csv` resolves INSIDE workspace -> no cross-dir approval!
-    in_ws_cmd = "cd work && python3 run.py ../uploads/a.csv"
-    assert access.needs("Bash", {"command": in_ws_cmd}) == []
-    assert bash_requires_explicit_confirm(in_ws_cmd, container_envelope=True) is False
-    dec_in_container = decide_tool(
-        "Bash",
-        {"command": in_ws_cmd},
-        roots,
-        allow_bash=True,
-        allow_fs=True,
-        container_envelope=True,
-        file_access=access,
-    )
-    assert dec_in_container.action == "allow"
-    dec_in_local = decide_tool(
-        "Bash",
-        {"command": in_ws_cmd},
-        roots,
-        allow_bash=True,
-        allow_fs=True,
-        permission_level="full_auto",
-        container_envelope=False,
-    )
-    assert dec_in_local.action == "allow"
-
-    # 2. `cd work && cat ../../other_session/secret.txt` escapes workspace -> STILL triggers approval!
-    escape_cmd = "cd work && cat ../../other_session/secret.txt"
-    needed = access.needs("Bash", {"command": escape_cmd})
-    assert needed == [("/pulla/sessions/other_session/secret.txt", "read")]
-    assert bash_requires_explicit_confirm(escape_cmd, container_envelope=True) is True
-    dec_escape = decide_tool(
-        "Bash",
-        {"command": escape_cmd},
-        roots,
-        allow_bash=True,
-        allow_fs=True,
-        container_envelope=True,
-        file_access=access,
-    )
-    assert dec_escape.action == "confirm"
-
-    # 3. Once user denies a scope, repeating the same scope returns immediate deny (no re-prompt)
-    access.deny("/pulla/sessions/other_session/secret.txt", "read")
-    assert access.is_denied("/pulla/sessions/other_session/secret.txt", "read") is True
-    # Even a fresh FileAccess instance for the same session remembers the denial!
-    access2 = FileAccess(tmp_path, "alice", sid, ws, store)
-    dec_denied = decide_tool(
-        "Bash",
-        {"command": escape_cmd},
-        roots,
-        allow_bash=True,
-        allow_fs=True,
-        container_envelope=True,
-        file_access=access2,
-    )
-    assert dec_denied.action == "deny"
-    assert "用户已拒绝访问" in dec_denied.reason
-    dec_req_denied = decide_tool(
-        "RequestFileAccess",
-        {"source": "container", "path": "/pulla/sessions/other_session/secret.txt", "mode": "read"},
-        roots,
-        allow_bash=True,
-        allow_fs=True,
-        container_envelope=True,
-        file_access=access2,
-    )
-    assert dec_req_denied.action == "deny"
-
-    # Explicit grant clears the denial
-    access2.grant("/pulla/sessions/other_session/secret.txt", "read")
-    assert access2.is_denied("/pulla/sessions/other_session/secret.txt", "read") is False
-    assert access2.needs("Bash", {"command": escape_cmd}) == []
+    ws = account_session_dir(tmp_path, "alice", "one", create=True)
+    access = FileAccess(tmp_path, "alice", "one", ws)
+    args = access.native_input("Glob", {"cwd": "/pulla/projects", "pattern": "*.txt"})
+    assert args == {"cwd": str(ws.parents[1] / "projects"), "pattern": "*.txt"}
+    assert access.native_input("Read", {"cwd": "../other", "file_path": "x"})["file_path"] == str(ws.parent / "other/x")
+    with pytest.raises(ValueError):
+        access.native_input("Glob", {"pattern": "/**/*.txt"})
 
 
 def test_p1_3_progress_events_and_interrupt_summary(tmp_path):
@@ -1279,7 +1169,7 @@ def test_p1_3_progress_events_and_interrupt_summary(tmp_path):
     oid = app.state.work.open(
         "alice", "issue_triage", "排查超时", {"goal": "verified", "ticket_id": "INC-1001"}, approved_goal="verified"
     )["order_id"]
-    app.state.work.capture("alice", "issue_triage", oid, "snapshot")
+    adopt(app.state.work, "alice", app.state.work.capture("alice", "issue_triage", oid, "snapshot"))
     app.state.work.put("alice", "issue_triage", oid, "evidence", uploads={"evidence.txt": b"log"})
     app.state.work.put("alice", "issue_triage", oid, "report", uploads={"report.md": b"report"})
     app.state.work.prepare_action("alice", "issue_triage", oid, "writeback", {"comment": "preview only"})
@@ -1333,3 +1223,59 @@ def test_p1_3_progress_events_and_interrupt_summary(tmp_path):
 
 
 
+
+
+@pytest.mark.parametrize("case", ["resume", "fresh", "rejected", "streamed", "used_tool"])
+def test_protocol_422_rotates_once_before_tools_and_never_stores_request(tmp_path, monkeypatch, case):
+    pytest.importorskip("claude_agent_sdk")
+    seen, events = [], []
+    monkeypatch.setattr("random.uniform", lambda *_: 0)
+    payload = 'API Error: 422 {"detail":[{"input":"private rejected payload"}]}'
+
+    class Client:
+        def __init__(self, options):
+            seen.append(options.resume)
+
+        async def connect(self):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        async def query(self, prompt):
+            assert "先前的需求" in prompt or seen[-1]
+            assert "完整对话末尾" in prompt or seen[-1]
+
+        async def receive_response(self):
+            if len(seen) == 2 and case != "rejected":
+                yield {"type": "result", "session_id": "recovered", "result": "已恢复"}
+                return
+            if case == "used_tool":
+                yield {"type": "assistant", "content": [{"type": "tool_use", "name": "Write", "id": "write1"}]}
+            if case == "streamed":
+                for text in (payload[:7], payload[7:17], payload[17:]):
+                    yield {"type": "stream_event", "event": {"delta": {"text": text}}}
+            else:
+                yield {"type": "assistant", "content": [{"type": "text", "text": payload}]}
+            yield {"type": "result", "is_error": True, "result": payload}
+
+    runtime = SdkRuntime(credential=ModelCredential(api_key="k", base_url="https://example.invalid", model="m"),
+                         client_factory=Client)
+    request = TurnRequest(session_id="s-422", actor="alice", text="继续", workspace=tmp_path, profile="chat",
+                          system_prompt="", sdk_session_id=None if case == "fresh" else "broken",
+                          history=[{"role": "user", "body": {"text": "先前的需求"}}] +
+                                  [{"role": "assistant", "body": {"text": str(i)}} for i in range(24)] +
+                                  [{"role": "user", "body": {"text": "x" * 1300 + "完整对话末尾"}}])
+    result = runtime.run(request, TurnController(emit=events.append))
+    assert "private rejected payload" not in str((events, result))
+    if case == "used_tool":
+        assert seen == ["broken"] and result["tool_trace"][0]["name"] == "Write"
+        assert result["status"] == "error"
+    else:
+        assert seen == [request.sdk_session_id, None]
+        if case == "rejected":
+            assert result["status"] == "error" and "422" in result["text"]
+            assert result["reset_sdk_session"] and result["sdk_session_id"] is None
+        else:
+            assert result["text"] == "已恢复" and result["sdk_session_id"] == "recovered"
+            assert not any(e.type == "error" for e in events)

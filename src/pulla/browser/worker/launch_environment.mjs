@@ -287,9 +287,9 @@ export function desktopChromeLaunchArgs({
   const size = windowSize || windowSizeFromArgs(extraArgs)
   const args = []
   if (profile) args.push(`--user-data-dir=${profile}`)
+  if (remoteDebuggingPort === null) args.push('--remote-debugging-pipe')
+  else args.push(`--remote-debugging-port=${remoteDebuggingPort}`, '--remote-debugging-address=127.0.0.1')
   args.push(
-    `--remote-debugging-port=${remoteDebuggingPort}`,
-    '--remote-debugging-address=127.0.0.1',
     `--lang=${locale}`,
     `--accept-lang=${(languages || languageListFor(locale)).join(',')}`,
     AUTOMATION_CONTROLLED_FLAG,
@@ -453,6 +453,7 @@ export function stopProcess(child, { timeout = 2000, killTimeout = 1000 } = {}) 
 
 export async function startDesktopChromeProcess({
   executable,
+  chromium,
   profile,
   headless = false,
   environment,
@@ -476,7 +477,7 @@ export async function startDesktopChromeProcess({
     locale: environment?.locale,
     languages: environment?.languages,
     profile,
-    remoteDebuggingPort: 0,
+    remoteDebuggingPort: chromium ? null : 0,
     headless,
     sandbox,
     proxy: proxy || environment?.proxy,
@@ -487,6 +488,15 @@ export async function startDesktopChromeProcess({
   if (seedPreferences) await seedPreferences(profile)
   // A network-backed new-tab page can block CDP attachment before tabs can be restored.
   args.push('about:blank')
+  if (chromium) {
+    // The local worker controls Chrome over inherited pipes. No localhost listener
+    // or Windows loopback exemption, and no third-party browser profile.
+    const context = await chromium.launchPersistentContext(profile, {
+      executablePath: executable, ignoreDefaultArgs: true, args, env, headless, timeout,
+      viewport: null, acceptDownloads: true,
+    })
+    return { context, args, sandbox, executable, extension: stealthExtension }
+  }
   const child = spawn(executable, args, {
     env: env || chromeProcessEnv(process.env, environment),
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -507,7 +517,7 @@ export async function startDesktopChromeProcess({
     await stopProcess(child)
     const sandboxNote = sandbox?.enabled
       ? 'Chrome sandbox was enabled.'
-      : `Chrome is running with --no-sandbox (${sandbox?.reason || 'required'}). This is a container limitation, not a site workaround.`
+      : `Chrome is running with --no-sandbox (${sandbox?.reason || 'required'}).`
     error.message = `Failed to start desktop Chrome within ${timeout}ms: ${error.message} executable=${executable} ${sandboxNote}`
     throw error
   }

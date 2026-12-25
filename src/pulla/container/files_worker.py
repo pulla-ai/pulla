@@ -21,7 +21,8 @@ import zipfile
 
 UPLOAD_LIMIT = 256 * 1024 * 1024
 TEXT_LIMIT = 1024 * 1024
-TRASH = Path('/pulla/.trash')
+ROOT = Path('/pulla')
+TRASH = ROOT / '.trash'
 RUNTIME = '/var/lib/pulla-runtime'
 PROTECTED = {'/', '/pulla', '/pulla/sessions', '/pulla/files', '/pulla/shared',
              '/pulla/projects', '/pulla/downloads', '/pulla/home', '/pulla/.runtime', RUNTIME, '/pulla/.trash'}
@@ -34,10 +35,13 @@ class FileError(Exception):
 
 
 def path(value):
-    value = str(value or '/pulla')
+    value = str(value or ROOT)
     if not value.startswith('/') or '\x00' in value:
         raise FileError('请使用容器内的绝对路径')
-    return Path(os.path.normpath(value))
+    p = Path(os.path.normpath(value))
+    if not p.is_relative_to(ROOT) or not p.resolve().is_relative_to(ROOT):
+        raise FileError('路径超出本人账号文件空间', 403)
+    return p
 
 
 def managed(p):

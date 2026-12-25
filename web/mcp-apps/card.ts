@@ -109,13 +109,22 @@ async function call(name: string, args: Data, label: string, mutating = false) {
     }
     data = next;
     render();
-    status.textContent = mutating ? (isCardEn() ? label + " completed" : label + "已完成") : "";
+    status.textContent = "";
     if (mutating) {
-      const doneText = isCardEn() ? label + " completed" : label + "已完成";
+      const receipt = next.receipt;
+      const doneText = next.frozen ? L("等待核对，请勿重发", "Awaiting reconciliation. Do not resend.")
+        : receipt ? receiptLabel(receipt)
+        : next.goal_met ? L("已归档", "Archived")
+        : next.preview ? L("预览待确认", "Preview awaiting confirmation")
+        : label + L(" · 已更新", " · Updated");
+      status.textContent = doneText;
       const revText = next.order_id
         ? " · " + next.order_id + (isCardEn() ? " · Rev " : " · 修订 ") + next.revision
         : "";
-      const text = doneText + revText;
+      const text = doneText + revText + (receipt && !receipt.adopted && !next.frozen
+        ? L("。请用 pulla_get_order 查阅回执原文，决定是否用 pulla_submit_step 的 receipt_ids 采纳。",
+            ". Inspect the original with pulla_get_order before deciding whether to adopt via pulla_submit_step receipt_ids.")
+        : "");
       const caps = host.getHostCapabilities();
       if (caps.updateModelContext?.text)
         await host.updateModelContext(text).catch(() => {});
@@ -196,18 +205,13 @@ function confirmCard() {
     }
     if (!targetHead.childNodes.length) targetHead.remove();
     if (preview.current_snapshot != null) {
-      el("h3", sec, L("变更前 · 同系统快照", "Before · Current Snapshot"));
+      el("h3", sec, L("模板指定的对照快照", "Comparison snapshot"));
       el("pre", sec, view(preview.current_snapshot));
     } else {
-      el("p", sec, L("无同系统前置快照", "No prior system snapshot"));
+      el("p", sec, L("暂无指定的对照快照", "No comparison snapshot"));
     }
-    el("h3", sec, L("变更后", "After"));
-    const rows = Array.isArray(prepared.parameters) || preview.parameter_sources
-      ? buildActionPreviewRows(prepared, preview.parameter_sources, {
-          targetKey: L("目标编号", "Target ID"),
-          comment: L("备注", "Comment"),
-          status: L("状态", "Status"),
-          assignee: L("负责人", "Assignee"),
+    el("h3", sec, L("拟提交参数", "Proposed parameters"));
+    const rows = buildActionPreviewRows(prepared, preview.parameter_sources, {
           summary: L("摘要", "Summary"),
           sourceProposal: L("本次提案填入", "Proposed"),
           sourceSlotFile: (fn) => L(`绑定自文件 ${fn}`, `Bound from file ${fn}`),
@@ -217,8 +221,7 @@ function confirmCard() {
           sourceConst: L("模板固定值", "Template constant"),
           sourceDefault: L("参数默认值", "Default value"),
           sourceUnknown: L("来源未记录", "Source unknown"),
-        })
-      : [];
+        });
     if (rows.length) {
       const dl = el("dl", sec);
       dl.className = "preview-params";
@@ -313,6 +316,12 @@ function showOutcome(parent: Element, outcome?: OrderOutcome) {
   for (const note of outcomeNotes(outcome, key => labels[key], text => L("子单 · ", "Sub-order · ") + text))
     el("p", parent, note);
 }
+function receiptLabel(r: Data) {
+  const state = r.adopted ? L("已采纳回执", "Adopted receipt") : L("收到回执，未采纳", "Receipt received, not adopted");
+  const stale = r.stale_upstream && L(`上游变更前的历史回执（修订 #${r.baseline_revision} 之前）`, `Historical receipt before revision #${r.baseline_revision}`);
+  return [state, stale, r.receipt_id, r.http_status != null && "HTTP " + r.http_status,
+    r.truncated && L("仅保存部分内容", "Partial body stored")].filter(Boolean).join(" · ");
+}
 function order() {
   const sep = L("、", ", ");
   if (data.items) {
@@ -350,6 +359,7 @@ function order() {
       data.closed_steps.map((s: Data) => s.label).join(sep));
   for (const r of data.unresolved_receipts || []) {
     const states: Record<string, string> = {
+      received: L("收到回执", "Receipt received"),
       unresolved: L("结果待核对，请勿重发", "Awaiting reconciliation. Do not resend."),
       done: L("已执行", "Applied"), absent: L("未执行", "Not applied"), failed: L("执行失败", "Failed"),
     };
@@ -375,6 +385,13 @@ function order() {
       row,
       s.waiting_confirm ? L("待本人确认", "Pending Confirm") : states[s.state] || s.state,
     ).className = "state";
+    if (s.summary) el("p", row, s.summary);
+    if (s.stale_receipt_adopted) el("p", row, [L("沿用历史回执", "Historical receipt reused"), ...(s.stale_receipt_ids || []), s.stale_receipt_note].filter(Boolean).join(" · "));
+    for (const r of s.receipts || []) {
+      const original = r.receipt_id === data.receipt?.receipt_id ? data.receipt : r;
+      if (Object.hasOwn(original, "raw_body")) details(row, receiptLabel(r), original.raw_body);
+      else el("p", row, receiptLabel(r));
+    }
     if (s.is_fallback) el("p", row, L("自述替代", "Self-reported evidence"));
     if (s.provenance === "manual_verified") el("p", row, L("人工核对", "Manually reconciled"));
     if (s.confirmation_mode === "full_auto") el("p", row, L("全自动执行", "Full Auto"));

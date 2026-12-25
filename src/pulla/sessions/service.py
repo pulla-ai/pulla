@@ -3,10 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
-import shutil
-import stat
-import sys
 import threading
 import time
 from pathlib import Path
@@ -15,9 +11,9 @@ from uuid import uuid4
 from pulla.browser.runtime import UnavailableBrowser
 from pulla.harness.factory import build_runtime, sdk_available
 from pulla.harness.runtime import CONFIRMATION_WAIT_SECONDS, PermissionDecision, TurnController, TurnEvent, TurnInputClosed, WorkQuestionClosed
-from pulla.sessions.store import SessionStore
+from pulla.sessions.store import SessionStore, _compact_trace
 from pulla.sessions.workspace import Workspace, MAX_FILE
-from pulla.accounts.paths import account_session_dir, legacy_session_dir, removable_session_dir
+from pulla.accounts.paths import account_session_dir, actor_dirname
 from pulla.work.errors import Missing, Conflict
 
 
@@ -26,24 +22,6 @@ PERMISSION_TIMEOUT = CONFIRMATION_WAIT_SECONDS
 PENDING_CONFIRMATION = "本次确认已暂挂，核对完可随时重新发起。"
 LOGGER = logging.getLogger("pulla.sessions")
 USER_ERROR = "这一轮没能完成，模型没有给出回复。可以点「重试」。"
-
-
-def _rmtree_readonly_fallback(func, path, exc_info=None):
-    # Never chmod through symlinks (such as the session's `shared -> ../../shared` mount).
-    if os.path.islink(path):
-        func(path)
-        return
-    try:
-        parent = os.path.dirname(path)
-        if parent and not os.path.islink(parent):
-            os.chmod(parent, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
-        if os.path.isdir(path):
-            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
-        else:
-            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-    except OSError:
-        pass
-    func(path)
 
 
 class StaleContinuation(Conflict):
@@ -74,7 +52,8 @@ def _after_compact(history: list, workspace) -> list:
         return history[marker + 1 :]
     note = "上下文已整理。请先阅读 .pulla/progress.md 再继续。"
     try:
-        path = Path(workspace) / ".pulla" / "progress.md"
+        from pulla.sdkhost.progress import progress_path
+        path = progress_path(workspace)
         if path.is_file():
             note += "\n\n" + path.read_text(encoding="utf-8")[:3000]
     except OSError:
@@ -96,53 +75,6 @@ def _history_without_current(messages, text: str) -> list:
     return history
 
 
-
-
-def _summary(value, limit: int = 400) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, list):
-        parts = []
-        for item in value:
-            if isinstance(item, dict):
-                parts.append(str(item.get("text") or item.get("content") or ""))
-            else:
-                parts.append(str(item))
-        text = "\n".join(p for p in parts if p)
-    elif isinstance(value, dict):
-        import json as _json
-
-        text = _json.dumps(value, ensure_ascii=False)
-    else:
-        text = str(value)
-    text = text.strip()
-    return text if len(text) <= limit else text[:limit] + "…"
-
-
-def _compact_trace(trace: list) -> list:
-    """Keep a short, persistable record of each tool step for the timeline."""
-    out = []
-    for item in trace or []:
-        if not isinstance(item, dict):
-            continue
-        arguments = item.get("arguments") or {}
-        safe_args = {}
-        if isinstance(arguments, dict):
-            for key, value in arguments.items():
-                if str(key).lower() in {"api_key", "auth_token", "password", "secret", "token"}:
-                    continue
-                safe_args[key] = value if isinstance(value, (int, float, bool)) or value is None else _summary(value, 300)
-        out.append(
-            {
-                "name": item.get("name") or "",
-                "arguments": safe_args,
-                "ok": item.get("ok", True),
-                "error": _summary(item.get("error"), 200) if item.get("error") else None,
-                "output": _summary(item.get("output")),
-                "duration_ms": item.get("duration_ms"),
-            }
-        )
-    return out
 
 
 _PHASE_ACTIONS = {
@@ -190,7 +122,6 @@ _TOOL_ACTIONS = {
     "ImportArchivedFiles": "批量导入归档原件",
     "ReadArchivedWork": "查阅归档原件",
     "OpenWork": "发起开单确认",
-    "RequestFileAccess": "申请跨目录文件访问",
 }
 
 _WORK_REFRESH_TOOLS = frozenset({
@@ -234,7 +165,7 @@ def _extract_produced_files(name: str, arguments: dict | None = None) -> list[st
     short = str(name or "").split("__")[-1]
     args = arguments if isinstance(arguments, dict) else {}
     found: list[str] = []
-    if short in {"Write", "Edit", "MultiEdit", "NotebookEdit", "WriteWorkspaceFile", "CopyGrantedFile", "RestoreWorkFile", "PutWorkArtifact"}:
+    if short in {"Write", "Edit", "MultiEdit", "NotebookEdit", "WriteWorkspaceFile", "RestoreWorkFile", "PutWorkArtifact"}:
         for key in ("file_path", "path", "filename", "target", "dest", "destination"):
             fn = _clean_filename(args.get(key))
             if fn and fn not in found:
@@ -267,7 +198,7 @@ def _scan_recent_workspace_files(workspace_root: Path, since_ts: float, *, limit
                 break
             if any(part.startswith(".") for part in item.relative_to(workspace_root).parts):
                 continue
-            if not item.is_file():
+            if item.is_symlink() or not item.is_file():
                 continue
             try:
                 mtime = item.stat().st_mtime
@@ -399,6 +330,16 @@ class SessionService:
         return self.get(actor, created["id"])
 
     def list(self, actor: str, query: str = "", source: str | None = None) -> list[dict]:
+        from pulla.container.layout import work_mounts
+
+        items = self._list_with_work(actor, query, source)
+        if items:
+            roots = work_mounts(self.data_dir, actor).values()
+            for item in items:
+                item["workspace"] = str(self._workspace_path(actor, item["id"], item["workspace"], roots))
+        return items
+
+    def _list_with_work(self, actor, query, source):
         items = self.store.list(actor, query, source=source)
         if self.work is None or source == "chat":
             return items
@@ -437,8 +378,8 @@ class SessionService:
             self.store.set_builder(actor, sid, template_id)
             return sid
 
-    def set_flags(self, actor: str, session_id: str, *, pinned=None, archived=None, builder_sandbox=None) -> None:
-        self.store.set_flags(actor, session_id, pinned=pinned, archived=archived, builder_sandbox=builder_sandbox)
+    def set_flags(self, actor: str, session_id: str, *, pinned=None, builder_sandbox=None) -> None:
+        self.store.set_flags(actor, session_id, pinned=pinned, builder_sandbox=builder_sandbox)
 
     def rewind(self, actor: str, session_id: str, seq: int) -> dict:
         with self._lock:
@@ -460,10 +401,10 @@ class SessionService:
             item["usage"] = {**item["usage"], "context_tokens": None, "ratio": None, "context_source": "unknown"}
         item["tags"] = load_usage_list(item.get("tags"))
         item["pinned"] = bool(item.get("pinned"))
-        item["archived"] = bool(item.get("archived"))
         item["builder_sandbox"] = bool(item.get("builder_sandbox"))
         item["source"] = item.get("source") or "chat"
-        workspace = Workspace(item["workspace"])
+        workspace = self._account_workspace(actor, session_id, item["workspace"])
+        item["workspace"] = str(workspace.root)
         item["files"] = workspace.list()
         effective = self.skills.resolve_all(actor, workspace=workspace, bodies=False)
         item["skills"] = [{k: v for k, v in skill.items() if k != "body"} for skill in effective]
@@ -475,6 +416,18 @@ class SessionService:
         if not item.get("runtime"):
             from pulla.container.docker import runtime_mode
             item["runtime"] = runtime_mode()
+        with self._lock:
+            item["active_turn_id"] = self._running.get(session_id)
+            item["pending_permissions"] = [dict(v) for v in self._permission_meta.values()
+                                           if v.get("session_id") == session_id and v.get("turn_id") == item["active_turn_id"]]
+            active_rt = self._active_runtimes.get(session_id)
+            live_prog = dict(self._turn_progress.get(item["active_turn_id"])) if item["active_turn_id"] and item["active_turn_id"] in self._turn_progress else None
+        item["active_tasks"] = active_rt.active_tasks(session_id) if active_rt is not None and callable(getattr(active_rt, "active_tasks", None)) else []
+        latest = self._maybe_close_orphan(actor, session_id, item)
+        if latest and latest.get("status") == "running" and not item.get("active_turn_id"):
+            item["active_turn_id"] = latest["id"]
+        # Observe the turn before reading work. If it ends mid-refresh the
+        # client can still follow its final event instead of keeping an idle, stale card.
         work_id = item.get("work_id") if (item.get("work_card") or {}).get("type") != "opening" else None
         work_kind = item.get("work_kind")
         item["work"] = None
@@ -499,16 +452,6 @@ class SessionService:
                     item["skills"] = [{k:v for k,v in s.items() if k!="body"} for s in recs] + [s for s in item["skills"] if s["name"] not in names]
             except Exception as exc:
                 item["work"] = {"order_id": work_id, "kind": work_kind, "error": str(exc)}
-        with self._lock:
-            item["active_turn_id"] = self._running.get(session_id)
-            item["pending_permissions"] = [dict(v) for v in self._permission_meta.values()
-                                           if v.get("session_id") == session_id and v.get("turn_id") == item["active_turn_id"]]
-            active_rt = self._active_runtimes.get(session_id)
-            live_prog = dict(self._turn_progress.get(item["active_turn_id"])) if item["active_turn_id"] and item["active_turn_id"] in self._turn_progress else None
-        item["active_tasks"] = active_rt.active_tasks(session_id) if active_rt is not None and callable(getattr(active_rt, "active_tasks", None)) else []
-        latest = self._maybe_close_orphan(actor, session_id, item)
-        if latest and latest.get("status") == "running" and not item.get("active_turn_id"):
-            item["active_turn_id"] = latest["id"]
         work_view = item.get("work") if isinstance(item.get("work"), dict) and not item["work"].get("error") else None
         live_pending_ext = _pending_external_snapshot(work_view)
         if item.get("active_turn_id"):
@@ -550,6 +493,7 @@ class SessionService:
                 if isinstance(raw_sum, dict):
                     item["last_interrupt_summary"] = {
                         **raw_sum,
+                        **self.store.connector_test_writes(actor, session_id, latest["id"]),
                         "pending_external": live_pending_ext,
                         "external_state": live_pending_ext["state"] if live_pending_ext else "none",
                     }
@@ -643,7 +587,7 @@ class SessionService:
         row = next((s for s in rows if s["id"] == link["step"]), {})
         result = {"done": "已完成", "skipped": "已跳过", "closed": "已关闭"}.get(row.get("state"))
         if (view.get("frozen") or {}).get("step") == link["step"]:
-            result = "已发出，等待外部回执"
+            result = "已尝试发送，未收到外部回执"
         text = "已处理 · " + result if result else "旧提问已失效，请核对最新步骤"
         return WorkQuestionClosed(f"「{link['label']}」{text}（工单修订 #{view['revision']}）。",
                                   view["revision"], link["step"])
@@ -680,6 +624,7 @@ class SessionService:
             "started_at": str(prog.get("started_at") or ""),
             "ended_at": stamp_now(),
             "produced_files": list(prog.get("produced_files") or [])[:8],
+            **self.store.connector_test_writes(actor, session_id, turn_id),
             "pending_external": pending_ext,
             "external_state": pending_ext["state"] if pending_ext else "none",
         }
@@ -729,8 +674,7 @@ class SessionService:
 
     def delete(self, actor: str, session_id: str, *, if_empty=False) -> dict:
         if if_empty:
-            removed = self.store.delete(actor, session_id, if_empty=True)
-            self._remove_workspace(removed.get("workspace") or "")
+            self.store.delete(actor, session_id, if_empty=True)
             return {"ok": True, "id": session_id}
         self.interrupt(actor, session_id)
         try:
@@ -738,85 +682,40 @@ class SessionService:
             self._preserve_work_dialogues(actor, session_id, snapshot)
         except Missing:
             pass
+        # Deleting a conversation never deletes the account’s work files.
         removed = self.store.delete(actor, session_id)
         self.store.delete_turns(session_id)
-        self._remove_workspace(removed.get("workspace") or "")
-        state = self.data_dir / "sdk-state" / session_id
-        if state.exists() and self.data_dir.resolve() in state.resolve().parents:
-            shutil.rmtree(state, ignore_errors=True)
         return {"ok": True, "id": removed["id"]}
 
-    def _remove_workspace(self, path_text: str) -> None:
-        if not path_text:
-            return
-        try:
-            root = Path(path_text).resolve()
-        except OSError:
-            return
-        # Only accounts/<actor>/sessions/<id> (or a legacy sessions/<id>); never shared/.
-        if not removable_session_dir(root, self.data_dir, self.workspaces):
-            return
-        if not root.exists():
-            return
-        try:
-            if sys.version_info >= (3, 12):
-                shutil.rmtree(root, onexc=_rmtree_readonly_fallback)
-            else:
-                shutil.rmtree(root, onerror=_rmtree_readonly_fallback)
-        except FileNotFoundError:
-            return
-        except OSError as exc:
-            # The session record is already deleted from the database; log rather than
-            # returning a 500 error that makes the session list show a stale failure banner.
-            LOGGER.warning("could not fully remove deleted session workspace %s: %s", root, exc)
+    def set_workspace(self, actor: str, session_id: str, path: str) -> dict:
+        from pulla.accounts.file_access import FileAccess
 
-    def set_workspace(self, actor: str, session_id: str, path: str, *, allow_host_path: bool = False) -> dict:
-        import os
-
-        from pulla.accounts.paths import account_browser_dir, account_config_dir, account_root
-
-        item = self.store.work_context(actor, session_id)
-        default = account_session_dir(self.data_dir, actor, session_id)
-        if not default.exists() and legacy_session_dir(self.data_dir, session_id).exists():
-            default = legacy_session_dir(self.data_dir, session_id)
-        default.mkdir(parents=True, exist_ok=True)
+        current = self.workspace(actor, session_id).root
+        access = FileAccess(self.data_dir, actor, session_id, current)
         text = (path or "").strip()
-        if not text or text in {".", "default"}:
-            root = default
-        else:
-            raw = Path(text).expanduser()
-            current = Path(item["workspace"]).resolve()
-            root = raw.resolve() if raw.is_absolute() else (current / raw).resolve()
-        if not root.exists() or not root.is_dir():
+        root = (account_session_dir(self.data_dir, actor, session_id, create=True)
+                if text in {"", ".", "default"} else Path(access.resolve(text)))
+        if not root.is_dir():
             raise ValueError("找不到这个目录")
-        data_root = self.data_dir.resolve()
-        own_account = account_root(data_root, actor).resolve()
-        for blocked_rel, msg in (
-            ("secrets", "不能把工作目录设到密钥目录"),
-            ("sdk-config", "不能把工作目录设到运行时配置目录"),
-            ("sdk-state", "不能把工作目录设到运行时状态目录"),
-        ):
-            blocked = (data_root / blocked_rel).resolve()
-            if root == blocked or blocked in root.parents:
-                raise ValueError(msg)
-        for own_blocked in (account_browser_dir(data_root, actor).resolve(), account_config_dir(data_root, actor).resolve()):
-            if root == own_blocked or own_blocked in root.parents:
-                raise ValueError("不能把工作目录设到账号内部目录")
-        # Never allow crossing into another account's directory or the data root itself.
-        if root == data_root or (data_root in root.parents and root != own_account and own_account not in root.parents):
-            raise ValueError("不能把工作目录设到数据根目录或其他账号的目录")
-        home = Path.home().resolve()
-        for blocked in (home / ".ssh", home / ".gnupg", home / ".aws", home / ".claude"):
-            if root == blocked or blocked in root.parents:
-                raise ValueError("不能把工作目录设到敏感目录")
-        if not allow_host_path and os.environ.get("PULLA_ALLOW_HOST_WORKSPACE") != "1":
-            if root != own_account and own_account not in root.parents:
-                raise ValueError("工作目录必须落在你的账号空间内")
         self.store.set_workspace(actor, session_id, str(root))
         return self.get(actor, session_id)
 
+    def _workspace_path(self, actor, session_id, stored, roots):
+        # Older rows may point at a host folder. Never expose it in a list or open it.
+        path = Path(stored).absolute()
+        if any(path.is_relative_to(root) for root in roots) and path.resolve() == path:
+            return path
+        return account_session_dir(self.data_dir, actor, session_id)
+
+    def _account_workspace(self, actor, session_id, stored):
+        from pulla.container.layout import work_mounts
+
+        path = self._workspace_path(actor, session_id, stored, work_mounts(self.data_dir, actor).values())
+        path.mkdir(parents=True, exist_ok=True)
+        return Workspace(path)
+
     def workspace(self, actor: str, session_id: str) -> Workspace:
-        return Workspace(self.store.work_context(actor, session_id)["workspace"])
+        return self._account_workspace(actor, session_id, self.store.work_context(actor, session_id)["workspace"])
 
     def write_file(self, actor: str, session_id: str, rel: str, data: bytes) -> dict:
         if len(data) > MAX_FILE:
@@ -1064,7 +963,7 @@ class SessionService:
 
             scope.check()
             self._ensure_sdk_roots()
-            workspace = Workspace(item["workspace"])
+            workspace = self._account_workspace(actor, session_id, item["workspace"])
             self.skills.materialize(actor, workspace)
             # While reviewing another draft, do not give this turn the previous
             # order's writable tools, even though cancel can return to that order.
@@ -1111,13 +1010,13 @@ class SessionService:
                 frozen_mcp=frozen,
                 mcp_service=self.mcp,
                 browser=self.browser,
-                history=_after_compact(_history_without_current(item.get("messages") or [], text), item["workspace"]),
+                history=_after_compact(_history_without_current(item.get("messages") or [], text), workspace.root),
                 credential=turn_cred,
                 runtime_name=runtime.name,
                 sdk_session_id=item.get("sdk_session_id"),
                 data_root=self.data_dir,
                 secrets_root=self.data_dir / "secrets",
-                config_root=self.data_dir / "sdk-config",
+                config_root=self.data_dir / "sdk-config" / actor_dirname(actor),
                 session_store=self.store,
                 work=work,
                 work_service=self.work,
@@ -1443,7 +1342,9 @@ class SessionService:
             result["interrupt_summary"] = summary
         public = self.mcp.public_freeze(frozen) if frozen is not None else {}
         sdk_id = None if result.get("reset_sdk_session") else result.get("sdk_session_id") or item.get("sdk_session_id")
-        if not self.store.finish_turn(turn_id, status, result, message=body, session_update=(public, result.get("runtime"), sdk_id)):
+        session_update = (public, result.get("runtime"), sdk_id, item.get("work_id"),
+                          (item.get("work_card") or {}).get("type") == "opening")
+        if not self.store.finish_turn(turn_id, status, result, message=body, session_update=session_update):
             return {"status": "stopped", "text": "", "tool_trace": []}
         user_text = ""
         for message in reversed(item.get("messages") or []):
@@ -1626,8 +1527,7 @@ class SessionService:
             if meta.get("explicit_confirm") and decision in (PermissionDecision.ALLOW_SESSION, PermissionDecision.ALLOW_ALWAYS):
                 decision = PermissionDecision.ALLOW
             if decision == PermissionDecision.ALLOW_ALWAYS:
-                if not (meta.get("tool") or "").endswith("RequestFileAccess"):
-                    self.settings.add_command_allow(actor, meta.get("tool") or "", meta.get("arguments") or {})
+                self.settings.add_command_allow(actor, meta.get("tool") or "", meta.get("arguments") or {})
                 decision = PermissionDecision.ALLOW_SESSION
             self._permission_decisions[request_id] = decision
             if clean_free and card_kind in {"form", "question"}:
@@ -2014,7 +1914,8 @@ class SessionService:
             aligned = after_compaction(HarnessAdapter(EngineSurface(self.work)), actor, item["work_id"], kind=item["work_kind"])
             binding = aligned["view"]
             body += "\n"+aligned["attention"]
-        write_progress(Path(item["workspace"]), text=body, work=binding)
+        workspace = self._account_workspace(actor, session_id, item["workspace"])
+        write_progress(workspace.root, text=body, work=binding)
         before = load_usage(item.get("usage"))
         native_meta = None
         cred = self._credential(actor, item.get("model_preset"))
@@ -2023,7 +1924,6 @@ class SessionService:
                 runtime = self._runtime(cred)
                 with self._lock:
                     self._active_runtimes[session_id] = runtime
-                workspace = Workspace(item["workspace"])
                 cmd = f"/compact {note.strip()}".strip() if note and note.strip() else "/compact"
                 req = chat_request(
                     session_id=session_id,
@@ -2041,7 +1941,7 @@ class SessionService:
                     sdk_session_id=item.get("sdk_session_id"),
                     data_root=self.data_dir,
                     secrets_root=self.data_dir / "secrets",
-                    config_root=self.data_dir / "sdk-config",
+                    config_root=self.data_dir / "sdk-config" / actor_dirname(actor),
                     session_store=self.store,
                     non_interactive=True,
                 )

@@ -28,10 +28,10 @@
 
 ### One-Line Install — No Docker Required (Personal & Small Trusted Teams)
 
-Installs Pulla into an isolated `uv` environment with pre-built UI, `pulla` CLI, built-in browser automation, and enterprise connectors — on **macOS 11+ (Apple Silicon / Intel), Linux (glibc x86_64 / arm64), and native Windows x86_64 (no WSL)**.
+Installs Pulla into an isolated `uv` environment with pre-built UI, `pulla` CLI, built-in browser automation, and enterprise connectors on **macOS 11+ (Apple Silicon / Intel), Linux (glibc x86_64 / arm64) and Windows 10/11 x64**.
 
 > On first `pulla start`, Pulla automatically prepares its local browser environment (40–90s / ~80–120 MB disk when Chrome/Edge is already installed, or 2–4 min / ~350–450 MB disk if downloading Chromium with `--no-shell`; subsequent starts skip in <1 ms). Pass `--no-browser` if you do not need browser tools.
-> Windows ARM64, Alpine/musl Linux, and macOS < 11 should use **Docker mode** below (upstream `claude-agent-sdk` wheels do not ship binaries for those platforms yet).
+> Local installs and `pulla upgrade` use the same account isolation check. macOS uses sandbox-exec. Linux uses the system bubblewrap or a bundled copy, and requires Bash and working user namespaces. Windows uses AppContainer and Job Objects without Docker or WSL. Pulla reuses Git Bash or prepares a verified portable copy in the background. If isolation is unavailable, you can still open work orders and the ledger. Run `pulla doctor` for details.
 
 ```sh
 # macOS / Linux:
@@ -40,8 +40,9 @@ curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | sh
 curl -fsSL https://raw.githubusercontent.com/pulla-ai/pulla/main/install.sh | MIRROR=cn sh
 ```
 
+Windows PowerShell
+
 ```powershell
-# Windows (PowerShell — native, no Docker or WSL required):
 irm https://raw.githubusercontent.com/pulla-ai/pulla/main/install.ps1 | iex
 ```
 
@@ -57,7 +58,7 @@ pulla setup-browser    # repair or force-reinstall local browser runtime (--forc
 pulla upgrade          # upgrade to the latest release
 ```
 
-> **Security boundary**: Local mode organizes files into per-account directories under your **current OS user permissions** (no OS or container isolation) — ideal for **personal desktops and trusted small teams** without strict multi-tenant isolation requirements. `python_isolated` connectors run in a host Python subprocess by default (credentials still stay in the host RPC bridge; disable with `PULLA_ALLOW_HOST_PYTHON_ISOLATED=0`). For **multi-user production with strict container isolation**, use Docker mode below (see [docs/CONTAINER_AND_SECURITY.md](docs/CONTAINER_AND_SECURITY.md)).
+> **Account isolation** applies to both runtimes. Chats start in their own working folders and can use files from any chat in the same account. Deleting a chat keeps its files. Full Auto skips permission prompts and still enforces account boundaries. See [runtime requirements and limitations](docs/CONTAINER_AND_SECURITY.md).
 
 ### Your First 3 Minutes
 
@@ -129,7 +130,7 @@ Everything in between stays open for the person and the agent to explore freely.
 Whether it is a 50-step month-end financial close, procurement payout, or release bundle:
 
 1. **Start from a template** — Open an order directly in the Pulla workbench (or let your personal agent suggest a matching published template).
-2. **Work freely, deliver files** — Investigate data, run scripts, or browse portals and deliver the agreed files. Docker mode runs an isolated container per account. Local mode runs as the host OS user.
+2. **Work freely, deliver files** — Investigate data, run scripts, or browse portals and deliver the agreed files. Docker mode runs an isolated container per account. Local mode uses an OS sandbox for account files.
 3. **Revise with history** — Revising upstream material resets affected downstream steps. Pulla protects irreversible writes that have already taken effect.
 4. **Review writes and share results** — By default, review the change before dispatch. Archives identify early closure, skipped steps, self-reported substitutes and unresolved receipts. Authorized readers can view the originals and all user and assistant text in the source chat, including later messages. See [Accounts and permissions](docs/ACCOUNTS_AND_PERMISSIONS.md).
 

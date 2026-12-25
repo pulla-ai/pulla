@@ -6,6 +6,8 @@ No Agent SDK is imported here.
 """
 
 from __future__ import annotations
+from pulla.execution import ToolFailure
+
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
@@ -125,7 +127,8 @@ class Session:
                 for call in result.tool_calls:
                     try:
                         output = self.invoke(call.name, call.arguments)
-                        ok, error = True, None
+                        ok = not isinstance(output, ToolFailure)
+                        error = None if ok else output.get("message") or output.get("error")
                     except ToolDenied as exc:
                         output = {"denied": True, "tool": exc.name, "reason": exc.reason}
                         ok, error = False, exc.reason

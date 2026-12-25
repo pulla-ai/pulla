@@ -122,7 +122,8 @@ TOOLS = {
             "读取工单当前状态（含 delivery_state、回执与归档可见性说明）；传 filename 可同时读取原件，传 revision 可读历史只读快照。",
             obj({
                 **ORDER,
-                "filename": desc(S, "可选：要一并读取的留档原件文件名。"),
+                "filename": desc(S, "可选：读取留档或尚未采纳的回执原件。"),
+                "offset": desc(I, "与 filename 和 sha256 一起使用，分页读原件文本，首段传 0。"),
                 "sha256": desc(S, "可选：同名文件多份时用于精确指定原件。"),
                 "revision": desc(I, "可选：指定历史修订号（只读快照）。"),
                 "compact": desc(B, "可选：true 只返回重点步骤与当前待办。"),
@@ -143,7 +144,7 @@ TOOLS = {
              }, ["order_id", "step", "child_order_id"]), OC),
         Tool(
             "submit_step",
-            "向当前待办步骤交付真实原件，或调用读取步骤。务必带最新工单 revision（省略仅可初交空步骤，覆盖前须先 get_order 复核）。submitted_receipt 摘要一致免回读，但收件不等于归档。",
+            "调用读取步骤、交付文件或传 receipt_ids 采纳回执。读写返回后请先自行判断业务结果，确认有效再采纳。务必带最新工单 revision（省略仅可初交空步骤，覆盖前须先 get_order 复核）。submitted_receipt 摘要一致免回读，但收件不等于归档。",
             obj(
                 {
                     **STEP,
@@ -152,6 +153,13 @@ TOOLS = {
                     "files": desc({"type": "array", "items": FILE}, "交付文件列表（每项 content_text 与 content_base64 二选一）。"),
                     "summary": desc(S, "可选：一句简短摘要；正文与明细必须写在文件里。"),
                     "proposal": desc(O, "仅 capture 读取步骤使用：按步骤参数要求传入读取入参。"),
+                    "handler": desc(S, "本步的读取能力名。"),
+                    "receipt_ids": desc({"type": "array", "items": S}, "选择本步骤的有效原始回执。"),
+                    "keep_open": desc(B, "采纳后保持本步骤开放。"),
+                    "confirm_modified_receipt": desc(B, "确认已了解交付文件与原始回执不同。"),
+                    "modification_note": desc(S, "修改回执的原因。"),
+                    "confirm_stale_receipt": desc(B, "确认沿用上游资料变更前的历史回执。"),
+                    "stale_receipt_note": desc(S, "沿用历史回执的原因。"),
                 },
                 ["order_id", "step"],
             ),
@@ -162,6 +170,7 @@ TOOLS = {
             "按当前外部写入步骤的 proposal_schema 提交业务参数，生成「变更前 → 变更后」预览，等待本人在卡片或网页亲手确认执行。",
             obj({
                 **STEP,
+                "handler": desc(S, "本步的写入能力名。"),
                 "proposal": desc(O, "必填：业务提案参数（自动绑定参数无需传入；全部已绑定时传 {}）。"),
                 "revision": desc(I, "可选：当前核对的工单修订号。"),
             }, ["order_id", "step", "proposal"]),

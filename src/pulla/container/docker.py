@@ -4,7 +4,7 @@ Account directories are mounted under virtual /pulla paths. The runtime
 translates session paths and transcript roots at this boundary.
 
     accounts/<actor>/sessions/            rw   session working directories
-    accounts/<actor>/shared/              ro   account library
+    accounts/<actor>/shared/              rw   account library
     accounts/<actor>/browser/             rw   account browser profile (when mounted)
     sdk-state/docker/<actor>/home/        rw   $HOME (pip/npm caches, dotfiles)
     sdk-state/docker/<actor>/claude/      rw   CLAUDE_CONFIG_DIR for this account
@@ -19,8 +19,6 @@ Configuration (environment of the API process):
     PULLA_DOCKER_NETWORK=bridge     docker network for the container
     PULLA_DOCKER_MEMORY=2g / PULLA_DOCKER_CPUS=2
 
-Containerized execution is mandatory and always enabled; non-container host
-execution is not offered.
 """
 
 from __future__ import annotations
@@ -34,7 +32,7 @@ import shutil
 import subprocess
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 LOGGER = logging.getLogger("pulla.container")
@@ -153,7 +151,7 @@ class DockerConfig:
     idle_seconds: int = 1800
     max_age_seconds: int = 0
     pids_limit: int = 256
-    allow_host_gateway: bool = True
+    allow_host_gateway: bool = False
     network: str = "bridge"
     memory: str = "2g"
     cpus: str = "2"
@@ -178,7 +176,7 @@ class DockerConfig:
         except ValueError:
             pids_limit = 256
         mount_browser = str(env.get("PULLA_DOCKER_MOUNT_BROWSER", "1")).strip().lower() not in {"0", "false", "off", "no"}
-        allow_host_gateway = str(env.get("PULLA_RUNNER_ALLOW_HOST_GATEWAY", "1")).strip().lower() not in {"0", "false", "off", "no"}
+        allow_host_gateway = str(env.get("PULLA_RUNNER_ALLOW_HOST_GATEWAY", "0")).strip().lower() not in {"0", "false", "off", "no"}
         return cls(
             bin=bin_path,
             context=context,
@@ -354,8 +352,12 @@ class ContainerManager:
     def container_name(self, actor: str) -> str:
         from pulla.accounts.paths import actor_dirname
 
-        slug = re.sub(r"[^a-zA-Z0-9_.-]", "-", actor_dirname(actor)).strip("-_.") or "acct"
-        return f"pulla-{self._data_tag}-{slug}"[:63]
+        # Preserve account identity for long names and leading/trailing separators.
+        slug = actor_dirname(actor)
+        name = f"pulla-{self._data_tag}-{slug}"
+        if len(name) > 63:
+            return f"pulla-{self._data_tag}-_{hashlib.sha256(slug.encode()).hexdigest()[:32]}"
+        return name
 
     def paths(self, actor: str) -> dict[str, Path]:
         return _paths(self.data_dir, actor)
@@ -364,15 +366,12 @@ class ContainerManager:
     def ineligible(self, request) -> str | None:
         """Why this turn cannot run in the account container (None = it can)."""
         try:
-            from pulla.accounts.paths import account_sessions_dir
-        except ImportError:
-            return "账号文件空间尚未就绪"
-        try:
-            sessions = account_sessions_dir(self.data_dir, request.actor).resolve()
+            from pulla.container.layout import work_mounts
+            roots = work_mounts(self.data_dir, request.actor).values()
             workspace = Path(request.workspace).resolve()
         except (OSError, ValueError) as exc:
             return f"工作目录不可用：{exc}"
-        if workspace.parent != sessions:
+        if not any(workspace.is_relative_to(root) for root in roots):
             return "这个会话的工作目录还在旧布局里，迁到账号目录后才能进云电脑"
         return None
 
@@ -411,7 +410,9 @@ class ContainerManager:
 
         ensure_account(self.data_dir, actor)
         paths = self.paths(actor)
-        for key in ("state", "home", "claude", "bin", "projects", "downloads", "trash", "drive"):
+        for key in ("state", "home", "claude", "bin", "projects", "downloads", "trash", "drive", "browser"):
+            if paths[key].resolve() != paths[key]:
+                raise ContainerError("云电脑挂载目录不能是链接")
             paths[key].mkdir(parents=True, exist_ok=True)
             try:
                 paths[key].chmod(0o700)
@@ -419,15 +420,33 @@ class ContainerManager:
                 pass
         return paths
 
+    def _account_binds(self, paths):
+        from pulla.container import layout
+
+        targets = {
+            layout.ROOT: "drive", layout.SESSIONS: "sessions", CONTAINER_SHARED_DIR: "shared",
+            layout.FILES: "shared", layout.PROJECTS: "projects", layout.DOWNLOADS: "downloads",
+            layout.TRASH: "trash", CONTAINER_HOME_DIR: "home", CONTAINER_CLAUDE_DIR: "claude",
+        }
+        if self.config.mount_browser:
+            targets[CONTAINER_BROWSER_DIR] = "browser"
+        return [f"{_join_host_path(self.host_data_str, paths[key].relative_to(self.data_dir))}:{target}"
+                for target, key in targets.items()]
+
     def _has_virtual_mounts(self, actor: str) -> bool:
+        # Docker retains the requested bind paths here, including Desktop host paths.
+        # Checking just the destinations would accept a different account's disk.
+        import json
+
         result = self._docker(
-            "container", "inspect", "--format", "{{range .Mounts}}{{.Destination}} {{end}}",
-            self.container_name(actor), timeout=10, check=False,
+            "container", "inspect", "--format", "{{json .HostConfig.Binds}}",
+            self.container_name(actor), timeout=10,
         )
-        if result.returncode != 0:
-            return False
-        dests = set((result.stdout or "").split())
-        return {"/pulla", CONTAINER_SESSIONS_DIR, "/pulla/files", "/pulla/projects", "/pulla/.trash", CONTAINER_CLAUDE_DIR}.issubset(dests)
+        try:
+            binds = json.loads(result.stdout) or []
+            return {entry.removesuffix(":rw") for entry in binds} == set(self._account_binds(self.paths(actor)))
+        except (ValueError, AttributeError, TypeError) as exc:
+            raise ContainerError("无法核对云电脑挂载目录") from exc
 
     def ensure(self, actor: str) -> str:
         """Return the name of a running container for this account."""
@@ -460,7 +479,7 @@ class ContainerManager:
                 self.ensure_desktop(actor)
             if name not in self._verified_mounts:
                 from uuid import uuid4
-                marker = self.paths(actor)["claude"] / (".mount-check-" + uuid4().hex)
+                marker = self._prepare_dirs(actor)["claude"] / (".mount-check-" + uuid4().hex)
                 marker.write_text("pulla")
                 try:
                     result = self._docker("exec", name, "test", "-f", f"{CONTAINER_CLAUDE_DIR}/{marker.name}", check=False)
@@ -480,8 +499,6 @@ class ContainerManager:
         default_gid = getattr(os, "getgid", lambda: 1000)()
         uid = int(os.environ.get("PULLA_RUNNER_UID", default_uid))
         gid = int(os.environ.get("PULLA_RUNNER_GID", default_gid))
-        host_paths = {key: _join_host_path(self.host_data_str, val.relative_to(self.data_dir))
-                      for key, val in paths.items() if key != "dirname"}
         args = [
             "run", "-d", "--init",
             "--name", name,
@@ -504,19 +521,8 @@ class ContainerManager:
             "-e", "TZ=Asia/Shanghai",
             "-e", "PULLA_IN_CONTAINER=1",
             *_proxy_env_args(),
-            "-v", f"{host_paths['drive']}:/pulla",
-            "-v", f"{host_paths['sessions']}:{CONTAINER_SESSIONS_DIR}",
-            "-v", f"{host_paths['shared']}:{CONTAINER_SHARED_DIR}",
-            "-v", f"{host_paths['shared']}:/pulla/files",
-            "-v", f"{host_paths['projects']}:/pulla/projects",
-            "-v", f"{host_paths['downloads']}:/pulla/downloads",
-            "-v", f"{host_paths['trash']}:/pulla/.trash",
-            "-v", f"{host_paths['home']}:{CONTAINER_HOME_DIR}",
-            "-v", f"{host_paths['claude']}:{CONTAINER_CLAUDE_DIR}",
+            *(arg for bind in self._account_binds(paths) for arg in ("-v", bind)),
         ]
-        if self.config.mount_browser:
-            paths["browser"].mkdir(parents=True, exist_ok=True)
-            args += ["-v", f"{host_paths['browser']}:{CONTAINER_BROWSER_DIR}"]
         args += [
             "-w", CONTAINER_SESSIONS_DIR,
             self.config.image,
@@ -927,17 +933,18 @@ class ContainerManager:
         fixed = " ".join(f"-e {n}" for n in names)
         supervisor = self._supervisor(paths)
         base = " ".join(shlex.quote(part) for part in self._base())
-        host_sessions = shlex.quote(str(paths["sessions"]))
+        from pulla.container.layout import work_mounts
+        cases = []
+        for target, host in work_mounts(self.data_dir, actor).items():
+            quoted = shlex.quote(str(host))
+            cases.append(f'  {quoted}|{quoted}/*) WORK_DIR="{target}${{PWD#{quoted}}}" ;;')
         script = f"""#!/bin/sh
 # Generated by Pulla DockerRuntime. Holds variable names only, never values.
-EXTRA=$(env | sed -nE 's/^((CLAUDE_CODE|CLAUDE_AGENT)_[A-Za-z0-9_]*)=.*/-e \\1/p' | sort -u | tr '\\n' ' ')
-HOST_SESSIONS={host_sessions}
-WORK_DIR="$PWD"
-case "$WORK_DIR" in
-  "$HOST_SESSIONS"/*) WORK_DIR="{CONTAINER_SESSIONS_DIR}/${{WORK_DIR#"$HOST_SESSIONS"/}}" ;;
-  "$HOST_SESSIONS") WORK_DIR="{CONTAINER_SESSIONS_DIR}" ;;
+case "$PWD" in
+{chr(10).join(cases)}
+  *) echo "Invalid account working directory" >&2; exit 126 ;;
 esac
-exec {base} exec -i -w "$WORK_DIR" {fixed} $EXTRA {shlex.quote(self.container_name(actor))} python3 {supervisor} {CLI_IN_CONTAINER} "$@"
+exec {base} exec -i -w "$WORK_DIR" {fixed} {shlex.quote(self.container_name(actor))} python3 {supervisor} {CLI_IN_CONTAINER} "$@"
 """
         run_id = env.get("PULLA_RUN_ID", "default")
         if not re.fullmatch(r"[a-zA-Z0-9-]+", run_id):
@@ -973,6 +980,8 @@ def sync_transcript(src_cfg: Path, dst_cfg: Path, sdk_session_id: str | None) ->
     for path in projects.glob(f"*/{sdk_session_id}.jsonl"):
         target = Path(dst_cfg) / "projects" / path.parent.name / path.name
         try:
+            if path.resolve() != path or target.resolve() != target:
+                continue
             if target.exists() and target.stat().st_mtime >= path.stat().st_mtime:
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)

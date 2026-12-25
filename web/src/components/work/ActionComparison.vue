@@ -9,8 +9,8 @@ const proposed = computed(() => actionPreviewRows(props.preview.prepared, props.
 const snapshot = computed(() => {
   const rows: { label: string; value: string; detail: boolean }[] = [];
   function add(label: string, value: unknown, depth: number) {
-    if (value == null || label === "receipt_document") return;
-    if (typeof value === "object" && !Array.isArray(value) && depth === 0) {
+    if (value === undefined) return;
+    if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length && depth === 0) {
       for (const [key, nested] of Object.entries(value)) add(label + "." + key, nested, depth + 1);
       return;
     }

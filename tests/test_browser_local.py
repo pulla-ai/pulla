@@ -35,7 +35,7 @@ for line in sys.stdin:
             else:
                 state["started"] = True
                 out = {"started": True, "url": "https://example.com/", "data": "AAAA", "mime": "image/jpeg",
-                       "viewport": {"width": 1280, "height": 720}, "control": state["control"]}
+                       "viewport": {"width": int(p.get("width", 1280)), "height": int(p.get("height", 720))}, "control": state["control"]}
         elif op == "takeover":
             state["control"] = "human"; out = dict(state)
         elif op == "release":
@@ -49,7 +49,7 @@ for line in sys.stdin:
         elif op == "handoff":
             state["control"] = "human"; state["started"] = True; state["reason"] = p.get("reason", ""); out = dict(state)
         elif op == "execute":
-            out = {"output": "ran", "workspace": ws}
+            out = {"output": "ran", "workspace": ws, "aliases": p["_file_policy"].get("aliases", {})}
         else:
             if state["control"] == "human":
                 raise RuntimeError("Browser is controlled by the user.")
@@ -80,7 +80,11 @@ def test_profile_lives_under_account_and_files_in_session(runtime, tmp_path):
 
     assert runtime._workers["alice"].state_dir == account_browser_dir(tmp_path / "data", "alice")
     assert runtime.status("alice")["started"] is True
-    assert bound.call("BrowserExecute", {"code": "1"})["output"] == "ran"
+    executed = bound.call("BrowserExecute", {"code": "1"})
+    assert executed["output"] == "ran"
+    aliases = executed["aliases"]
+    assert aliases["/pulla/shared"] == aliases["/pulla/files"]
+    assert list(aliases).index("/pulla/shared") < list(aliases).index("/pulla")
     # Another account never shares the worker / profile.
     bind_browser(runtime, actor="bob", workspace=tmp_path / "b").call("Browser", {"action": "status"})
     assert runtime._workers["bob"].state_dir != runtime._workers["alice"].state_dir
@@ -136,6 +140,8 @@ def test_pane_routes_are_per_account(runtime, tmp_path):
     assert alice.post("/api/browser/takeover").json()["control"] == "human"
     frame = alice.get("/api/browser/preview").json()
     assert frame["started"] is True and frame["data"]
+    resized = alice.get("/api/browser/preview?width=540&height=630").json()
+    assert resized["viewport"] == {"width": 540, "height": 630}
     assert alice.post("/api/browser/input", json={"kind": "press", "key": "Enter"}).json()["ok"] is True
     assert alice.post("/api/browser/input", json={"kind": "shell"}).status_code == 400
     # Bob's browser is untouched and he cannot type into Alice's.
@@ -168,9 +174,19 @@ def test_private_hosts_are_refused(host):
         net._host_allowed(host)
 
 
-def test_public_and_fake_ip_hosts_pass():
+def test_public_and_fake_ip_hosts_pass(monkeypatch):
     net._host_allowed("93.184.216.34")
-    net._host_allowed("198.18.0.12")  # Clash fake-ip
+    with pytest.raises(NetError):
+        net._host_allowed("198.18.0.12")
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("198.18.0.12", 80))])
+    net._host_allowed("www.example.com")
+
+
+def test_direct_fetch_rechecks_changed_dns_before_connecting(monkeypatch):
+    answers = iter(["93.184.216.34", "127.0.0.1"])
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", (next(answers), 80))])
+    with pytest.raises(NetError, match="内网"):
+        Http(getproxies=lambda: {}).get("http://public.example/")
 
 
 class _Response:
@@ -292,7 +308,8 @@ def test_sdk_tool_result_carries_screenshot(tmp_path):
 
     png = tmp_path / "s.png"
     png.write_bytes(b"\x89PNG\r\n\x1a\n")
-    result = _as_result({"path": str(png), "mime": "image/png"})
+    assert len(_as_result({"path": str(png), "mime": "image/png"})["content"]) == 1
+    result = _as_result({"path": str(png), "mime": "image/png"}, workspace=png.parent)
     assert result["content"][1]["type"] == "image"
     assert json.loads(result["content"][0]["text"])["mime"] == "image/png"
 
@@ -300,7 +317,11 @@ def test_sdk_tool_result_carries_screenshot(tmp_path):
 def test_sdk_tool_failure_is_not_reported_as_success():
     from pulla.sdkhost.tools import _as_result
 
-    result = _as_result({"error": "page.goto: Timeout 30000ms exceeded", "state": {"started": True}})
+    from pulla.execution import ToolFailure
+
+    data = {"error": "page.goto: Timeout 30000ms exceeded", "state": {"started": True}}
+    assert not _as_result(data).get("is_error")
+    result = _as_result(ToolFailure(data))
     assert result["is_error"] is True
     assert json.loads(result["content"][0]["text"])["state"]["started"] is True
     assert not _as_result({"text": "a log containing the word error"}).get("is_error", False)
@@ -312,7 +333,8 @@ def test_browser_error_survives_the_real_sdk_mcp_adapter():
     from pulla.sdkhost.tools import build_mcp_servers
     from pulla.harness.runtime import InProcessTool
 
-    server = build_mcp_servers([InProcessTool('Browser', 'test', {'type': 'object', 'properties': {}}, lambda args: {'error': 'page timeout'})])['pulla']['instance']
+    from pulla.execution import ToolFailure
+    server = build_mcp_servers([InProcessTool('Browser', 'test', {'type': 'object', 'properties': {}}, lambda args: ToolFailure(error='page timeout'))])['pulla']['instance']
     async def run():
         params = types.CallToolRequestParams(name='Browser', arguments={})
         if hasattr(server, '_request_handlers'):  # MCP 2.x

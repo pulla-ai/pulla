@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from receipt_support import adopt
 import io
+import os
 import zipfile
 
 import pytest
@@ -56,6 +58,62 @@ def test_local_readyz_without_docker(tmp_path, monkeypatch):
     assert body["checks"]["database"] == "ok"
     assert body["checks"]["sdk"] == "ok"
     assert "docker" not in body["checks"]
+    assert body["checks"]["sandbox"] == "ok"
+
+
+def test_preparing_git_is_temporary_for_an_existing_browser(tmp_path, monkeypatch):
+    from pulla.browser import local
+    from pulla.container import local_sandbox
+
+    monkeypatch.setattr(local_sandbox, "_preparing", True)
+    monkeypatch.setattr(local_sandbox, "_probe_failure", lambda _: "")
+    monkeypatch.setattr(local, "probe", lambda _: dict(node="node", chrome="chrome", playwright="pw", missing=[]))
+    browser = default_browser(tmp_path, environ={"PULLA_RUNTIME": "local"})
+    assert local_sandbox.sandbox_status()[0] == "preparing"
+    assert not browser.available() and "Git Bash" in browser.status()["reason"]
+    monkeypatch.setattr(local_sandbox, "_preparing", False)
+    assert browser.available()
+
+
+def test_sandbox_failure_keeps_service_available_but_stops_execution(tmp_path, monkeypatch):
+    from pulla.container import local_sandbox
+    from pulla.harness.runtime import ModelCredential, TurnController, TurnRequest
+    from pulla.sdkhost.runtime import SdkRuntime
+
+    def unavailable():
+        raise RuntimeError("账号沙箱不可用")
+
+    monkeypatch.setattr(local_sandbox, "validate_local_sandbox", unavailable)
+    monkeypatch.setenv("PULLA_RUNTIME", "local")
+    app = create_app(tmp_path, manage_runtime=True)
+    with TestClient(app) as client:
+        # 0.2.12's upgrade command waits for this exact HTTP response.
+        response = client.get("/readyz")
+        assert response.status_code == 200 and response.json()["status"] == "ok"
+        assert response.json()["checks"]["sandbox"] == "unavailable"
+        assert client.post("/api/auth/setup", json={"name": "first", "password": "local-test-password"}).status_code == 201
+        assert client.get("/api/works").status_code == 200
+        assert client.get("/api/ledger").status_code == 200
+        info = client.get("/api/runtime/container").json()
+        assert not info["enabled"] and info["local"]["state"] == "unavailable"
+        assert "账号沙箱不可用" in info["enable_hint"]
+        assert not client.get("/api/runtime/python").json()["available"]
+        blocked = client.post("/api/runtime/python/install", json={"packages": ["pillow"]})
+        assert blocked.status_code == 409 and "账号沙箱不可用" in blocked.json()["error"]
+        assert client.get("/readyz?deep=1").status_code == 503
+
+    from pulla.browser.local import LocalBrowser
+    browser = LocalBrowser(tmp_path, node="node")
+    assert not browser.available() and browser.status()["reason"] == "账号沙箱不可用"
+    with pytest.raises(RuntimeError, match="账号沙箱不可用"):
+        local_sandbox.sandbox_command(["test"], writable=[tmp_path])
+    runtime = SdkRuntime(credential=ModelCredential(), client_factory=lambda *_: pytest.fail("started SDK"))
+    events = []
+    req = TurnRequest("session", "first", "hello", tmp_path, "chat", "", data_root=tmp_path,
+                      permission_level="full_auto")
+    result = runtime.run(req, TurnController(emit=events.append))
+    assert result["error_code"] == "sandbox"
+    assert [event.type for event in events] == ["error"]
 
 
 def test_local_container_files_full_lifecycle(tmp_path):
@@ -184,7 +242,7 @@ def test_local_browser_graceful_degradation_and_windows_paths(tmp_path):
     assert any("msedge.exe" in p for p in win_cands)
 
 
-def test_python_isolated_runs_on_host_in_local_mode_with_rpc_and_opt_out(tmp_path, monkeypatch):
+def test_python_isolated_runs_in_local_sandbox_with_rpc_and_opt_out(tmp_path, monkeypatch):
     import hashlib
     import hmac
     from pulla.work.sealed_runner import host_python_isolated_allowed
@@ -291,10 +349,42 @@ def test_instance_lock_roundtrip(tmp_path):
 
 def test_local_env_validates_package_specs(tmp_path):
     with pytest.raises(ValueError):
-        local_env.install_python_packages(tmp_path, ["--index-url=http://evil.invalid"])
-    for core_pkg in ("pulla", "pulla==0.0.1", "starlette>=0.1", "cryptography", "claude-agent-sdk", "uvicorn"):
-        with pytest.raises(ValueError, match="核心依赖"):
-            local_env.install_python_packages(tmp_path, [core_pkg])
+        local_env.install_python_packages(tmp_path, ["--index-url=http://evil.invalid"], "alice")
+    with pytest.raises(ValueError, match="缺少账号"):
+        local_env.install_python_packages(tmp_path, ["httpx"], "")
+
+
+@pytest.mark.parametrize("installer", ["uv", None])
+def test_local_env_allows_a_different_version_in_the_account_only(tmp_path, monkeypatch, installer):
+    root = local_env.package_dir(tmp_path, "alice")
+    monkeypatch.setattr(local_env, "sandbox_status", lambda: ("ok", ""))
+    monkeypatch.setattr(local_env.shutil, "which", lambda cmd: installer)
+
+    from contextlib import nullcontext
+    monkeypatch.setattr(local_env, "outlet", lambda env: nullcontext("proxy"))
+
+    def sandbox(cmd, **policy):
+        assert policy["writable"][0] == root and policy["outlet"] == "proxy"
+        assert "--only-binary" not in cmd
+        return ["sandbox", *cmd]
+
+    monkeypatch.setattr(local_env, "sandbox_command", sandbox)
+
+    def install(cmd, **kwargs):
+        assert cmd[0] == "sandbox" and cmd[-3:] == ["--target", str(root), "httpx==0.1"]
+        assert kwargs["env"]["HOME"] == kwargs["cwd"]
+        info = root / "httpx-0.1.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text("Name: httpx\nVersion: 0.1\n")
+        return local_env.subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(local_env.subprocess, "run", install)
+    result = local_env.install_python_packages(tmp_path, ["httpx==0.1"], "alice")
+    assert [p for p in result["packages"] if p["name"] == "httpx"] == [
+        {"name": "httpx", "version": "0.1", "user": True}
+    ]
+    assert local_env.python_packages(tmp_path, "bob")["user_count"] == 0
+    assert str(root) not in local_env.sys.path
 
 
 def test_local_readyz_and_startup_require_bundled_cli(tmp_path, monkeypatch):
@@ -374,7 +464,7 @@ def test_starter_packs_seed_two_5_step_templates(tmp_path, monkeypatch):
         approved_goal="post_close",
     )
     oid = opened["order_id"]
-    snap = work.capture("admin", "finance_reconciliation", oid, "source_snapshot")
+    snap = adopt(work, "admin", work.capture("admin", "finance_reconciliation", oid, "source_snapshot"))
     assert snap["steps"][0]["state"] == "done"
 
     work.put(
@@ -401,7 +491,7 @@ def test_starter_packs_seed_two_5_step_templates(tmp_path, monkeypatch):
     rev = work.read("admin", "finance_reconciliation", oid)["revision"]
     work.confirm("admin", "finance_reconciliation", oid, "close_report", rev)
     prep = work.prepare_action("admin", "finance_reconciliation", oid, "post_close", {"summary": "2026-12 试算平衡"})
-    done = work.submit_action("admin", "finance_reconciliation", oid, "post_close", token=prep["token"], user_confirmed=True)
+    done = adopt(work, "admin", work.submit_action("admin", "finance_reconciliation", oid, "post_close", token=prep["token"], user_confirmed=True))
     assert done["goal_met"] is True
 
     # Next month's capture automatically picks up 2026-12 as previous closed baseline!
@@ -412,7 +502,55 @@ def test_starter_packs_seed_two_5_step_templates(tmp_path, monkeypatch):
         {"period": "2027-01", "entity": "总部", "need_close_voucher": True, "goal": "post_close"},
         approved_goal="post_close",
     )
-    next_view = work.capture("admin", "finance_reconciliation", next_open["order_id"], "source_snapshot")
+    next_view = adopt(work, "admin", work.capture("admin", "finance_reconciliation", next_open["order_id"], "source_snapshot"))
     snap_data = next_view["steps"][0]["evidence"]
-    assert snap_data["is_first_period"] is False
+    assert "is_first_period" not in snap_data
     assert snap_data["previous_closes"][0]["period"] == "2026-12"
+
+
+def test_sandboxed_sdist_build(tmp_path, monkeypatch):
+    """A real offline PEP 517 build, without trusting the host's pip configuration."""
+    import shutil
+    import tarfile
+    from pathlib import Path
+
+    if not shutil.which("uv") or local_env.sandbox_status()[0] != "ok":
+        pytest.skip("needs uv and a working native sandbox")
+    hidden = tmp_path / "host-secret"
+    hidden.write_text("host-only")
+    source = tmp_path / "samplepulla-1.0"
+    source.mkdir()
+    (source / "pyproject.toml").write_text(
+        '[build-system]\nrequires=[]\nbuild-backend="backend"\nbackend-path=["."]\n')
+    (source / "backend.py").write_text(f"""
+from pathlib import Path
+import zipfile, os
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    assert 'HOST_ONLY_PROBE' not in os.environ
+    try:
+        Path({str(hidden)!r}).read_bytes()
+    except OSError:
+        pass
+    else:
+        raise AssertionError('source build read private host data')
+    name = 'samplepulla-1.0-py3-none-any.whl'
+    with zipfile.ZipFile(Path(wheel_directory) / name, 'w') as z:
+        z.writestr('samplepulla.py', 'sample = 123')
+        info = 'samplepulla-1.0.dist-info/'
+        z.writestr(info+'METADATA', 'Metadata-Version: 2.1\\nName: samplepulla\\nVersion: 1.0\\n')
+        z.writestr(info+'WHEEL', 'Wheel-Version: 1.0\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')
+        z.writestr(info+'RECORD', 'samplepulla.py,,\\n')
+    return name
+""")
+    monkeypatch.setenv("HOST_ONLY_PROBE", "not-a-build-input")
+    env = local_env.tool_env
+
+    def offline(work):
+        with tarfile.open(Path(work) / "samplepulla-1.0.tar.gz", "w:gz") as archive:
+            archive.add(source, arcname=source.name)
+        return {**env(work), "UV_OFFLINE": "1", "UV_FIND_LINKS": work}
+
+    monkeypatch.setattr(local_env, "tool_env", offline)
+    local_env.install_python_packages(tmp_path, ["samplepulla==1.0"], "alice")
+    assert (local_env.package_dir(tmp_path, "alice") / "samplepulla.py").is_file()
+    assert not (local_env.package_dir(tmp_path, "bob") / "samplepulla.py").exists()

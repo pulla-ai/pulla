@@ -61,9 +61,9 @@ class RegistryAction:
 
     def execute(self, doc, prepared, request):
         self.receipts.append(request)
-        return ActionResult(
-            "pending" if self.delayed else "done", request, {"receipt": request}
-        )
+        if self.delayed:
+            return ActionResult("pending", request)
+        return ActionResult("received", request, {"receipt": request})
 
     def reconcile(self, doc, request):
         return ActionResult("done", request, {"receipt": request})
@@ -597,6 +597,11 @@ def test_physical_files_single_dispatch_reconciliation_and_archive(site, delayed
             s.tool(pat, "app_confirm_action", resolve, key=key)
         else:
             s.tool(pat, "reconcile_action", check)
+    if delayed != "manual":
+        view = s.tool(pat, "get_order", ref)
+        assert not view["goal_met"]
+        record = next(row for row in view["steps"] if row["id"] == "record")
+        s.tool(pat, "submit_step", {**ref, "step": "record", "receipt_ids": [record["receipts"][0]["receipt_id"]]})
     assert (
         s.tool(pat, "search_archive", {**ref, "filename": "brief.md"})["file"][
             "content_text"
@@ -871,7 +876,7 @@ def test_connector_migration_owner_credentials_and_one_click_dispatch(site, exte
     detail = s.tool(connector_pat, "connector_manage", {"op": "save", "connector_slug": "kingdee", "capability": cap})
     trial = {"op": "test", "connector_id": cid, "name": "kingdee.record", "preview_digest": detail["capabilities"][0]["preview_digest"]}
     checked = s.tool(connector_pat, "app_admin_action", trial)
-    assert "tester-identity" not in str(checked) and "literal-option" not in str(checked)
+    assert "tester-identity" in str(checked["trial"]["result"]) and "literal-option" not in str(checked)
     assert calls[-1] == ("/test/record?api_key=shared-test", {"application": "shared-test"}, "tester-identity")
     assert me("editor", "delete", "/" + cid + "?environment=test").json()["credentials"]["test"]["keys"] == []
     assert "系统凭证" in s.tool(connector_pat, "app_admin_action", {**trial, "preview_digest": checked["capabilities"][0]["preview_digest"]}, error=True)
@@ -919,7 +924,7 @@ def test_connector_migration_owner_credentials_and_one_click_dispatch(site, exte
         else:
             finished = s.tool(pat, "app_confirm_action", args)
         assert calls[-1] == ("/prod/record?api_key=shared-prod", {"application": "shared-prod"}, actor + "-identity")
-        assert actor + "-identity" not in str(finished)
+        assert finished["receipt"]["raw_body"]["auth"] == actor + "-identity" and not finished["goal_met"]
         s.tool(pat, "app_confirm_action", args, error=True)
         assert len(calls) == count + 1
     assert me("staff", "delete", "/" + cid + "?environment=prod").json()["credentials"]["prod"]["keys"] == []
@@ -954,7 +959,8 @@ def test_private_mcp_source_discovery_and_sealed_execution(site, external):
     saved = manage("save", connector_id=cid, capability=cap)
     result = s.tool(pat, "app_admin_action", {"op": "test", "connector_id": cid, "name": "accounts.inspect",
                     "preview_digest": saved["capabilities"][0]["preview_digest"]})
-    assert result["trial"]["result"]["doc"] == "ok" and "source-identity" not in str(result)
+    assert result["trial"]["result"]["structuredContent"]["doc"] == "ok"
+    assert "source-identity" in str(result["trial"]["result"])
     assert calls[-1][1]["method"] == "tools/call" and calls[-1][2] == "source-identity"
 
 
@@ -1192,6 +1198,13 @@ def test_mcp_delivery_receipt_and_delivery_states(site):
         "reconcile_action",
         {**ref, "step": "record", "request_id": frozen["frozen"]["request"]},
     )
+    assert not done["goal_met"] and done["receipt"]["kind"] == "action"
+    original = done["receipt"]
+    file = next(f for f in original["files"] if f["sha256"] == original["sha256"])
+    retrieved = s.tool(pat, "get_order", {**ref, "filename": file["filename"], "sha256": file["sha256"], "offset": 0})
+    assert retrieved["file"]["sha256"] == original["sha256"]
+    assert not retrieved["goal_met"]
+    done = s.tool(pat, "submit_step", {**ref, "step": "record", "receipt_ids": [done["receipt"]["receipt_id"]]})
     assert done["delivery_state"] == "archived" and done["goal_met"]
 
 

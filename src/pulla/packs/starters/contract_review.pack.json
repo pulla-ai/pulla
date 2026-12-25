@@ -38,7 +38,7 @@
     {
       "id": "vendor_profile",
       "label": "供应商档案",
-      "description": "自动检索企业台账中该合作方的历史立项与合作记录，生成风控关注基线（后续可替换为 SRM/CRM 连接器）。",
+      "description": "读取合作方最近八条本地立项记录。结合合同核对付款、质保金、知识产权、违约和保密条款。",
       "kind": "capture",
       "handler": "starters.contract.read_vendor_profile",
       "tool": "ReadVendorProfile",

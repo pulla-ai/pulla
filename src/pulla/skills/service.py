@@ -628,16 +628,9 @@ class SkillService:
         """Copy resolved account skills into a read-only session folder. Drafts are left in place."""
         effective = self.resolve_all(actor, workspace=workspace, counts=True)
         root = workspace.root / ".pulla" / "skills"
-        if root.exists():
-            for child in root.iterdir():
-                if child.is_dir():
-                    skill = child / "SKILL.md"
-                    if skill.exists():
-                        try:
-                            os.chmod(skill, 0o644)
-                        except OSError:
-                            pass
-                    # drop stale copies that are no longer in the account list
+        if root.resolve() != root:
+            raise ValueError("不能通过链接写入技能副本")
+        # rmtree unlinks directory entries without chmod on user-controlled targets.
         import shutil
 
         if root.exists():

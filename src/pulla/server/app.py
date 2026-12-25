@@ -459,6 +459,9 @@ def create_app(
                         for row in db.execute("SELECT DISTINCT actor FROM chat_session"):
                             manager.touch(row[0])
                     manager._start_reaper()
+                else:
+                    from pulla.container.local_sandbox import prepare_local_sandbox
+                    await run_in_threadpool(prepare_local_sandbox, data_dir)
                 harness.sessions.store.recover_running()
                 harness.start_scheduler()
             yield

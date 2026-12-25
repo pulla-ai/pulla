@@ -52,7 +52,7 @@ BROWSER_TOOLS = (
                 "timeout_s": {"type": "number", "minimum": 1, "maximum": 900},
                 "params": {
                     "type": "object",
-                    "description": "按 action 传 url, new_tab, tab, scope, frame, ref, kind, value, role/name, selector, actions[], key, wait_for, observe, reason 等。",
+                    "description": "按 action 传 url, new_tab, tab, scope, frame, ref, kind, value, role/name（默认精确，明确传 exact=false 可模糊查找）, selector, actions[], key, wait_for, observe, reason 等。",
                 },
             },
             "required": ["action"],

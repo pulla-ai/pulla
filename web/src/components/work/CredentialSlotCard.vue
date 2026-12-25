@@ -6,7 +6,7 @@ import type { WorkCard } from "../../workApi";
 
 const props = defineProps<{ card: WorkCard; sessionId: string }>();
 const emit = defineEmits<{
-  saved: [info: { slot: string; environment: string; keys: string[] }];
+  saved: [info: { slot: string; environment: string; keys: string[]; retest?: string[]; changed_keys?: string[] }];
   dismiss: [];
 }>();
 
@@ -17,8 +17,9 @@ const busy = ref(false);
 const error = ref("");
 
 watch(
-  () => props.card,
-  (c) => {
+  () => props.card.id,
+  () => {
+    const c = props.card;
     const next: Record<string, string> = {};
     for (const k of c.keys || ["token"]) next[k] = "";
     values.value = next;
@@ -32,7 +33,7 @@ watch(
 async function submit() {
   const env = props.card.environment === "prod" ? "prod" : "test";
   const slot = String(props.card.slot || "").trim();
-  if (!slot) return;
+  if (!slot || busy.value) return;
   const payload: Record<string, string> = {};
   for (const [k, v] of Object.entries(values.value)) {
     if (v.trim()) payload[k] = v.trim();
@@ -47,14 +48,14 @@ async function submit() {
   busy.value = true;
   error.value = "";
   try {
-    const res = await request<{ environment: string; name: string; keys: string[] }>(
+    const res = await request<{ environment: string; name: string; keys: string[]; retest?: string[]; changed_keys?: string[] }>(
       `/api/work/credentials/${env}/${encodeURIComponent(slot)}?session_id=${encodeURIComponent(props.sessionId)}`,
       { method: "PUT", body: JSON.stringify(payload) },
     );
     values.value = {};
     extraKey.value = "";
     extraVal.value = "";
-    emit("saved", { slot: res.name, environment: res.environment, keys: res.keys });
+    emit("saved", { ...res, slot: res.name });
   } catch (e) {
     error.value = e instanceof Error ? e.message : t("work.operationFailed");
   } finally {
@@ -69,7 +70,7 @@ async function dismiss() {
   try {
     await request(`/api/work/open/cancel`, {
       method: "POST",
-      body: JSON.stringify({ session_id: props.sessionId }),
+      body: JSON.stringify({ session_id: props.sessionId, card_id: props.card.id }),
     });
     emit("dismiss");
   } catch (e) {
@@ -88,6 +89,7 @@ async function dismiss() {
         <span class="pill" :class="card.environment === 'prod' ? 'published' : 'draft'" style="margin-left: 8px">
           {{ card.environment === "prod" ? t("work.cred.envProd") : t("work.cred.envTest") }} · {{ card.slot }}
         </span>
+        <small class="muted">{{ t(busy ? "work.cred.pending" : card.configured_keys?.length ? "work.cred.configured" : "work.cred.missing") }}</small>
       </div>
       <button type="button" class="btn ghost compact" :disabled="busy" @click="dismiss">{{ t("work.cred.dismiss") }}</button>
     </header>

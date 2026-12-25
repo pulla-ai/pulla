@@ -14,12 +14,10 @@ const facts = computed(() => {
   const parts: string[] = [];
   const unknown = t("work.time.unknown");
   if (props.snapshot || v.captured_at || (v.kind === "capture" && v.provenance === "system_issued")) {
-    parts.push(t("work.time.version") + " " + (v.snapshot_version ?? unknown),
-      t("work.time.capture") + " " + (v.captured_at ? time(v.captured_at) : unknown));
+    parts.push(t("work.time.capture") + " " + (v.captured_at ? time(v.captured_at) : unknown));
   }
   if (v.sent_at) parts.push(t("work.time.sent") + " " + time(v.sent_at));
-  if (v.executed_at || (v.kind === "action" && v.provenance === "system_issued"))
-    parts.push(t("work.time.executed") + " " + (v.executed_at ? time(v.executed_at) : unknown));
+  if (v.executed_at) parts.push(t("work.time.executed") + " " + time(v.executed_at));
   if (v.reconciled_at) parts.push(t("work.time.check") + " " + time(v.reconciled_at));
   if (v.recorded_at && v.recorded_at !== v.captured_at)
     parts.push(t("work.time.recorded") + " " + time(v.recorded_at));

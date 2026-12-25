@@ -139,6 +139,30 @@ ensure_uv() {
   fi
 }
 
+# Prefer the distribution AppArmor profile. The harness also bundles bwrap.
+ensure_linux_bash() (
+  [ -x /bin/bash ] && [ -x /usr/bin/bwrap ] && return 0
+  [ "$(id -u)" = 0 ] || { [ -x /bin/bash ]; return; }
+  umask 022
+  install_system_package() {
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get install -y --no-install-recommends "$1"
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y "$1"
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y "$1"
+    elif command -v zypper >/dev/null 2>&1; then
+      zypper --non-interactive install "$1"
+    elif command -v pacman >/dev/null 2>&1; then
+      pacman -S --needed --noconfirm "$1"
+    fi
+  }
+  if command -v apt-get >/dev/null 2>&1; then apt-get update || :; fi
+  [ -x /bin/bash ] || install_system_package bash || :
+  [ -x /usr/bin/bwrap ] || install_system_package bubblewrap || :
+  [ -x /bin/bash ]
+) </dev/null
+
 check_local_platform_support() {
   case "$host_os" in
     Darwin)
@@ -164,6 +188,7 @@ check_local_platform_support() {
         echo "Please use Docker mode instead: sh install.sh --docker" >&2
         exit 1
       fi
+      ensure_linux_bash || echo "Bash is unavailable. Local agent execution requires /bin/bash." >&2
       ;;
   esac
 }

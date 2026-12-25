@@ -9,6 +9,7 @@ import { post, routeLabel, type CatalogueItem, type WorkCard, type OpeningInput 
 
 const props = defineProps<{
   draftPreview?: {template: CatalogueItem; url: string; revision: number};
+  running?: boolean;
   sid: string; batch?: boolean; card?: WorkCard | null; initialKind?: string; launch?: boolean; parentId?: string;
   parentKind?: string; ensureSession?: () => Promise<string>; modelConfigured?: boolean;
 }>();
@@ -141,7 +142,7 @@ async function saveEdits() {
 defineExpose({saveEdits});
 
 async function act(action: "open" | "cancel") {
-  if (props.draftPreview || busy.value || (action === "open" && !ready.value)) return;
+  if (props.draftPreview || busy.value || props.running || (action === "open" && !ready.value)) return;
   busy.value = true;
   error.value = "";
   try {
@@ -227,6 +228,10 @@ async function act(action: "open" | "cancel") {
 
     <p v-if="optionsLoading" class="muted" role="status">{{ t("work.opening.updatingSteps") }}</p>
     <section v-if="preview" class="opening-preview" :aria-busy="optionsLoading">
+      <p v-for="issue in preview.runtime_readiness" :key="issue.code + issue.system" class="notice-bar" role="status">
+        {{ t(issue.code === 'prod_address' ? 'studio.board.missingAddress' : 'studio.board.missingCredentials',
+          { name: issue.system, count: issue.count }) }}
+      </p>
       <div class="form-grid-2">
         <label class="field">
           {{ t("work.opening.routeLabel") }}
@@ -285,8 +290,8 @@ async function act(action: "open" | "cancel") {
       <button class="btn ghost" type="button" @click="act('cancel')">
         {{ batch ? t("work.dismissOne") : launch ? t("work.opening.cancelEphemeral") : card?.type === "opening" ? t("work.opening.cancelInChat") : t("work.cancel") }}
       </button>
-      <button class="btn primary" type="submit" :disabled="busy || !ready">
-        {{ busy ? t("work.opening.opening") : t("work.opening.confirmOpen") }}
+      <button class="btn primary" type="submit" :disabled="busy || running || !ready" :aria-busy="busy || running">
+        {{ running ? t("work.opening.assistantBusy") : busy ? t("work.opening.opening") : t("work.opening.confirmOpen") }}
       </button>
     </div>
   </form>

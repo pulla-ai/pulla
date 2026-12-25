@@ -48,6 +48,10 @@ class EngineSurface:
                 data=delivery.data,
                 files=delivery.files,
                 uploads=delivery.uploads,
+                receipt_ids=delivery.receipt_ids,
+                confirm_stale_receipt=delivery.confirm_stale_receipt, stale_receipt_note=delivery.stale_receipt_note,
+                confirm_modified_receipt=delivery.confirm_modified_receipt,
+                modification_note=delivery.modification_note, keep_open=delivery.keep_open,
                 revision=delivery.revision,
                 create_only=delivery.revision is None,
             )

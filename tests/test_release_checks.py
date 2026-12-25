@@ -1,3 +1,4 @@
+from receipt_support import adopt
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -50,7 +51,7 @@ def test_onboarding_real_files_and_receipt(tmp_path, backend, monkeypatch):
     assert amended["steps"][1]["state"] == "todo"
 
     exp_order = work.open("first", EXPENSE, TITLES[EXPENSE], {"route": "standard", "goal": "standard"}, approved_goal="standard")
-    work.capture("first", EXPENSE, exp_order["order_id"], "balance")
+    adopt(work, "first", work.capture("first", EXPENSE, exp_order["order_id"], "balance"))
     prepared = work.prepare_action("first", EXPENSE, exp_order["order_id"], "book", {})
 
     def confirm():
@@ -62,7 +63,7 @@ def test_onboarding_real_files_and_receipt(tmp_path, backend, monkeypatch):
 
     with ThreadPoolExecutor(max_workers=2) as tp:
         assert sorted(tp.map(lambda _: confirm(), range(2))) == [200, 409]
-    done_exp = work.read("first", EXPENSE, exp_order["order_id"])
+    done_exp = adopt(work, "first", work.read("first", EXPENSE, exp_order["order_id"]))
     assert done_exp["goal_met"]
     assert "DEMO-" in json.dumps(done_exp["steps"][-1]["evidence"])
     with app.state.work.store(EXPENSE).tx(False) as db:

@@ -149,7 +149,9 @@ export async function request<T>(path: string, init: RequestInit = {}, attempt =
         ? msg("服务正在启动或重连中，请稍候片刻再试", "Service is starting or reconnecting; please try again shortly")
         : msg(`请求失败（${response.status}）`, `Request failed (${response.status})`);
       const error = new Error((data as { error?: string }).error || fallback);
-      Object.assign(error, { status: response.status, code: data.code, request_preview: data.request_preview, debug_logs: data.debug_logs, traceback: data.traceback });
+      Object.assign(error, { status: response.status, code: data.code ?? data.detail?.code, request_id: data.request_id,
+        expected_schema_keys: data.expected_schema_keys, actual_sent_keys: data.actual_sent_keys,
+        request_preview: data.request_preview, debug_logs: data.debug_logs, traceback: data.traceback });
       if (response.status >= 500) {
         const reqId = response.headers.get("X-Request-ID") || msg("未知", "unknown");
         error.message += msg(`（请求编号：${reqId}）`, ` (Request ID: ${reqId})`);
@@ -318,7 +320,7 @@ export const api = {
     const suffix = params.toString() ? `?${params}` : "";
     return request<{ sessions: ChatSessionSummary[] }>(`/api/sessions${suffix}`);
   },
-  setSessionFlags: (id: string, flags: { pinned?: boolean; archived?: boolean; builder_sandbox?: boolean }) =>
+  setSessionFlags: (id: string, flags: { pinned?: boolean; builder_sandbox?: boolean }) =>
     request<ChatSessionDetail>(`/api/sessions/${id}`, { method: "PATCH", body: JSON.stringify(flags) }),
   rewindSession: (id: string, seq: number) =>
     request<ChatSessionDetail>(`/api/sessions/${id}/rewind`, { method: "POST", body: JSON.stringify({ seq }) }),
@@ -515,8 +517,15 @@ export const api = {
   saveModel: (payload: { api_key?: string; model?: string; base_url?: string }) =>
     request<ModelSettings>("/api/settings/model", { method: "PUT", body: JSON.stringify(payload) }),
   browserStatus: () => request<BrowserStatus>("/api/browser/status"),
-  browserPreview: (start = false, tab = "") =>
-    request<BrowserFrame>(`/api/browser/preview?start=${start ? 1 : 0}${tab ? `&tab=${encodeURIComponent(tab)}` : ""}`),
+  browserPreview: (start = false, tab = "", size?: { width: number; height: number }) => {
+    const query = new URLSearchParams({ start: start ? "1" : "0" });
+    if (tab) query.set("tab", tab);
+    if (size) {
+      query.set("width", String(size.width));
+      query.set("height", String(size.height));
+    }
+    return request<BrowserFrame>("/api/browser/preview?" + query);
+  },
   browserViewTicket: (start = false) =>
     request<{ ticket: string }>("/api/browser/view-ticket", {
       method: "POST",
@@ -569,6 +578,7 @@ export function formatTime(iso?: string | null, timeZone = getTimezone(), withSe
       hour: "2-digit",
       minute: "2-digit",
       second: withSeconds ? "2-digit" : undefined,
+      timeZoneName: "shortOffset",
       hour12: false,
     }).format(date);
   } catch {
@@ -580,6 +590,7 @@ export function formatTime(iso?: string | null, timeZone = getTimezone(), withSe
       hour: "2-digit",
       minute: "2-digit",
       second: withSeconds ? "2-digit" : undefined,
+      timeZoneName: "shortOffset",
       hour12: false,
     }).format(date);
   }
@@ -606,6 +617,8 @@ export type TemplateSummary = {
   domain?: string;
   route_count?: number;
   order_count?: number;
+  archived_count?: number;
+  active_count?: number;
   lamps?: TemplateLampPreview[];
   created_at: string;
   updated_at: string;
@@ -695,7 +708,6 @@ export type ChatSessionSummary = {
   work_kind?: string | null;
   connector_id?: string | null;
   pinned?: boolean;
-  archived?: boolean;
   match?: string;
   source?: string;
   title_locked?: boolean;
@@ -751,6 +763,13 @@ export type SkillOrigin = {
 };
 
 export type WorkSummary = {
+  external_write_count?: number;
+  external_receipt_count?: number;
+  external_unadopted_count?: number;
+  last_external_write?: string;
+  last_external_write_at?: string;
+  external_attempted?: boolean;
+  goal_met?: boolean;
   id?: string;
   order_id?: string;
   kind: string;
@@ -805,6 +824,9 @@ export type TurnProgress = {
 };
 
 export type TurnInterruptSummary = {
+  test_write_count?: number;
+  turn_test_attempts?: number;
+  test_unconfirmed?: number;
   status: string;
   last_action?: string;
   started_at?: string;
