@@ -178,6 +178,8 @@ def _sandbox_command(argv, *, writable, read=(), network=False, allow_lan=False,
 @lru_cache(maxsize=1)
 def _probe_failure(data_dir):
     """Cache both outcomes. Readiness requests must never repeatedly spawn shells."""
+    detail = {"linux": "Bash 和用户命名空间，优先安装发行版 bubblewrap（Ubuntu/Debian 可运行 sudo apt-get install -y bubblewrap）", "darwin": "sandbox-exec",
+              "win32": "AppContainer 和 Git Bash"}.get(sys.platform, "系统支持")
     try:
         # Test the real storage location, including its inherited permissions.
         # A check in /tmp would miss data placed inside a shared software tree.
@@ -189,7 +191,7 @@ def _probe_failure(data_dir):
             # to exist so the test cannot create a harmless lookalike file there.
             private = base / "sibling" / "private"
             private.parent.mkdir()
-            private.write_text("private")
+            private.write_text("private", encoding="utf-8")
             env = tool_env(root)
             from pulla.container.software import software_paths
             read = software_paths(env)
@@ -202,16 +204,21 @@ def _probe_failure(data_dir):
                 probe += ' && "$1" -I -S -c "pass"'
             cmd = _sandbox_command([shell, "--noprofile", "--norc", "-c", probe, "probe", sys.executable],
                                    writable=[root], read=read)
-            subprocess.run(cmd, cwd=root, env=env, check=True, timeout=20,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if (root / "probe").read_text().strip() != "ok" or private.read_text() != "private":
+            res = subprocess.run(cmd, cwd=root, env=env, timeout=20,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, encoding="utf-8", errors="replace")
+            if res.returncode != 0:
+                reason = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                last_line = reason.splitlines()[-1][:240] if reason else f"exit {res.returncode}"
+                logging.getLogger(__name__).warning("账号沙箱自检子进程失败 (%s): %s", res.returncode, reason)
+                return f"账号沙箱自检失败（{last_line}），请检查 {detail} 后重启 Pulla。"
+            if (root / "probe").read_text(encoding="utf-8").strip() != "ok" or private.read_text(encoding="utf-8") != "private":
                 return "账号沙箱读写校验失败。"
     except RuntimeError as exc:
         return str(exc) or "账号沙箱自检失败。"
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        detail = {"linux": "Bash 和用户命名空间，优先安装发行版 bubblewrap（Ubuntu/Debian 可运行 sudo apt-get install -y bubblewrap）", "darwin": "sandbox-exec",
-                  "win32": "AppContainer 和 Git Bash"}.get(sys.platform, "系统支持")
-        return f"账号沙箱自检失败，请检查 {detail} 后重启 Pulla。"
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        logging.getLogger(__name__).warning("账号沙箱自检异常: %s: %s", type(exc).__name__, exc)
+        return f"账号沙箱自检失败（{type(exc).__name__}: {exc}），请检查 {detail} 后重启 Pulla。"
     return ""
 
 

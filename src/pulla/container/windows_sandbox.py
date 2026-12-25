@@ -83,13 +83,60 @@ class _Limits(c.Structure):
                 ("scheduling", w.DWORD), ("io", c.c_uint64 * 6), ("memory", _SIZE * 4)]
 
 
-def _check(ok):
+@lru_cache(maxsize=1)
+def _winapi():
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    userenv = c.WinDLL("userenv", use_last_error=True)
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    userenv.CreateAppContainerProfile.argtypes = [w.LPCWSTR, w.LPCWSTR, w.LPCWSTR, _PTR, w.DWORD, c.POINTER(_PTR)]
+    userenv.CreateAppContainerProfile.restype = w.LONG
+    userenv.DeriveAppContainerSidFromAppContainerName.argtypes = [w.LPCWSTR, c.POINTER(_PTR)]
+    userenv.DeriveAppContainerSidFromAppContainerName.restype = w.LONG
+    userenv.DeleteAppContainerProfile.argtypes = [w.LPCWSTR]
+    userenv.DeleteAppContainerProfile.restype = w.LONG
+    adv.ConvertSidToStringSidW.argtypes = [_PTR, c.POINTER(w.LPWSTR)]
+    adv.ConvertSidToStringSidW.restype = w.BOOL
+    adv.ConvertStringSidToSidW.argtypes = [w.LPCWSTR, c.POINTER(_PTR)]
+    adv.ConvertStringSidToSidW.restype = w.BOOL
+    adv.FreeSid.argtypes = [_PTR]
+    adv.FreeSid.restype = _PTR
+    kernel.LocalFree.argtypes = [_PTR]
+    kernel.LocalFree.restype = _PTR
+    kernel.CreateJobObjectW.argtypes = [_PTR, w.LPCWSTR]
+    kernel.CreateJobObjectW.restype = w.HANDLE
+    kernel.SetInformationJobObject.argtypes = [w.HANDLE, c.c_int, _PTR, w.DWORD]
+    kernel.SetInformationJobObject.restype = w.BOOL
+    kernel.GetStdHandle.argtypes = [w.DWORD]
+    kernel.GetStdHandle.restype = w.HANDLE
+    kernel.SetHandleInformation.argtypes = [w.HANDLE, w.DWORD, w.DWORD]
+    kernel.SetHandleInformation.restype = w.BOOL
+    kernel.InitializeProcThreadAttributeList.argtypes = [_PTR, w.DWORD, w.DWORD, c.POINTER(_SIZE)]
+    kernel.InitializeProcThreadAttributeList.restype = w.BOOL
+    kernel.UpdateProcThreadAttribute.argtypes = [_PTR, w.DWORD, _SIZE, _PTR, _SIZE, _PTR, c.POINTER(_SIZE)]
+    kernel.UpdateProcThreadAttribute.restype = w.BOOL
+    kernel.DeleteProcThreadAttributeList.argtypes = [_PTR]
+    kernel.DeleteProcThreadAttributeList.restype = None
+    kernel.CreateProcessW.argtypes = [w.LPCWSTR, _PTR, _PTR, _PTR, w.BOOL, w.DWORD, _PTR, w.LPCWSTR, _PTR, _PTR]
+    kernel.CreateProcessW.restype = w.BOOL
+    kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+    kernel.WaitForSingleObject.restype = w.DWORD
+    kernel.GetExitCodeProcess.argtypes = [w.HANDLE, c.POINTER(w.DWORD)]
+    kernel.GetExitCodeProcess.restype = w.BOOL
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.CloseHandle.restype = w.BOOL
+    return kernel, userenv, adv
+
+
+def _check(ok, step=""):
     if not ok:
-        raise c.WinError(c.get_last_error())
+        err = c.WinError(c.get_last_error())
+        if step:
+            raise OSError(err.winerror, f"{step}: {err.strerror}") from err
+        raise err
 
 
 def _profile(name):
-    userenv = c.WinDLL("userenv", use_last_error=True)
+    _, userenv, _ = _winapi()
     package = _PTR()
     result = userenv.CreateAppContainerProfile(name, name, name, None, 0, c.byref(package))
     if result & 0xffffffff == 0x800700B7:  # HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)
@@ -110,9 +157,13 @@ def _acl(path, sid, permission):
         return  # System installations already grant package RX. Never edit their ACLs.
     inherit = "(OI)(CI)" if path.is_dir() else ""
     opts = ["/grant:r", f"*{sid}:{inherit}({permission})"] if permission else ["/remove:g", f"*{sid}"]
-    subprocess.run([system / "System32/icacls.exe", path, *opts, "/L", "/Q"],
-                   check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                   creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        subprocess.run([system / "System32/icacls.exe", path, *opts, "/L", "/Q"],
+                       check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip()
+        raise RuntimeError(f"icacls 失败 ({path}): {detail or exc}") from exc
 
 
 @lru_cache(maxsize=512)
@@ -123,11 +174,11 @@ def _grant_once(path, sid, permission, inode):
 
 
 def _prepare(spec):
-    adv = c.WinDLL("advapi32", use_last_error=True)
+    kernel, _, adv = _winapi()
     package = _profile(spec["name"])
     sid = w.LPWSTR()
     try:
-        _check(adv.ConvertSidToStringSidW(package, c.byref(sid)))
+        _check(adv.ConvertSidToStringSidW(package, c.byref(sid)), "ConvertSidToStringSidW")
         for permission, paths in (("M", spec["rw"]), ("RX", spec["ro"])):
             for raw in paths:
                 path = Path(raw)
@@ -135,15 +186,11 @@ def _prepare(spec):
         return sid.value
     finally:
         adv.FreeSid(package)
-        c.WinDLL("kernel32").LocalFree(sid)
+        kernel.LocalFree(sid)
 
 
 def _launch(spec, argv, env):
-    kernel = c.WinDLL("kernel32", use_last_error=True)
-    userenv = c.WinDLL("userenv", use_last_error=True)
-    adv = c.WinDLL("advapi32", use_last_error=True)
-    kernel.CreateJobObjectW.restype = w.HANDLE
-    kernel.GetStdHandle.restype = w.HANDLE
+    kernel, userenv, adv = _winapi()
     name = spec["name"]
     # Offline processors have one-shot directories. Remove their temporary
     # distribution grants and profile when the job exits.
@@ -153,34 +200,40 @@ def _launch(spec, argv, env):
     if result:
         raise c.WinError(result)
     job = w.HANDLE(kernel.CreateJobObjectW(None, None))
-    _check(job)
+    _check(job, "CreateJobObjectW")
     allocated = []
     try:
         # SECURITY_CAPABILITIES points to a contiguous SID_AND_ATTRIBUTES array.
         # Keep all SIDs alive until CreateProcessW has consumed the attributes.
         for capability in spec["network_sids"]:
             sid = _PTR()
-            _check(adv.ConvertStringSidToSidW(capability, c.byref(sid)))
+            _check(adv.ConvertStringSidToSidW(capability, c.byref(sid)), "ConvertStringSidToSidW")
             allocated.append(sid)
         entries = (_Sid * len(allocated))(*(_Sid(sid, 4) for sid in allocated))  # SE_GROUP_ENABLED
         caps = _Capabilities(package, entries if allocated else None, len(entries), 0)
 
         limits = _Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        _check(kernel.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits)))
-        handles = [kernel.GetStdHandle(n) for n in (-10, -11, -12)]
-        unique = list(dict.fromkeys(handles))
+        _check(kernel.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits)), "SetInformationJobObject")
+        raw_handles = [kernel.GetStdHandle(n & 0xFFFFFFFF) for n in (-10, -11, -12)]
+        handles = [0 if h in (None, 0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF) else h for h in raw_handles]
+        unique = [h for h in dict.fromkeys(handles) if h]
         for handle in unique:
-            _check(kernel.SetHandleInformation(w.HANDLE(handle), 1, 1))
-        pipes = (w.HANDLE * len(unique))(*unique)
-        attrs = [(0x20009, caps), (0x20002, pipes), (0x2000D, job)]
+            _check(kernel.SetHandleInformation(w.HANDLE(handle), 1, 1), "SetHandleInformation")
+        attrs = [(0x20009, caps), (0x2000D, job)]
+        if unique:
+            pipes = (w.HANDLE * len(unique))(*unique)
+            attrs.insert(1, (0x20002, pipes))
         size = _SIZE()
         kernel.InitializeProcThreadAttributeList(None, len(attrs), 0, c.byref(size))
         buf = c.create_string_buffer(size.value)
-        _check(kernel.InitializeProcThreadAttributeList(buf, len(attrs), 0, c.byref(size)))
+        _check(kernel.InitializeProcThreadAttributeList(buf, len(attrs), 0, c.byref(size)),
+               "InitializeProcThreadAttributeList")
         try:
             for key, item in attrs:
-                _check(kernel.UpdateProcThreadAttribute(buf, 0, key, c.byref(item), c.sizeof(item), None, None))
-            startup = _Startup(cb=c.sizeof(_Startup), flags=subprocess.STARTF_USESTDHANDLES,
+                _check(kernel.UpdateProcThreadAttribute(buf, 0, key, c.byref(item), c.sizeof(item), None, None),
+                       f"UpdateProcThreadAttribute({hex(key)})")
+            startup_flags = subprocess.STARTF_USESTDHANDLES if unique else 0
+            startup = _Startup(cb=c.sizeof(_Startup), flags=startup_flags,
                                stdin=handles[0], stdout=handles[1], stderr=handles[2], attributes=c.addressof(buf))
             proc = _Process()
             exe = shutil.which(argv[0], path=env.get("PATH"))
@@ -189,15 +242,16 @@ def _launch(spec, argv, env):
             line = c.create_unicode_buffer(subprocess.list2cmdline([exe, *argv[1:]]))
             block = c.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(env.items(), key=lambda kv: kv[0].upper())))
             flags = 0x00080000 | 0x400 | subprocess.CREATE_NO_WINDOW  # EXTENDED_STARTUPINFO_PRESENT | UNICODE_ENVIRONMENT
-            _check(kernel.CreateProcessW(exe, line, None, None, True, flags, block, os.getcwd(),
-                                         c.byref(startup), c.byref(proc)))
+            _check(kernel.CreateProcessW(exe, line, None, None, bool(unique), flags, block, os.getcwd(),
+                                         c.byref(startup), c.byref(proc)),
+                   f"CreateProcessW({exe})")
         finally:
             kernel.DeleteProcThreadAttributeList(buf)
         kernel.CloseHandle(w.HANDLE(proc.thread))
         process = w.HANDLE(proc.process)
-        _check(kernel.WaitForSingleObject(process, -1) == 0)
+        _check(kernel.WaitForSingleObject(process, 0xFFFFFFFF) == 0, "WaitForSingleObject")
         code = w.DWORD()
-        _check(kernel.GetExitCodeProcess(process, c.byref(code)))
+        _check(kernel.GetExitCodeProcess(process, c.byref(code)), "GetExitCodeProcess")
         kernel.CloseHandle(process)
         return code.value
     finally:

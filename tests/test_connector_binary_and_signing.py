@@ -11,6 +11,7 @@ import json
 import os
 import sys
 from threading import Thread
+import time
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -403,9 +404,14 @@ for line in sys.stdin:
     with pytest.raises(McpError):
         conn.call("blocked")
     conn.close()
-    port = int((tmp_path / "sealed-mcp/timer/test/listener").read_text())
-    with socket.socket() as probe:
-        assert probe.connect_ex(("127.0.0.1", port)) != 0
+    port = int((tmp_path / "sealed-mcp/timer/test/listener").read_text(encoding="utf-8"))
+    for _ in range(40):
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", port)) != 0:
+                break
+        time.sleep(0.05)
+    else:
+        raise AssertionError(f"listener on port {port} stayed reachable after conn.close()")
     assert conn.process.poll() is not None
 
 

@@ -297,7 +297,7 @@ class SdkRuntime:
                 import base64
                 import json
                 import shlex
-                code = Path(file_guard.__file__).read_text()
+                code = Path(file_guard.__file__).read_text(encoding="utf-8")
                 policy = base64.urlsafe_b64encode(json.dumps(access.shell_policy()).encode()).decode()
                 command = str(arguments.get('command') or '')
                 updated['command'] = 'python3 -I -c ' + shlex.quote(code) + ' ' + shlex.quote(policy) + ' ' + shlex.quote(command)

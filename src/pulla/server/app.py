@@ -100,8 +100,8 @@ def create_app(
         from pulla.packs.general_delivery import DECLARATION_PATH as GENERAL_DELIVERY_PATH
         from pulla.packs.issue_triage import DECLARATION_PATH
 
-        templates.seed_builtin(json.loads(DECLARATION_PATH.read_text()))
-        templates.seed_builtin(json.loads(GENERAL_DELIVERY_PATH.read_text()))
+        templates.seed_builtin(json.loads(DECLARATION_PATH.read_text(encoding="utf-8")))
+        templates.seed_builtin(json.loads(GENERAL_DELIVERY_PATH.read_text(encoding="utf-8")))
     if use_starters:
         from pulla.packs.starters import starter_declarations
 

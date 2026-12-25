@@ -105,6 +105,24 @@ def _on_this_host(ip):
     return True
 
 
+def _check_ip_allowed(ip, host, *, allow_lan=False, is_literal_ipv4=False):
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if ip in _PLATFORM_IPS or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+        raise PermissionError("不能访问本机或云平台保留地址")
+    if allow_lan:
+        if _on_this_host(ip):
+            raise PermissionError("不能访问宿主机地址")
+        if any(ip in net for net in _LAN):
+            return
+    # Desktop DNS proxies use synthetic addresses for domain names.
+    # Literal IPs (including abbreviated or octal forms) get no exception.
+    if ip in _FAKE_IP and "." in host and ":" not in host and not is_literal_ipv4:
+        return
+    if not ip.is_global or ip.is_multicast or ip.is_reserved or (ip.version == 6 and (ip.sixtofour or ip.teredo)):
+        raise PermissionError("不能访问保留地址")
+
+
 def web_addresses(host, port, *, allow_lan=False):
     """Validate every answer before any connection, including IPv4-mapped IPv6."""
     host = (host or "").lower().rstrip(".")
@@ -112,27 +130,28 @@ def web_addresses(host, port, *, allow_lan=False):
         raise PermissionError("不能访问本机或云平台保留地址")
     if not allow_lan and host.endswith((".local", ".internal", ".lan")):
         raise PermissionError("公开网页工具不能访问内网地址")
-    records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    lookup_host = host
+    if ":" not in host:
+        try:
+            packed = socket.inet_aton(host)
+        except OSError:
+            pass
+        else:
+            ip = ipaddress.ip_address(packed)
+            _check_ip_allowed(ip, host, allow_lan=allow_lan, is_literal_ipv4=True)
+            lookup_host = str(ip)
+    records = socket.getaddrinfo(lookup_host, port, type=socket.SOCK_STREAM)
     for _, _, _, _, addr in records:
         ip = ipaddress.ip_address(addr[0])
-        if ip.version == 6 and ip.ipv4_mapped:
-            ip = ip.ipv4_mapped
-        if ip in _PLATFORM_IPS or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
-            raise PermissionError("不能访问本机或云平台保留地址")
-        if allow_lan:
-            if _on_this_host(ip):
-                raise PermissionError("不能访问宿主机地址")
-            if any(ip in net for net in _LAN):
-                continue
-        # Desktop DNS proxies use synthetic addresses for domain names.
-        # Literal IPs (including abbreviated or octal forms) get no exception.
-        if ip in _FAKE_IP and "." in host and ":" not in host:
+        is_literal = False
+        if "." in host and ":" not in host:
             try:
                 socket.inet_aton(host)
             except OSError:
-                continue
-        if not ip.is_global or ip.is_multicast or ip.is_reserved or (ip.version == 6 and (ip.sixtofour or ip.teredo)):
-            raise PermissionError("不能访问保留地址")
+                pass
+            else:
+                is_literal = True
+        _check_ip_allowed(ip, host, allow_lan=allow_lan, is_literal_ipv4=is_literal)
     return records
 
 

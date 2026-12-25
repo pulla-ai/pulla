@@ -291,7 +291,7 @@ def run(q, stream=None):
         if TRASH.exists():
             for box in TRASH.iterdir():
                 try:
-                    rows.append(json.loads((box / 'meta.json').read_text()))
+                    rows.append(json.loads((box / 'meta.json').read_text(encoding="utf-8")))
                 except (OSError, ValueError):
                     continue
         return {'items': sorted(rows, key=lambda r: r['deleted_at'], reverse=True)}
@@ -305,7 +305,7 @@ def run(q, stream=None):
         if op == 'purge':
             shutil.rmtree(box)
             return {'ok': True}
-        meta = json.loads((box / 'meta.json').read_text())
+        meta = json.loads((box / 'meta.json').read_text(encoding="utf-8"))
         dest = path(meta['path'])
         writable(dest, entry=True)
         dest = destination(dest, q.get('conflict'))
