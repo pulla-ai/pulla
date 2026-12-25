@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 
 _BUSYBOX_FRP = "FRP-6354-g5f09fb446"
@@ -127,9 +128,9 @@ def ensure_windows_busybox(home: Path | None = None) -> Path:
     target = target_dir / "busybox.exe"
     if target.is_file():
         return target.resolve()
-    with tempfile.TemporaryDirectory(dir=target_dir) as tmp:
-        staged = Path(tmp) / "busybox.exe"
-        last_exc = None
+    staged = target_dir / f".busybox-{os.getpid()}-{threading.get_ident()}.tmp"
+    last_exc = None
+    try:
         for url in urls:
             try:
                 _download_with_sha256(url, staged, sha)
@@ -144,6 +145,8 @@ def ensure_windows_busybox(home: Path | None = None) -> Path:
             except OSError:
                 if not target.is_file():
                     raise
+    finally:
+        staged.unlink(missing_ok=True)
     return target.resolve()
 
 
@@ -194,7 +197,7 @@ def software_paths(env):
         if not (git / "usr/bin/msys-2.0.dll").is_file() or git == Path.home() or git == git.parent:
             raise RuntimeError("未识别 Git for Windows 安装目录，请重新运行 install.ps1")
         busybox = ensure_windows_busybox()
-        roots.extend((busybox.parent, git))
+        roots.extend((busybox, busybox.parent, git))
         paths[:0] = [str(busybox.parent), str(git / "cmd"), str(git / "mingw64/bin"), str(git / "usr/bin")]
         env["CLAUDE_CODE_GIT_BASH_PATH"] = str(bash)
         env["PULLA_WINDOWS_SANDBOX_SHELL"] = str(busybox)

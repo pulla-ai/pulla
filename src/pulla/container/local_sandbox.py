@@ -183,7 +183,7 @@ def _probe_failure(data_dir):
     try:
         # Test the real storage location, including its inherited permissions.
         # A check in /tmp would miss data placed inside a shared software tree.
-        with tempfile.TemporaryDirectory(prefix=".pulla-check-", dir=data_dir, ignore_cleanup_errors=True) as tmp:
+        with tempfile.TemporaryDirectory(prefix=".pulla-check-", dir=data_dir, ignore_cleanup_errors=(sys.platform == "win32")) as tmp:
             base = Path(tmp).resolve()
             root = base / "account"
             root.mkdir()
@@ -217,7 +217,7 @@ def _probe_failure(data_dir):
                         "out = []; "
                         "\ntry:\n out.append(('read_bb', len(open(bb, 'rb').read(4))));\nexcept Exception as e:\n out.append(('read_bb', repr(e))); "
                         "\ntry:\n out.append(('icacls_bb', subprocess.check_output(['icacls', bb], text=True, stderr=subprocess.STDOUT).strip()));\nexcept Exception as e:\n out.append(('icacls_bb', repr(e))); "
-                        "\ntry:\n out.append(('whoami', subprocess.check_output(['whoami', '/groups'], text=True, stderr=subprocess.STDOUT).splitlines()[-6:]));\nexcept Exception as e:\n out.append(('whoami', repr(e))); "
+                        "\ntry:\n out.append(('whoami', subprocess.check_output(['whoami', '/groups'], text=True, stderr=subprocess.STDOUT).splitlines()[-6:]));\nexcept Exception as e:\n out.append(('whoami', repr(e)));\n"
                         "print('DIAG3:', out)"
                     )
                     dcmd = _sandbox_command([sys.executable, "-I", "-S", "-c", diag_code], writable=[root], read=read)
