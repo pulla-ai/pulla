@@ -3,10 +3,29 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+
+
+_BUSYBOX_FRP = "FRP-6354-g5f09fb446"
+_BUSYBOX_ARCHIVES = {
+    "amd64": (
+        f"https://frippery.org/files/busybox/busybox-w64u-{_BUSYBOX_FRP}.exe",
+        "36b266923fc5765b42f5f981319f39568498fba60b53ccf26e8fc1e575e2a9a9",
+    ),
+    "arm64": (
+        f"https://frippery.org/files/busybox/busybox-w64a-{_BUSYBOX_FRP}.exe",
+        "ef426a4967f0a4657343242e85c290a8fb3272c6145c230439c587a0a97f9969",
+    ),
+    "x86": (
+        f"https://frippery.org/files/busybox/busybox-w32-{_BUSYBOX_FRP}.exe",
+        "1aa736a5334eb74a3342b74a5cd6e66297cdba6ca6d890e83e7b46afa5b9ce5c",
+    ),
+}
 
 
 def linux_bwrap():
@@ -48,6 +67,60 @@ def ensure_windows_git(home: Path, mirror: str):
         if not (staged / "bin/bash.exe").is_file() or not (staged / "usr/bin/msys-2.0.dll").is_file():
             raise RuntimeError("便携 Git 解压不完整")
         staged.rename(tools / "git")
+
+
+def detect_windows_busybox(env: dict | None = None) -> str | None:
+    env = os.environ if env is None else env
+    explicit = env.get("PULLA_WINDOWS_SANDBOX_SHELL")
+    if explicit and Path(explicit).is_file():
+        return explicit
+    candidates = []
+    if env.get("PULLA_HOME"):
+        candidates.append(Path(env["PULLA_HOME"]).expanduser() / "tools/busybox/busybox.exe")
+    candidates.append(Path.home() / ".pulla/tools/busybox/busybox.exe")
+    local_app = env.get("LOCALAPPDATA") or str(Path.home() / "AppData/Local")
+    candidates.append(Path(local_app) / "pulla/tools/busybox/busybox.exe")
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    for name in ("busybox", "busybox64u"):
+        found = shutil.which(name, path=env.get("PATH") or env.get("Path"))
+        if found and Path(found).is_file():
+            return found
+    return None
+
+
+def ensure_windows_busybox(home: Path | None = None) -> Path:
+    """Provide a native Win32 POSIX shell so Windows AppContainers avoid MSYS2."""
+    existing = detect_windows_busybox(os.environ)
+    if existing:
+        return Path(existing).resolve()
+    from pulla.browser.install import _download_with_sha256
+
+    mach = platform.machine().strip().lower()
+    if mach in {"arm64", "aarch64"}:
+        arch = "arm64"
+    elif mach in {"x86", "i386", "i686"}:
+        arch = "x86"
+    else:
+        arch = "amd64"
+    url, sha = _BUSYBOX_ARCHIVES[arch]
+    base = Path(home) if home is not None else (Path.home() / ".pulla")
+    target_dir = base / "tools/busybox"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / "busybox.exe"
+    if target.is_file():
+        return target.resolve()
+    with tempfile.TemporaryDirectory(dir=target_dir) as tmp:
+        staged = Path(tmp) / "busybox.exe"
+        _download_with_sha256(url, staged, sha)
+        if not target.is_file():
+            try:
+                staged.replace(target)
+            except OSError:
+                if not target.is_file():
+                    raise
+    return target.resolve()
 
 
 def windows_bash():
@@ -96,9 +169,11 @@ def software_paths(env):
             git = git.parent
         if not (git / "usr/bin/msys-2.0.dll").is_file() or git == Path.home() or git == git.parent:
             raise RuntimeError("未识别 Git for Windows 安装目录，请重新运行 install.ps1")
-        roots.append(git)
-        paths[:0] = [str(git / "usr/bin"), str(git / "mingw64/bin"), str(git / "cmd")]
+        busybox = ensure_windows_busybox()
+        roots.extend((busybox.parent, git))
+        paths[:0] = [str(busybox.parent), str(git / "cmd"), str(git / "mingw64/bin"), str(git / "usr/bin")]
         env["CLAUDE_CODE_GIT_BASH_PATH"] = str(bash)
+        env["PULLA_WINDOWS_SANDBOX_SHELL"] = str(busybox)
         # Program Files software is readable by standard AppContainers without changing its ACL.
         for key in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
             if key not in env:

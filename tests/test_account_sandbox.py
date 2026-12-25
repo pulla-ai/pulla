@@ -331,3 +331,24 @@ def test_linux_prefers_system_bwrap_then_installed_binary(monkeypatch):
     assert linux_bwrap() == "/usr/bin/bwrap"
     monkeypatch.setattr(os, "access", lambda *args: False)
     assert linux_bwrap() == "/portable/bwrap"
+
+
+def test_windows_busybox_preparation_stages_verified_binary_once(tmp_path, monkeypatch):
+    from pulla.browser import install
+    from pulla.container import software
+
+    home = tmp_path / "Account Home"
+    monkeypatch.setattr(software, "detect_windows_busybox", lambda _=None: str(home / "tools/busybox/busybox.exe") if (home / "tools/busybox/busybox.exe").is_file() else None)
+    downloads = []
+
+    def download(url, dest, sha):
+        assert len(sha) == 64
+        downloads.append(url)
+        dest.write_bytes(b"MZ")
+
+    monkeypatch.setattr(install, "_download_with_sha256", download)
+    first = software.ensure_windows_busybox(home)
+    second = software.ensure_windows_busybox(home)
+    assert first == second == (home / "tools/busybox/busybox.exe").resolve()
+    assert len(downloads) == 1
+    assert downloads[0].startswith("https://frippery.org/files/busybox/")

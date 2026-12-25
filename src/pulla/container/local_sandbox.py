@@ -195,15 +195,15 @@ def _probe_failure(data_dir):
             env = tool_env(root)
             from pulla.container.software import software_paths
             read = software_paths(env)
-            shell = "/bin/bash"
-            if sys.platform == "win32":
-                shell = env["CLAUDE_CODE_GIT_BASH_PATH"]
             probe = 'echo ok > probe && cat probe && ! cat ../sibling/private && ! echo bad > ../sibling/private'
-            # The Linux network forwarder also depends on the installed interpreter.
-            if sys.platform == "linux":
-                probe += ' && "$1" -I -S -c "pass"'
-            cmd = _sandbox_command([shell, "--noprofile", "--norc", "-c", probe, "probe", sys.executable],
-                                   writable=[root], read=read)
+            if sys.platform == "win32":
+                shell_argv = [env["PULLA_WINDOWS_SANDBOX_SHELL"], "sh", "-c", probe, "probe"]
+            else:
+                # The Linux network forwarder also depends on the installed interpreter.
+                if sys.platform == "linux":
+                    probe += ' && "$1" -I -S -c "pass"'
+                shell_argv = ["/bin/bash", "--noprofile", "--norc", "-c", probe, "probe", sys.executable]
+            cmd = _sandbox_command(shell_argv, writable=[root], read=read)
             res = subprocess.run(cmd, cwd=root, env=env, timeout=20,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  text=True, encoding="utf-8", errors="replace")
@@ -278,10 +278,14 @@ def run_shell(access, args):
     command = str(args.get("command") or "")
     seconds = min(115, max(1, float(args.get("timeout") or 115000) / 1000))
     env, read = _shell_environment(access)
-    shell = env.get("CLAUDE_CODE_GIT_BASH_PATH", "/bin/bash")
+    if sys.platform == "win32" and env.get("PULLA_WINDOWS_SANDBOX_SHELL"):
+        shell_argv = [env["PULLA_WINDOWS_SANDBOX_SHELL"], "sh", "-c", command]
+    else:
+        shell = env.get("CLAUDE_CODE_GIT_BASH_PATH", "/bin/bash")
+        shell_argv = [shell, "--noprofile", "--norc", "-c", command]
     from pulla.container.egress import outlet
     with outlet(env) as endpoint:
-        cmd = sandbox_command([shell, "--noprofile", "--norc", "-c", command],
+        cmd = sandbox_command(shell_argv,
                               writable=access.mounts.values(), read=read, network=True, allow_lan=True, outlet=endpoint)
         return _execute_shell(cmd, access.workspace, env, seconds)
 
