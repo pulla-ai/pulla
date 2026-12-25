@@ -155,8 +155,11 @@ def _acl(path, sid, permission):
         if permission == "M":
             raise ValueError("账号文件不能存放在 Windows 系统或应用目录")
         return  # System installations already grant package RX. Never edit their ACLs.
-    inherit = "(OI)(CI)" if path.is_dir() else ""
+    is_dir = path.is_dir()
+    inherit = "(OI)(CI)" if is_dir else ""
     opts = ["/grant:r", f"*{sid}:{inherit}({permission})"] if permission else ["/remove:g", f"*{sid}"]
+    if is_dir:
+        opts.append("/T")
     try:
         subprocess.run([system / "System32/icacls.exe", path, *opts, "/L", "/Q"],
                        check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -179,10 +182,11 @@ def _prepare(spec):
     sid = w.LPWSTR()
     try:
         _check(adv.ConvertSidToStringSidW(package, c.byref(sid)), "ConvertSidToStringSidW")
+        grant = _grant_once if spec["network_sids"] else (lambda p, s, perm, _ino: _acl(p, s, perm))
         for permission, paths in (("M", spec["rw"]), ("RX", spec["ro"])):
             for raw in paths:
                 path = Path(raw)
-                _grant_once(path, sid.value, permission, path.stat().st_ino)
+                grant(path, sid.value, permission, path.stat().st_ino)
         return sid.value
     finally:
         adv.FreeSid(package)
