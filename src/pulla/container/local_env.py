@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.metadata
+import logging
 import platform
 import re
 import shutil
@@ -112,6 +113,7 @@ def install_python_packages(data_dir: Path | str, packages, actor: str) -> dict:
         raise ContainerError(f"无法启动包安装工具：{exc}") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        logging.getLogger(__name__).warning("install_python_packages failed (%s): %s", proc.returncode, " | ".join(detail[-12:]))
         text = " ".join(detail).lower()
         if any(x in text for x in ("compiler", "gcc", "clang", "visual c++", "rustc")):
             raise ContainerError("安装 Python 包失败，缺少编译工具，请选择提供预编译包的版本或安装对应工具链")

@@ -125,6 +125,7 @@ def _clean_host_python_env(tmpdir: str) -> dict[str, str]:
         "TEMP": tmpdir,
     }
     if os.name == "nt":
+        clean.update(USERPROFILE=tmpdir, LOCALAPPDATA=tmpdir, APPDATA=tmpdir)
         for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"):
             val = os.environ.get(key)
             if val:
@@ -1223,8 +1224,8 @@ class SealedHandler:
             logging.getLogger(__name__).warning(
                 "python_isolated failed (rc=%s): trace=%s logs=%s",
                 proc.returncode,
-                trace[:500],
-                logs[:500],
+                trace[-800:],
+                logs[-800:],
             )
             raise Conflict(trace if self.diagnostics is not None and trace else "隔离 Python 处理器执行失败")
         return msg["__pulla_result__"]
