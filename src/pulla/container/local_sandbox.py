@@ -213,9 +213,12 @@ def _probe_failure(data_dir):
                     diag_code = (
                         "import os, subprocess, sys; "
                         "bb = os.environ['PULLA_WINDOWS_SANDBOX_SHELL']; "
-                        "r1 = subprocess.run([bb, 'sh', '-c', 'echo hi'], capture_output=True, text=True); "
-                        "r2 = subprocess.run([bb, 'sh', '-c', '(echo sub)'], capture_output=True, text=True); "
-                        "print('py_ok', os.access(bb, os.X_OK), 'r1', r1.returncode, r1.stderr.strip(), 'r2', r2.returncode, r2.stderr.strip())"
+                        "tests = []; "
+                        "\ntry:\n tests.append(('read_bb', len(open(bb, 'rb').read(4))));\nexcept Exception as e:\n tests.append(('read_bb', repr(e))); "
+                        "\nfor name, cmd in [('bb', [bb, 'sh', '-c', 'echo hi']), ('py', [sys.executable, '-I', '-S', '-c', 'print(123)']), ('cmd', [os.environ['COMSPEC'], '/c', 'echo hi'])]:\n"
+                        " try:\n  r = subprocess.run(cmd, capture_output=True, text=True);\n  tests.append((name, r.returncode, r.stdout.strip(), r.stderr.strip()));\n"
+                        " except Exception as e:\n  tests.append((name, repr(e)));\n"
+                        "print('DIAG:', tests)"
                     )
                     dcmd = _sandbox_command([sys.executable, "-I", "-S", "-c", diag_code], writable=[root], read=read)
                     dres = subprocess.run(dcmd, cwd=root, env=env, timeout=20, stdin=subprocess.DEVNULL,
