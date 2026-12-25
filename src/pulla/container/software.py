@@ -12,17 +12,18 @@ import tempfile
 
 
 _BUSYBOX_FRP = "FRP-6354-g5f09fb446"
+_BUSYBOX_RELEASE = "busybox-w32-FRP-6354"
 _BUSYBOX_ARCHIVES = {
     "amd64": (
-        f"https://frippery.org/files/busybox/busybox-w64u-{_BUSYBOX_FRP}.exe",
+        f"busybox-w64u-{_BUSYBOX_FRP}.exe",
         "36b266923fc5765b42f5f981319f39568498fba60b53ccf26e8fc1e575e2a9a9",
     ),
     "arm64": (
-        f"https://frippery.org/files/busybox/busybox-w64a-{_BUSYBOX_FRP}.exe",
+        f"busybox-w64a-{_BUSYBOX_FRP}.exe",
         "ef426a4967f0a4657343242e85c290a8fb3272c6145c230439c587a0a97f9969",
     ),
     "x86": (
-        f"https://frippery.org/files/busybox/busybox-w32-{_BUSYBOX_FRP}.exe",
+        f"busybox-w32-{_BUSYBOX_FRP}.exe",
         "1aa736a5334eb74a3342b74a5cd6e66297cdba6ca6d890e83e7b46afa5b9ce5c",
     ),
 }
@@ -104,7 +105,22 @@ def ensure_windows_busybox(home: Path | None = None) -> Path:
         arch = "x86"
     else:
         arch = "amd64"
-    url, sha = _BUSYBOX_ARCHIVES[arch]
+    filename, sha = _BUSYBOX_ARCHIVES[arch]
+    gh_url = f"https://github.com/pulla-ai/pulla/releases/download/{_BUSYBOX_RELEASE}/{filename}"
+    upstream_url = f"https://frippery.org/files/busybox/{filename}"
+    urls = [gh_url, upstream_url]
+    mirror = str(os.environ.get("PULLA_MIRROR") or "").strip().lower()
+    if not mirror:
+        try:
+            from pulla.cli import CN_GH_PROXY, load_config
+            mirror = str(load_config().get("mirror") or "").strip().lower()
+        except Exception:
+            CN_GH_PROXY = "https://gh-proxy.com/"
+    else:
+        from pulla.cli import CN_GH_PROXY
+    if mirror == "cn":
+        urls.insert(0, CN_GH_PROXY + gh_url)
+
     base = Path(home) if home is not None else (Path.home() / ".pulla")
     target_dir = base / "tools/busybox"
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -113,7 +129,15 @@ def ensure_windows_busybox(home: Path | None = None) -> Path:
         return target.resolve()
     with tempfile.TemporaryDirectory(dir=target_dir) as tmp:
         staged = Path(tmp) / "busybox.exe"
-        _download_with_sha256(url, staged, sha)
+        last_exc = None
+        for url in urls:
+            try:
+                _download_with_sha256(url, staged, sha)
+                break
+            except (OSError, RuntimeError) as exc:
+                last_exc = exc
+        else:
+            raise last_exc
         if not target.is_file():
             try:
                 staged.replace(target)

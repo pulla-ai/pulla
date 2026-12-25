@@ -351,4 +351,4 @@ def test_windows_busybox_preparation_stages_verified_binary_once(tmp_path, monke
     second = software.ensure_windows_busybox(home)
     assert first == second == (home / "tools/busybox/busybox.exe").resolve()
     assert len(downloads) == 1
-    assert downloads[0].startswith("https://frippery.org/files/busybox/")
+    assert downloads[0].startswith("https://github.com/pulla-ai/pulla/releases/download/busybox-w32-FRP-6354/")
