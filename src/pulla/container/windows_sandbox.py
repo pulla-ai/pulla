@@ -91,6 +91,21 @@ class _ExplicitAccess(c.Structure):
     _fields_ = [("permissions", w.DWORD), ("mode", w.DWORD), ("inheritance", w.DWORD), ("trustee", _Trustee)]
 
 
+class _UnicodeString(c.Structure):
+    _fields_ = [("length", w.USHORT), ("maximum_length", w.USHORT), ("buffer", w.LPWSTR)]
+
+
+class _ObjectAttributes(c.Structure):
+    _fields_ = [
+        ("length", w.ULONG),
+        ("root_directory", w.HANDLE),
+        ("object_name", c.POINTER(_UnicodeString)),
+        ("attributes", w.ULONG),
+        ("security_descriptor", _PTR),
+        ("security_qos", _PTR),
+    ]
+
+
 @lru_cache(maxsize=1)
 def _winapi():
     kernel = c.WinDLL("kernel32", use_last_error=True)
@@ -124,6 +139,8 @@ def _winapi():
     kernel.LocalFree.restype = _PTR
     kernel.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, _PTR, w.DWORD, w.DWORD, w.HANDLE]
     kernel.CreateFileW.restype = w.HANDLE
+    kernel.GetLogicalDrives.argtypes = []
+    kernel.GetLogicalDrives.restype = w.DWORD
     kernel.CreateJobObjectW.argtypes = [_PTR, w.LPCWSTR]
     kernel.CreateJobObjectW.restype = w.HANDLE
     kernel.SetInformationJobObject.argtypes = [w.HANDLE, c.c_int, _PTR, w.DWORD]
@@ -147,6 +164,16 @@ def _winapi():
     kernel.CloseHandle.argtypes = [w.HANDLE]
     kernel.CloseHandle.restype = w.BOOL
     return kernel, userenv, adv
+
+
+@lru_cache(maxsize=1)
+def _ntapi():
+    nt = c.WinDLL("ntdll", use_last_error=True)
+    nt.NtOpenDirectoryObject.argtypes = [c.POINTER(w.HANDLE), w.DWORD, c.POINTER(_ObjectAttributes)]
+    nt.NtOpenDirectoryObject.restype = w.LONG
+    nt.NtOpenSymbolicLinkObject.argtypes = [c.POINTER(w.HANDLE), w.DWORD, c.POINTER(_ObjectAttributes)]
+    nt.NtOpenSymbolicLinkObject.restype = w.LONG
+    return nt
 
 
 def _check(ok, step=""):
@@ -198,39 +225,53 @@ def _grant_once(path, sid, permission, inode):
     _acl(path, sid, permission)
 
 
-@lru_cache(maxsize=1)
-def _allow_nul_device():
-    """Grant AppContainer SIDs access to \\Device\\Null when running elevated."""
-    kernel, _, adv = _winapi()
-    hnul = kernel.CreateFileW(r"\\.\NUL", 0x00020000 | 0x00040000, 7, None, 3, 0, None)
-    if hnul in (None, 0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+_INVALID_HANDLES = (None, 0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
+_PACKAGE_SIDS = ("S-1-15-2-1", "S-1-15-2-2")
+
+
+def _open_nt_object(opener, nt_path):
+    handle = w.HANDLE()
+    name_buf = c.create_unicode_buffer(nt_path)
+    us = _UnicodeString(len(nt_path) * 2, (len(nt_path) + 1) * 2, c.cast(name_buf, w.LPWSTR))
+    oa = _ObjectAttributes(c.sizeof(_ObjectAttributes), None, c.pointer(us), 0x40, None, None)
+    if opener(c.byref(handle), 0x00020000 | 0x00040000, c.byref(oa)) != 0:
+        return None
+    return handle.value
+
+
+def _grant_kernel_handle(handle, permissions):
+    """Grant AppContainer package SIDs access on a securable kernel handle when elevated."""
+    if handle in _INVALID_HANDLES:
         return
+    kernel, _, adv = _winapi()
     sids = []
     new_acl = _PTR()
     try:
         sd_size = w.DWORD()
-        adv.GetKernelObjectSecurity(hnul, 4, None, 0, c.byref(sd_size))
+        adv.GetKernelObjectSecurity(handle, 4, None, 0, c.byref(sd_size))
         if not sd_size.value:
             return
         sd_buf = c.create_string_buffer(sd_size.value)
-        _check(adv.GetKernelObjectSecurity(hnul, 4, sd_buf, sd_size, c.byref(sd_size)), "GetKernelObjectSecurity")
+        _check(adv.GetKernelObjectSecurity(handle, 4, sd_buf, sd_size, c.byref(sd_size)), "GetKernelObjectSecurity")
         present, defaulted, prev_acl = w.BOOL(), w.BOOL(), _PTR()
         _check(adv.GetSecurityDescriptorDacl(sd_buf, c.byref(present), c.byref(prev_acl), c.byref(defaulted)),
                "GetSecurityDescriptorDacl")
-        for sddl in ("S-1-15-2-1", "S-1-15-2-2"):
+        if not present.value:
+            return
+        for sddl in _PACKAGE_SIDS:
             sid = _PTR()
             _check(adv.ConvertStringSidToSidW(sddl, c.byref(sid)), "ConvertStringSidToSidW")
             sids.append(sid)
         entries = (_ExplicitAccess * len(sids))(
-            *(_ExplicitAccess(0xE0000000, 1, 0, _Trustee(None, 0, 0, 2, sid)) for sid in sids)
+            *(_ExplicitAccess(permissions, 1, 0, _Trustee(None, 0, 0, 2, sid)) for sid in sids)
         )
-        rc = adv.SetEntriesInAclW(len(entries), entries, prev_acl if present.value else None, c.byref(new_acl))
+        rc = adv.SetEntriesInAclW(len(entries), entries, prev_acl if prev_acl.value else None, c.byref(new_acl))
         if rc:
             raise c.WinError(rc)
         new_sd = c.create_string_buffer(64)
         _check(adv.InitializeSecurityDescriptor(new_sd, 1), "InitializeSecurityDescriptor")
         _check(adv.SetSecurityDescriptorDacl(new_sd, True, new_acl, False), "SetSecurityDescriptorDacl")
-        _check(adv.SetKernelObjectSecurity(hnul, 4, new_sd), "SetKernelObjectSecurity")
+        _check(adv.SetKernelObjectSecurity(handle, 4, new_sd), "SetKernelObjectSecurity")
     except OSError as exc:
         if getattr(exc, "winerror", None) != 5:
             raise
@@ -239,11 +280,29 @@ def _allow_nul_device():
             kernel.LocalFree(new_acl)
         for sid in sids:
             kernel.LocalFree(sid)
-        kernel.CloseHandle(hnul)
+        kernel.CloseHandle(handle)
+
+
+@lru_cache(maxsize=1)
+def _allow_sandbox_devices():
+    """Grant AppContainer SIDs NUL and DOS path resolution rights when running elevated."""
+    kernel, _, _ = _winapi()
+    nt = _ntapi()
+    # AppContainer restricts \Device\Null and DOS-volume MountPointManager resolution
+    # needed by BusyBox/Git and Rust std::fs::canonicalize (VOLUME_NAME_DOS).
+    _grant_kernel_handle(kernel.CreateFileW(r"\\.\NUL", 0x00060000, 7, None, 3, 0, None), 0xE0000000)
+    _grant_kernel_handle(kernel.CreateFileW(r"\\.\MountPointManager", 0x00060000, 7, None, 3, 0, None), 0x00120089)
+    _grant_kernel_handle(_open_nt_object(nt.NtOpenDirectoryObject, r"\GLOBAL??"), 0x00020003)
+    _grant_kernel_handle(_open_nt_object(nt.NtOpenSymbolicLinkObject, r"\GLOBAL??\MountPointManager"), 0x00020001)
+    drives = kernel.GetLogicalDrives()
+    for index in range(26):
+        if drives & (1 << index):
+            drive = chr(ord("A") + index)
+            _grant_kernel_handle(_open_nt_object(nt.NtOpenSymbolicLinkObject, rf"\GLOBAL??\{drive}:"), 0x00020001)
 
 
 def _prepare(spec):
-    _allow_nul_device()
+    _allow_sandbox_devices()
     kernel, _, adv = _winapi()
     package = _profile(spec["name"])
     sid = w.LPWSTR()
