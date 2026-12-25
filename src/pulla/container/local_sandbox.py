@@ -209,7 +209,22 @@ def _probe_failure(data_dir):
                                  text=True, encoding="utf-8", errors="replace")
             if res.returncode != 0:
                 reason = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
-                last_line = reason.splitlines()[-1][:240] if reason else f"exit {res.returncode}"
+                if sys.platform == "win32":
+                    diag_code = (
+                        "import os, subprocess; "
+                        "bb = os.environ['PULLA_WINDOWS_SANDBOX_SHELL']; "
+                        "out = []; "
+                        "\ntry:\n out.append(('read_bb', len(open(bb, 'rb').read(4))));\nexcept Exception as e:\n out.append(('read_bb', repr(e))); "
+                        "\nfor k, c in [('echo', [bb, 'sh', '-c', 'echo hi']), ('cat', [bb, 'sh', '-c', 'cat --help >/dev/null 2>&1; echo $?']), ('sub', [bb, 'sh', '-c', '(echo sub)'])]:\n"
+                        " try:\n  r = subprocess.run(c, capture_output=True, text=True);\n  out.append((k, r.returncode, r.stdout.strip(), r.stderr.strip()));\n"
+                        " except Exception as e:\n  out.append((k, repr(e)));\n"
+                        "print('DIAG2:', out)"
+                    )
+                    dcmd = _sandbox_command([sys.executable, "-I", "-S", "-c", diag_code], writable=[root], read=read)
+                    dres = subprocess.run(dcmd, cwd=root, env=env, timeout=20, stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+                    reason = f"{reason} | diag({dres.returncode}): {(dres.stdout or dres.stderr).strip()}"
+                last_line = reason.splitlines()[-1][:400] if reason else f"exit {res.returncode}"
                 logging.getLogger(__name__).warning("账号沙箱自检子进程失败 (%s): %s", res.returncode, reason)
                 return f"账号沙箱自检失败（{last_line}），请检查 {detail} 后重启 Pulla。"
             if (root / "probe").read_text(encoding="utf-8").strip() != "ok" or private.read_text(encoding="utf-8") != "private":
