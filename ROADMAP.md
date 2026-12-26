@@ -1,9 +1,11 @@
 # Roadmap
 
-| Milestone | Scope |
-| --- | --- |
-| v0.1 | Self-hosted work orders with versioned templates, required deliverable files, human-confirmed writes, account sandboxes, connector packages, personal MCP access and interactive confirmation cards. |
-| v0.2 · planned | Community connector catalog and optional S3-compatible file storage. |
-| v0.3 · proposed | Enterprise SSO/OIDC and Kubernetes Helm deployment. |
+| Milestone | Status | Scope |
+| --- | --- | --- |
+| **v0.1.x** | Shipped | Self-hosted Pull-based work orders, versioned templates, real deliverable files, sealed enterprise connectors, personal MCP access, and interactive confirmation cards. |
+| **v0.2.x** | Shipped | Cross-platform no-Docker installs (macOS / Linux / Windows), nested sub-orders, evidence provenance, multi-capability sealed steps, client-side safe connector import, and prompt isolation. |
+| **v0.3.0** | Shipped | Cross-platform local account OS isolation (`sandbox-exec` / `bubblewrap` / Windows `AppContainer`), raw receipt inspection, step continuity, and template version diffs. |
+| **Next** | Planned | More real-world Resultflow case studies, community `.connector.json` catalog, and optional S3-compatible file storage. |
+| **Later** | Proposed | Enterprise SSO/OIDC and Kubernetes Helm deployment. |
 
-Future items describe direction. Dates and compatibility guarantees will accompany individual releases.
+Future items describe direction. Dates and compatibility guarantees accompany individual releases. See [CHANGELOG.md](CHANGELOG.md) for shipped details.

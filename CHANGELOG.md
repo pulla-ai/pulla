@@ -2,6 +2,14 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.3.1] - 2026-12-26
+
+### Highlights
+
+- **Lamp Track Brand & Adaptive Assets**: Added the Lamp Track SVG logo (`web/src/components/BrandMark.vue`), inline and static favicon (`web/index.html`, `web/public/favicon.svg`), adaptive light/dark `<picture>` headers in `README.md` / `README_CN.md`, and brand assets under `docs/assets/brand/` (`AppShell.vue`, `Login.vue`, `styles.css`).
+- **MCP Server, MCP Apps & Dynamic Versioning**: Expanded MCP catalog, order search, Excel sheet previews, `keep_open` / explicit step completion, and connector admin operations (`inspect_mcp_source`, `probe`, `batch_save`, `bind`) across `src/pulla/mcp_server/{catalog,management,orders,protocol,ui}.py`, `web/mcp-apps/{card.ts,card.css,host.ts}`, and rebuilt card assets; extracted shared `Connectors.public_system` and `Connectors.verified_tool_name` (`src/pulla/templates/connectors.py`, `src/pulla/harness/work_tools.py`); added revision checking to `revoke_step_auto` (`src/pulla/work/{service,store}.py`); unified runtime version resolution in `src/pulla/__init__.py` and `src/pulla/cli.py` with `__PULLA_VERSION__` injection for MCP App cards; updated `web/src/i18n/locales/settings.{en,zh}.ts` and `tests/test_mcp_server.py`.
+- **Docs Reorganization & Pilot Case Assets**: Refreshed `README.md`, `README_CN.md`, `ROADMAP.md`, `CONTRIBUTING.md`, `docs/MCP_SERVER.md`, `docs/PHILOSOPHY.md`, and `skills/pulla/SKILL.md`; moved pilot/validation reports under `docs/reports/` and added SRM showcase screenshots, 3-column architecture diagrams, and `demo-green-lamps.gif` under `docs/assets/`.
+
 ## [0.3.0] - 2026-12-26
 
 ### Highlights

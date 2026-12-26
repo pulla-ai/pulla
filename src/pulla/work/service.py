@@ -648,8 +648,8 @@ class WorkService(SubOrders):
             step_auto_authorized=step_auto_authorized,
         )
 
-    def revoke_step_auto(self, actor, kind, order_id, step):
-        return self._mutate("revoke_step_auto", actor, kind, order_id, step)
+    def revoke_step_auto(self, actor, kind, order_id, step, *, revision=None):
+        return self._mutate("revoke_step_auto", actor, kind, order_id, step, revision=revision)
 
     def is_step_auto(self, actor, kind, order_id, step) -> bool:
         try:

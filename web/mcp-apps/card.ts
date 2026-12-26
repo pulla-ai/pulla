@@ -1,6 +1,7 @@
 import { CardHost, cardMsg as L, isCardEn, type Data, type Result } from "./host";
 import { buildActionPreviewRows } from "../src/utils/actionPreview";
 import { outcomeNotes } from "../src/utils/orderOutcome";
+import { keepStepOpen } from "../src/utils/workStatus";
 import type { OrderOutcome, OutcomeFlag } from "../src/types/work";
 import "./card.css";
 
@@ -194,7 +195,7 @@ function confirmCard() {
     const sec = section(L("外部写入预览", "External Write Preview"));
     const step = (data.steps ?? []).find((s: Data) => s.id === preview.step);
     const prepared = preview.prepared ?? {};
-    el("p", sec, step?.label || preview.step);
+    el("p", sec, [step?.label || preview.step, preview.capability_title].filter(Boolean).join(" · "));
     const target = [preview.target?.system, preview.target?.identifier].filter(Boolean).join(" · ");
     const targetHead = el("p", sec);
     targetHead.className = "preview-target";
@@ -261,6 +262,14 @@ function confirmCard() {
       () => ({ ...args(), op: "confirm" }),
       true,
     );
+    if (step && !step.step_auto_active && keepStepOpen(step, preview)) {
+      const grant = el("details", sec);
+      el("summary", grant, L("在本步骤批量执行", "Batch execution for this step"));
+      el("p", grant, L("后续写入可在这一步内直接执行。可随时撤销，离开本步后授权失效。",
+        "Subsequent writes in this step may run without another prompt. Revoke anytime. The grant expires when you leave this step."));
+      action(grant, L("确认执行并授权本步后续写入", "Execute and authorize further writes in this step"),
+        "app_confirm_action", () => ({ ...args(), op: "confirm", auto_step: true }));
+    }
     const editable: string[] | undefined = prepared.editable;
     if (!editable || editable.length) {
       const d = el("details", sec);
@@ -322,26 +331,91 @@ function receiptLabel(r: Data) {
   return [state, stale, r.receipt_id, r.http_status != null && "HTTP " + r.http_status,
     r.truncated && L("仅保存部分内容", "Partial body stored")].filter(Boolean).join(" · ");
 }
+function readFile(file: Data, offset = 0, sheet = 0) {
+  return { ...orderRef(), filename: file.filename, sha256: file.sha256, offset, sheet,
+    ...(data.historical ? { revision: data.revision } : {}) };
+}
+function fileButton(row: Element, file: Data) {
+  const label = file.generated_summary ? L("查看系统摘要 ", "View generated summary ") : L("查看 ", "View ");
+  action(row, label + file.filename, "get_order", () => readFile(file), false, false);
+}
+function receiptSelection(row: Element, step: Data) {
+  const pending: Data[] = (step.receipts ?? []).filter((r: Data) => !r.adopted && r.transport_status === "received");
+  if (!pending.length) return;
+  const select = el("details", row);
+  el("summary", select, L("核对并采纳回执", "Review and adopt receipts"));
+  const checkbox = (parent: Element, text: string) => {
+    const label = el("label", parent);
+    label.className = "choice";
+    const input = el("input", label);
+    input.type = "checkbox";
+    el("span", label, text);
+    return input;
+  };
+  const choices = pending.map(r => checkbox(select, [r.capability_title || r.handler, r.receipt_id,
+    r.stale_upstream && L("历史回执", "Historical receipt")].filter(Boolean).join(" · ")));
+  const warning = el("div", select);
+  warning.hidden = true;
+  const reuse = checkbox(warning, L("确认沿用上游变更前的回执", "Reuse receipts from before upstream changes"));
+  const note = field(warning, L("沿用说明", "Reason for reuse"));
+  for (const input of choices) input.onchange = () => {
+    warning.hidden = !pending.some((r, i) => r.stale_upstream && choices[i].checked);
+    reuse.checked = false;
+  };
+  const adopt = (keep_open: boolean) => {
+    const receipt_ids = pending.filter((_, i) => choices[i].checked).map(r => r.receipt_id);
+    if (!receipt_ids.length) throw new Error(L("请先选择已核对的回执", "Select a reviewed receipt first"));
+    if (!warning.hidden && !reuse.checked) throw new Error(L("请先确认是否沿用历史回执", "Confirm reuse of historical receipts first"));
+    return { ...orderRef(), step: step.id, revision: data.revision, receipt_ids, keep_open,
+      ...(!warning.hidden ? { confirm_stale_receipt: true, stale_receipt_note: note.value.trim() } : {}) };
+  };
+  action(select, L("采纳并完成本步", "Adopt and finish step"), "submit_step", () => adopt(false), true);
+  action(select, L("采纳后继续办理", "Adopt and keep open"), "submit_step", () => adopt(true));
+}
+function filePreview(file: Data) {
+  const sec = section(file.filename);
+  if (file.binary || file.content_base64 != null) {
+    el("p", sec, L("二进制原件可在工单网页下载。", "Download binary artifacts from the Pulla web UI."));
+    return;
+  }
+  if (file.sheets?.length) {
+    const picker = el("select", el("label", sec, L("工作表", "Sheet")));
+    for (const name of file.sheets) el("option", picker, name).selected = name === file.sheet;
+    picker.onchange = () => void call("get_order", readFile(file, 0, picker.selectedIndex), picker.value);
+    el("pre", sec, file.rows.map((r: string[]) => r.join("\t")).join("\n")).className = "table-preview";
+    if (file.truncated) el("p", sec, L("仅预览部分行列，完整原件请到网页下载。", "Partial preview. Download the original in Pulla."));
+  } else {
+    el("pre", sec, file.content_text ?? file.text);
+    if (file.offset > 0)
+      action(sec, L("回到开头", "First page"), "get_order", () => readFile(file), false, false);
+    if (file.next_offset != null)
+      action(sec, L("继续读取", "Next page"), "get_order", () => readFile(file, file.next_offset), false, false);
+  }
+}
 function order() {
   const sep = L("、", ", ");
   if (data.items) {
-    const mine = data.scope === "mine";
-    if (!data.items.length) el("p", main, mine ? L("没有找到本人在办单。", "No active work orders found.") : L("没有找到可见的归档工单。", "No visible archived work orders found."));
+    if (!data.items.length) el("p", main, L("没有找到符合条件的工单。", "No matching work orders."));
     for (const row of data.items) {
-      action(
-        main,
-        row.subject || row.intent || row.order_id,
-        mine ? "get_order" : "search_archive",
+      const item = el("article", main), title = row.subject || row.intent || row.order_id;
+      if (row.can_open === false) el("h3", item, title);
+      else action(
+        item, title,
+        data.scope ? "get_order" : "search_archive",
         () => ({ kind: row.kind, order_id: row.order_id }),
         false,
         false,
       );
-      if (mine && row.next) el("p", main, row.next);
-      showOutcome(main, row.outcome);
+      const state = row.status === "goal_met" ? L("已归档", "Archived") : row.next || L("办理中", "In progress");
+      const progress = row.total_count && (row.done_count + "/" + row.total_count);
+      el("p", item, [row.owner, progress, state, row.can_open === false && L("仅可见摘要", "Summary only")].filter(Boolean).join(" · "));
+      if (row.result_summary) el("p", item, row.result_summary);
+      showOutcome(item, row.outcome);
     }
     return;
   }
   el("h1", main, data.subject || data.intent || L("工单进度", "Work Order Progress"));
+  if (data.file) filePreview(data.file);
   for (const parent of data.parent_chain || [])
     action(main, L("返回：", "Return to: ") + parent.subject, "get_order", () => ({ kind: parent.kind, order_id: parent.order_id }), false, false);
   if (data.parent_lit)
@@ -357,6 +431,9 @@ function order() {
   if (data.closed_steps?.length)
     el("p", main, L("已移出本次办理范围 · ", "Removed from this order · ") +
       data.closed_steps.map((s: Data) => s.label).join(sep));
+  if (data.can_write !== false && !data.historical && !data.frozen)
+    for (const s of [...(data.closed_steps ?? []), ...(data.not_reached_steps ?? [])])
+      orderControl(main, L("恢复至 ", "Restore through ") + s.label, "restore", s.id);
   for (const r of data.unresolved_receipts || []) {
     const states: Record<string, string> = {
       received: L("收到回执", "Receipt received"),
@@ -391,10 +468,12 @@ function order() {
       const original = r.receipt_id === data.receipt?.receipt_id ? data.receipt : r;
       if (Object.hasOwn(original, "raw_body")) details(row, receiptLabel(r), original.raw_body);
       else el("p", row, receiptLabel(r));
+      if (!r.adopted) for (const file of r.files ?? []) fileButton(row, file);
     }
     if (s.is_fallback) el("p", row, L("自述替代", "Self-reported evidence"));
     if (s.provenance === "manual_verified") el("p", row, L("人工核对", "Manually reconciled"));
     if (s.confirmation_mode === "full_auto") el("p", row, L("全自动执行", "Full Auto"));
+    if (s.confirmation_mode === "step_authorized") el("p", row, L("按本步授权执行", "Executed under step authorization"));
     if (s.sub_order) {
       const child = s.sub_order;
       el("p", row, L("子工单 · ", "Sub-order · ") + (child.subject || child.sub_title || child.sub_kind));
@@ -425,35 +504,21 @@ function order() {
             )
             .join(sep),
       );
-    for (const f of s.files ?? [])
-      action(
-        row,
-        (f.generated_summary ? L("查看系统摘要 ", "View generated summary ") : L("查看 ", "View ")) + f.filename,
-        "get_order",
-        () => ({
-          ...orderRef(),
-          filename: f.filename,
-          sha256: f.sha256,
-          ...(data.historical && data.revision != null ? { revision: data.revision } : {}),
-        }),
-        false,
-        false,
-      );
-    if (data.can_approve === false || s.sub_order?.frozen) continue;
+    for (const f of s.files ?? []) fileButton(row, f);
+    if (data.can_approve === false || data.historical || data.frozen || s.sub_order?.frozen) continue;
+    if (s.step_auto_active)
+      orderControl(row, L("撤销本步批量授权", "Revoke authorization for this step"), "revoke_auto", s.id);
+    if (s.state === "todo" && !s.waiting_confirm && !data.preview) receiptSelection(row, s);
+    if (s.step_open && !data.preview)
+      orderControl(row, L("用已采纳的材料完成本步", "Finish with adopted materials"), "complete", s.id);
     if (s.waiting_confirm && s.kind !== "action")
       orderControl(row, L("确认步骤交付", "Confirm Deliverable"), "confirm", s.id);
     if (["done", "skipped"].includes(s.state) || s.waiting_confirm)
       orderControl(row, L("重做此步骤", "Redo Step"), "redo", s.id);
     if (s.optional && s.state === "todo")
       orderControl(row, L("跳过可选步骤", "Skip Optional Step"), "skip", s.id);
-    if (s.state === "todo" && !data.goal_met)
+    if (s.state === "todo" && !data.goal_met && !data.compact && s !== data.steps[0])
       orderControl(row, L("从此步截断收尾", "Close from Here"), "close", s.id);
-  }
-  if (data.file) {
-    const sec = section(data.file.filename);
-    if (data.file.content_text !== undefined)
-      el("pre", sec, data.file.content_text);
-    else el("p", sec, L("二进制原件可在工单网页下载。", "Download binary artifacts from the Pulla web UI."));
   }
   if (data.can_write !== false) {
     const d = el("details", main);
@@ -489,11 +554,24 @@ function template() {
   el("h1", main, data.title || data.draft?.title || L("工单模板草稿", "Work Order Template Draft"));
   el("p", main, L("草稿修订 ", "Draft Rev ") + data.draft_no);
   if (data.draft?.visibility) showVisibility(data.draft.visibility);
+  if (data.draft_diff) {
+    const diff = data.draft_diff;
+    const changes = section(L("相比已发布版本 v", "Changes since v") + data.current_version);
+    const showFields = (fields: Data[]) => fields.map(f => f.field + " · " + view(f.before) + " → " + view(f.after)).join("\n");
+    if (diff.meta.length || diff.order.length)
+      el("pre", changes, showFields([...diff.meta, ...diff.order]));
+    for (const s of diff.added) details(changes, L("新增 · ", "Added · ") + s.label, s);
+    for (const s of diff.removed) details(changes, L("移除 · ", "Removed · ") + s.label, s);
+    for (const s of diff.changed) details(changes, L("修改 · ", "Changed · ") + s.label, showFields(s.fields));
+  }
+  if (data.friction) details(main, L("办理统计", "Usage statistics"), data.friction);
+  if (data.binding_help) details(main, L("参数绑定提示", "Parameter binding help"), data.binding_help);
   for (const s of data.draft?.slots ?? []) {
     const row = el("article", main);
     el("h3", row, s.label);
     el("p", row, (s.expected_files ?? []).join(sep));
-    if (s.connector_tool) el("small", row, s.connector_tool);
+    const tools = (s.capabilities ?? [s]).map((c: Data) => c.connector_tool).filter(Boolean);
+    if (tools.length) el("small", row, tools.join(sep));
   }
   const sec = section(L("发布检查", "Publish Check"));
   if (data.issues?.length) for (const i of data.issues) el("p", sec, i.message);
@@ -503,13 +581,14 @@ function template() {
     const route = el("select", el("label", sec, L("预演路线", "Rehearsal Route")));
     for (const r of data.draft.routes)
       el("option", route, r.label || r.id).value = r.id;
+    if (data.rehearsal) route.value = data.rehearsal.route;
     action(sec, L("在线预演", "Run Rehearsal"), "app_publish_template", () => ({
       ...args(),
       op: "rehearse",
       route: route.value,
     }));
   }
-  if (data.ready && !data.publication)
+  if (data.ready && !data.publication && (!data.current_version || data.pending_publication))
     action(
       sec,
       L("确认发布新版本", "Publish New Version"),
@@ -521,7 +600,7 @@ function template() {
   if (data.rehearsal) {
     const demo = data.rehearsal,
       area = section(L("预演进度", "Rehearsal Progress"));
-    el("p", area, demo.next || L("预演完成", "Rehearsal complete"));
+    el("p", area, demo.goal_met ? L("预演完成", "Rehearsal complete") : demo.next || L("预演中", "Rehearsal in progress"));
     const states: Data = {
       done: L("已完成", "Done"),
       todo: L("待办理", "To Do"),
@@ -531,41 +610,46 @@ function template() {
     for (const s of demo.steps) {
       el("p", area, s.label + " · " + (states[s.state] || s.state));
       if (s.state !== "todo") continue;
-      const op = demo.frozen
-        ? "reconcile"
-        : demo.preview
-          ? "submit"
-          : s.waiting_confirm
-            ? "confirm"
-            : s.kind === "sub_order"
-              ? "sub-order"
-            : s.kind === "action"
-              ? "prepare"
-              : s.kind === "capture"
-                ? "capture"
-                : "deliver";
-      action(
-        area,
-        isCardEn() ? `Rehearse "${s.label}"` : "预演「" + s.label + "」",
-        "app_publish_template",
-        () => ({
-          ...args(),
-          op: "rehearse",
-          route: demo.route,
-          trial: {
-            op,
-            order_id: demo.order_id,
-            step: s.id,
-            revision: demo.revision,
-            token: demo.preview?.token,
-          },
-        }),
-      );
+      const trial = (op: string, label: string, fields: Data = {}) =>
+        action(area, label, "app_publish_template", () => ({
+          ...args(), op: "rehearse", route: demo.route,
+          trial: { op, order_id: demo.order_id, step: s.id, revision: demo.revision, ...fields },
+        }));
+      if (demo.frozen) {
+        trial("reconcile", L("核对模拟回执", "Reconcile simulated receipt"), { request_id: demo.frozen.request });
+      } else if (demo.preview) {
+        details(area, L("模拟写入预览", "Simulated write preview"), demo.preview.prepared);
+        trial("submit", L("模拟执行", "Simulate write"), { token: demo.preview.token });
+      } else if (s.waiting_confirm) {
+        trial("confirm", L("模拟确认交付", "Simulate confirmation"));
+      } else if (s.kind === "sub_order") {
+        trial("sub-order", L("模拟子单归档", "Simulate sub-order completion"));
+      } else {
+        const receipts = (s.receipts || []).filter((r: Data) => !r.adopted && r.transport_status === "received");
+        if (receipts.length) {
+          details(area, L("模拟回执", "Simulated receipts"), receipts);
+          trial("complete", L("采纳模拟回执并完成本步", "Adopt simulated receipts and finish"), {
+            receipt_ids: receipts.map((r: Data) => r.receipt_id), simulate_supplements: true,
+          });
+        }
+        const capabilities = s.capabilities?.length ? s.capabilities : [s];
+        for (const c of capabilities) {
+          if (receipts.some((r: Data) => r.handler === c.handler) || (receipts.length && capabilities.length === 1)) continue;
+          const label = c.title || c.handler || s.label;
+          const fields = c.handler ? { handler: c.handler } : {};
+          if (c.kind === "action") trial("prepare", L("预演写入 · ", "Preview write · ") + label, fields);
+          else if (c.kind === "capture") trial("capture", L("模拟读取 · ", "Simulate read · ") + label, fields);
+          else trial("deliver", L("模拟交付 · ", "Simulate delivery · ") + label);
+        }
+      }
     }
   }
 }
 function admin() {
-  if (data.mode === "skill_review") {
+  if (data.connector_only) {
+    el("h1", main, data.title || data.name);
+    details(main, L("专用 MCP 源", "Connector MCP source"), data.tool || data.tools).open = true;
+  } else if (data.mode === "skill_review") {
     el("h1", main, data.title || L("企业技能审核", "Enterprise Skill Review"));
     if (data.items) {
       if (!data.items.length) el("p", main, L("暂无待审核投稿。", "No pending skill submissions."));
@@ -603,6 +687,9 @@ function admin() {
     } else el("p", main, data.status === "approved" ? L("已发布", "Published") : L("已处理", "Processed"));
   } else {
     el("h1", main, data.name || L("企业连接器", "Enterprise Connectors"));
+    if (data.probe) details(main, L("测试环境探针回包", "Test environment probe response"), data.probe).open = true;
+    if (data.batch) details(main, L("批量保存结果", "Batch save results"), data.batch).open = true;
+    if (data.trial) details(main, L("试跑请求与回执", "Trial Request & Receipt"), data.trial).open = true;
     for (const c of data.connectors ?? [])
       action(
         main,
@@ -628,12 +715,16 @@ function admin() {
         preview_digest: c.preview_digest,
       }));
     }
-    if (data.trial) details(main, L("试跑请求与回执", "Trial Request & Receipt"), data.trial).open = true;
   }
 }
 function render() {
   main.replaceChildren();
-  if (data.mode) admin();
+  if (data.templates) {
+    el("h1", main, L("工单模板", "Work order templates"));
+    if (!data.templates.length) el("p", main, L("暂无可见模板。", "No templates available."));
+    for (const t of data.templates)
+      action(main, t.title || t.kind, "template_insights", () => ({ template_id: t.id }), false, false);
+  } else if (data.mode || data.connector_only) admin();
   else if (data.draft) template();
   else order();
   if (data.web_url) {

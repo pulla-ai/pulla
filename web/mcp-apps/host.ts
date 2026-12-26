@@ -104,7 +104,7 @@ export class CardHost {
     });
     const result = (await this.request("ui/initialize", {
       protocolVersion: "2026-01-26",
-      appInfo: { name: "pulla-cards", version: "0.1.0" },
+      appInfo: { name: "pulla-cards", version: "__PULLA_VERSION__" },
       appCapabilities: {},
     })) as McpUiInitializeResult;
     this.caps = result.hostCapabilities ?? {};

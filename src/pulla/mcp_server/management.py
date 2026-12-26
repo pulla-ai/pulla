@@ -4,6 +4,7 @@ from urllib.parse import quote
 from pulla.mcp_server.orders import order_kind, select
 from pulla.server.builder import run_trial
 from pulla.templates.access import Forbidden
+from pulla.templates.board import operate
 from pulla.work.errors import Conflict, Missing
 from pulla.work.hashing import fingerprint
 from pulla.work.outcome import skill_completion
@@ -171,7 +172,7 @@ def skill_review(ctx, sid):
 def template_card(ctx, detail):
     body = ctx.board.templates._business_body(detail["draft"]["body"])
     return {
-        **select(detail, "id title kind issues ready focus versions"),
+        **select(detail, "id title kind issues ready focus versions current_version pending_publication draft_diff binding_help"),
         "draft": body,
         "draft_no": detail["draft"]["draft_no"],
         "web_url": ctx.base + "/admin/templates/" + quote(detail["id"], safe=""),
@@ -184,6 +185,7 @@ def connector(ctx, cid):
     caps = [
         {
             **directory.public_tool(t),
+            "updated_at": t["updated_at"],
             "preview_digest": fingerprint(
                 [cid, t["name"], t["updated_at"], item["updated_at"]]
             ),
@@ -191,7 +193,7 @@ def connector(ctx, cid):
         for t in item["capabilities"]
     ]
     return {
-        **select(item, "id slug name description credential_fields personal_credential_fields credentials"),
+        **directory.public_system(item, ctx.actor),
         "capabilities": caps,
         "mode": "connector",
         "web_url": ctx.base + "/admin/connectors?connector=" + quote(cid, safe=""),
@@ -259,7 +261,8 @@ def manage(ctx, name, a):
         if not route:
             raise ValueError("请先为模板添加路线")
         trial_args = select(
-            a.get("trial", {}), "op order_id step revision token proposal"
+            a.get("trial", {}), "op order_id step revision token proposal handler keep_open request_id "
+                                "receipt_ids simulate_supplements confirm_stale_receipt stale_receipt_note"
         )
         trial = run_trial(
             ctx.board,
@@ -275,7 +278,7 @@ def manage(ctx, name, a):
         return {
             **template_card(ctx, detail),
             "rehearsal": {
-                **select(trial, "order_id steps status next revision preview frozen"),
+                **select(trial, "order_id steps status goal_met next revision preview frozen"),
                 "route": route,
             },
         }
@@ -291,15 +294,35 @@ def manage(ctx, name, a):
         if "credentials" in a or "credentials" in (a.get("connector") or {}):
             raise ValueError("请由管理员在系统的加密凭证表单录入凭据")
         if op == "register_mcp_source":
-            return ctx.board.app.mcp.register_connector_source(actor, a["source"], directory=directory)
+            source = a["source"]
+            return ctx.board.app.mcp.register_connector_source(actor, source, directory=directory, sync=source.get("sync") is not False)
+        if op == "inspect_mcp_source":
+            mcp, source = ctx.board.app.mcp, a["source"]
+            return {"mode": "mcp_source", **mcp.summarize_connector_source(
+                mcp.connector_source(actor, source["name"]),
+                **select(source, "query tool_name readonly_only offset limit"),
+            )}
         if op == "create_connector":
-            system = directory.save_system(actor, {**a["connector"], **select(a, "credentials")})
+            system = directory.save_system(actor, a["connector"])
             return connector(ctx, system["id"])
         cid = directory.resolve(cid=a.get("connector_id"), slug=a.get("connector_slug"))
         if op == "update_connector":
-            directory.save_system(actor, {**a.get("connector", {}), **select(a, "credentials")}, cid)
+            directory.save_system(actor, a["connector"], cid)
         elif op == "save":
             directory.save_cap(actor, cid, a["capability"])
+        elif op == "probe":
+            return {"mode": "connector", "id": cid, "probe": directory.probe(actor, cid, a["probe"])}
+        elif op == "batch_save":
+            batch = directory.batch_save_caps(actor, cid, a["capabilities"], test_readonly=a.get("test_readonly") is True)
+            return {**connector(ctx, cid), "batch": batch}
+        elif op == "bind":
+            if not ctx.permits("template_admin"):
+                raise Forbidden("绑定能力还需要模板管理权限")
+            tool_name = directory.verified_tool_name(cid, a["capability_name"])
+            detail = operate(templates, actor, a["template_id"], "BindConnectorCapability", {
+                **select(a, "step draft_no input_bindings replace"), "library_name": tool_name,
+            }, editor="mcp")
+            return template_card(ctx, detail)
         return connector(ctx, cid)
     if name == "skill_review_queue":
         if a.get("submission_id"):

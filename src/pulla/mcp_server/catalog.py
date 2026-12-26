@@ -123,7 +123,8 @@ TOOLS = {
             obj({
                 **ORDER,
                 "filename": desc(S, "可选：读取留档或尚未采纳的回执原件。"),
-                "offset": desc(I, "与 filename 和 sha256 一起使用，分页读原件文本，首段传 0。"),
+                "offset": desc(I, "与 filename 和 sha256 一起使用，首段传 0，之后沿用 file.next_offset 读取 file.text。"),
+                "sheet": desc(I, "Excel 预览工作表序号，从 0 开始，返回 file.sheets 和 file.rows。"),
                 "sha256": desc(S, "可选：同名文件多份时用于精确指定原件。"),
                 "revision": desc(I, "可选：指定历史修订号（只读快照）。"),
                 "compact": desc(B, "可选：true 只返回重点步骤与当前待办。"),
@@ -144,7 +145,7 @@ TOOLS = {
              }, ["order_id", "step", "child_order_id"]), OC),
         Tool(
             "submit_step",
-            "调用读取步骤、交付文件或传 receipt_ids 采纳回执。读写返回后请先自行判断业务结果，确认有效再采纳。务必带最新工单 revision（省略仅可初交空步骤，覆盖前须先 get_order 复核）。submitted_receipt 摘要一致免回读，但收件不等于归档。",
+            "传 proposal 调用读取能力，传 files 交付文件，传 receipt_ids 采纳核对过的回执。回包含义由你判断。已采纳并保持开放的步骤传 step、order_id 和 revision 即可结步。带最新 revision，冲突先复核。submitted_receipt 仅证明收件。",
             obj(
                 {
                     **STEP,
@@ -152,7 +153,7 @@ TOOLS = {
                     "compact": desc(B, "长单默认只返回本次收件、进度与当前待办；false 展开全部步骤。"),
                     "files": desc({"type": "array", "items": FILE}, "交付文件列表（每项 content_text 与 content_base64 二选一）。"),
                     "summary": desc(S, "可选：一句简短摘要；正文与明细必须写在文件里。"),
-                    "proposal": desc(O, "仅 capture 读取步骤使用：按步骤参数要求传入读取入参。"),
+                    "proposal": desc(O, "调用本步读取能力时传入参数，无参数传 {}。"),
                     "handler": desc(S, "本步的读取能力名。"),
                     "receipt_ids": desc({"type": "array", "items": S}, "选择本步骤的有效原始回执。"),
                     "keep_open": desc(B, "采纳后保持本步骤开放。"),
@@ -167,10 +168,12 @@ TOOLS = {
         ),
         Tool(
             "prepare_action",
-            "按当前外部写入步骤的 proposal_schema 提交业务参数，生成「变更前 → 变更后」预览，等待本人在卡片或网页亲手确认执行。",
+            "按 proposal_schema 准备写入，默认只生成预览。本人已授权本步批量执行时，传 execute_if_authorized=true 才会直接写入。返回回执需另行核对采纳。",
             obj({
                 **STEP,
                 "handler": desc(S, "本步的写入能力名。"),
+                "keep_open": desc(B, "需要在同一步多次办理时传 true，可在确认卡上选择本步批量授权。"),
+                "execute_if_authorized": desc(B, "仅继续本人已授权的本步批量写入时传 true。无有效授权只生成预览。"),
                 "proposal": desc(O, "必填：业务提案参数（自动绑定参数无需传入；全部已绑定时传 {}）。"),
                 "revision": desc(I, "可选：当前核对的工单修订号。"),
             }, ["order_id", "step", "proposal"]),
@@ -187,8 +190,12 @@ TOOLS = {
         ),
         Tool(
             "search_orders",
-            "按关键词 q 或模板 kind 检索本人在办单（含待确认、待回执），返回进度和原单链接；不会切单或开新单。查已归档请用 pulla_search_archive。",
+            "默认查本人在办单。scope=enterprise 按权限检索企业台账，支持业务号、状态、板块和标签。同事在办单仅有摘要，归档后可查原件。",
             obj({
+                "scope": desc(enum("mine", "enterprise"), "默认 mine。"),
+                "status": desc(enum("active", "in_progress", "pending", "goal_met", "all"), "默认 active（全部在办），可选办理中、待回执、已归档或全部。"),
+                "domain": desc(S, "业务板块。"),
+                "tag": desc(S, "模板标签。"),
                 "q": desc(S, "可选：业务短关键词。"),
                 "kind": desc(S, "可选：限定模板标识 kind。"),
                 "offset": desc(I, "可选：分页偏移，默认 0。"),
@@ -243,24 +250,35 @@ TOOLS = {
         ),
         Tool(
             "template_insights",
-            "列出可见模板，或读取指定模板草稿及某已发布版本的真实重做、跳过统计。",
+            "列出可见模板，或查看草稿、相对当前发布版本的 draft_diff 及某已发布版本的真实重做、跳过统计。",
             obj({
                 "template_id": desc(S, "可选：省略时列出全部模板；传入时返回该模板详情与摩擦统计。"),
                 "version": desc(I, "可选：查看指定已发布版本的统计。"),
             }),
-            role="template_admin",
+            TC,
+            "template_admin",
         ),
         Tool(
             "connector_manage",
-            "管理企业连接器目录、登记专用 MCP 源或保存能力定义；严禁传入明文凭据，管理员必须在系统加密表单录入凭证。",
+            "管理企业连接器、登记或查询专用 MCP 源、只读探针、保存及绑定能力。探针和试跑返回原文，业务含义由你判断。凭据只在系统加密表单录入。",
             obj(
                 {
-                    "op": desc(enum("list", "get", "create_connector", "update_connector", "register_mcp_source", "save"), "操作类型，默认 list。"),
+                    "op": desc(enum("list", "get", "create_connector", "update_connector", "register_mcp_source",
+                                    "inspect_mcp_source", "probe", "save", "batch_save", "bind"), "默认 list。"),
                     "connector_id": desc(S, "可选：连接器 ID。"),
                     "connector_slug": desc(S, "可选：连接器标识 slug。"),
-                    "connector": desc(O, "create/update_connector 时传入：slug, name, description, base_url_test/prod, allowed_hosts, credential_fields, personal_credential_fields, common_source 等（不含明文凭证）。"),
-                    "source": desc(O, "register_mcp_source 时传入：name, title, transport, url/command/args, auth_schema, connector_slug 等。"),
-                    "capability": desc(O, "save 时传入：name, title, description, kind(capture|action), driver, default_output_file, param_schema, spec 等。"),
+                    "connector": desc(O, "创建或更新时传入 slug, name, description, base_url_test/prod, allowed_hosts, credential_fields, personal_credential_fields, common_source 等。更新可传 expected_updated_at 校验版本。"),
+                    "source": desc(O, "登记传 name, title, transport, url/command/args, auth_schema, connector_slug 等，sync=false 只保存配置。inspect_mcp_source 传 name，可选 query、tool_name、readonly_only、offset、limit。"),
+                    "probe": desc(O, "probe 时填写测试环境请求。mode=http 用 endpoint、method、params 等，mcp 用 service、tool、arguments，python 用 source、payload。"),
+                    "capability": desc(O, "save 传 name, title, description, kind(capture|action), driver, default_output_file, param_schema, spec 等。更新可传 expected_updated_at 校验版本。"),
+                    "capabilities": desc({"type": "array", "items": O}, "batch_save 的能力列表，最多 30 项。"),
+                    "test_readonly": desc(B, "批量保存时试跑无必填参数的读取能力。"),
+                    "template_id": desc(S, "bind 目标模板 ID，需同时具备模板和连接器管理权限。"),
+                    "draft_no": desc(I, "bind 目标草稿修订号。"),
+                    "step": desc(S, "bind 目标步骤 ID。"),
+                    "capability_name": desc(S, "bind 已试跑的能力名。"),
+                    "input_bindings": desc(O, "bind 参数来源映射，支持 scope、proposal、slot_files、slot_data 和 const。"),
+                    "replace": desc(B, "bind 时替换已有能力，默认追加。"),
                 }
             ),
             AD,
@@ -282,6 +300,7 @@ TOOLS = {
                     "revision": desc(I, "必填：当前工单修订号。"),
                     "op": desc(enum("confirm", "edit", "resolve"), "必填：confirm 执行、edit 修改预览、resolve 登记人工核实。"),
                     "preview_digest": desc(S, "confirm/edit 必填：预览令牌。"),
+                    "auto_step": desc(B, "本人在确认卡上明确授权后，执行本次并允许本步骤后续批量写入。"),
                     "proposal": desc(O, "edit 时传入新提案参数。"),
                     "request_id": desc(S, "resolve 时必填：待核实的原请求号。"),
                     "outcome": desc(enum("confirmed_done", "confirmed_not_applied"), "resolve 时必填：人工核实结论。"),
@@ -293,13 +312,13 @@ TOOLS = {
         ),
         Tool(
             "app_order_control",
-            "仅供交互卡调用：本人确认交付、重做、跳过、提前截断收尾、重命名成果标题或承接开新单。",
+            "仅供交互卡调用：本人确认交付、结步、撤销本步授权、重做、跳过、截断或恢复步骤、改标题、承接开新单。",
             obj(
                 {
                     **STEP,
                     "revision": desc(I, "必填：当前工单修订号。"),
                     "op": desc(
-                        enum("confirm", "redo", "skip", "close", "rename", "continue"),
+                        enum("confirm", "complete", "revoke_auto", "redo", "skip", "close", "restore", "rename", "continue"),
                         "必填：工单控制操作。",
                     ),
                     "reason": desc(S, "redo/skip/close 说明原因。"),
@@ -322,7 +341,7 @@ TOOLS = {
                     "draft_no": desc(I, "必填：核对过的草稿修订号。"),
                     "op": desc(enum("rehearse", "publish"), "必填：rehearse 预演、publish 正式发布。"),
                     "route": desc(S, "rehearse 可选路线 ID。"),
-                    "trial": desc(O, "rehearse 步骤动作参数。"),
+                    "trial": desc(O, "预演操作参数，支持 handler、complete 采纳 receipt_ids、simulate_supplements 模拟补件。"),
                 },
                 ["template_id", "draft_no", "op"],
             ),

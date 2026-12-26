@@ -302,7 +302,7 @@ export const settingsEn = {
   "mcpAccess.days30": "30 days",
   "mcpAccess.neverExpires": "No expiration",
   "mcpAccess.allowAdmin": "Include my admin permissions",
-  "mcpAccess.allowAdminHint": "Publishing and external writes still require your confirmation.",
+  "mcpAccess.allowAdminHint": "Publishing requires your confirmation. You can confirm each write or authorize a batch for the current step.",
   "mcpAccess.generating": "Generating…",
   "mcpAccess.generate": "Generate Access Config",
   "mcpAccess.credentialsTitle": "My Access Credentials",

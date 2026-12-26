@@ -357,12 +357,7 @@ def connector_tools(board, actor, sid, tid=None, *, turn_id=None):
     directory = templates.connectors
 
     def describe(system):
-        return {k: system[k] for k in ("id", "slug", "name", "description", "allowed_hosts", "base_url_test", "base_url_prod",
-                                        "allow_insecure_http", "skip_tls_verify", "credential_fields", "personal_credential_fields",
-                                        "credentials")} | {
-            "personal_credentials": directory._status(system, actor=actor),
-            "common_source": {"lines": len(system["common_source"].splitlines())},
-            "capabilities": [directory.public_tool(c) for c in system["capabilities"]]}
+        return {**directory.public_system(system, actor), "capabilities": [directory.public_tool(c) for c in system["capabilities"]]}
 
     def call(name, args):
         templates.access.require_connector_admin(actor)
@@ -458,11 +453,8 @@ def connector_tools(board, actor, sid, tid=None, *, turn_id=None):
                         "request_id": diagnostics["request_id"], "received": diagnostics.get("transport_status") == "received",
                     })
         else:
-            system = directory.get(cid)
-            tool = next((t for t in system["capabilities"] if t["name"] == slug + "." + args["capability_name"].removeprefix(slug + ".")), None)
-            if not tool or not tool["verified_at"]:
-                raise ValueError("请先试跑目标能力")
-            return operate(templates, actor, tid, "BindConnectorCapability", {**args, "library_name": tool["name"]}, editor="assistant")
+            tool_name = directory.verified_tool_name(cid, args["capability_name"])
+            return operate(templates, actor, tid, "BindConnectorCapability", {**args, "library_name": tool_name}, editor="assistant")
         if not tid:
             board.sessions.store.focus_connector(actor, sid, cid, result.get("name") if name == "UpsertEnterpriseConnector" else None)
         return result

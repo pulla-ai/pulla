@@ -246,6 +246,23 @@ class Connectors:
     def public_tool(item):
         return {k: item[k] for k in ("name", "title", "description", "kind", "param_schema", "default_output_file", "verified_at", "http_status")}
 
+    def public_system(self, system, actor):
+        """Connector metadata shared by the built-in assistant and external MCP clients."""
+        return {k: system[k] for k in ("id", "slug", "name", "description", "allowed_hosts", "base_url_test", "base_url_prod",
+                                      "allow_insecure_http", "skip_tls_verify", "credential_fields", "personal_credential_fields",
+                                      "credentials", "updated_at")} | {
+            "personal_credentials": self._status(system, actor=actor),
+            "common_source": {"lines": len(system["common_source"].splitlines())},
+        }
+
+    def verified_tool_name(self, cid, name):
+        system = self.get(cid)
+        prefix = system["slug"] + "."
+        full_name = prefix + name.removeprefix(prefix)
+        if not any(t["name"] == full_name and t["verified_at"] for t in system["capabilities"]):
+            raise ValueError("请先试跑目标能力")
+        return full_name
+
     def design_tools(self):
         with self.store.tx(False) as db:
             return [self.public_tool(t) for t in self.tools(db) if t["connector_id"]]

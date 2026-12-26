@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import secrets
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -399,6 +400,8 @@ def test_live_roles_prompts_apps_and_resources(site):
             assert "权限" in s.tool(pat, name, error=True)
     admin = tools(editor)
     assert "pulla_template_draft" in admin and "pulla_connector_manage" in admin
+    assert admin["pulla_template_insights"]["_meta"]["ui"]["resourceUri"] == "ui://pulla/template-card.html"
+    assert "auto_step" not in admin["pulla_prepare_action"]["inputSchema"]["properties"]
     assert (
         admin["pulla_prepare_action"]["_meta"]["ui"]["resourceUri"]
         == "ui://pulla/confirm-action.html"
@@ -419,6 +422,9 @@ def test_live_roles_prompts_apps_and_resources(site):
     assert doc["mimeType"] == "text/markdown"
     root = Path(__file__).resolve().parents[1]
     assert doc["text"].encode() == (root / "skills/pulla/SKILL.md").read_bytes()
+    version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
+    init = s.rpc(staff, "initialize", {"protocolVersion": "2025-11-25", "clientInfo": {"name": "test"}}).json()["result"]
+    assert init["serverInfo"]["version"] == version
     for locale in ("settings.en.ts", "settings.zh.ts"):
         assert "pulla://skill/SKILL.md" in (root / "web/src/i18n/locales" / locale).read_text()
     assert "pulla:template-philosophy" in str(s.rpc(staff, "prompts/list").json())
@@ -436,6 +442,7 @@ def test_live_roles_prompts_apps_and_resources(site):
             and "<script" in doc["text"]
             and 'src="http' not in doc["text"]
         )
+        assert "__PULLA_VERSION__" not in doc["text"] and version in doc["text"]
     s.tool(
         staff,
         "draft_skill",
@@ -639,6 +646,66 @@ def test_physical_files_single_dispatch_reconciliation_and_archive(site, delayed
     assert not s.tool(peer, "search_archive", {"q": "交付"})["items"]
 
 
+def test_mcp_enterprise_search_respects_active_order_visibility(site):
+    s = site
+    staff, peer = (s.create(actor)["token"] for actor in ("staff", "peer"))
+    order = s.tool(staff, "open_order", {"kind": BODY["kind"], "intent": "核对工单 DOC-327"})
+    ref = {"kind": order["kind"], "order_id": order["order_id"]}
+    text = "内部草稿内容" * 6500
+    submitted = s.tool(staff, "submit_step", {**ref, "step": "file", "files": [{"filename": "brief.md", "content_text": text}]})
+    assert s.tool(peer, "search_orders")["total"] == 0
+    search = {"scope": "enterprise", "q": "DOC-327", "status": "in_progress"}
+    item, = s.tool(peer, "search_orders", search)["items"]
+    assert item["owner"] == "staff" and not item["can_open"] and item["order_id"] == ref["order_id"]
+    assert "web_url" not in item and "result_summary" not in item and "内部草稿内容" not in str(item)
+    assert s.tool(peer, "search_orders", {**search, "q": "内部草稿内容"})["total"] == 0
+    file = {**ref, "filename": "brief.md", "sha256": submitted["steps"][0]["files"][0]["sha256"], "offset": 0}
+    s.tool(peer, "get_order", file, error=True)
+    page = s.tool(staff, "get_order", file)["file"]
+    assert page["filename"] == "brief.md" and page["next_offset"]
+    tail = s.tool(staff, "get_order", {**file, "offset": page["next_offset"]})["file"]
+    assert tail["next_offset"] is None and page["text"] + tail["text"] == text
+    approved = s.tool(staff, "app_order_control", {**ref, "step": "file", "op": "confirm", "revision": submitted["revision"]})
+    s.tool(staff, "app_order_control", {**ref, "step": "record", "op": "close", "revision": approved["revision"]})
+    assert not s.tool(peer, "search_orders", search)["items"]
+    archived, = s.tool(peer, "search_orders", {**search, "status": "all"})["items"]
+    assert archived["can_open"] and archived["status"] == "goal_met"
+    shared = s.tool(peer, "get_order", file)
+    assert shared["file"]["text"] == page["text"] and not shared["can_write"]
+
+
+def test_mcp_batch_grant_requires_confirmation_and_explicit_dispatch(site):
+    s = site
+    pat = s.create("staff")["token"]
+    opened = s.tool(pat, "open_order", {"kind": BODY["kind"], "intent": "批量登记"})
+    ref = {"order_id": opened["order_id"], "step": "file"}
+    w = s.tool(pat, "submit_step", {**ref, "files": [{"filename": "brief.md", "content_text": "批量资料"}]})
+    s.tool(pat, "app_order_control", {**ref, "op": "confirm", "revision": w["revision"]})
+    ref["step"] = "record"
+    args = {**ref, "keep_open": True, "execute_if_authorized": True}
+    first = s.tool(pat, "prepare_action", {**args, "proposal": {"note": "第一条"}})
+    assert first["preview"]["keep_open"] and not s.effect.receipts
+    grant = {**ref, "revision": first["revision"], "op": "confirm", "auto_step": True,
+             "preview_digest": first["preview"]["preview_digest"]}
+    first = s.tool(pat, "app_confirm_action", grant)
+    assert first["steps"][-1]["step_auto_active"] and len(s.effect.receipts) == 1
+    s.tool(pat, "app_confirm_action", grant, error=True)
+    preview = s.tool(pat, "prepare_action", {**ref, "proposal": {"note": "第二条"}})
+    assert preview["preview"] and len(s.effect.receipts) == 1
+    second = s.tool(pat, "prepare_action", {**args, "proposal": {"note": "第二条"}, "revision": preview["revision"]})
+    assert second["receipt"]["confirmation_mode"] == "step_authorized" and len(s.effect.receipts) == 2
+    revoke = {**ref, "op": "revoke_auto"}
+    s.tool(pat, "app_order_control", {**revoke, "revision": first["revision"]}, error=True)
+    revoked = s.tool(pat, "app_order_control", {**revoke, "revision": second["revision"]})
+    assert not revoked["steps"][-1]["step_auto_active"]
+    third = s.tool(pat, "prepare_action", {**args, "proposal": {"note": "第三条"}})
+    assert third["preview"] and len(s.effect.receipts) == 2
+    kept = s.tool(pat, "submit_step", {**ref, "revision": third["revision"], "keep_open": True,
+                                      "receipt_ids": [first["receipt"]["receipt_id"], second["receipt"]["receipt_id"]]})
+    final = s.tool(pat, "app_order_control", {**ref, "op": "complete", "revision": kept["revision"]})
+    assert final["goal_met"] and len(s.effect.receipts) == 2
+
+
 def test_card_controls_keep_revisions_and_lineage(site):
     s = site
     name = "support_files"
@@ -697,6 +764,12 @@ def test_card_controls_keep_revisions_and_lineage(site):
         key=key,
     )
     assert done["goal_met"]
+    assert [step["id"] for step in done["closed_steps"]] == ["middle", "last"]
+    restore = {**ref, "op": "restore", "step": "last", "revision": done["revision"]}
+    restored = s.tool(pat, "app_order_control", restore)
+    assert not restored["goal_met"] and len(restored["steps"]) == 3 and not restored["closed_steps"]
+    s.tool(pat, "app_order_control", restore, error=True)
+    done = s.tool(pat, "app_order_control", {**ref, "op": "close", "step": "middle", "revision": restored["revision"]})
     args = {
         **ref,
         "op": "continue",
@@ -710,6 +783,35 @@ def test_card_controls_keep_revisions_and_lineage(site):
         s.tool(pat, "app_order_control", args, key=key)["order_id"]
         == next_order["order_id"]
     )
+
+
+def test_mcp_rehearsal_adopts_simulated_receipts_and_supplements(site):
+    s = site
+    pat = s.create("editor", allow_admin=True)["token"]
+    templates = s.app.state.templates
+    created = templates.create("editor", title="演示")
+    slots = [BODY["slots"][0], {**BODY["slots"][1], "handler": "", "expected_files": ["receipt.json", "evidence.pdf"],
+                                "capabilities": [{"handler": "query", "kind": "capture"}, {"handler": "record", "kind": "action"}]}]
+    draft = templates.save_draft("editor", created["id"], {**BODY, "kind": "sample_trial", "slots": slots},
+                                 base_revision=created["draft"]["draft_no"])
+    args = {"op": "rehearse", "template_id": created["id"], "draft_no": draft["draft"]["draft_no"]}
+    demo = s.tool(pat, "app_publish_template", args)["rehearsal"]
+
+    def advance(op, step, **options):
+        trial = {"op": op, "order_id": demo["order_id"], "step": step, "revision": demo["revision"], **options}
+        return s.tool(pat, "app_publish_template", {**args, "trial": trial})["rehearsal"]
+
+    demo = advance("deliver", "file")
+    demo = advance("confirm", "file")
+    demo = advance("capture", "record", handler="query")
+    demo = advance("prepare", "record", handler="record")
+    demo = advance("submit", "record", token=demo["preview"]["token"])
+    receipts = demo["steps"][-1]["receipts"]
+    assert [r["handler"] for r in receipts] == ["query", "record"]
+    assert "模拟回执" in receipts[-1]["raw_body"] and not demo["goal_met"]
+    demo = advance("complete", "record", receipt_ids=[r["receipt_id"] for r in receipts], simulate_supplements=True)
+    assert demo["goal_met"] and not s.effect.receipts
+    assert {f["filename"] for f in demo["steps"][-1]["files"]} == {"receipt.json", "receipt-2.json", "evidence.pdf"}
 
 
 def test_template_rehearsal_publish_and_connector_directory(site):
@@ -759,6 +861,13 @@ def test_template_rehearsal_publish_and_connector_directory(site):
         s.tool(pat, "template_insights", {"template_id": t["id"]})["friction"]["orders"]
         == 0
     )
+    revision = s.tool(pat, "template_draft", {"op": "revise", "template_id": t["id"]})
+    edited = s.tool(pat, "template_draft", {"op": "save", "template_id": t["id"],
+                                            "draft_no": revision["draft_no"], "draft": {**draft, "title": "交付资料"}})
+    insights = s.tool(pat, "template_insights", {"template_id": t["id"]})
+    assert insights["pending_publication"] and insights["current_version"] == 1
+    assert edited["draft_diff"] == insights["draft_diff"]
+    assert {"field": "title", "before": "技术资料", "after": "交付资料"} in edited["draft_diff"]["meta"]
     examples = Path(__file__).resolve().parents[1] / "examples" / "connectors"
     bundle = json.loads(next(examples.glob("*.connector.json")).read_text())
     directory = s.app.state.templates.connectors
@@ -874,6 +983,7 @@ def test_connector_migration_owner_credentials_and_one_click_dispatch(site, exte
                     "headers": {"X-Token": "${cred.user_token}", "Authorization": "Bearer ${cred.user_token}"},
                     "body_template": {"application": "${cred.application}"}}}
     detail = s.tool(connector_pat, "connector_manage", {"op": "save", "connector_slug": "kingdee", "capability": cap})
+    assert detail["personal_credentials"]["test"]["configured"] and "tester-identity" not in str(detail)
     trial = {"op": "test", "connector_id": cid, "name": "kingdee.record", "preview_digest": detail["capabilities"][0]["preview_digest"]}
     checked = s.tool(connector_pat, "app_admin_action", trial)
     assert "tester-identity" in str(checked["trial"]["result"]) and "literal-option" not in str(checked)
@@ -946,8 +1056,14 @@ def test_private_mcp_source_discovery_and_sealed_execution(site, external):
     assert configured.status_code == 200
     source = {"connector_slug":"accounts", "name": "accounting", "url": base + "/source", "headers": {"X-Application": "registered-app"},
               "auth_schema": [{"key": "token", "header": "X-Token"}]}
+    deferred = manage("register_mcp_source", source={**source, "sync": False})
+    assert not deferred["tools"] and not calls
     registered = manage("register_mcp_source", source=source)
     assert [t["name"] for t in registered["tools"]] == ["inspect"]
+    listed = manage("inspect_mcp_source", source={"name": "accounting", "query": "insp", "limit": 1})
+    assert listed["matched_count"] == 1 and listed["tools"][0]["name"] == "inspect"
+    single = manage("inspect_mcp_source", source={"name": "accounting", "tool_name": "inspect"})
+    assert single["tool"] == registered["tools"][0] and "source-identity" not in str(single)
     assert "source-identity" not in str(registered) and registered["config"]["headers"] == {"X-Application":"registered-app"}
     mcp = s.app.state.harness.mcp
     assert not mcp.catalog("staff")
@@ -962,6 +1078,44 @@ def test_private_mcp_source_discovery_and_sealed_execution(site, external):
     assert result["trial"]["result"]["structuredContent"]["doc"] == "ok"
     assert "source-identity" in str(result["trial"]["result"])
     assert calls[-1][1]["method"] == "tools/call" and calls[-1][2] == "source-identity"
+
+
+def test_mcp_probe_batch_and_bind_use_test_environment_and_current_draft(site, external):
+    s = site
+    base, calls = external
+    pat = s.create("editor", allow_admin=True)["token"]
+    system = {"slug": "reports", "name": "账务", "allowed_hosts": ["localhost"],
+              "base_url_test": base + "/test", "base_url_prod": base + "/prod"}
+    created = s.tool(pat, "connector_manage", {"op": "create_connector", "connector": system})
+    ref = {"connector_id": created["id"]}
+    raw = {"ok": False, "status": "failed", "items": []}
+    probe = s.tool(pat, "connector_manage", {**ref, "op": "probe", "probe": {
+        "mode": "http", "endpoint": "query", "method": "POST", "body": raw,
+    }})["probe"]
+    assert probe["result"]["echo"] == raw and probe["ephemeral"]
+    assert not s.tool(pat, "connector_manage", {**ref, "op": "get"})["capabilities"]
+    cap = {"name": "lookup", "title": "查账", "kind": "capture", "driver": "http_declarative",
+           "default_output_file": "report.json", "spec": {"endpoint": "lookup", "method": "GET"}}
+    batch = {**ref, "op": "batch_save", "capabilities": [cap, {"name": "unfinished"}]}
+    saved = s.tool(pat, "connector_manage", batch)
+    assert saved["batch"]["saved_count"] == saved["batch"]["failed_count"] == 1
+    assert len(calls) == 1
+    template = s.tool(pat, "template_draft", {"op": "create", "title": "查账"})
+    draft = {**BODY, "kind": "closed_report", "slots": [BODY["slots"][0]],
+             "routes": [{"id": "standard", "steps": ["file"], "label": "正常"}]}
+    draft = s.tool(pat, "template_draft", {"op": "save", "template_id": template["id"],
+                                           "draft_no": template["draft_no"], "draft": draft})
+    bind = {**ref, "op": "bind", "template_id": template["id"], "draft_no": draft["draft_no"],
+            "step": "file", "capability_name": "lookup"}
+    assert "试跑" in s.tool(pat, "connector_manage", bind, error=True)
+    checked = s.tool(pat, "connector_manage", {**batch, "capabilities": [cap], "test_readonly": True})
+    assert checked["batch"]["saved"][0]["verified_at"]
+    assert [path for path, _, _ in calls] == ["/test/query", "/test/lookup"]
+    bound = s.tool(pat, "connector_manage", bind)
+    assert "reports.lookup" in str(bound["draft"]["slots"]) and "forged_handlers" not in bound["draft"]
+    s.tool(pat, "connector_manage", bind, error=True)
+    s.accounts.update_member("editor", {"roles": ["connector_admin"]})
+    assert "模板管理权限" in s.tool(pat, "connector_manage", {**bind, "draft_no": bound["draft_no"]}, error=True)
 
 
 def test_opt_in_strict_card_requires_web_approval_for_this_pat(tmp_path, backend):
@@ -1203,9 +1357,16 @@ def test_mcp_delivery_receipt_and_delivery_states(site):
     file = next(f for f in original["files"] if f["sha256"] == original["sha256"])
     retrieved = s.tool(pat, "get_order", {**ref, "filename": file["filename"], "sha256": file["sha256"], "offset": 0})
     assert retrieved["file"]["sha256"] == original["sha256"]
+    assert retrieved["file"]["filename"] == file["filename"] and retrieved["file"]["text"]
     assert not retrieved["goal_met"]
-    done = s.tool(pat, "submit_step", {**ref, "step": "record", "receipt_ids": [done["receipt"]["receipt_id"]]})
-    assert done["delivery_state"] == "archived" and done["goal_met"]
+    kept = s.tool(pat, "submit_step", {**ref, "step": "record", "receipt_ids": [original["receipt_id"]], "keep_open": True})
+    assert kept["steps"][-1]["step_open"] and not kept["goal_met"]
+    assert "revision" in s.tool(pat, "submit_step", {**ref, "step": "record"}, error=True)
+    finish = {**ref, "step": "record", "summary": "已核对回执", "revision": kept["revision"]}
+    done = s.tool(pat, "submit_step", finish)
+    assert done["delivery_state"] == "archived" and done["goal_met"] and len(s.effect.receipts) == 1
+    assert done["steps"][-1]["receipt_ids"] == [original["receipt_id"]]
+    s.tool(pat, "submit_step", finish, error=True)
 
 
 def test_mcp_skill_same_name_consistency_personal_protection_and_web_url(site):
@@ -1344,3 +1505,7 @@ def test_connector_optimistic_lock_and_xlsx_artifact_preview(site):
     assert page0["rows"] == [["项目", "金额"], ["渠道A", "900"]] and page0["formula_cached_values"] is True
     page1 = s.app.state.work.read_artifact_text("staff", "excel_preview_test", oid, sha, sheet=1)
     assert page1["sheet"] == "明细" and page1["rows"][1] == ["ORD-1", "已核"]
+    file = s.tool(s.create("staff")["token"], "get_order", {
+        "order_id": oid, "filename": "report.xlsx", "sha256": sha, "sheet": 1,
+    })["file"]
+    assert file["sheet"] == "明细" and file["rows"] == page1["rows"] and not file["binary"]

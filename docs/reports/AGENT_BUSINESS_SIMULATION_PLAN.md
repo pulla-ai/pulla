@@ -1,6 +1,6 @@
 # 用一家公司的一周验证 Pulla
 
-这是一份待实施的业务仿真与用户观察方案。仓库内已有[结算连接器样例](fixtures/settlement-lab.connector.json)和[本地契约测试](../tests/test_enterprise_connectors.py)。下文的海岳商贸、业务服务、数据生成器、故障注入器、裁判和运行命令均为实验设计。文中的规模、时延、成本和通过线是首轮建议值，尚无实测成绩。
+这是一份待实施的业务仿真与用户观察方案。仓库内已有[结算连接器样例](../fixtures/settlement-lab.connector.json)和[本地契约测试](../../tests/test_enterprise_connectors.py)。下文的海岳商贸、业务服务、数据生成器、故障注入器、裁判和运行命令均为实验设计。文中的规模、时延、成本和通过线是首轮建议值，尚无实测成绩。
 
 [子代理盲测执行方案](AGENT_BLIND_TRIAL_RUNBOOK.md)规定首轮的人员分工、模型、保密边界和判分方法。下文 AP-01 的金额和答案已经公开，只用于校准。正式场次使用另行生成的未知业务事实。
 
@@ -43,7 +43,7 @@
 
 ### 3.2 把现有产品拉起
 
-以仓库根目录为工作目录，在专用虚机从待测版本构建。使用随仓库的 [Compose](../docker-compose.yml)、[服务镜像](../Dockerfile) 和[带浏览器的 runner](../docker/runner/build.sh)。每轮用独立目录和 Compose 项目，以下命令只启动现有 Pulla 部分。网络需按下一节限制出口后再接入模型。若测试本轮未提交代码，在清单里另记工作区差异摘要。
+以仓库根目录为工作目录，在专用虚机从待测版本构建。使用随仓库的 [Compose](../../docker-compose.yml)、[服务镜像](../../Dockerfile) 和[带浏览器的 runner](../../docker/runner/build.sh)。每轮用独立目录和 Compose 项目，以下命令只启动现有 Pulla 部分。网络需按下一节限制出口后再接入模型。若测试本轮未提交代码，在清单里另记工作区差异摘要。
 
 ```sh
 LAB_ROOT=$(mktemp -d "$HOME/pulla-lab.XXXXXXXX")
@@ -64,7 +64,7 @@ curl --fail --retry 15 --retry-connrefused http://127.0.0.1:18780/healthz
 curl --fail http://127.0.0.1:18780/readyz
 ```
 
-首次创建时把本轮生成的密钥保存在实验机密钥管理器，重启用同一组值。新建空卷才重新生成。按 [运行隔离说明](CONTAINER_AND_SECURITY.md) 核对宿主数据目录与 UID/GID。首次登录创建实验总管理员，配置模型与用量上限。由管理员检查 `/readyz?deep=1`，再以普通成员做一次上传、脚本读文件、真浏览器访问门户和模型回复。单靠健康检查不能验收这些操作。
+首次创建时把本轮生成的密钥保存在实验机密钥管理器，重启用同一组值。新建空卷才重新生成。按 [运行隔离说明](../CONTAINER_AND_SECURITY.md) 核对宿主数据目录与 UID/GID。首次登录创建实验总管理员，配置模型与用量上限。由管理员检查 `/readyz?deep=1`，再以普通成员做一次上传、脚本读文件、真浏览器访问门户和模型回复。单靠健康检查不能验收这些操作。
 
 ### 3.3 待建的实验设施
 
@@ -129,9 +129,9 @@ curl --fail http://127.0.0.1:18780/readyz
 
 以下步骤供后台校准和独立对照使用。企业上线时另开干净实例，信息部只拿到正常的接口文档、联调账号、授权范围和部门需求，自行完成业务配置。现场遇到困难时，保留员工求助或改用旧系统的经过，不把校准样包或操作答案直接交过去。
 
-1. 用实验管理员导入 [settlement-lab.connector.json](fixtures/settlement-lab.connector.json)。它是现有 `pulla-connector/v1` 格式，不含密钥。仅在隔离网络允许这里的两个 HTTP 主机。跨机器改为带有效证书的 HTTPS。分别录入 test 和 prod 的 `app_key`，个人在「我的设置 → 系统凭证」录入对应环境的 `staff_token`。管理员试跑与普通员工办理用不同身份。
+1. 用实验管理员导入 [settlement-lab.connector.json](../fixtures/settlement-lab.connector.json)。它是现有 `pulla-connector/v1` 格式，不含密钥。仅在隔离网络允许这里的两个 HTTP 主机。跨机器改为带有效证书的 HTTPS。分别录入 test 和 prod 的 `app_key`，个人在「我的设置 → 系统凭证」录入对应环境的 `staff_token`。管理员试跑与普通员工办理用不同身份。
 2. `statement` 用 `http_declarative` 的 GET 读取，`claim` 用 POST 发送强类型业务参数。引擎自动传递请求号，`test.reconcile` 和 `prod.reconcile` 指向各自的 `receipts/${request}`。先用管理员测试资料跑通 202 后立即有结果的样本以完成验证，再把长延迟和响应丢失放在实际办理组。试跑会写测试账，不能带入计分。
-3. WMS 的 `python_isolated` 只做分页、取附件和字段归一化。实现 `capture(payload, ctx)`，用 `ctx.http` 读取每页，校验游标前进，源记录缺页时明确提示。`_files` 交付 `filename`、`content_type`、`content_base64`。需用前序原件时声明 `reads_slots` 或 `input_bindings`。所有源文件保留原始摘要，不在连接器里替 Agent 算出差额。常规单个附件控制在 8 MiB 内，单独验证[传输限制](CONNECTORS.md)附近的失败和拆分。
+3. WMS 的 `python_isolated` 只做分页、取附件和字段归一化。实现 `capture(payload, ctx)`，用 `ctx.http` 读取每页，校验游标前进，源记录缺页时明确提示。`_files` 交付 `filename`、`content_type`、`content_base64`。需用前序原件时声明 `reads_slots` 或 `input_bindings`。所有源文件保留原始摘要，不在连接器里替 Agent 算出差额。常规单个附件控制在 8 MiB 内，单独验证[传输限制](../CONNECTORS.md)附近的失败和拆分。
 4. 合同库用 Streamable HTTP MCP 源同步工具目录，检查只读标记后绑定 `mcp_sealed`。服务返回正文与版本，不给预挑的“正确合同”。专门测错误身份、过期凭证和撤销授权。普通员工确认无法串读另一账套。
 5. 在真实设计台发布演练模板。开单只给主体、账期和单号，按需约定 `statement.json`、`reconciliation.xlsx` 和 `decision.md`。需要写入时另有 `claim-receipt.json`。仓库举证可单独派生子单，已归档证明可以挂载固定修订。允许选择“只核对”或“核对后申请”。对账方法、查询顺序、脚本和是否用浏览器由 Agent 选择。
 

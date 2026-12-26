@@ -10,7 +10,6 @@ State & configuration live in ``~/.pulla`` (override with ``PULLA_HOME``):
 from __future__ import annotations
 
 import argparse
-import importlib.metadata
 import json
 import os
 import platform
@@ -88,10 +87,9 @@ def save_config(cfg: dict, home: Path | None = None) -> Path:
 
 
 def installed_version() -> str:
-    try:
-        return importlib.metadata.version("pulla")
-    except importlib.metadata.PackageNotFoundError:
-        return "0.3.0-dev"
+    from pulla import __version__
+
+    return __version__
 
 
 def _pid_alive(pid: int) -> bool:

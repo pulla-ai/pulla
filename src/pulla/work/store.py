@@ -1274,9 +1274,10 @@ class Store(RecordStore):
                 and not doc.get("pending")
             )
 
-    def revoke_step_auto(self, actor, order_id, step):
+    def revoke_step_auto(self, actor, order_id, step, *, revision=None):
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
+            self._check_revision(doc, revision)
             if self._clear_step_auto(doc, step):
                 self.save(db, doc, "step_auto_revoked", {"stage": step, "by": actor})
             return self.render(doc)

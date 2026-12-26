@@ -2,13 +2,13 @@
 
 import json
 import logging
-from importlib import metadata
 from urllib.parse import urlsplit
 
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from pulla import __version__ as SERVER_VERSION
 from pulla.mcp_server import tools, ui
 from pulla.templates.access import Forbidden
 from pulla.work.errors import Missing, MissingPersonalCredentials
@@ -16,10 +16,6 @@ from pulla.work.errors import Missing, MissingPersonalCredentials
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 MAX_BODY = 96 * 1024 * 1024
 NO_STORE = {"Cache-Control": "no-store"}
-try:
-    SERVER_VERSION = metadata.version("pulla")
-except metadata.PackageNotFoundError:
-    SERVER_VERSION = "0.2.1"
 
 
 def fail(code, message, rid=None, status=200, headers=None):
@@ -60,10 +56,10 @@ def dispatch(ctx, method, p):
             "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
             "serverInfo": {"name": "pulla", "version": SERVER_VERSION},
             "instructions": (
-                "Pulla 按原件与写入等坍缩点约定工单，不编排 Workflow。"
-                "续办查 pulla_search_orders；新单查 pulla_list_templates 并征得同意；技能用 pulla_list_skills/pulla_read_skill。"
-                "提交传 revision，冲突先复核；submitted_receipt 一致免回读，收件≠归档。"
-                "按 delivery_state 汇报；写入/发布须本人确认；子单按 parent_lit 续办。"
+                "围绕事实坍缩点办单，不编排 Workflow。"
+                "续办查 pulla_search_orders。开单查 pulla_list_templates 并征得同意。技能用 pulla_list_skills/pulla_read_skill。"
+                "提交带 revision，冲突先复核。自行核对回包后用 pulla_submit_step(receipt_ids) 采纳。"
+                "按 delivery_state 汇报，收件不等于归档。写入须本人确认或本步授权，发布须本人确认。子单看 parent_lit。"
             ),
         }
     if method == "ping":

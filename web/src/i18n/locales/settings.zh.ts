@@ -300,7 +300,7 @@ export const settingsZh = {
   "mcpAccess.days30": "30 天",
   "mcpAccess.neverExpires": "长期有效",
   "mcpAccess.allowAdmin": "同时开放我的管理权限",
-  "mcpAccess.allowAdminHint": "发布与外部写入仍需本人确认。",
+  "mcpAccess.allowAdminHint": "发布需本人确认。外部写入可逐次确认，也可授权当前步骤批量执行。",
   "mcpAccess.generating": "正在生成…",
   "mcpAccess.generate": "生成接入配置",
   "mcpAccess.credentialsTitle": "我的接入凭证",

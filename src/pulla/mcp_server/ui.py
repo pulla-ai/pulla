@@ -1,6 +1,8 @@
 from functools import lru_cache
 from importlib.resources import files
 
+from pulla import __version__
+
 MIME = "text/html;profile=mcp-app"
 CARDS = {
     "order-card": "工单进度与原件",
@@ -40,7 +42,8 @@ def resource(address):
                 "mimeType": MIME,
                 "text": files(__package__)
                 .joinpath("assets", key + ".html")
-                .read_text("utf-8"),
+                .read_text("utf-8")
+                .replace("__PULLA_VERSION__", __version__),
                 "_meta": {
                     "ui": {
                         "prefersBorder": False,

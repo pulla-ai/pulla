@@ -26,12 +26,12 @@ def catalogue(ctx, args):
     result = []
     for row in page["templates"]:
         if not detailed:
-            result.append(select(row, "kind title domain trigger_hint tags version visibility connector_unverified"))
+            result.append(select(row, "kind title domain trigger_hint tags version visibility connector_names connector_unverified sealed_capabilities"))
             continue
         pack = ctx.work.registry.get(row["kind"], version=row["version"])
         item = select(
             row,
-            "kind title domain trigger_hint tags version opening_fields visibility connector_names connector_unverified",
+            "kind title domain trigger_hint tags version opening_fields visibility connector_names connector_unverified sealed_capabilities",
         )
         item["routes"] = [
             {
@@ -86,7 +86,9 @@ def delivery_state(view):
 def order_card(ctx, view, *, revision=None, receipt=None):
     result = select(
         view,
-        "kind order_id intent title subject revision current_revision template_version visibility historical status goal_met outcome steps closed_steps next frozen last_cascade unresolved_receipts can_write can_approve result_summary parent_chain parent_lit external_write_count external_receipt_count external_unadopted_count external_attempted",
+        "kind order_id intent title subject revision current_revision template_version visibility historical status goal_met "
+        "outcome steps closed_steps not_reached_steps next frozen last_cascade unresolved_receipts can_write can_approve "
+        "result_summary parent_chain parent_lit external_write_count external_receipt_count external_unadopted_count external_attempted",
     )
     result["delivery_state"] = delivery_state(view)
     if result.get("visibility"):
@@ -108,7 +110,8 @@ def order_card(ctx, view, *, revision=None, receipt=None):
     if view.get("preview") and revision is None:
         preview = view["preview"]
         result["preview"] = {
-            **select(preview, "step prepared target current_snapshot prior_executions parameter_sources order_revision"),
+            **select(preview, "step handler capability_title keep_open prepared target current_snapshot snapshot_metadata "
+                              "prior_executions parameter_sources order_revision"),
             "preview_digest": preview["token"],
         }
     if receipt:
@@ -190,18 +193,22 @@ def uploads(files):
     return result
 
 
-def active_orders(ctx, a):
-    page = ctx.ledger.search(ctx.actor, scope="mine", status="active", authorized_only=True,
-                             **select(a, "q kind offset limit"))
+def search_orders(ctx, a):
+    scope, status = a.get("scope", "mine"), a.get("status", "active")
+    page = ctx.ledger.search(ctx.actor, scope=scope, status="" if status == "all" else status,
+                             authorized_only=True, **select(a, "q kind domain tag offset limit"))
+    url = ctx.base + "/ledger?tab=" + scope
     result = []
     for row in page["items"]:
-        current = next((s for s in row["lamps"] if s["state"] in {"todo", "pending"}), None)
-        item = select(row, "kind order_id title subject intent status revision next updated")
-        item["step"] = current
-        item["web_url"] = ctx.base + "/ledger?" + urlencode({"tab": "mine", "kind": row["kind"],
-                                                              "order": row["order_id"], "in_progress": "1"})
+        item = select(row, "kind order_id title subject intent owner domain tags status revision next updated done_count total_count")
+        item["step"] = next((s for s in row["lamps"] if s["state"] in {"todo", "pending"}), None)
+        # Other people's active work is discoverable, but its drafts remain private.
+        item["can_open"] = row["role"] == "owner" or row["status"] == "goal_met"
+        if item["can_open"]:
+            item.update(select(row, "outcome result_summary confirmed_by confirmation_mode continues continued_count"))
+            item["web_url"] = url + "&" + urlencode({"kind": row["kind"], "order": row["order_id"], "in_progress": "1"})
         result.append(item)
-    return {**page, "items": result, "scope": "mine", "web_url": ctx.base + "/ledger?tab=mine"}
+    return {**page, "items": result, "scope": scope, "status": status, "web_url": url}
 
 
 def archive(ctx, a):
@@ -247,10 +254,12 @@ def with_file(ctx, result, args, *, archived=False, paged=False):
         raise Missing("没有找到这份原件")
     if len(hashes) != 1:
         raise ValueError("有多份同名原件，请提供文件摘要或在工单网页查看")
-    if paged and "offset" in args:
+    if paged and ("offset" in args or "sheet" in args):
         page = ctx.ledger.artifact_text if archived else ctx.work.read_artifact_text
-        result["file"] = page(ctx.actor, result["kind"], result["order_id"], hashes.pop(),
-                              offset=args["offset"], revision=args.get("revision"))
+        result["file"] = {"filename": filename, "offset": args.get("offset", 0), **page(
+            ctx.actor, result["kind"], result["order_id"], hashes.pop(),
+            offset=args.get("offset", 0), revision=args.get("revision"), sheet=args.get("sheet", 0),
+        )}
         return result
     read = ctx.ledger.artifact if archived else ctx.work.get_artifact
     body = read(ctx.actor, result["kind"], result["order_id"], hashes.pop(),
@@ -271,7 +280,7 @@ def handle_order(ctx, name, a):
     if name == "search_archive":
         return archive(ctx, a)
     if name == "search_orders":
-        return active_orders(ctx, a)
+        return search_orders(ctx, a)
     kind = order_kind(ctx, a)
     actor, oid, step = ctx.actor, a["order_id"], a.get("step")
     if name in {"open_sub_order", "attach_sub_order"}:
@@ -316,7 +325,13 @@ def handle_order(ctx, name, a):
         if "proposal" in a:
             if a.get("files") or a.get("receipt_ids"):
                 raise ValueError("读取步骤只需提供读取参数")
-            accepted = ctx.work.capture(actor, kind, oid, step, a["proposal"], revision=a.get("revision"), handler_name=a.get("handler"))
+            accepted = ctx.work.capture(actor, kind, oid, step, a["proposal"], revision=a.get("revision"),
+                                        handler_name=a.get("handler"), keep_open=a.get("keep_open"))
+        elif (not any(a.get(k) for k in ("files", "receipt_ids", "keep_open"))
+              and any(s["id"] == step and s["step_open"] for s in ctx.work.read(actor, kind, oid)["steps"])):
+            if "revision" not in a:
+                raise Conflict("请核对已采纳的材料，带上当前 revision 完成本步骤")
+            accepted = ctx.work.complete_step(actor, kind, oid, step, revision=a["revision"], summary=a.get("summary"))
         else:
             accepted = ctx.work.put(
                 actor,
@@ -334,7 +349,12 @@ def handle_order(ctx, name, a):
                 revision=a.get("revision"), create_only="revision" not in a,
             )
     elif name == "prepare_action":
-        ctx.work.prepare_action(actor, kind, oid, step, a["proposal"], revision=a.get("revision"), handler_name=a.get("handler"))
+        prepared = ctx.work.prepare_action(actor, kind, oid, step, a["proposal"], revision=a.get("revision"),
+                                           handler_name=a.get("handler"), keep_open=a.get("keep_open"))
+        if a.get("execute_if_authorized") and ctx.work.is_step_auto(actor, kind, oid, step):
+            # The engine rechecks the grant inside the dispatch transaction.
+            accepted = ctx.work.submit_action(actor, kind, oid, step, token=prepared["token"],
+                                              step_auto_authorized=True, keep_open=a.get("keep_open")) or {}
     elif name == "reconcile_action":
         accepted = ctx.work.reconcile(actor, kind, oid, step, request_id=a.get("request_id"))
     elif name == "app_confirm_action":
@@ -369,7 +389,7 @@ def handle_order(ctx, name, a):
             if "proposal" in a:
                 raise Conflict("修改业务参数后请先更新预览")
             accepted = ctx.work.submit_action(
-                actor, kind, oid, step, token=a["preview_digest"], user_confirmed=True
+                actor, kind, oid, step, token=a["preview_digest"], user_confirmed=True, auto_step=a.get("auto_step", False)
             )
     else:
         op, rev = a["op"], a["revision"]
@@ -377,10 +397,16 @@ def handle_order(ctx, name, a):
             ctx.work.rename(actor, kind, oid, a["subject"], revision=rev)
         elif op == "confirm":
             ctx.work.confirm(actor, kind, oid, a["step"], rev)
+        elif op == "complete":
+            ctx.work.complete_step(actor, kind, oid, a["step"], revision=rev)
+        elif op == "revoke_auto":
+            ctx.work.revoke_step_auto(actor, kind, oid, a["step"], revision=rev)
         else:
-            method = {"skip": ctx.work.skip, "redo": ctx.work.redo, "close": ctx.work.close_step}[op]
+            method = {"skip": ctx.work.skip, "redo": ctx.work.redo, "close": ctx.work.close_step, "restore": ctx.work.restore_step}[op]
             method(actor, kind, oid, a["step"], a.get("reason"), revision=rev)
     card = order_card(ctx, ctx.board.refresh(actor, kind, oid), receipt=accepted.get("receipt"))
+    if accepted.get("submission_status"):
+        card["submission_status"] = accepted["submission_status"]
     if accepted.get("submitted_receipt"):
         card["submitted_receipt"] = {
             **accepted["submitted_receipt"],
