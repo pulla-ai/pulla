@@ -12,7 +12,7 @@
 
 *Self-hosted, source-available Pull-based enterprise AI workbench — free reasoning for the harness, backed by attention pull-back, sealed capabilities, work-order flywheel, and skill flywheel.*
 
-[![Release](https://img.shields.io/badge/release-v0.3.0-256c42?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/github/v/release/pulla-ai/pulla?style=flat-square&color=256c42)](https://github.com/pulla-ai/pulla/releases)
 [![License](https://img.shields.io/badge/license-Source--Available-2F5D42?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-1C1917?style=flat-square)](pyproject.toml)
 [![MCP](https://img.shields.io/badge/MCP-Server%20%2B%20Apps-8a4b12?style=flat-square)](docs/MCP_SERVER.md)
@@ -34,9 +34,11 @@
 
 ## Why Pulla?
 
-"Agents beat Workflows" is a false dichotomy. As models get smarter, enterprises need reliable orchestration *more*, not less — **only the executor changes from humans and brittle scripts to agents**. Orchestration needs to shift from **constraining actions** to **anchoring objective results**.
+X is enterprise **responsibility** (control, compounding assets, flywheel); Y is agent **efficiency** (autonomous solving). All four common paths sit inside one first quadrant — `Workflow` is brittle yet indispensable, `Open Harness` flies solo yet floats unanchored, `Locked Harness` drags both down, and only **Resultflow** in the top-right corner holds both high efficiency and high responsibility.
 
-> **First principle for enterprise AI in the Agent era**: because everything is chaos, hand everything that can belong to the agent back to the agent. Enumerating cases, branches, and patches — whether in workflow diagrams or in code inspecting unpredictable returns — cannot keep up with reality. Give judgment to intelligence; keep boundaries in the system.
+![First Quadrant: Responsibility vs Efficiency (Workflow, Open Harness, Locked Harness, and Pulla Resultflow)](docs/assets/quadrant-responsibility-efficiency-en.png)
+
+> **First principle for enterprise AI in the Agent era**: because everything is chaos, hand everything that can belong to the agent back to the agent — enumerating cases in workflows or code can never keep up with reality. Give problem-solving freedom to intelligence, and leave **control, compounding assets, and the flywheel** to the system.
 
 ![Conventional Workflow DAG vs Harness + Giant Skill vs Pulla Work Order](docs/assets/architecture-vs-workflow-3col-en.png)
 
@@ -63,7 +65,7 @@ An end-to-end run against a live internal enterprise SRM system — **the harnes
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/cases/srm/02_order_running_4of10.png" alt="Work order running step 4 of 10" /><br/>
-      <sub><b>2. Long run in progress (4/10)</b> · First 4 steps lit green; step 5 paused for human write approval (6.7% context)</sub>
+      <sub><b>2. Long run in progress (4/10)</b> · First 4 steps lit green; step 5 paused for write confirmation (6.7% context)</sub>
     </td>
   </tr>
   <tr>
@@ -151,6 +153,28 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for upgrades, backups, and hardenin
 - **Work-Order Flywheel** — Completed orders archive real originals (SHA-256 digests, cross-department template isolation) into the enterprise ledger so future runs start from verified evidence; real redo/skip/rejection friction guides template iteration instead of subjective scoring.
 - **Skill Flywheel** — Once process rules leave `SKILL.md` for the work order, the enterprise skill pool returns to pure domain craft; refined personal skills can be submitted back into the shared pool, compounding team know-how across real runs.
 
+<details>
+<summary><b>Expand engineering details for all four mechanisms</b></summary>
+
+- **Attention Pull-Back**
+  - **Source of truth outside chat**: required files, names, and extensions live in the engine instead of hoping the model remembers SOPs.
+  - **Structured rejections**: wrong files, missing artifacts, or verbal summaries trigger explicit errors that snap attention back immediately.
+  - **Compact focus views**: each turn feeds only open gaps and essential context, keeping long-running windows clean and sharp.
+- **Sealed Capabilities**
+  - **Physical pool isolation**: exploratory chat tools and high-risk enterprise writes live in separate pools so drifted agents cannot misfire.
+  - **Prerequisite-gated unlock**: sealed tools stay invisible until real originals land; once unlocked, exact parameters are previewed before proxy execution.
+  - **Isolated slots & raw receipts**: per-user encrypted credentials with test/prod separation; every external call archives its raw response.
+- **Work-Order Flywheel**
+  - **Verified originals in the ledger**: every completed order seals SHA-256-hashed deliverables with template-level isolation across departments.
+  - **Reusable into the next run**: past archived outputs can be pulled directly into new sessions as grounded evidence.
+  - **Friction-driven iteration**: tracks real redo, skip, and rejection counts objectively to guide the next template version.
+- **Skill Flywheel**
+  - **Skills return to craft**: stop stuffing step-by-step control flow into brittle 10k-word prompts — orders hold boundaries, skills hold judgment.
+  - **Personal refinements flow back**: proven edits and scripts discovered during real orders can be submitted into the shared enterprise pool.
+  - **Co-evolves with templates**: removing or editing a node lets the agent scan and clean leftover references inside paired skills automatically.
+
+</details>
+
 ---
 
 ## Bring Your Own Agent via MCP
@@ -192,6 +216,18 @@ For the full product philosophy (artifacts vs receipts, upstream revisions, and 
 ### Contributing
 
 The fastest way to contribute is submitting a zero-secret **Enterprise Connector Pack** (`*.connector.json`) under [`examples/connectors/`](examples/connectors/README.md). See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
+## Why I Built Pulla
+
+Over the past two years rolling out AI in e-commerce and supply-chain operations, I hit almost every wall: workflows tangled into spaghetti the moment exceptions appeared; giant Skills drifted right after context compaction; state-machine harnesses reduced smart models into glorified form-fillers.
+
+Yet anyone who has used a personal harness knows how explosive that productivity is. **I refuse to believe enterprises only get two choices** — let it run wild, or tie its hands back to a flowchart.
+
+Pulla is a simple bet: turn "what real outputs must exist, and when external tools unlock" into a hard lamp track outside the chat — and hand every bit of problem-solving freedom right back to intelligence. It is still being honed inside real business runs. If brittle workflows or forgetful long runs have burned you too, spin it up on one real task and tell me what broke on [Issues](https://github.com/pulla-ai/pulla/issues).
+
+*— Minjian Meng · Creator of Pulla*
 
 ---
 

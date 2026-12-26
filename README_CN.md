@@ -12,7 +12,7 @@
 
 *源码开放（Source-Available）、可自部署的 Pull 式企业 AI 工作台 —— 把解题自由还给 Harness，把注意力拉回、能力封印、工单飞轮与技能飞轮交给系统。*
 
-[![Release](https://img.shields.io/badge/release-v0.3.0-256c42?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/github/v/release/pulla-ai/pulla?style=flat-square&color=256c42)](https://github.com/pulla-ai/pulla/releases)
 [![License](https://img.shields.io/badge/license-Source--Available-2F5D42?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-1C1917?style=flat-square)](pyproject.toml)
 [![MCP](https://img.shields.io/badge/MCP-Server%20%2B%20Apps-8a4b12?style=flat-square)](docs/MCP_SERVER.md)
@@ -34,9 +34,11 @@
 
 ## 为什么是 Pulla？
 
-“Agent 比 Workflow 好”其实是个伪命题。模型越聪明，企业对流程确定性的需求反而越强——**只是执行 Workflow 的主体正在从人和死脚本变成 Agent**，编排重心必须从**约束过程（Action）**转向**锚定客观结果（Result）**。
+横轴是企业必须扛的**责任**（可控 · 可沉淀 · 飞轮），纵轴是 Agent 释放的**效率**（自主解题）。四条路线落在同一张第一象限里——`Workflow` 局势危险但企业离不开，`开放 Harness` 个人很爽但落不下地，`强约束 Harness` 硬焊死两头不讨好，只有右上角的 **Resultflow** 同时站住高效率与高责任。
 
-> **Agent 时代企业化的第一性原理**：既然一切皆为混沌，能交给 Agent 的就全部交给 Agent——无论是在流程里画死分支，还是在代码里对可能返回的内容做判断、穷举 case 与对策，注定追不上现实。把判断还给智能，把边界留给系统。
+![第一象限：责任 × 效率（Workflow、开放 Harness、强约束 Harness 与 Pulla Resultflow 的位置）](docs/assets/quadrant-responsibility-efficiency-cn.png)
+
+> **Agent 时代企业化的第一性原理**：既然一切皆为混沌，能交给 Agent 的就全部交给 Agent——在流程或代码里穷举 case 注定追不上现实。把解题自由还给智能，把**可控、可沉淀与飞轮**交给系统。
 
 ![传统 Workflow vs Harness + 大 Skill vs Pulla 工单工作台](docs/assets/architecture-vs-workflow-3col-cn.png)
 
@@ -63,7 +65,7 @@
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/cases/srm/02_order_running_4of10.png" alt="10步工单推进至第4步" /><br/>
-      <sub><b>② 长工单自主推进（4/10）</b> · 前 4 步亮绿灯，第 5 步停在琥珀灯等待人工确认写回，上下文仅 6.7%</sub>
+      <sub><b>② 长工单自主推进（4/10）</b> · 前 4 步亮绿灯，第 5 步待确认写回（上下文 6.7%）</sub>
     </td>
   </tr>
   <tr>
@@ -151,6 +153,28 @@ pulla upgrade          # 一键升级到最新版本
 - **工单飞轮** — 完结工单的真实原件自动归档进企业台账（带 SHA-256 摘要，跨部门按模板权限隔离），成为下一次任务的有力依据；同时只如实记录重做/跳过/拒绝等真实摩擦数据，持续驱动模板演化。
 - **技能飞轮** — 把流程约束从 `SKILL.md` 剥离交给工单后，企业技能池终于回归纯粹的专业手艺；个人在办理中沉淀的有效修订可直接提审回流企业技能池，让团队手艺随真实任务越跑越厚。
 
+<details>
+<summary><b>展开查看四大机制的工程细节</b></summary>
+
+- **注意力拉回**
+  - **独立状态之外的真相**：缺哪份原件、叫什么名字与后缀，都以引擎侧记录为准，不指望模型靠记忆复述 SOP。
+  - **结构化拒绝**：交错文件、漏交原件或只做口头汇报，都会直接返回明确报错原因，强制把注意力拉回正轨。
+  - **低噪音焦点视图**：每轮仅同步当前缺口与必要上下文，避免把长历史和整本规则重新塞爆窗口。
+- **能力封印**
+  - **物理池隔离**：日常探索工具与企业高风险写入能力完全分离，避免开放工具池下注意力涣散后的误调。
+  - **按前置原件解封**：齐备前工具根本不暴露给模型；解封后先展示实际调用参数预览，再由引擎代理发出。
+  - **隔离凭证 + 原始回执**：按办理人加密凭证槽隔离，测试/生产双槽切换，每次外部调用原样归档回执。
+- **工单飞轮**
+  - **真原件入账**：每单结束后产出物带 SHA-256 摘要自动归档，按模板权限控制跨部门可见范围，而非散落在聊天记录里。
+  - **一键喂给下一单**：历史成功工单的交付件可直接带入新对话作参考依据，形成越跑越准的企业资产台账。
+  - **基于摩擦迭代模板**：只记录客观发生的重做、跳过与拒绝次数，帮负责人定位卡点并收敛下一版模板。
+- **技能飞轮**
+  - **技能瘦身回本质**：不再把「先做 A 再做 B」硬塞进万字提示词；流程边界交给工单，`SKILL.md` 只装判断与手艺。
+  - **个人沉淀可回流**：一线办理时改顺手的口径、脚本与经验，可直接提审合入企业技能池，不再锁死在个人终端。
+  - **伴随模板协同演化**：删改工单节点后可自动扫描并清理配套技能里的残留引用，减少规则打架。
+
+</details>
+
 ---
 
 ## 用你手头最顺手的 Agent（MCP）
@@ -192,6 +216,18 @@ Pulla 内置标准 **MCP Server + 4 个 MCP Apps**，不强迫团队更换原有
 ### 参与贡献
 
 最容易上手的贡献方式是在 [`examples/connectors/`](examples/connectors/README.md) 提交零密钥的企业连接器包（`*.connector.json`），详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+---
+
+## 为什么做 Pulla
+
+过去两年在电商和供应链一线推 AI 落地时，我踩过几乎所有常见的坑：Workflow 越画越像蜘蛛网，一遇业务例外就崩；大 Skill 写了几千字，长任务一压缩注意力还是飘；把 Agent 关进后端状态机里，它又蠢得只剩填空。
+
+但只要在个人终端里用过一次 Harness，谁都看得见那种效率爆炸。**我不相信企业落地只能二选一**——要么放任它裸奔，要么把它的手脚绑回流程图。
+
+Pulla 做的是一件很朴素的尝试：把「必须交出什么结果、什么时候才能碰外部系统」变成独立于对话的硬灯轨，其余所有怎么解题的自由，原封不动还给智能。它还在真实业务里持续打磨，如果你也正被碎裂的 Workflow 或失忆的长任务折磨，欢迎装起来试一单，或者来 [Issues](https://github.com/pulla-ai/pulla/issues) 直接拍砖。
+
+*— 孟敏健 · Pulla 发起人*
 
 ---
 
