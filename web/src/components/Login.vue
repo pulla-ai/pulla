@@ -3,6 +3,7 @@ import { onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api, setSession } from "../api";
 import { locale, t, toggleLocale } from "../i18n";
+import BrandMark from "./BrandMark.vue";
 
 const route = useRoute();
 const router = useRouter();
@@ -68,7 +69,13 @@ async function submit() {
   <main class="login-page">
     <form class="login-card" @submit.prevent="submit">
       <div class="login-head-bar">
-        <div class="login-mark">PULLA <small v-if="locale === 'zh'">{{ t("brand.subtitle") }}</small></div>
+        <div class="login-mark">
+          <BrandMark tone="light" :size="34" />
+          <div class="login-mark-text">
+            <span>PULLA</span>
+            <small v-if="locale === 'zh'">{{ t("brand.subtitle") }}</small>
+          </div>
+        </div>
         <button
           type="button"
           class="lang-toggle lang-toggle-light"

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Pulla">
+  <rect width="64" height="64" rx="15" fill="#1e1b18"/>
+  <line x1="20.4" y1="16" x2="20.4" y2="48" stroke="#4a453e" stroke-width="2.6" stroke-linecap="round"/>
+  <circle cx="20.4" cy="16" r="5.1" fill="#45c47b"/>
+  <rect x="30.2" y="12.8" width="19.2" height="6.4" rx="3.2" fill="#f6f3ed"/>
+  <circle cx="20.4" cy="32" r="5.1" fill="#45c47b"/>
+  <rect x="30.2" y="28.8" width="14.2" height="6.4" rx="3.2" fill="#f6f3ed"/>
+  <circle cx="20.4" cy="48" r="5.1" fill="#e08b3e"/>
+  <rect x="30.2" y="44.8" width="9.4" height="6.4" rx="3.2" fill="#8b7d6c"/>
+</svg>

@@ -1,6 +1,12 @@
 <div align="center">
 
-# Pulla
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/pulla-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/pulla-lockup-light.svg" />
+    <img src="docs/assets/brand/pulla-lockup-light.svg" alt="Pulla" width="236" />
+  </picture>
+</h1>
 
 ### Enterprises need AI — not "clever people" pre-defining workflows.
 

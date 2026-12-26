@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 64" fill="none" role="img" aria-label="Pulla">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#f6f3ed" stroke="#1e1b18" stroke-width="2.4"/>
+  <line x1="20.4" y1="16" x2="20.4" y2="48" stroke="#c8c0b2" stroke-width="2.6" stroke-linecap="round"/>
+  <circle cx="20.4" cy="16" r="5.1" fill="#256c42"/>
+  <rect x="30.2" y="12.8" width="19.2" height="6.4" rx="3.2" fill="#1e1b18"/>
+  <circle cx="20.4" cy="32" r="5.1" fill="#256c42"/>
+  <rect x="30.2" y="28.8" width="14.2" height="6.4" rx="3.2" fill="#1e1b18"/>
+  <circle cx="20.4" cy="48" r="5.1" fill="#8a4b12"/>
+  <rect x="30.2" y="44.8" width="9.4" height="6.4" rx="3.2" fill="#b89878"/>
+  <text x="80" y="43" fill="#1e1b18" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="31" font-weight="700" letter-spacing="4.5">PULLA</text>
+</svg>

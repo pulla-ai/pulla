@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import CommandPalette from "./CommandPalette.vue";
+import BrandMark from "./BrandMark.vue";
 import { composerDraftsKey } from "../utils/composerDrafts";
 import { chatSearchKey } from "../utils/chatHistory";
 import { api, clearSession, formatTime, getActor, getToken, toolTitle, type ModelSettings, type NotificationItem } from "../api";
@@ -201,7 +202,7 @@ const initial = computed(() => (actor.value || "?").slice(0, 1).toUpperCase());
   <div class="app" :class="{ 'nav-open': navOpen }" @keydown.esc="navOpen = false">
     <header class="topbar">
       <button class="btn ghost menu-btn" type="button" :aria-label="t('nav.openNav')" :aria-expanded="navOpen" aria-controls="app-navigation" @click="navOpen = !navOpen">☰ {{ t("nav.menu") }}</button>
-      <span class="topbar-mark">{{ t("brand.full") }}</span>
+      <span class="topbar-mark"><BrandMark tone="light" :size="20" /><span>{{ t("brand.full") }}</span></span>
       <span id="mobile-chat-actions"></span>
       <button
         type="button"
@@ -218,8 +219,11 @@ const initial = computed(() => (actor.value || "?").slice(0, 1).toUpperCase());
     <aside id="app-navigation" class="rail">
       <div class="mark">
         <div class="mark-brand">
-          <span>{{ t("brand.name") }}</span>
-          <small v-if="locale === 'zh'">{{ t("brand.subtitle") }}</small>
+          <BrandMark tone="dark" :size="30" />
+          <div class="mark-brand-text">
+            <span>{{ t("brand.name") }}</span>
+            <small v-if="locale === 'zh'">{{ t("brand.subtitle") }}</small>
+          </div>
         </div>
         <button
           type="button"

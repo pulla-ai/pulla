@@ -1,6 +1,12 @@
 <div align="center">
 
-# Pulla 普拉
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/pulla-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/pulla-lockup-light.svg" />
+    <img src="docs/assets/brand/pulla-lockup-light.svg" alt="Pulla 普拉" width="236" />
+  </picture>
+</h1>
 
 ### 企业需要 AI，但企业不再需要“聪明人”去预先定义 Workflow。
 
