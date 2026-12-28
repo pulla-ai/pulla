@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { api, formatTime, type ChatSessionSummary } from "../api";
+import { api, formatShortTime, formatTime, type ChatSessionSummary } from "../api";
 import { localeTag, t } from "../i18n";
 
 const rows = ref<ChatSessionSummary[]>([]);
@@ -76,16 +76,16 @@ onMounted(load);
 
     <div v-if="loading" class="card-block empty-card">{{ t("settings.usage.loading") }}</div>
     <div v-else-if="!top.length" class="card-block empty-card">{{ t("settings.usage.empty") }}</div>
-    <div v-else class="usage-card-grid">
-      <RouterLink v-for="row in top" :key="row.id" class="card-block usage-session-card" :to="`/chat/${row.id}`">
-        <div class="usage-card-top">
-          <strong>{{ row.title || t("settings.usage.untitledChat") }}</strong>
+    <div v-else class="list-surface usage-session-list">
+      <RouterLink v-for="row in top" :key="row.id" class="list-surface-row usage-session-row" :to="`/chat/${row.id}`">
+        <div class="usage-row-main">
+          <strong class="usage-row-title">{{ row.title || t("settings.usage.untitledChat") }}</strong>
           <span class="tag">{{ t("settings.usage.contextPct", { pct: Math.round(((row.usage?.ratio as number) || 0) * 100) }) }}</span>
         </div>
-        <div class="usage-card-nums">
+        <div class="usage-row-nums">
           <span>{{ t("settings.usage.input") }} <strong>{{ n(row.usage?.input_tokens) }}</strong></span>
           <span>{{ t("settings.usage.output") }} <strong>{{ n(row.usage?.output_tokens) }}</strong></span>
-          <span class="muted" style="margin-left: auto">{{ formatTime(row.updated_at) }}</span>
+          <span class="muted usage-row-time" :title="formatTime(row.updated_at)">{{ formatShortTime(row.updated_at) }}</span>
         </div>
       </RouterLink>
     </div>
@@ -97,7 +97,7 @@ onMounted(load);
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
-  margin-bottom: 18px;
+  margin-bottom: 16px;
 }
 @media (max-width: 1170px) {
   .usage-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -106,54 +106,70 @@ onMounted(load);
   overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 14px 16px;
+  gap: 8px;
+  padding: 16px;
 }
 .usage-stat span {
   font-size: 12px;
+  font-weight: 500;
 }
 .usage-stat strong {
-  font-size: 19px;
-  font-weight: 650;
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
 }
-.usage-card-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
-  gap: 12px;
-}
-.usage-session-card {
-  display: grid;
-  gap: 10px;
-  padding: 14px 16px;
-  text-decoration: none;
-  color: inherit;
-  transition: border-color 140ms, transform 140ms;
-}
-.usage-session-card:hover {
-  border-color: #d4c8b6;
-  transform: translateY(-1px);
-}
-.usage-card-top {
+.usage-session-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+  text-decoration: none;
+  color: inherit;
+  transition: background-color 140ms ease;
 }
-.usage-card-top strong {
+.usage-session-row:hover {
+  background: var(--surface-soft, #faf7f2);
+}
+.usage-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.usage-row-title {
   font-size: 14px;
+  font-weight: 500;
+  color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.usage-card-nums {
+.usage-row-nums {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 16px;
+  flex-wrap: wrap;
   font-size: 12.5px;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
-.usage-card-nums strong {
+.usage-row-nums strong {
   color: var(--ink);
   font-weight: 600;
+}
+.usage-row-time {
+  min-width: 112px;
+  text-align: right;
+}
+@media (max-width: 640px) {
+  .usage-row-time {
+    min-width: 0;
+    text-align: left;
+  }
 }
 </style>

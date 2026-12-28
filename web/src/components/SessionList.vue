@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, inject, onMounted, onUnmounted, ref, watch } from "vue";
-import { api, formatTime, type ChatSessionSummary } from "../api";
+import { api, formatShortTime, formatTime, type ChatSessionSummary } from "../api";
 import { sessionBusiness } from "../utils/sessionLabel";
 import { chatSearchKey } from "../utils/chatHistory";
 import { t } from "../i18n";
+import NavIcon from "./NavIcon.vue";
 
 const props = withDefaults(
   defineProps<{ layout?: "table" | "sidebar"; collapsed?: boolean; activeId?: string }>(),
@@ -34,7 +35,7 @@ function previewOf(item: ChatSessionSummary) {
   const title = (item.title || "").trim();
   const body =
     !preview || preview === title || title.startsWith(preview) || preview.startsWith(title)
-      ? formatTime(item.updated_at)
+      ? formatShortTime(item.updated_at)
       : preview;
   parts.push(body);
   return parts.join(" · ");
@@ -178,23 +179,35 @@ defineExpose({ load });
   <aside v-if="layout === 'sidebar'" class="session-sidebar" :class="{ collapsed }">
     <div class="sidebar-head">
       <button
-        class="btn ghost icon-btn"
-        type="button"
-        :title="collapsed ? t('chat.expandSessions') : t('chat.collapseSessions')"
-        :aria-label="collapsed ? t('chat.expandSessions') : t('chat.collapseSessions')"
-        @click="emit('toggle')"
-      >
-        {{ collapsed ? "»" : "«" }}
-      </button>
-      <button
-        class="btn primary"
-        :class="{ 'icon-btn': collapsed }"
+        v-if="!collapsed"
+        class="btn primary sidebar-new-btn"
         type="button"
         :title="t('chat.newChat')"
         :aria-label="t('chat.newChat')"
         @click="compose"
       >
-        {{ collapsed ? "+" : t("chat.newChat") }}
+        <NavIcon name="plus" :size="14" />
+        <span>{{ t("chat.newChat") }}</span>
+      </button>
+      <button
+        class="btn ghost icon-btn sidebar-toggle-btn"
+        type="button"
+        :title="collapsed ? t('chat.expandSessions') : t('chat.collapseSessions')"
+        :aria-label="collapsed ? t('chat.expandSessions') : t('chat.collapseSessions')"
+        @click="emit('toggle')"
+      >
+        <NavIcon :name="collapsed ? 'panel-left' : 'panel-left-close'" :size="16" />
+      </button>
+    </div>
+    <div v-if="collapsed" class="sidebar-collapsed-actions">
+      <button
+        class="btn icon-btn sidebar-new-icon"
+        type="button"
+        :title="t('chat.newChat')"
+        :aria-label="t('chat.newChat')"
+        @click="compose"
+      >
+        <NavIcon name="plus" :size="15" />
       </button>
     </div>
     <template v-if="!collapsed">
@@ -217,10 +230,13 @@ defineExpose({ load });
           </div>
           <template v-else>
             <button class="session-item" type="button" @click="openHit(item)">
-              <strong><span v-if="item.pinned" class="pin-mark" :title="t('chat.pinnedTitle')">{{ t("chat.pinnedBadge") }}</span>{{ item.title_locked ? item.title : item.work_brief?.subject || item.title }}</strong>
+              <strong class="session-item-title">
+                <NavIcon v-if="item.pinned" name="pin" :size="12" class="pin-icon" />
+                <span class="session-title-text">{{ item.title_locked ? item.title : item.work_brief?.subject || item.title }}</span>
+              </strong>
               <span v-if="item.relay_pending" class="session-recovery">{{ t("work.stage.resume") }}</span>
               <span v-if="item.work_brief" class="session-business" :title="sessionBusiness(item)">{{ sessionBusiness(item, !!item.title_locked) }}</span>
-              <span v-if="item.match || !item.work_brief" class="muted session-meta">{{ previewOf(item) }}</span>
+              <span v-if="item.match || !item.work_brief" class="muted session-meta" :title="formatTime(item.updated_at)">{{ previewOf(item) }}</span>
             </button>
             <div class="session-menu" @keydown.esc="menuId = ''">
               <button class="session-menu-btn" type="button" :aria-label="t('chat.moreActionsFor', { title: item.title })" :aria-expanded="menuId === item.id" @click.stop="toggleMenu(item.id, $event)">⋯</button>
@@ -253,6 +269,61 @@ defineExpose({ load });
 </template>
 
 <style scoped>
+.sidebar-new-btn {
+  flex: 1 1 auto;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.sidebar-toggle-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.sidebar-toggle-btn:hover {
+  color: var(--ink);
+}
+.sidebar-collapsed-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 12px 0;
+  gap: 8px;
+}
+.sidebar-new-icon {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 8px;
+  background: var(--card, #fff);
+  border: 1px solid var(--line-strong, #d8d0c2);
+  color: var(--ink);
+}
+.sidebar-new-icon:hover {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #fff;
+}
+.session-item-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.session-title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pin-icon {
+  color: var(--brand, #8a4b12);
+  flex-shrink: 0;
+}
 .session-item .session-recovery { color: var(--accent); font-weight: 600; font-size: 12px; }
 .session-item .session-business {
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;

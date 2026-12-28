@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import {
   api,
   formatSchedule,
+  formatShortTime,
   formatTime,
   getTimezone,
   type ChatSessionSummary,
@@ -10,6 +11,7 @@ import {
   type JobRun,
 } from "../api";
 import ConfirmButton from "./ConfirmButton.vue";
+import NavIcon from "./NavIcon.vue";
 import { sessionBusiness, sessionLabel } from "../utils/sessionLabel";
 import { t } from "../i18n";
 
@@ -323,7 +325,7 @@ function nextRunText(job: JobInfo) {
   if (isJobRunning(job) || (job.enabled && isOnce(job) && !job.next_run_at)) {
     return t("jobs.nextRunRunning");
   }
-  if (job.enabled && job.next_run_at) return formatTime(job.next_run_at);
+  if (job.enabled && job.next_run_at) return formatShortTime(job.next_run_at);
   if (isOnce(job)) return t("jobs.nextRunNoMore");
   return job.enabled ? t("jobs.nextRunNone") : t("jobs.statusDisabled");
 }
@@ -505,19 +507,19 @@ onMounted(load);
       <p class="hint">{{ t("jobs.emptyHint") }}</p>
     </div>
 
-    <div v-else class="lamp-card-grid">
+    <div v-else class="list-surface jobs-list">
       <article
         v-for="job in visibleJobs"
         :key="job.id"
-        class="entity-card static-card"
+        class="list-surface-row job-row"
         :class="{ 'is-disabled': !job.enabled }"
       >
-        <header class="entity-head">
-          <div class="entity-title-wrap">
-            <h2 class="entity-title">{{ job.title }}</h2>
-            <div class="entity-meta">
+        <header class="job-row-head">
+          <div class="job-row-ident">
+            <h2 class="job-row-title">{{ job.title }}</h2>
+            <div class="job-row-meta">
               <span class="tag">{{ kindLabel(job) }}</span>
-              <span>{{ formatSchedule(job.schedule) }}</span>
+              <span class="job-schedule">{{ formatSchedule(job.schedule) }}</span>
             </div>
           </div>
           <span class="status-chip" :class="jobStatusClass(job)">
@@ -527,30 +529,13 @@ onMounted(load);
 
         <p class="card-desc">{{ job.prompt }}</p>
 
-        <div class="job-times">
-          <span>{{ t("jobs.nextRun", { time: nextRunText(job) }) }}</span>
-          <span class="dot-sep">·</span>
-          <span>{{ t("jobs.lastRun", { time: formatTime(job.last_run_at) }) }}</span>
-        </div>
-
-        <div v-if="openRuns === job.id" class="job-runs-card">
-          <p v-if="!(runs[job.id] || []).length" class="muted" style="margin: 0; font-size: 12.5px">
-            {{ isJobRunning(job) ? t("jobs.runningNow") : t("jobs.noRuns") }}
-          </p>
-          <ul v-else class="job-runs-list">
-            <li v-for="run in runs[job.id]" :key="run.id || run.started_at">
-              <span>{{ formatTime(run.started_at) }}</span>
-              <span class="pill" :class="runStatusClass(run)">
-                {{ runStatusLabel(run) }}
-              </span>
-              <span v-if="run.error" class="muted">{{ run.error }}</span>
-              <RouterLink v-if="run.session_id" class="link-btn" :to="`/chat/${run.session_id}`">{{ t("jobs.openChat") }}</RouterLink>
-            </li>
-          </ul>
-        </div>
-
-        <footer class="entity-foot">
-          <div class="toolbar wrap">
+        <div class="job-row-foot">
+          <div class="job-times">
+            <span :title="job.next_run_at ? formatTime(job.next_run_at) : undefined">{{ t("jobs.nextRun", { time: nextRunText(job) }) }}</span>
+            <span class="dot-sep">·</span>
+            <span :title="job.last_run_at ? formatTime(job.last_run_at) : undefined">{{ t("jobs.lastRun", { time: formatShortTime(job.last_run_at) }) }}</span>
+          </div>
+          <div class="job-row-actions">
             <ConfirmButton
               :label="runningJob === job.id ? t('jobs.running') : t('jobs.runNow')"
               btn-class="btn soft compact"
@@ -561,51 +546,194 @@ onMounted(load);
               :message="t('jobs.runNowConfirmMsg', { title: job.title })"
               @confirm="runNow(job)"
             />
-            <button class="btn ghost compact" type="button" @click="openEdit(job)">{{ t("jobs.edit") }}</button>
             <button class="btn ghost compact" type="button" @click="toggleRuns(job)">
               {{ openRuns === job.id ? t("jobs.hideRuns") : t("jobs.showRuns") }}
             </button>
-            <button class="btn ghost compact" type="button" @click="toggle(job)">
-              {{ job.enabled ? t("jobs.disable") : t("jobs.enable") }}
-            </button>
-            <ConfirmButton
-              :label="t('jobs.delete')"
-              :confirm-text="t('jobs.deleteConfirmBtn')"
-              :cancel-text="t('jobs.cancel')"
-              :message="t('jobs.deleteConfirmMsg', { title: job.title })"
-              @confirm="remove(job)"
-            />
+            <div class="job-secondary-inline">
+              <button class="btn ghost compact" type="button" @click="openEdit(job)">{{ t("jobs.edit") }}</button>
+              <button class="btn ghost compact" type="button" @click="toggle(job)">
+                {{ job.enabled ? t("jobs.disable") : t("jobs.enable") }}
+              </button>
+              <ConfirmButton
+                :label="t('jobs.delete')"
+                :confirm-text="t('jobs.deleteConfirmBtn')"
+                :cancel-text="t('jobs.cancel')"
+                :message="t('jobs.deleteConfirmMsg', { title: job.title })"
+                @confirm="remove(job)"
+              />
+            </div>
+            <details class="job-secondary-more">
+              <summary class="btn ghost icon-btn compact" :title="t('chat.more')" :aria-label="t('chat.more')">
+                <NavIcon name="more" :size="15" />
+              </summary>
+              <div class="job-more-menu">
+                <button class="btn ghost compact" type="button" @click="openEdit(job)">{{ t("jobs.edit") }}</button>
+                <button class="btn ghost compact" type="button" @click="toggle(job)">
+                  {{ job.enabled ? t("jobs.disable") : t("jobs.enable") }}
+                </button>
+                <ConfirmButton
+                  btn-class="btn ghost danger compact"
+                  :label="t('jobs.delete')"
+                  :confirm-text="t('jobs.deleteConfirmBtn')"
+                  :cancel-text="t('jobs.cancel')"
+                  :message="t('jobs.deleteConfirmMsg', { title: job.title })"
+                  @confirm="remove(job)"
+                />
+              </div>
+            </details>
           </div>
-        </footer>
+        </div>
+
+        <div v-if="openRuns === job.id" class="job-runs-card">
+          <p v-if="!(runs[job.id] || []).length" class="muted" style="margin: 0; font-size: 12.5px">
+            {{ isJobRunning(job) ? t("jobs.runningNow") : t("jobs.noRuns") }}
+          </p>
+          <ul v-else class="job-runs-list">
+            <li v-for="run in runs[job.id]" :key="run.id || run.started_at">
+              <span class="job-run-time">{{ formatTime(run.started_at) }}</span>
+              <span class="pill" :class="runStatusClass(run)">
+                {{ runStatusLabel(run) }}
+              </span>
+              <span v-if="run.error" class="muted">{{ run.error }}</span>
+              <RouterLink v-if="run.session_id" class="link-btn" :to="`/chat/${run.session_id}`">{{ t("jobs.openChat") }}</RouterLink>
+            </li>
+          </ul>
+        </div>
       </article>
     </div>
   </section>
 </template>
 
 <style scoped>
-.static-card { cursor: default; }
-.static-card:hover { transform: none; }
-.entity-card.is-disabled { opacity: 0.78; }
+.jobs-list {
+  overflow: visible;
+}
+.job-row {
+  display: grid;
+  gap: 8px;
+  container-type: inline-size;
+  container-name: job-row;
+}
+.job-row.is-disabled {
+  opacity: 0.72;
+}
+.job-row-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.job-row-ident {
+  display: flex;
+  align-items: center;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.job-row-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.job-row-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.35;
+}
+.job-schedule {
+  font-size: 12.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
 .card-desc {
   margin: 0;
+  max-width: 72ch;
   font-size: 13px;
   line-height: 1.55;
   color: var(--muted);
   display: -webkit-box;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+.job-row-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+  padding-top: 4px;
 }
 .job-times {
   font-size: 12px;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
 }
-.job-runs-card {
-  padding: 10px 12px;
+.job-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+.job-secondary-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.job-secondary-more {
+  display: none;
+  position: relative;
+}
+.job-secondary-more summary {
+  list-style: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.job-secondary-more summary::-webkit-details-marker {
+  display: none;
+}
+.job-more-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 15;
+  min-width: 120px;
+  padding: 5px;
   border-radius: 10px;
+  background: var(--card, #fff);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-md);
+  display: grid;
+  gap: 2px;
+}
+.job-more-menu :deep(.btn) {
+  width: 100%;
+  justify-content: flex-start;
+}
+@container job-row (max-width: 640px) {
+  .job-secondary-inline {
+    display: none;
+  }
+  .job-secondary-more {
+    display: inline-block;
+  }
+}
+.job-runs-card {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
   background: var(--surface-soft, #faf7f2);
   border: 1px solid var(--line);
 }
@@ -622,5 +750,8 @@ onMounted(load);
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+.job-run-time {
+  font-variant-numeric: tabular-nums;
 }
 </style>

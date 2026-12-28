@@ -1517,7 +1517,9 @@ async function focusParent(kind: string, oid: string) {
 
     <footer class="run-foot">
       <div class="run-foot-left">
-        <small class="muted">{{ progressText(litCount, displayOrder.steps.filter(s => s.state === "skipped").length, displayOrder.steps.length) }}</small>
+        <small class="muted run-progress-text">{{ progressText(litCount, displayOrder.steps.filter(s => s.state === "skipped").length, displayOrder.steps.length) }}</small>
+      </div>
+      <div class="run-foot-actions">
         <button v-if="!trial" class="link-btn" type="button" @click="loadHistory()">{{ t("work.track.history") }}</button>
         <template v-if="!trial && !isHistorical">
           <span
@@ -1537,12 +1539,12 @@ async function focusParent(kind: string, oid: string) {
             @confirm="deleteOrder"
           />
         </template>
-      </div>
-      <div v-if="displayOrder.goal_met && !trial && !isHistorical" class="run-foot-actions">
-        <button v-if="displayOrder.can_write !== false" class="btn soft sm" :disabled="distilling" :aria-busy="distilling" @click="distill">{{ distilling ? t("work.track.distilling") : t("work.track.distillSkill") }}</button>
-        <button
-          class="btn primary sm"
-          type="button" @click="downloadFile(exportPath(displayOrder.kind, displayOrder.order_id), t('work.exportFilename', { id: displayOrder.order_id.slice(0, 8) })).catch(e => error = e instanceof Error ? e.message : t('work.downloadFailed'))">{{ t("work.exportResult") }}</button>
+        <template v-if="displayOrder.goal_met && !trial && !isHistorical">
+          <button v-if="displayOrder.can_write !== false" class="btn soft sm" :disabled="distilling" :aria-busy="distilling" @click="distill">{{ distilling ? t("work.track.distilling") : t("work.track.distillSkill") }}</button>
+          <button
+            class="btn primary sm"
+            type="button" @click="downloadFile(exportPath(displayOrder.kind, displayOrder.order_id), t('work.exportFilename', { id: displayOrder.order_id.slice(0, 8) })).catch(e => error = e instanceof Error ? e.message : t('work.downloadFailed'))">{{ t("work.exportResult") }}</button>
+        </template>
       </div>
     </footer>
 
@@ -1645,11 +1647,11 @@ async function focusParent(kind: string, oid: string) {
 .run-stage {
   --ink: #1e1b18;
   --ink-soft: #3b3630;
-  --muted: #6e685f;
-  --muted-light: #999184;
+  --muted: #645d53;
+  --muted-light: #8d8579;
   --line: #e7e1d6;
   --line-strong: #d8d0c2;
-  --canvas: #f3eee5;
+  --canvas: #f6f3ed;
   --card: #ffffff;
   --surface-soft: #faf7f2;
   --brand: #8a4b12;
@@ -1664,8 +1666,8 @@ async function focusParent(kind: string, oid: string) {
   --pending-soft: #e8f2f7;
   --danger: #b4372f;
   --lamp-off: #d2cbc0;
-  --shadow-pod: 0 2px 8px rgba(30, 27, 24, 0.04), 0 8px 24px -12px rgba(30, 27, 24, 0.1);
-  --shadow-pod-active: 0 6px 20px -6px rgba(138, 75, 18, 0.2), 0 0 0 1.5px rgba(138, 75, 18, 0.35);
+  --shadow-pod: 0 1px 2px rgba(24, 21, 17, 0.04);
+  --shadow-pod-active: 0 3px 12px -4px rgba(138, 75, 18, 0.16), 0 0 0 1px rgba(138, 75, 18, 0.32);
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -1756,8 +1758,8 @@ async function focusParent(kind: string, oid: string) {
   font-size: 12px;
   color: var(--brand);
   background: var(--brand-soft);
-  padding: 2px 9px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: 5px;
   text-decoration: none;
 }
 .lineage-chip:hover {
@@ -1910,12 +1912,15 @@ async function focusParent(kind: string, oid: string) {
   background: var(--surface-soft);
   border-top: 1px solid var(--line);
 }
+.run-progress-text {
+  font-variant-numeric: tabular-nums;
+}
 .run-foot {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 12px;
   flex-wrap: wrap;
   padding: 10px 16px;
   background: #fff;
@@ -1924,9 +1929,10 @@ async function focusParent(kind: string, oid: string) {
 .run-foot-left,
 .run-foot-actions {
   display: flex;
-  min-width: 0; flex-wrap: wrap;
+  min-width: 0;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
 }
 .history-list {
   display: grid;
@@ -1968,8 +1974,8 @@ async function focusParent(kind: string, oid: string) {
 }
 .pod-provenance.auto {
   display: inline-block;
-  padding: 2px 9px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: 5px;
   background: #fbf1df;
   color: #8a4b12;
   font-weight: 500;
@@ -1993,7 +1999,7 @@ async function focusParent(kind: string, oid: string) {
   display: inline-block;
   margin-left: 6px;
   padding: 1px 6px;
-  border-radius: 999px;
+  border-radius: 4px;
   background: #e9f6ee;
   color: #1f643a;
   font-size: 11px;
@@ -2004,8 +2010,8 @@ async function focusParent(kind: string, oid: string) {
   width: fit-content;
   max-width: 100%;
   margin: 6px 0 8px;
-  padding: 2px 9px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: 5px;
   background: var(--surface-soft);
   border: 1px solid var(--line);
   font-weight: 500;
@@ -2057,7 +2063,7 @@ async function focusParent(kind: string, oid: string) {
 }
 .field-unit-tag {
   padding: 0 6px;
-  border-radius: 999px;
+  border-radius: 4px;
   background: var(--surface-soft);
   border: 1px solid var(--line);
   font-size: 11px;

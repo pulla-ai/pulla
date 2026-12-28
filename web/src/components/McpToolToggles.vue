@@ -74,7 +74,7 @@ async function toggle(name: string, on: boolean) {
 .mcp-tool-list input { margin-top: 3px; flex-shrink: 0; }
 .mcp-tool-copy { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
 .mcp-tool-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.mcp-badge { font-size: 11px; border-radius: 999px; padding: 1px 6px; white-space: nowrap; }
+.mcp-badge { font-size: 11px; border-radius: 4px; padding: 1px 6px; white-space: nowrap; }
 .mcp-badge.ro { background: #e5f2ea; color: var(--good); }
 .mcp-badge.rw { background: #fbf1dc; color: #9a6400; }
 .mcp-health { margin-left: 8px; font-size: 12px; color: var(--danger); }

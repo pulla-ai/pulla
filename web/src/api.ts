@@ -596,6 +596,28 @@ export function formatTime(iso?: string | null, timeZone = getTimezone(), withSe
   }
 }
 
+export function formatShortTime(iso?: string | null, timeZone = getTimezone()): string {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const tag = isEnLocale() ? "en-US" : "zh-CN";
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  const opts: Intl.DateTimeFormatOptions = {
+    timeZone: timeZone || DEFAULT_TIMEZONE,
+    ...(sameYear ? {} : { year: "numeric" }),
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  };
+  try {
+    return new Intl.DateTimeFormat(tag, opts).format(date);
+  } catch {
+    return new Intl.DateTimeFormat(tag, { ...opts, timeZone: DEFAULT_TIMEZONE }).format(date);
+  }
+}
+
 export type TemplateLampPreview = {
   id: string;
   label: string;

@@ -14,13 +14,14 @@ import {
   resolveComposerSendMode,
 } from "../utils/interactiveSend";
 import { api, getActor, modelApi, request, type AskQuestion, type ChatSessionDetail, type ChatTurn, type InteractionField, type PendingExternalState, type TurnInterruptSummary, type TurnProgress, type WorkLinkItem, type WorkSummary, type WorkspaceFile, summarizeArgs, toolTitle, type ToolStep } from "../api";
-import { designSession, post, type CatalogueItem } from "../workApi";
+import { designSession, domainText, post, type CatalogueItem } from "../workApi";
 import OpeningCard from "./work/OpeningCard.vue";
 import CredentialSlotCard from "./work/CredentialSlotCard.vue";
 import MarkdownText from "./MarkdownText.vue";
 import TurnElapsed from "./TurnElapsed.vue";
 import ModelSwitcher from "./ModelSwitcher.vue";
 import ExecutionModePicker from "./ExecutionModePicker.vue";
+import NavIcon from "./NavIcon.vue";
 import { executionApi, type ExecutionMode, type SessionPermission, type FullAutoConsent } from "../api";
 const FileManager = defineAsyncComponent(() => import("./files/FileManager.vue"));
 import MakeSkillButton from "./skills/MakeSkillButton.vue";
@@ -2417,20 +2418,44 @@ onUnmounted(() => {
           <button class="btn ghost" type="button" @click="closeRename">{{ t("chat.cancel") }}</button>
         </div>
         <h2 v-else-if="!studio" class="title" :title="isDraft ? t('chat.newChat') : (detail?.title || t('chat.sessionFallback'))" @dblclick="startRename">{{ isDraft ? t("chat.newChat") : (detail?.title || t("chat.sessionFallback")) }}</h2>
-        <button v-if="!sessionId" class="btn ghost" type="button" @click="emit('workbench')">{{ t("chat.workbench") }}</button>
+        <button
+          v-if="!sessionId"
+          class="btn ghost header-action-btn"
+          type="button"
+          :title="t('chat.workbench')"
+          :aria-label="t('chat.workbench')"
+          @click="emit('workbench')"
+        >
+          <NavIcon name="workbench" :size="15" />
+          <span class="btn-label">{{ t("chat.workbench") }}</span>
+        </button>
         <div v-else class="chat-toolbar">
           <button
-            class="btn ghost"
+            class="btn ghost header-action-btn"
             type="button"
             :class="{ on: showFiles }"
             :aria-pressed="showFiles"
             :title="t('chat.filesBtnTitle')"
+            :aria-label="t('chat.filesBtn')"
             @click="toggleFiles"
           >
-            {{ t("chat.filesBtn") }}{{ files.length ? ` · ${files.length}` : "" }}
+            <NavIcon name="files" :size="15" />
+            <span class="btn-label">{{ t("chat.filesBtn") }}</span>
+            <span v-if="files.length" class="header-count">{{ files.length }}</span>
           </button>
           <div ref="moreWrap" class="chat-more">
-            <button class="btn ghost" type="button" :class="{ on: moreOpen }" :aria-expanded="moreOpen" aria-haspopup="menu" @click="toggleMore">{{ t("chat.more") }}</button>
+            <button
+              class="btn ghost icon-btn header-more-btn"
+              type="button"
+              :class="{ on: moreOpen }"
+              :aria-expanded="moreOpen"
+              :aria-label="t('chat.more')"
+              :title="t('chat.more')"
+              aria-haspopup="menu"
+              @click="toggleMore"
+            >
+              <NavIcon name="more" :size="16" />
+            </button>
             <div v-if="moreOpen" class="chat-more-menu" :class="{ 'align-left': moreAlignLeft }" role="menu">
               <button v-if="!studio && !detail?.work" type="button" role="menuitem" @click="fromMore(() => { showBind = true; showFiles = false; })">{{ t("chat.linkWork") }}</button>
               <button v-else-if="!studio" type="button" role="menuitem" disabled>{{ t("chat.workLinked") }}</button>
@@ -2453,8 +2478,11 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
-      <p v-if="detail && !detail.model_configured" class="hint">{{ t("chat.noModelHint") }}</p>
     </header>
+    <div v-if="detail && !detail.model_configured" class="model-warn-bar" role="status">
+      <span>{{ t("chat.noModelHint") }}</span>
+      <RouterLink class="model-warn-link" to="/me/settings?tab=model">{{ t("work.opening.configureModelLink") }}</RouterLink>
+    </div>
     <div v-if="executionMode?.effective_permission_level === 'full_auto'" class="execution-banner" role="status">
       <span>{{ t("chat.mode.banner") }}</span>
       <button type="button" :disabled="modeSaving" @click="changeMode('default')">{{ t("chat.mode.standardNow") }}</button>
@@ -2496,30 +2524,66 @@ onUnmounted(() => {
         <template v-else-if="studio"><strong>{{ t("chat.studioEmptyTitle") }}</strong><p>{{ t("chat.studioEmptyDesc") }}</p></template>
         <template v-else-if="sessionId">{{ t("chat.continuePrompt") }}</template>
         <template v-else>
-          <p class="empty-lead">{{ t("chat.landingLead") }}</p>
-          <input v-if="enterpriseTemplates.length || templateSearch" v-model="templateSearch" class="landing-search" type="search"
-            :aria-label="t('chat.commonTemplates')" :placeholder="t('work.stage.searchTemplate')" />
-          <p v-if="!enterpriseTemplates.length && templateSearch" class="muted">{{ t("work.stage.noTemplate") }}</p>
-          <div v-if="enterpriseTemplates.length" class="examples">
-            <button
-              v-for="tpl in enterpriseTemplates.slice(0, 3)"
-              :key="tpl.kind"
-              class="example-chip tpl-chip"
-              type="button"
-              :title="tpl.trigger_hint || tpl.title" @click="emit('launchTemplate', tpl)"
-            >
-
-              <span>{{ tpl.title }}</span>
-            </button>
-          </div>
-          <p class="muted">{{ t("chat.tryFreeChat") }}</p>
-          <div class="examples">
-            <button v-for="example in EXAMPLES" :key="example" class="example-chip" type="button" @click="useExample(example)">{{ example }}</button>
-          </div>
-          <div v-if="templateTotal > 3" class="landing-more-row">
-            <RouterLink to="/ledger?tab=templates" class="link-btn">
-              {{ t("chat.viewAllTemplates", { count: templateTotal }) }}
-            </RouterLink>
+          <div class="landing-hub">
+            <div class="landing-heading">
+              <h2 class="landing-title">{{ t("chat.landingTitle") }}</h2>
+              <p class="landing-subtitle">{{ t("chat.landingLead") }}</p>
+            </div>
+            <input
+              v-if="enterpriseTemplates.length || templateSearch"
+              v-model="templateSearch"
+              class="landing-search"
+              type="search"
+              :aria-label="t('chat.commonTemplates')"
+              :placeholder="t('work.stage.searchTemplate')"
+            />
+            <p v-if="!enterpriseTemplates.length && templateSearch" class="muted landing-empty-msg">{{ t("work.stage.noTemplate") }}</p>
+            <div v-if="enterpriseTemplates.length" class="landing-section">
+              <div class="landing-section-head">
+                <span class="landing-section-label">{{ t("chat.commonTemplates") }}</span>
+                <RouterLink v-if="templateTotal > 3" to="/ledger?tab=templates" class="link-btn landing-all-link">
+                  {{ t("chat.viewAllTemplates", { count: templateTotal }) }} →
+                </RouterLink>
+              </div>
+              <div class="landing-tpl-grid">
+                <button
+                  v-for="tpl in enterpriseTemplates.slice(0, 3)"
+                  :key="tpl.kind"
+                  class="landing-tpl-card"
+                  type="button"
+                  :title="tpl.trigger_hint || tpl.title"
+                  @click="emit('launchTemplate', tpl)"
+                >
+                  <span class="landing-tpl-top">
+                    <strong class="landing-tpl-title">{{ tpl.title }}</strong>
+                    <span class="landing-arrow" aria-hidden="true">→</span>
+                  </span>
+                  <span class="landing-tpl-meta">
+                    <span>{{ domainText(tpl.domain) }}</span>
+                    <template v-if="tpl.lamps?.length">
+                      <span class="dot-sep">·</span>
+                      <span>{{ tpl.lamps.length === 1 ? t("ledger.stepCountSingle") : t("ledger.stepCount", { count: tpl.lamps.length }) }}</span>
+                    </template>
+                  </span>
+                  <span v-if="tpl.trigger_hint" class="landing-tpl-hint">{{ tpl.trigger_hint }}</span>
+                </button>
+              </div>
+            </div>
+            <div class="landing-section">
+              <span class="landing-section-label">{{ t("chat.tryFreeChat") }}</span>
+              <div class="landing-prompt-list">
+                <button
+                  v-for="example in EXAMPLES"
+                  :key="example"
+                  class="landing-prompt-row"
+                  type="button"
+                  @click="useExample(example)"
+                >
+                  <span class="landing-prompt-text">{{ example }}</span>
+                  <span class="landing-arrow" aria-hidden="true">→</span>
+                </button>
+              </div>
+            </div>
           </div>
         </template>
       </div>
@@ -2930,7 +2994,16 @@ onUnmounted(() => {
         <div class="composer-row">
           <div class="composer-tools">
             <input ref="fileInput" type="file" multiple hidden @change="onFiles" />
-            <button class="composer-tool-btn" type="button" :title="t('chat.attachFileTitle')" @click="fileInput?.click()">{{ t("chat.attachFileBtn") }}</button>
+            <button
+              class="composer-tool-btn composer-attach-btn"
+              type="button"
+              :title="t('chat.attachFileTitle')"
+              :aria-label="t('chat.attachFileTitle')"
+              @click="fileInput?.click()"
+            >
+              <NavIcon name="paperclip" :size="14" />
+              <span class="btn-label">{{ t("chat.filesBtn") }}</span>
+            </button>
             <button v-if="sawBrowser && detail?.browser?.available" class="composer-tool-btn" type="button" @click="emit('browser')">{{ t("browser.eyebrow") }}</button>
             <span v-if="sessionId && detail && usage" class="context-trigger-wrap">
               <button
@@ -3116,8 +3189,8 @@ onUnmounted(() => {
 .tp-pill {
   display: inline-flex;
   align-items: center;
-  padding: 1px 8px;
-  border-radius: 999px;
+  padding: 2px 7px;
+  border-radius: 5px;
   font-size: 11.5px;
   font-weight: 500;
 }
@@ -3157,11 +3230,274 @@ onUnmounted(() => {
 </style>
 
 <style scoped>
-.work-response { display:grid; gap:9px; margin:12px 0; background:var(--paper); border:1px solid var(--line);
-  border-radius:14px; padding:14px; overflow-wrap:anywhere; font-size:14px; }
+.chat-pane {
+  container-type: inline-size;
+  container-name: chat-pane;
+}
+.header-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 13px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.header-more-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--muted);
+}
+.header-more-btn:hover {
+  color: var(--ink);
+}
+.header-count {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--seal-soft, #efeae0);
+  color: var(--ink-soft, #3b3630);
+  line-height: 1.2;
+}
+@container chat-pane (max-width: 560px) {
+  .header-action-btn {
+    padding: 0 8px;
+    gap: 4px;
+  }
+  .header-action-btn .btn-label {
+    display: none;
+  }
+}
+.model-warn-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 7px 20px;
+  background: #fbf5ea;
+  border-bottom: 1px solid #eadcc4;
+  font-size: 12.5px;
+  color: #7c4b14;
+}
+.model-warn-link {
+  color: var(--brand, #8a4b12);
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.model-warn-link:hover {
+  text-decoration: underline;
+}
+.composer-box {
+  container-type: inline-size;
+  container-name: composer;
+}
+@container composer (max-width: 520px) {
+  .composer-attach-btn {
+    width: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+  .composer-attach-btn .btn-label {
+    display: none;
+  }
+}
+@container composer (max-width: 420px) {
+  .composer-tools :deep(.meta-caret) {
+    display: none;
+  }
+  .composer-tools :deep(.model-switcher) {
+    max-width: 132px;
+    flex-basis: 132px;
+  }
+}
+.work-response { display:grid; gap:8px; margin:12px 0; background:var(--paper); border:1px solid var(--line);
+  border-radius:12px; padding:16px; overflow-wrap:anywhere; font-size:14px; }
 .work-response p { margin:0; }
 .work-response button { justify-self:start; }
-.landing-search { display: block; width: min(100%, 430px); margin: 14px auto 10px; padding: 9px 12px; font-size: 13px; }
+.landing-hub {
+  width: min(100%, 680px);
+  margin: 0 auto;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 12px 0 16px;
+}
+.landing-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.landing-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+  color: var(--ink);
+  text-wrap: balance;
+}
+.landing-subtitle {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.landing-search {
+  display: block;
+  width: 100%;
+  margin: -4px 0 0;
+  padding: 9px 12px;
+  font-size: 13.5px;
+  border-radius: 8px;
+}
+.landing-empty-msg {
+  margin: -12px 0 0;
+  font-size: 13px;
+}
+.landing-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.landing-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.landing-section-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+.landing-all-link {
+  font-size: 12px;
+  color: var(--brand, #8a4b12);
+  text-decoration: none;
+}
+.landing-all-link:hover {
+  text-decoration: underline;
+}
+.landing-tpl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+}
+.landing-tpl-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card, #fff);
+  text-align: left;
+  color: var(--ink);
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(24, 21, 17, 0.03);
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+.landing-tpl-card:hover {
+  border-color: #cfc3af;
+  background: #fffdf9;
+  box-shadow: 0 2px 8px rgba(24, 21, 17, 0.06);
+}
+.landing-tpl-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.landing-tpl-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.35;
+}
+.landing-tpl-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.landing-tpl-hint {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.landing-arrow {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 13px;
+  transition: transform 140ms ease, color 140ms ease;
+}
+.landing-tpl-card:hover .landing-arrow,
+.landing-prompt-row:hover .landing-arrow {
+  color: var(--brand, #8a4b12);
+  transform: translateX(2px);
+}
+.landing-prompt-list {
+  display: grid;
+  gap: 8px;
+}
+.landing-prompt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft, #faf7f2);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.landing-prompt-row:hover {
+  border-color: #cfc3af;
+  background: #fff;
+}
+.landing-prompt-text {
+  min-width: 0;
+}
+@media (max-width: 640px) {
+  .landing-hub {
+    gap: 14px;
+    padding: 0 0 12px;
+  }
+  .landing-title {
+    font-size: 18px;
+    line-height: 1.35;
+  }
+  .landing-tpl-hint {
+    -webkit-line-clamp: 1;
+  }
+}
 .suggestion-buttons { display:flex; flex-wrap:wrap; gap:8px; }
 .card-close-btn { margin-left: auto; padding: 2px 7px; font-size: 13px; line-height: 1.2; }
 .tool-window-toggle { margin: 6px 0 4px; font-size: 12px; }

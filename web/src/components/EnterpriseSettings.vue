@@ -81,6 +81,6 @@ async function toggle() {
 .policy-title-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .execution-policy h2 { margin: 0; font-size: 15px; font-weight: 600; }
 .execution-policy p { margin: 6px 0 0; font-size: 13px; line-height: 1.55; }
-.policy-badge { font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: #ece8e0; color: var(--muted); }
+.policy-badge { font-size: 11.5px; font-weight: 500; padding: 2px 7px; border-radius: 5px; background: #ece8e0; color: var(--muted); }
 .policy-badge.on { background: #e6f3eb; color: #246134; }
 </style>

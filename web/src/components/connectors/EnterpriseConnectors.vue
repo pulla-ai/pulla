@@ -11,6 +11,7 @@ import ConfirmButton from "../ConfirmButton.vue";
 import CapabilityEditor from "./CapabilityEditor.vue";
 import ParameterInput from "./ParameterInput.vue";
 import ConnectorSources from "./ConnectorSources.vue";
+import NavIcon from "../NavIcon.vue";
 
 const props = defineProps<{ embedded?: boolean; focusId?: string | null; revision?: number; highlight?: string }>();
 const emit = defineEmits<{ focus: [id: string] }>();
@@ -524,7 +525,7 @@ function credentialText(s: System, env: string) {
   <main class="page connectors-page" :class="{ embedded }">
     <header class="page-head">
       <div>
-        <h1>{{ embedded ? t("connector.author.workspace") : t("connector.title") }}</h1>
+        <h1 class="title">{{ embedded ? t("connector.author.workspace") : t("connector.title") }}</h1>
         <p v-if="!embedded">{{ t("connector.subtitle") }}</p>
       </div>
       <div class="toolbar">
@@ -545,10 +546,16 @@ function credentialText(s: System, env: string) {
 
     <div class="directory">
       <aside v-if="!embedded" class="card-block index">
-        <div class="toolbar">
-          <button class="btn sm" type="button" @click="config()">{{ t("connector.newBtn") }}</button>
-          <button class="btn sm" type="button" @click="file = undefined; preview = undefined; open('import')">
-            {{ t("connector.importBtn") }}
+        <div class="toolbar index-actions">
+          <button class="btn sm index-new-btn" type="button" @click="config()">{{ t("connector.newBtn") }}</button>
+          <button
+            class="btn sm icon-btn index-import-btn"
+            type="button"
+            :title="t('connector.importBtn')"
+            :aria-label="t('connector.importBtn')"
+            @click="file = undefined; preview = undefined; open('import')"
+          >
+            <NavIcon name="upload" :size="15" />
           </button>
         </div>
         <label class="field">
@@ -591,36 +598,48 @@ function credentialText(s: System, env: string) {
       </section>
 
       <section v-else-if="system" class="card-block workspace">
-        <header class="heading">
-          <div>
+        <header class="heading sys-head">
+          <div class="sys-head-info">
             <h2>{{ system.name }}</h2>
             <p v-if="system.description" class="muted sys-desc">{{ system.description }}</p>
           </div>
-          <div class="toolbar">
+          <div class="toolbar sys-head-actions">
             <RouterLink
               v-if="!embedded"
-              class="btn soft sm"
+              class="btn soft sm sys-studio-btn"
               :to="{ path: '/admin/connectors/studio', query: { connector: system.id } }"
             >
               {{ t("connector.author.studio") }}
             </RouterLink>
-            <button class="btn sm" type="button" @click="config(system)">{{ t("connector.editSystemCreds") }}</button>
-            <details class="exports">
-              <summary class="btn sm">{{ t("connector.exportBtn") }}</summary>
+            <button
+              class="btn sm sys-edit-btn"
+              type="button"
+              :title="t('connector.editSystemCreds')"
+              :aria-label="t('connector.editSystemCreds')"
+              @click="config(system)"
+            >
+              <NavIcon name="edit" :size="14" />
+              <span class="btn-label">{{ t("connector.editSystemCreds") }}</span>
+            </button>
+            <details class="exports sys-more">
+              <summary class="btn ghost icon-btn sm sys-more-btn" :title="t('chat.more')" :aria-label="t('chat.more')">
+                <NavIcon name="more" :size="16" />
+              </summary>
               <div class="export-menu">
                 <small>{{ t("connector.exportWarning") }}</small>
                 <a :href="path(system.id) + '/export'" download>{{ t("connector.exportJson") }}</a>
                 <a :href="path(system.id) + '/export?format=zip'" download>{{ t("connector.exportZip") }}</a>
+                <div class="export-menu-sep" />
+                <ConfirmButton
+                  btn-class="btn ghost danger sm export-delete-btn"
+                  :label="t('admin.delete')"
+                  :confirm-text="t('admin.confirmDelete')"
+                  :cancel-text="t('admin.cancel')"
+                  :message="t('connector.deleteSystemConfirm', { name: system.name })"
+                  @confirm="remove()"
+                />
               </div>
             </details>
-            <ConfirmButton
-              btn-class="btn ghost danger sm"
-              :label="t('admin.delete')"
-              :confirm-text="t('admin.confirmDelete')"
-              :cancel-text="t('admin.cancel')"
-              :message="t('connector.deleteSystemConfirm', { name: system.name })"
-              @confirm="remove()"
-            />
           </div>
         </header>
 
@@ -745,7 +764,7 @@ function credentialText(s: System, env: string) {
           </div>
         </section>
 
-        <div class="heading">
+        <div class="heading cap-tabs-head">
           <div class="tabs">
             <button
               v-for="entry in filterTabs"
@@ -1055,8 +1074,66 @@ function credentialText(s: System, env: string) {
   margin: 0;
   min-width: 0;
 }
-.index .toolbar { flex-wrap: wrap; gap: 6px; }
-.index .toolbar .btn { flex: 1 0 auto; padding-inline: 10px; }
+.index .toolbar.index-actions { flex-wrap: nowrap; gap: 6px; margin-bottom: 10px; }
+.index .index-new-btn { flex: 1 1 auto; min-width: 0; white-space: nowrap; }
+.index .index-import-btn { flex: 0 0 auto; width: 32px; height: 32px; padding: 0; color: var(--muted); }
+.index .index-import-btn:hover { color: var(--ink); }
+.workspace {
+  container-type: inline-size;
+  container-name: conn-ws;
+}
+.sys-head {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 12px;
+}
+.sys-head-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.sys-head-actions {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  gap: 6px;
+}
+.sys-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.sys-more-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+}
+.sys-more-btn:hover {
+  color: var(--ink);
+}
+.export-menu-sep {
+  height: 1px;
+  background: var(--line);
+  margin: 8px 0;
+}
+.export-delete-btn {
+  width: 100%;
+  justify-content: flex-start;
+}
+@container conn-ws (max-width: 560px) {
+  .sys-edit-btn {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+  .sys-edit-btn .btn-label {
+    display: none;
+  }
+}
 .index {
   padding: 14px;
   max-height: min(60dvh, 690px);
@@ -1127,24 +1204,37 @@ function credentialText(s: System, env: string) {
 .linked-badge {
   font-size: 11px;
   font-weight: 600;
-  padding: 1px 8px;
-  border-radius: 999px;
+  padding: 2px 7px;
+  border-radius: 5px;
   background: #e6f3eb;
   color: #246134;
 }
 .heading h2 {
   margin: 2px 0;
 }
+.cap-tabs-head {
+  align-items: flex-end;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 4px;
+  padding-bottom: 0;
+}
+.cap-tabs-head .tabs {
+  border-bottom: 0;
+  margin-bottom: -1px;
+}
+.cap-tabs-head .btn {
+  margin-bottom: 6px;
+}
 .sys-desc {
   margin: 4px 0 0;
   font-size: 13px;
 }
 .env {
-  margin: 14px 0 20px;
-  padding: 11px 14px;
-  background: var(--paper, #faf7f2);
-  border: 1px solid #ece5d8;
-  border-radius: 10px;
+  margin: 12px 0 16px;
+  padding: 10px 12px;
+  background: var(--surface-soft, #faf7f2);
+  border: 0;
+  border-radius: 8px;
   font-size: 13px;
 }
 .env-body {
@@ -1170,8 +1260,8 @@ function credentialText(s: System, env: string) {
 }
 .policy-pill {
   font-size: 11.5px;
-  padding: 2px 8px;
-  border-radius: 999px;
+  padding: 2px 7px;
+  border-radius: 5px;
   background: #efeae0;
   color: var(--ink-soft, #474139);
 }
@@ -1311,7 +1401,9 @@ summary {
   cursor: pointer;
 }
 .empty {
-  padding: 24px;
+  padding: 28px 16px;
+  text-align: center;
+  margin: 0;
 }
 fieldset {
   margin: 14px 0;
@@ -1419,8 +1511,8 @@ fieldset {
   border: 1px solid #dfd2be;
   background: #f6efe4;
   color: #7c4d12;
-  border-radius: 999px;
-  padding: 2px 8px;
+  border-radius: 5px;
+  padding: 2px 7px;
   font-size: 11.5px;
   cursor: pointer;
 }

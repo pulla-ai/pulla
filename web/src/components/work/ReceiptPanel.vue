@@ -73,7 +73,7 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
         <label>
           <input v-if="editable && !r.adopted" v-model="checked"
             type="checkbox" :value="r.receipt_id" :disabled="busy" />
-          <strong>{{ r.capability_title || r.handler }}</strong>
+          <strong class="receipt-title" :title="r.capability_title || r.handler">{{ r.capability_title || r.handler }}</strong>
           <span v-if="r.connector_tool">{{ r.connector_tool }}</span>
           <span v-if="r.http_status != null" :class="{ 'http-warning': isHttpError(r) }">HTTP {{ r.http_status }}</span>
           <span v-if="r.protocol_error" class="http-warning">{{ t("work.receipts.mcpError") }}</span>
@@ -118,10 +118,11 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
 <style scoped>
 .http-warning { color: var(--danger, #b42318); font-weight: 700; }
 .receipts { width: 100%; min-width: 0; text-align: left; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
-.receipts > details { border: 1px solid var(--line, #dfd8ca); border-radius: 10px; padding: 9px 11px; }
+.receipts > details { background: var(--surface-soft, #faf7f2); border: 1px solid #ece5d8; border-radius: 8px; padding: 8px 12px; }
 summary { cursor: pointer; font-weight: 600; }
 .entry { border-block-start: 1px solid var(--line, #dfd8ca); margin-top: 8px; padding-block: 8px 3px; }
-.entry label { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+.entry label { display: flex; gap: 6px; align-items: center; flex-wrap: nowrap; min-width: 0; }
+.entry .receipt-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .historical { background: #c7881512; border-inline-start: 3px solid #c78815; padding: 6px 9px; margin: 6px 0; }
 .historical label, .need { display: block; margin-block: 6px; }
 .historical input:not([type=checkbox]) { width: 100%; }

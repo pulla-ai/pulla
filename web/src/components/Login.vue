@@ -87,61 +87,71 @@ async function submit() {
         </button>
       </div>
       <template v-if="checking">
-        <h1>{{ t("login.connecting") }}</h1>
-        <p class="muted">{{ t("login.checkingInit") }}</p>
+        <div class="login-title-group">
+          <h1>{{ t("login.connecting") }}</h1>
+          <p class="muted">{{ t("login.checkingInit") }}</p>
+        </div>
       </template>
       <template v-else-if="needsSetup">
-        <h1>{{ t("login.setupTitle") }}</h1>
-        <p class="muted">{{ t("login.setupSubtitle") }}</p>
-        <label class="field">
-          {{ t("login.adminUsername") }}
-          <input v-model="name" autocomplete="username" autofocus :placeholder="t('login.usernamePlaceholder')" />
-        </label>
-        <label class="field">
-          {{ t("login.setPassword") }}
-          <input
-            v-model="password"
-            type="password"
-            autocomplete="new-password"
-            :placeholder="t('login.setPasswordPlaceholder')"
-          />
-        </label>
-        <label class="field">
-          {{ t("login.confirmPassword") }}
-          <input
-            v-model="confirmPassword"
-            type="password"
-            autocomplete="new-password"
-            :placeholder="t('login.confirmPasswordPlaceholder')"
-          />
-        </label>
+        <div class="login-title-group">
+          <h1>{{ t("login.setupTitle") }}</h1>
+          <p class="muted">{{ t("login.setupSubtitle") }}</p>
+        </div>
+        <div class="login-fields">
+          <label class="field">
+            {{ t("login.adminUsername") }}
+            <input v-model="name" autocomplete="username" autofocus :placeholder="t('login.usernamePlaceholder')" />
+          </label>
+          <label class="field">
+            {{ t("login.setPassword") }}
+            <input
+              v-model="password"
+              type="password"
+              autocomplete="new-password"
+              :placeholder="t('login.setPasswordPlaceholder')"
+            />
+          </label>
+          <label class="field">
+            {{ t("login.confirmPassword") }}
+            <input
+              v-model="confirmPassword"
+              type="password"
+              autocomplete="new-password"
+              :placeholder="t('login.confirmPasswordPlaceholder')"
+            />
+          </label>
+        </div>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
         <button
-          class="btn primary block"
+          class="btn primary block login-submit"
           type="submit"
           :disabled="busy || !name.trim() || !password || !confirmPassword"
         >
           {{ busy ? t("login.creating") : t("login.createAndEnter") }}
         </button>
-        <p class="hint">{{ t("login.setupHint") }}</p>
+        <p class="hint login-foot">{{ t("login.setupHint") }}</p>
       </template>
       <template v-else>
-        <h1>{{ t("login.title") }}</h1>
-        <p class="muted">{{ t("login.subtitle") }}</p>
-        <label class="field">
-          {{ t("login.username") }}
-          <input v-model="name" autocomplete="username" autofocus :placeholder="t('login.usernamePlaceholder')" />
-        </label>
-        <label class="field">
-          {{ t("login.password") }}
-          <input v-model="password" type="password" autocomplete="current-password" :placeholder="t('login.passwordPlaceholder')" />
-        </label>
+        <div class="login-title-group">
+          <h1>{{ t("login.title") }}</h1>
+          <p class="muted">{{ t("login.subtitle") }}</p>
+        </div>
+        <div class="login-fields">
+          <label class="field">
+            {{ t("login.username") }}
+            <input v-model="name" autocomplete="username" autofocus :placeholder="t('login.usernamePlaceholder')" />
+          </label>
+          <label class="field">
+            {{ t("login.password") }}
+            <input v-model="password" type="password" autocomplete="current-password" :placeholder="t('login.passwordPlaceholder')" />
+          </label>
+        </div>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
-        <button class="btn primary block" type="submit" :disabled="busy || !name.trim() || !password">
+        <button class="btn primary block login-submit" type="submit" :disabled="busy || !name.trim() || !password">
           {{ busy ? t("login.signingIn") : t("login.signIn") }}
         </button>
 
-        <p class="hint">{{ t("login.forgotHint") }}</p>
+        <p class="hint login-foot">{{ t("login.forgotHint") }}</p>
       </template>
     </form>
   </main>

@@ -11,7 +11,7 @@ import StepVerificationCard from "./StepVerificationCard.vue";
 import { delivered } from "../../utils/orderOutcome";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
-import { api, formatTime, getActor, request } from "../../api";
+import { api, formatShortTime, formatTime, getActor, request } from "../../api";
 import {
   del,
   exportPath,
@@ -918,7 +918,7 @@ function closeDetail() {
             <span v-if="r.continued_count" class="lineage-chip">{{ t("ledger.continuedCount", { count: r.continued_count }) }}</span>
           </div>
           <div class="mini-rail-box" :aria-label="t('work.miniStrip.totalStepsAria', { count: r.total_count || 0 })">
-            <div v-if="r.lamps?.length" class="mini-rail">
+            <div v-if="r.lamps?.length" class="mini-rail" :class="{ 'fit-compact': r.lamps.length <= 5 }">
               <template v-for="(lamp, idx) in r.lamps" :key="lamp.id">
                 <span
                   v-if="idx > 0"
@@ -952,8 +952,8 @@ function closeDetail() {
             <p v-for="(value, key) in r.opening_values" :key="key">{{ key }} · {{ value }}</p>
           </div>
           <footer class="entity-foot">
-            <span class="entity-foot-meta">
-              {{ progressText(r.done_count ?? r.lit_count ?? 0, r.skipped_count ?? 0, r.total_count ?? r.lamps?.length ?? 0) }}<template v-if="r.updated"> · {{ formatTime(r.updated) }}</template>
+            <span class="entity-foot-meta" :title="r.updated ? formatTime(r.updated) : undefined">
+              {{ progressText(r.done_count ?? r.lit_count ?? 0, r.skipped_count ?? 0, r.total_count ?? r.lamps?.length ?? 0) }}<template v-if="r.updated"> · {{ formatShortTime(r.updated) }}</template>
             </span>
             <div class="entity-foot-actions" @click.stop>
               <template v-if="r.can_write">
@@ -1377,11 +1377,12 @@ function closeDetail() {
   height: 18px;
   padding: 0 5px;
   margin-left: 5px;
-  border-radius: 999px;
+  border-radius: 5px;
   background: #c96b26;
   color: #fff;
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   line-height: 1;
 }
 .seg-btn.active .seg-count {
@@ -1403,22 +1404,36 @@ function closeDetail() {
 }
 .filter-bar {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
   align-items: center;
-  padding: 12px 14px;
-  margin-bottom: 18px;
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 14px;
+  padding: 0;
+  margin-bottom: 16px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
 }
 .filter-search {
-  flex: 2 1 140px;
-  min-width: 0;
+  flex: 1 1 200px;
+  min-width: 140px;
 }
 .filter-select {
   width: auto;
-  min-width: 0; max-width: 22%;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 180px;
+}
+@media (max-width: 960px) {
+  .filter-bar {
+    flex-wrap: wrap;
+  }
+  .filter-search {
+    flex: 1 1 100%;
+  }
+  .filter-select {
+    flex: 1 1 120px;
+    max-width: none;
+  }
 }
 .template-launch-card { cursor: pointer; }
 .template-launch-card .entity-head { align-items: start; }
@@ -1558,8 +1573,8 @@ function closeDetail() {
   font-size: 12px;
   color: var(--brand, #8a4b12);
   background: var(--brand-soft, #f4e6d3);
-  padding: 2px 9px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: 5px;
 }
 .lineage-chip:hover {
   text-decoration: underline;
@@ -1601,8 +1616,8 @@ function closeDetail() {
   gap: 12px;
 }
 .archive-step {
-  padding: 14px 16px;
-  border-radius: 14px;
+  padding: 12px 16px;
+  border-radius: 10px;
   background: var(--surface-soft, #faf7f2);
   border: 1px solid var(--line);
 }
@@ -1751,8 +1766,8 @@ function closeDetail() {
   font-size: 12.5px;
 }
 .auth-status-pill {
-  padding: 2px 9px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: 5px;
   font-weight: 600;
   font-size: 12px;
 }
@@ -1765,8 +1780,8 @@ function closeDetail() {
   font-size: 12px;
 }
 .archive-step-status.fallback {
-  padding: 2px 9px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: 5px;
   border: 1px solid #efd6aa;
   font-weight: 500;
 }
@@ -1798,9 +1813,13 @@ function closeDetail() {
   color: var(--muted);
   line-height: 1.45;
 }
-.ledger-page, .entity-card, .entity-title-wrap, .mini-rail-box { min-width: 0; max-width: 100%; }
-.lamp-card-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
-.entity-title { overflow-wrap: anywhere; }
+.entity-card, .entity-title-wrap, .mini-rail-box { min-width: 0; max-width: 100%; }
+.ledger-page { min-width: 0; }
+.lamp-card-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 430px), 1fr)); }
+.entity-title { overflow-wrap: anywhere; text-wrap: balance; }
+.entity-foot { flex-wrap: nowrap; gap: 12px; }
+.entity-foot-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.entity-foot-actions { flex-shrink: 0; }
 .template-launch-card .entity-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .launch-structure { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); font-size: 12px; margin: 12px 0; }
 .template-launch-card .entity-foot { margin-top: 0; }
@@ -1821,12 +1840,13 @@ function closeDetail() {
 .handoff-summary { white-space: normal; margin: 6px 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
 .archive-info .result-summary, .archive-intent { white-space: normal; margin: 6px 0 0; font-size: 13px; }
 .archive-tabs { flex: none; flex-wrap: wrap; }
-.filter-tags { gap: 6px; flex-wrap: wrap; }
+.filter-tags { gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 .filter-tags button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-@media(min-width: 651px) { .filter-select.narrow-tags { display: none; } }
+@media(min-width: 1121px) { .filter-select.narrow-tags { display: none; } }
+@media(max-width: 1120px) { .filter-tags { display: none; } }
 @media(max-width: 650px) {
   .filter-tags { display: none; }
-  .ledger-page .filter-bar { padding: 10px; margin-block: 14px; }
+  .ledger-page .filter-bar { padding: 0; margin-block: 12px; }
   .ledger-page .filter-bar .filter-select { flex: 1 1 38%; max-width: 100%; }
   .archive-mask { padding: 6px; }
   .archive-modal { max-height: calc(100dvh - 16px); }

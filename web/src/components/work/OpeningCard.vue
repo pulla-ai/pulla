@@ -382,7 +382,7 @@ async function act(action: "open" | "cancel") {
 .opening-panel {
   background: #fff;
   border: 1px solid var(--line);
-  border-radius: 16px;
+  border-radius: 12px;
   display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; box-sizing: border-box;
   min-width: 0;
 }
@@ -391,7 +391,7 @@ async function act(action: "open" | "cancel") {
   display: inline-block;
   margin-left: 4px;
   padding: 0 6px;
-  border-radius: 999px;
+  border-radius: 4px;
   background: #fbf1df;
   color: #8a4b12;
   font-size: 11px;
@@ -422,8 +422,8 @@ async function act(action: "open" | "cancel") {
 .continues-pill {
   display: inline-block;
   margin-top: 6px !important;
-  padding: 2px 9px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: 5px;
   background: var(--brand-soft, #f4e6d3);
   color: var(--brand, #8a4b12);
   font-size: 12px !important;

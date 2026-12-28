@@ -6,6 +6,7 @@ import { t } from "../i18n";
 import { post, designSession, openingLocation, type CatalogueItem, type OpeningInput, type Order } from "../workApi";
 import BrowserPane from "./BrowserPane.vue";
 import SessionPane from "./SessionPane.vue";
+import NavIcon from "./NavIcon.vue";
 import LampTrack from "./work/LampTrack.vue";
 import OpeningCard from "./work/OpeningCard.vue";
 
@@ -534,8 +535,24 @@ onUnmounted(() => {
             </div>
           </details>
           <div class="wb-controls">
-            <button class="btn ghost compact" type="button" @click="resize">{{ wide ? t("work.workbench.standard") : t("work.workbench.expand") }}</button>
-            <button class="btn ghost icon-btn" type="button" :aria-label="t('work.workbench.closeAria')" @click="show('')">✕</button>
+            <button
+              class="btn ghost icon-btn wb-icon-btn"
+              type="button"
+              :title="wide ? t('work.workbench.standard') : t('work.workbench.expand')"
+              :aria-label="wide ? t('work.workbench.standard') : t('work.workbench.expand')"
+              @click="resize"
+            >
+              <NavIcon :name="wide ? 'shrink' : 'expand'" :size="15" />
+            </button>
+            <button
+              class="btn ghost icon-btn wb-icon-btn"
+              type="button"
+              :title="t('work.workbench.closeAria')"
+              :aria-label="t('work.workbench.closeAria')"
+              @click="show('')"
+            >
+              <NavIcon name="close" :size="15" />
+            </button>
           </div>
         </div>
         <h2 v-if="active === 'work' && !work?.steps" class="wb-opening-title">{{ work?.title || t("work.workbench.defaultTitle") }}</h2>
@@ -637,7 +654,11 @@ onUnmounted(() => {
 .wb-head {
   flex: 0 0 auto;
   min-width: 0;
-  padding: 12px 16px;
+  min-height: 56px;
+  padding: 10px 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
   background: var(--card, #fff);
   border-bottom: 1px solid var(--line);
 }
@@ -657,10 +678,20 @@ onUnmounted(() => {
 .wb-controls {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
+}
+.wb-icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--muted);
+}
+.wb-icon-btn:hover {
+  color: var(--ink);
 }
 .wb-opening-title { margin: 8px 0 0; font-size: 17px; }
-.wb-running { padding: 6px 12px 0 16px; border: 0; max-height: 32%; overflow-y: auto; }
+.wb-running { min-height: 56px; padding: 8px 12px 8px 16px; border-bottom: 1px solid var(--line); max-height: 32%; overflow-y: auto; }
 .wb-running .wb-top { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; align-items: start; }
 .wb-running .segmented { grid-column: 1; grid-row: 1; justify-self: start; max-width: 100%; }
 .wb-running .wb-controls { grid-column: 2; grid-row: 1; }
@@ -683,8 +714,8 @@ onUnmounted(() => {
 .wb-pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
-  border-radius: 999px;
+  padding: 2px 7px;
+  border-radius: 5px;
   background: #f3ede2;
   color: var(--ink);
   font-size: 11.5px;
@@ -769,14 +800,14 @@ onUnmounted(() => {
   overflow-wrap: anywhere;
   background: #fff;
   border: 1px solid var(--line);
-  border-radius: 14px;
+  border-radius: 12px;
   padding: 16px;
   display: grid;
-  gap: 10px;
+  gap: 8px;
 }
 .wb-guide-card.primary-guide {
-  border-color: #e4d4be;
-  background: linear-gradient(180deg, #fffdf9 0%, #ffffff 100%);
+  border-color: #dec9ae;
+  background: #fffdf9;
 }
 .wb-guide-card h3 {
   margin: 0;

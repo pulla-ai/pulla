@@ -10,6 +10,8 @@ export const coreZh = {
   "nav.menu": "菜单",
   "nav.openNav": "打开导航",
   "nav.closeNav": "收起导航",
+  "nav.collapseRail": "收起侧栏",
+  "nav.expandRail": "展开侧栏",
   "nav.personal": "我的",
   "nav.chat": "对话",
   "nav.workOrders": "工单",

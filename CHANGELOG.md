@@ -2,6 +2,14 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.4.1] - 2026-12-28
+
+### Highlights
+
+- **Shared Navigation Icons & Shell Polish**: Added `web/src/components/NavIcon.vue` and updated `AppShell.vue`, `Login.vue`, `SessionList.vue`, `SessionPane.vue`, `Workbench.vue`, and `web/src/styles.css` with collapsible rail navigation controls (`nav.collapseRail` / `nav.expandRail`) and refined layout styling.
+- **Workbench, Lists & Short Timestamps**: Added `formatShortTime` in `web/src/api.ts` and refined visual polish across `Jobs.vue`, `UsagePanel.vue`, `EnterpriseConnectors.vue`, `TemplateList.vue`, `Onboarding.vue`, `LedgerPage.vue`, `LampTrack.vue`, `lamp-canvas.css`, `WorkSubject.vue`, `OpeningCard.vue`, `ActionComparison.vue`, `ReceiptPanel.vue`, `StepVerificationCard.vue`, `ExecutionModePicker.vue`, `ModelSwitcher.vue`, `MemberDirectory.vue`, `McpToolToggles.vue`, `Settings.vue`, and `EnterpriseSettings.vue`.
+- **Localized Copy Refinements**: Updated `web/src/i18n/locales/chat.{en,zh}.ts` and `web/src/i18n/locales/core.{en,zh}.ts` (added `chat.landingTitle`, tightened `chat.landingLead` and `chat.composerPlaceholder`, added rail toggle labels).
+
 ## [0.4.0] - 2026-12-28
 
 ### Highlights

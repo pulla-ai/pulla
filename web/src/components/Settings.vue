@@ -322,6 +322,6 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.settings-advanced-label { display: block; border-top: 1px solid var(--line); margin-top: 12px; padding: 16px 12px 6px; color: var(--muted); font-size: 12px; }
+.settings-advanced-label { display: block; border-top: 1px solid var(--line); margin-top: 8px; padding: 12px 12px 4px; color: var(--muted); font-size: 11px; letter-spacing: 0.04em; }
 @media(max-width:900px) { .settings-advanced-label { display: none; } }
 </style>

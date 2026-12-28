@@ -113,7 +113,7 @@ const snapshot = computed(() => {
 
 <style scoped>
 .action-target { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
-.rev-badge { font-size: 11px; line-height: 1.3; padding: 1px 6px; border-radius: 999px; background: rgba(120, 113, 108, 0.12); color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.rev-badge { font-size: 11px; line-height: 1.3; padding: 1px 6px; border-radius: 4px; background: rgba(120, 113, 108, 0.12); color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
 .compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; }
 .compare section { background: var(--paper); border: 1px solid var(--line); padding: 12px; border-radius: 8px; min-width: 0; }
 .agent-summary { margin: 8px 0; padding: 8px 10px; border-radius: 6px; border-left: 3px solid var(--brand, #b67c34); background: rgba(182, 124, 52, 0.08); }
@@ -122,7 +122,7 @@ const snapshot = computed(() => {
 dl { margin: 6px 0; }
 dt { color: var(--muted); font-size: 12px; }
 .param-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.source-tag { font-size: 11px; line-height: 1.3; padding: 1px 6px; border-radius: 999px; font-weight: 500; }
+.source-tag { font-size: 11px; line-height: 1.3; padding: 1px 6px; border-radius: 4px; font-weight: 500; }
 .source-tag.is-proposal { background: rgba(182, 124, 52, 0.14); color: #8c5319; }
 .source-tag.is-bound { background: rgba(120, 113, 108, 0.12); color: var(--muted); }
 dd { margin: 2px 0 8px; overflow-wrap: anywhere; white-space: pre-wrap; }

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import CommandPalette from "./CommandPalette.vue";
 import BrandMark from "./BrandMark.vue";
+import NavIcon from "./NavIcon.vue";
 import { composerDraftsKey } from "../utils/composerDrafts";
 import { chatSearchKey } from "../utils/chatHistory";
 import { api, clearSession, formatTime, getActor, getToken, toolTitle, type ModelSettings, type NotificationItem } from "../api";
@@ -170,6 +171,38 @@ provide("pulla-refresh-me", refreshMe);
 provide("pulla-logout", logout);
 
 const navOpen = ref(false);
+const windowWidth = ref(typeof window !== "undefined" ? window.innerWidth : 1440);
+const manualRail = ref<"expanded" | "collapsed" | null>(
+  typeof localStorage !== "undefined"
+    ? localStorage.getItem("pulla.railCollapsed") === "1"
+      ? "collapsed"
+      : localStorage.getItem("pulla.railCollapsed") === "0"
+        ? "expanded"
+        : null
+    : null,
+);
+const compactRail = computed(() => {
+  if (windowWidth.value <= 900) return false;
+  if (manualRail.value === "collapsed") return true;
+  if (manualRail.value === "expanded") return false;
+  return windowWidth.value <= 1180;
+});
+function toggleRail() {
+  const next = !compactRail.value;
+  manualRail.value = next ? "collapsed" : "expanded";
+  if (windowWidth.value > 1180) {
+    localStorage.setItem("pulla.railCollapsed", next ? "1" : "0");
+  }
+}
+function onResize() {
+  const prev = windowWidth.value;
+  windowWidth.value = window.innerWidth;
+  if ((prev > 1180 && windowWidth.value <= 1180) || (prev <= 1180 && windowWidth.value > 1180)) {
+    // Re-evaluate automatic breakpoint when crossing 1180px boundary unless user pinned collapsed on wide desktop.
+    if (windowWidth.value <= 1180) manualRail.value = null;
+    else manualRail.value = localStorage.getItem("pulla.railCollapsed") === "1" ? "collapsed" : null;
+  }
+}
 const denied = computed(() => Boolean(route.meta.admin) && ready.value && !modules.value[route.path.split("/")[2]]);
 const waitingAdmin = computed(() => Boolean(route.meta.admin) && !ready.value);
 
@@ -186,11 +219,13 @@ onMounted(() => {
   void refreshMe();
   void refreshNotices();
   noticeTimer = setInterval(refreshNotices, 15000);
+  window.addEventListener("resize", onResize);
 });
 onBeforeUnmount(() => {
   mounted = false;
   if (noticeTimer) clearInterval(noticeTimer);
   if (reconnectTimer) clearTimeout(reconnectTimer);
+  window.removeEventListener("resize", onResize);
 });
 
 const onChat = computed(() => route.path === "/chat" || route.path.startsWith("/chat/"));
@@ -199,14 +234,17 @@ const initial = computed(() => (actor.value || "?").slice(0, 1).toUpperCase());
 </script>
 
 <template>
-  <div class="app" :class="{ 'nav-open': navOpen }" @keydown.esc="navOpen = false">
+  <div class="app" :class="{ 'nav-open': navOpen, 'rail-compact': compactRail }" @keydown.esc="navOpen = false">
     <header class="topbar">
-      <button class="btn ghost menu-btn" type="button" :aria-label="t('nav.openNav')" :aria-expanded="navOpen" aria-controls="app-navigation" @click="navOpen = !navOpen">☰ {{ t("nav.menu") }}</button>
-      <span class="topbar-mark"><BrandMark tone="light" :size="20" /><span>{{ t("brand.full") }}</span></span>
+      <button class="btn ghost menu-btn" type="button" :aria-label="t('nav.openNav')" :aria-expanded="navOpen" aria-controls="app-navigation" @click="navOpen = !navOpen">
+        <NavIcon name="menu" :size="16" />
+        <span>{{ t("nav.menu") }}</span>
+      </button>
+      <span class="topbar-mark"><BrandMark tone="dark" :size="20" /><span>{{ t("brand.full") }}</span></span>
       <span id="mobile-chat-actions"></span>
       <button
         type="button"
-        class="lang-toggle lang-toggle-light topbar-lang"
+        class="lang-toggle lang-toggle-dark topbar-lang"
         :title="locale === 'zh' ? t('lang.switchToEn') : t('lang.switchToZh')"
         :aria-label="locale === 'zh' ? t('lang.switchToEn') : t('lang.switchToZh')"
         @click="toggleLocale()"
@@ -219,48 +257,135 @@ const initial = computed(() => (actor.value || "?").slice(0, 1).toUpperCase());
     <aside id="app-navigation" class="rail">
       <div class="mark">
         <div class="mark-brand">
-          <BrandMark tone="dark" :size="30" />
-          <div class="mark-brand-text">
+          <BrandMark tone="dark" :size="24" />
+          <div v-if="!compactRail" class="mark-brand-text">
             <span>{{ t("brand.name") }}</span>
             <small v-if="locale === 'zh'">{{ t("brand.subtitle") }}</small>
           </div>
         </div>
+        <div v-if="!compactRail" class="mark-actions">
+          <button
+            type="button"
+            class="lang-toggle lang-toggle-dark"
+            :title="locale === 'zh' ? t('lang.switchToEn') : t('lang.switchToZh')"
+            :aria-label="locale === 'zh' ? t('lang.switchToEn') : t('lang.switchToZh')"
+            @click="toggleLocale()"
+          >
+            {{ t("lang.toggleShort") }}
+          </button>
+          <button
+            type="button"
+            class="rail-collapse-btn"
+            :title="t('nav.collapseRail')"
+            :aria-label="t('nav.collapseRail')"
+            @click="toggleRail"
+          >
+            <NavIcon name="panel-left-close" :size="15" />
+          </button>
+        </div>
+      </div>
+      <div v-if="compactRail" class="rail-expand-row">
         <button
           type="button"
-          class="lang-toggle lang-toggle-dark"
-          :title="locale === 'zh' ? t('lang.switchToEn') : t('lang.switchToZh')"
-          :aria-label="locale === 'zh' ? t('lang.switchToEn') : t('lang.switchToZh')"
-          @click="toggleLocale()"
+          class="rail-collapse-btn"
+          :title="t('nav.expandRail')"
+          :aria-label="t('nav.expandRail')"
+          @click="toggleRail"
         >
-          {{ t("lang.toggleShort") }}
+          <NavIcon name="panel-left" :size="15" />
         </button>
       </div>
       <nav class="rail-nav">
-        <div class="nav-group">{{ t("nav.personal") }}</div>
-        <RouterLink class="nav" :class="{ active: onChat }" to="/chat/new">{{ t("nav.chat") }}</RouterLink>
-        <RouterLink class="nav" active-class="active" to="/ledger">{{ t("nav.workOrders") }}</RouterLink>
-        <RouterLink class="nav" active-class="active" to="/me/capabilities">{{ t("nav.capabilities") }}</RouterLink>
-        <RouterLink class="nav" active-class="active" to="/me/jobs">{{ t("nav.jobs") }}</RouterLink>
-        <RouterLink class="nav" active-class="active" to="/me/files">{{ t("nav.files") }}</RouterLink>
-        <RouterLink class="nav" active-class="active" to="/me/settings">{{ t("nav.settings") }}</RouterLink>
-        <button class="nav notice-nav" type="button" :class="{ active: showNotices }" @click="showNotices = !showNotices; if (showNotices) refreshNotices()">
-          <span>{{ t("nav.notifications") }}</span>
-          <span v-if="unreadCount" class="notice-badge">{{ unreadCount > 99 ? "99+" : unreadCount }}</span>
-        </button>
-        <template v-if="Object.values(modules).some(Boolean)">
+        <div class="nav-section">
+          <div class="nav-group">{{ t("nav.personal") }}</div>
+          <RouterLink class="nav" :class="{ active: onChat }" to="/chat/new" :data-tip="t('nav.chat')" :title="compactRail ? t('nav.chat') : undefined">
+            <NavIcon name="chat" /><span class="nav-text">{{ t("nav.chat") }}</span>
+          </RouterLink>
+          <RouterLink class="nav" active-class="active" to="/ledger" :data-tip="t('nav.workOrders')" :title="compactRail ? t('nav.workOrders') : undefined">
+            <NavIcon name="orders" /><span class="nav-text">{{ t("nav.workOrders") }}</span>
+          </RouterLink>
+          <RouterLink class="nav" active-class="active" to="/me/capabilities" :data-tip="t('nav.capabilities')" :title="compactRail ? t('nav.capabilities') : undefined">
+            <NavIcon name="capabilities" /><span class="nav-text">{{ t("nav.capabilities") }}</span>
+          </RouterLink>
+          <RouterLink class="nav" active-class="active" to="/me/jobs" :data-tip="t('nav.jobs')" :title="compactRail ? t('nav.jobs') : undefined">
+            <NavIcon name="jobs" /><span class="nav-text">{{ t("nav.jobs") }}</span>
+          </RouterLink>
+          <RouterLink class="nav" active-class="active" to="/me/files" :data-tip="t('nav.files')" :title="compactRail ? t('nav.files') : undefined">
+            <NavIcon name="files" /><span class="nav-text">{{ t("nav.files") }}</span>
+          </RouterLink>
+          <RouterLink class="nav" active-class="active" to="/me/settings" :data-tip="t('nav.settings')" :title="compactRail ? t('nav.settings') : undefined">
+            <NavIcon name="settings" /><span class="nav-text">{{ t("nav.settings") }}</span>
+          </RouterLink>
+          <button
+            class="nav notice-nav"
+            type="button"
+            :class="{ active: showNotices, 'has-badge': unreadCount > 0 }"
+            :data-tip="t('nav.notifications')"
+            :title="compactRail ? t('nav.notifications') : undefined"
+            @click="showNotices = !showNotices; if (showNotices) refreshNotices()"
+          >
+            <span class="nav-label-group"><NavIcon name="notifications" /><span class="nav-text">{{ t("nav.notifications") }}</span></span>
+            <span v-if="unreadCount" class="notice-badge">{{ unreadCount > 99 ? "99+" : unreadCount }}</span>
+          </button>
+        </div>
+        <div v-if="Object.values(modules).some(Boolean)" class="nav-section">
           <div class="nav-group">{{ t("nav.enterprise") }}</div>
-          <RouterLink v-if="modules.templates" class="nav" :class="{ active: route.path.startsWith('/admin/templates') }" to="/admin/templates">{{ t("nav.templates") }}</RouterLink>
-          <RouterLink v-if="modules.connectors" class="nav" :class="{ active: route.path.startsWith('/admin/connectors') }" to="/admin/connectors">{{ t("nav.connectors") }}</RouterLink>
-          <RouterLink v-if="modules.skills" class="nav notice-nav" active-class="active" to="/admin/skills">
-            <span>{{ t("nav.skillsPool") }}</span>
+          <RouterLink v-if="modules.templates" class="nav" :class="{ active: route.path.startsWith('/admin/templates') }" to="/admin/templates" :data-tip="t('nav.templates')" :title="compactRail ? t('nav.templates') : undefined">
+            <NavIcon name="templates" /><span class="nav-text">{{ t("nav.templates") }}</span>
+          </RouterLink>
+          <RouterLink v-if="modules.connectors" class="nav" :class="{ active: route.path.startsWith('/admin/connectors') }" to="/admin/connectors" :data-tip="t('nav.connectors')" :title="compactRail ? t('nav.connectors') : undefined">
+            <NavIcon name="connectors" /><span class="nav-text">{{ t("nav.connectors") }}</span>
+          </RouterLink>
+          <RouterLink
+            v-if="modules.skills"
+            class="nav notice-nav"
+            :class="{ 'has-badge': pendingSkillReviewCount > 0 }"
+            active-class="active"
+            to="/admin/skills"
+            :data-tip="t('nav.skillsPool')"
+            :title="compactRail ? t('nav.skillsPool') : undefined"
+          >
+            <span class="nav-label-group"><NavIcon name="skills" /><span class="nav-text">{{ t("nav.skillsPool") }}</span></span>
             <span v-if="pendingSkillReviewCount" class="notice-badge">{{ pendingSkillReviewCount > 99 ? "99+" : pendingSkillReviewCount }}</span>
           </RouterLink>
-          <RouterLink v-if="modules.mcp" class="nav" active-class="active" to="/admin/mcp">{{ t("nav.mcpPool") }}</RouterLink>
-          <RouterLink v-if="isAdmin" class="nav" active-class="active" to="/admin/settings">{{ t("nav.enterpriseSettings") }}</RouterLink>
-        </template>
+          <RouterLink v-if="modules.mcp" class="nav" active-class="active" to="/admin/mcp" :data-tip="t('nav.mcpPool')" :title="compactRail ? t('nav.mcpPool') : undefined">
+            <NavIcon name="mcp" /><span class="nav-text">{{ t("nav.mcpPool") }}</span>
+          </RouterLink>
+          <RouterLink v-if="isAdmin" class="nav" active-class="active" to="/admin/settings" :data-tip="t('nav.enterpriseSettings')" :title="compactRail ? t('nav.enterpriseSettings') : undefined">
+            <NavIcon name="enterprise" /><span class="nav-text">{{ t("nav.enterpriseSettings") }}</span>
+          </RouterLink>
+        </div>
       </nav>
       <div class="account">
-        <div class="account-card">
+        <div v-if="compactRail" class="account-compact">
+          <button
+            type="button"
+            class="lang-toggle lang-toggle-dark compact-lang"
+            :title="locale === 'zh' ? t('lang.switchToEn') : t('lang.switchToZh')"
+            :aria-label="locale === 'zh' ? t('lang.switchToEn') : t('lang.switchToZh')"
+            @click="toggleLocale()"
+          >
+            {{ t("lang.toggleShort") }}
+          </button>
+          <RouterLink
+            to="/me/settings"
+            class="avatar compact-avatar"
+            :title="`${actor || '—'} · ${model?.configured ? t('account.modelReady') : t('account.modelUnconfigured')}`"
+          >
+            <span>{{ initial }}</span>
+            <i v-if="model" class="compact-status-dot" :class="{ ok: model.configured }" />
+          </RouterLink>
+          <button
+            class="rail-collapse-btn"
+            type="button"
+            :title="t('account.signOut')"
+            :aria-label="t('account.signOut')"
+            @click="logout"
+          >
+            <NavIcon name="logout" :size="15" />
+          </button>
+        </div>
+        <div v-else class="account-card">
           <div class="account-row">
             <span class="avatar" aria-hidden="true">{{ initial }}</span>
             <div class="account-text">
@@ -269,8 +394,8 @@ const initial = computed(() => (actor.value || "?").slice(0, 1).toUpperCase());
                 <span class="account-role">{{ isAdmin ? t("role.superAdmin") : Object.values(modules).some(Boolean) ? t("role.moduleAdmin") : t("role.member") }}</span>
               </div>
               <p v-if="model" class="account-status">
-                <span class="status-dot" :class="{ ok: model.configured }"></span>
-                {{ model.configured ? t("account.modelReady") : t("account.modelUnconfigured") }}
+                <span class="account-status-mark" :class="{ ok: model.configured }" aria-hidden="true">{{ model.configured ? "✓" : "○" }}</span>
+                <span>{{ model.configured ? t("account.modelReady") : t("account.modelUnconfigured") }}</span>
               </p>
             </div>
           </div>

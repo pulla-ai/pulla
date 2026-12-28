@@ -108,12 +108,13 @@ async function start(path: string) {
 
 <style scoped>
 .guide {
-  margin: 0 0 18px;
-  padding: 20px 22px;
+  margin: 0 0 16px;
+  padding: 16px 20px;
+  border-radius: 12px;
 }
 .guide-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
@@ -124,87 +125,83 @@ async function start(path: string) {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
 }
 .guide-title {
-  font-size: 16px;
+  margin: 0;
+  font-size: 15px;
   font-weight: 600;
   color: var(--ink);
-  letter-spacing: 0.01em;
 }
 .guide-progress {
   display: inline-flex;
   align-items: center;
-  padding: 2px 9px;
-  border-radius: 999px;
-  font-size: 12px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11.5px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   color: var(--muted);
-  background: var(--seal-soft);
+  background: var(--seal-soft, #f0ebe2);
 }
 .guide-progress.complete {
   color: var(--good);
-  background: rgba(37, 108, 66, 0.1);
+  background: var(--good-soft, #e6f3eb);
 }
 .guide-subtitle {
   margin: 4px 0 0;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--muted);
+  line-height: 1.45;
+  text-wrap: balance;
 }
 .guide-head-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
 .guide-body {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  margin-top: 16px;
+  gap: 0;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
 }
 
 .guide-step {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  padding: 16px 18px;
-  border-radius: 12px;
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  transition: border-color 0.15s ease, background 0.15s ease;
+  padding: 0 20px 0 0;
 }
-.guide-step.done {
-  border-color: rgba(37, 108, 66, 0.28);
+.guide-step + .guide-step {
+  padding: 0 0 0 20px;
+  border-left: 1px solid var(--line);
 }
 
 .step-head {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 4px;
 }
 .step-num {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 999px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: var(--seal);
-  background: var(--seal-soft);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--brand, #8a4b12);
   flex-shrink: 0;
 }
 .step-num.done {
-  color: #fff;
-  background: var(--good);
+  color: var(--good);
 }
 .step-title {
-  font-size: 14px;
+  margin: 0;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--ink);
   line-height: 1.35;
@@ -214,22 +211,23 @@ async function start(path: string) {
   font-size: 11px;
   font-weight: 500;
   color: var(--good);
-  background: rgba(37, 108, 66, 0.1);
-  padding: 1px 7px;
-  border-radius: 999px;
+  background: var(--good-soft, #e6f3eb);
+  padding: 1px 6px;
+  border-radius: 4px;
   white-space: nowrap;
 }
 
 .step-desc {
-  margin: 0 0 16px;
-  font-size: 13px;
+  margin: 0 0 12px;
+  font-size: 12.5px;
   color: var(--muted);
-  line-height: 1.6;
+  line-height: 1.55;
+  max-width: 44ch;
+  text-wrap: balance;
 }
 
 .step-foot {
   margin-top: auto;
-  padding-top: 4px;
   display: flex;
   align-items: center;
 }
@@ -247,11 +245,28 @@ async function start(path: string) {
 }
 
 @media (max-width: 820px) {
+  .guide {
+    padding: 12px 16px;
+  }
   .guide-body {
     grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .guide-step {
+    padding: 0;
+  }
+  .guide-step + .guide-step {
+    padding: 12px 0 0;
+    border-left: 0;
+    border-top: 1px solid var(--line);
   }
   .guide-head {
+    align-items: flex-start;
     flex-wrap: wrap;
+    gap: 8px;
+  }
+  .guide-head-actions {
+    margin-left: -8px;
   }
 }
 </style>

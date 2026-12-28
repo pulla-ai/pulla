@@ -4,7 +4,7 @@ import TemplateAccess from "../TemplateAccess.vue";
 import MiniLampStrip from "../work/MiniLampStrip.vue";
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useRouter } from "vue-router";
-import { api, formatTime, type TemplateSummary } from "../../api";
+import { api, formatShortTime, formatTime, type TemplateSummary } from "../../api";
 import { t } from "../../i18n";
 import { designSession } from "../../workApi";
 
@@ -235,11 +235,7 @@ onUnmounted(() => {
     </div>
 
     <TemplateAccess v-if="editingAccess" :title="editingAccess.title" :path="'/api/templates/'+editingAccess.id+'/access'" @close="editingAccess=undefined" @saved="load" />
-    <div v-if="items.length" class="toolbar template-filters">
-      <input v-model="query" class="filter-search" type="search" :aria-label="t('studio.list.searchPlaceholder')" :placeholder="t('studio.list.searchPlaceholder')" />
-      <button v-for="itemTag in tags" :key="itemTag" class="btn compact" :aria-pressed="tag === itemTag" :class="{ warm: tag === itemTag }" @click="tag = tag === itemTag ? '' : itemTag">{{ itemTag }}</button>
-    </div>
-    <div v-if="items.length" class="templates-filter-row">
+    <div v-if="items.length" class="templates-toolbar">
       <div class="segmented" role="tablist" :aria-label="t('studio.list.filterAria')">
         <button
           type="button"
@@ -274,6 +270,13 @@ onUnmounted(() => {
         >
           {{ t("studio.list.filterDisabled", { count: counts.disabled }) }}
         </button>
+      </div>
+      <div class="templates-toolbar-right">
+        <input v-model="query" class="filter-search" type="search" :aria-label="t('studio.list.searchPlaceholder')" :placeholder="t('studio.list.searchPlaceholder')" />
+        <select v-if="tags.length" v-model="tag" class="tpl-tag-select" :aria-label="t('ledger.tagFilterAria')">
+          <option value="">{{ t("ledger.allTags") }}</option>
+          <option v-for="itemTag in tags" :key="itemTag" :value="itemTag">{{ itemTag }}</option>
+        </select>
       </div>
     </div>
 
@@ -387,7 +390,7 @@ onUnmounted(() => {
         <MiniLampStrip :lamps="item.lamps" />
         <div class="template-structure">{{ structureSummary(item) }}</div>
         <footer class="entity-foot" @click.stop>
-          <span class="entity-foot-meta">{{ formatTime(item.updated_at) }}</span>
+          <span class="entity-foot-meta" :title="formatTime(item.updated_at)">{{ formatShortTime(item.updated_at) }}</span>
           <div class="card-foot-btns">
             <button v-if="item.current_version" type="button" class="btn compact" @click="openDesign(item.id, item.current_version, true)">{{ t("studio.list.draftNext") }}</button>
             <button type="button" class="btn soft compact" @click="openDesign(item.id)">
@@ -401,21 +404,44 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.templates-filter-row {
+.templates-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
   margin-bottom: 16px;
+}
+.templates-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 380px;
+  min-width: 0;
+}
+.templates-toolbar-right .filter-search {
+  flex: 1 1 180px;
+  min-width: 140px;
+}
+.tpl-tag-select {
+  width: auto;
+  min-width: 96px;
+  max-width: 150px;
+  flex: 0 0 auto;
 }
 .domain-chip {
   display: inline-flex;
   align-items: center;
-  padding: 1px 8px;
-  border-radius: 999px;
+  padding: 1px 7px;
+  border-radius: 4px;
   font-size: 11.5px;
-  background: var(--seal-soft, #efeae0);
-  color: var(--seal, #3a352e);
+  background: transparent;
+  border: 1px solid #d5c9b6;
+  color: var(--ink-soft, #3b3630);
   font-weight: 500;
 }
 .entity-head { align-items: center; }
-.entity-meta { margin-top: -8px; }
+.entity-meta { margin-top: 0; }
 .access-link { margin-left: auto; font-size: 12px; }
 .entity-card:has(.card-menu) { z-index: 2; }
 .entity-head-right {
@@ -488,7 +514,7 @@ onUnmounted(() => {
 }
 .template-filters { flex-wrap: wrap; }
 .template-filters input { flex: 0 1 260px; }
-.template-structure { font-size: 12.5px; color: var(--muted); margin: 8px 0 12px; }
+.template-structure { font-size: 12.5px; color: var(--muted); margin: 4px 0 8px; font-variant-numeric: tabular-nums; }
 .lamp-rail-shell { margin-top: auto; }
 .entity-foot { margin-top: 0; }
 .card-foot-btns { margin-left: auto; justify-content: flex-end; }

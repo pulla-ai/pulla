@@ -76,8 +76,8 @@ defineProps<{
 }
 .verify-pill {
   display: inline-block;
-  padding: 1px 8px;
-  border-radius: 999px;
+  padding: 1px 7px;
+  border-radius: 4px;
   font-size: 11px;
   font-weight: 500;
 }

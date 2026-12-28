@@ -154,11 +154,11 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
+  height: 30px;
   margin: 0;
   padding: 0 9px;
-  border-radius: 8px;
-  font-size: 12px;
+  border-radius: 6px;
+  font-size: 12.5px;
   line-height: 1;
   white-space: nowrap;
   flex: 0 0 auto;

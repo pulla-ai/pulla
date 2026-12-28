@@ -12,6 +12,8 @@ export const coreEn = {
   "nav.menu": "Menu",
   "nav.openNav": "Open navigation",
   "nav.closeNav": "Close navigation",
+  "nav.collapseRail": "Collapse sidebar",
+  "nav.expandRail": "Expand sidebar",
   "nav.personal": "Personal",
   "nav.chat": "Chat",
   "nav.workOrders": "Work Orders",

@@ -216,9 +216,9 @@ async function save(action: string) {
 .role-chip {
   display: inline-flex;
   align-items: center;
-  padding: 2px 9px;
-  border-radius: 999px;
-  font-size: 12px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11.5px;
   line-height: 1.45;
   white-space: nowrap;
 }
