@@ -6,8 +6,8 @@ from copy import copy
 from hashlib import sha256
 from uuid import uuid4
 
-from pulla.work import line
-from pulla.work.file_contract import alternatives, sample_names
+from pulla.work import connector_files, line
+from pulla.work.file_contract import alternatives, sample_names, missing_files
 from pulla.work.declaration import load_pack, slot_capabilities
 from pulla.work.errors import Conflict, Missing
 from pulla.work.hashing import fingerprint, pack
@@ -28,8 +28,7 @@ def trial_passed(spec, result, diagnostics):
     if diagnostics.get("mcp_envelope_ok") is False:
         return False
     raw = result["receipt"] if spec["kind"] == "action" else result
-    return not (isinstance(raw, dict) and (raw.get("isError") is True
-                or (raw.get("jsonrpc") == "2.0" and "error" in raw)))
+    return not connector_files.mcp_error(raw)
 
 
 def readiness_summary(issues):
@@ -118,7 +117,12 @@ class Forge:
         ]
         if not files:
             return spec
-        spec = {**spec, "output_file": next((f for f in files if f.lower().endswith(".json")), files[0])}
+        preferred = spec.get("output_file")
+        if preferred in files:
+            files = [preferred, *(f for f in files if f != preferred)]
+        else:
+            preferred = next((f for f in files if f.lower().endswith(".json")), files[0])
+        spec = {**spec, "output_file": preferred}
         if len(set(files)) > 1:
             spec["output_files"] = list(dict.fromkeys(files))
         return spec
@@ -397,8 +401,26 @@ class Forge:
         checked = []
         if not issues:
             pack_obj = load_pack(body, handlers=registry)
+            from pulla.work.service import WorkService
             labels = pack_obj.labels()
+            for slot in pack_obj.slots:
+                bindings = pack_obj.capture_handlers(slot.id) | pack_obj.action_handlers(slot.id)
+                if len(bindings) > 1:
+                    names = {name: (getattr(h, "spec", {}) or {}).get("output_file") for name, h in bindings.items()}
+                    missing = missing_files(slot.expected_files, [{"filename": v} for v in names.values() if v])
+                    if missing:
+                        warnings.append({"code": "supplement", "step": slot.id, "outputs": names,
+                                         "message": f"「{slot.label}」按各来源的默认输出还需补交 " + "、".join(missing)})
             for route in pack_obj.routes:
+                scope = {f["name"]: f["default"] for f in pack_obj.opening_fields if "default" in f}
+                scope.update(route=route.id, goal=route.id)
+                try:
+                    preview = WorkService.preview_pack(pack_obj, "开单体检", scope)
+                    if route.id in preview["routes"]:
+                        pack_obj.path(scope)
+                except ValueError as exc:
+                    issues.append({"code": f"route:{route.id}", "message": f"「{route.label}」开单预览失败。{exc}"})
+                    continue
                 doc = line.new_order(
                     route.steps,
                     route.confirm,

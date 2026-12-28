@@ -110,7 +110,7 @@ class WorkService(SubOrders):
         for kind, store, batch, marks in self._binding_batches(bindings):
             with store.tx(False) as db:
                 for row in db.execute(
-                    "SELECT id,subject,intent,status FROM work_ledger_index "
+                    "SELECT id,subject,intent,status,revision FROM work_ledger_index "
                     f"WHERE owner=? AND id IN ({marks})", [actor, *batch],
                 ):
                     briefs[kind, row["id"]] = dict(row)
@@ -237,10 +237,11 @@ class WorkService(SubOrders):
         return self.catalogue_page(connector_labels, actor=actor, verified_tools=verified_tools, summary=summary)["templates"]
 
     @staticmethod
-    def _pack_capability_summary(p: BusinessPack, connector_labels=None) -> tuple[list[str], list[str], set[str], list[str]]:
+    def _pack_capability_summary(p: BusinessPack, connector_labels=None) -> tuple[list[str], list[str], set[str], list[str], list[dict]]:
         systems: list[str] = []
         cap_labels: list[str] = []
         refs: set[str] = set()
+        sources = []
         search_terms: list[str] = []
         for slot in p.slots:
             if slot.kind not in {"capture", "action"}:
@@ -260,6 +261,9 @@ class WorkService(SubOrders):
                     title = p.capability_title(slot.id, cap.name, h_obj)
                     if title == cap.name and slot.label:
                         title = slot.label
+                    sources.append({"step": slot.id, "step_label": slot.label, "handler": cap.name,
+                                    "title": title, "kind": cap.kind, "connector_tool": ref,
+                                    "system": sys_name if ref else ""})
                     if title and title not in cap_labels:
                         cap_labels.append(title)
                     if cap.name:
@@ -274,15 +278,21 @@ class WorkService(SubOrders):
                     if sys_name and sys_name not in systems:
                         systems.append(sys_name)
                     search_terms.extend((ref, slug, ref.split(".", 1)[-1]))
+                if ref:
+                    sources.append({"step": slot.id, "step_label": slot.label, "handler": slot.handler or "",
+                                    "title": slot.label, "kind": slot.kind, "connector_tool": ref, "system": sys_name})
                 if slot.label and slot.label not in cap_labels:
                     cap_labels.append(slot.label)
         search_terms.extend(systems)
         search_terms.extend(cap_labels)
-        return systems, cap_labels, refs, search_terms
+        return systems, cap_labels, refs, search_terms, sources
 
     def catalogue_page(self, connector_labels=None, *, actor=None, access=None, verified_tools=None,
-                       query="", kind=None, offset=0, limit=None, summary=False):
+                       query="", kind=None, offset=0, limit=None, summary=False, preferred=()):
         packs = [p for p in self.registry if not kind or p.kind == kind]
+        if preferred:
+            rank = {key: n for n, key in enumerate(preferred)}
+            packs.sort(key=lambda p: rank.get(p.kind, len(rank)))
         scope = (access or self.access).template_scope(actor, (p.kind for p in packs))
         terms = query.casefold().split()
         items = []
@@ -292,7 +302,7 @@ class WorkService(SubOrders):
                 continue
             rule = scope[p.kind]
             tags = rule.get("tags", list(p.tags))
-            systems, cap_labels, refs, cap_terms = self._pack_capability_summary(p, connector_labels=connector_labels)
+            systems, cap_labels, refs, cap_terms, sources = self._pack_capability_summary(p, connector_labels=connector_labels)
             if terms:
                 haystack = " ".join((p.kind, p.domain, p.title, p.trigger_hint, *tags, *cap_terms)).casefold()
                 if not all(term in haystack for term in terms):
@@ -304,7 +314,7 @@ class WorkService(SubOrders):
                 items.append(dict(
                     kind=p.kind, title=p.title, version=p.version, domain=p.domain, tags=tags,
                     visibility=p.visibility, trigger_hint=p.trigger_hint, opening_fields=list(p.opening_fields),
-                    connector_names=systems[:4], sealed_capabilities=cap_labels[:8],
+                    connector_names=systems[:4], sealed_capabilities=cap_labels[:8], capability_sources=sources,
                 ))
                 continue
             routes = list(p.routes or ())
@@ -313,7 +323,7 @@ class WorkService(SubOrders):
             items.append(
                 dict(
                     connector_names=systems,
-                    sealed_capabilities=cap_labels[:8],
+                    sealed_capabilities=cap_labels[:8], capability_sources=sources,
                     connector_unverified=verified_tools is not None and bool(refs - verified_tools),
                     kind=p.kind,
                     title=p.title,
@@ -385,6 +395,7 @@ class WorkService(SubOrders):
             "kind": kind,
             "intent": intent,
             "goal": scope.get("goal") or (choices[0]["value"] if choices else None),
+            "capability_sources": WorkService._pack_capability_summary(pack)[-1],
             "route_type": variant, "version": pack.version, "title": pack.title,
             "visibility": pack.visibility,
             "opening_fields": list(pack.opening_fields),
@@ -550,9 +561,9 @@ class WorkService(SubOrders):
                         )
         return children
 
-    def read_artifact_text(self, actor, kind, order_id, sha: str, *, offset: int = 0, limit: int = 32000, revision=None, sheet: int = 0):
+    def read_artifact_text(self, actor, kind, order_id, sha: str, *, offset: int = 0, limit: int = 32000, revision=None, sheet=0, **table):
         return self.store(kind).read_artifact_text(
-            actor, order_id, sha, offset=offset, limit=limit, revision=revision, sheet=sheet
+            actor, order_id, sha, offset=offset, limit=limit, revision=revision, sheet=sheet, **table
         )
 
     def save_dialogue_snapshot(self, kind: str, order_id: str, title: str, items: list[dict]) -> None:
@@ -614,8 +625,8 @@ class WorkService(SubOrders):
     def restore_step(self, actor, kind, order_id, step, reason=None, *, revision=None):
         return self._mutate("restore", actor, kind, order_id, step, reason, revision=revision)
 
-    def capture(self, actor, kind, order_id, step, proposal=None, *, revision=None, handler_name: str | None = None, keep_open: bool | None = None):
-        return self._mutate("capture", actor, kind, order_id, step, proposal, revision=revision, handler_name=handler_name, keep_open=keep_open)
+    def capture(self, actor, kind, order_id, step, proposal=None, *, revision=None, reads=None, handler_name: str | None = None, keep_open: bool | None = None):
+        return self._mutate("capture", actor, kind, order_id, step, proposal, revision=revision, reads=reads, handler_name=handler_name, keep_open=keep_open)
 
     def prepare_action(self, actor, kind, order_id, step, proposal, *, editing_token=None, revision=None, handler_name: str | None = None, keep_open: bool | None = None, allow_repeat: bool = False):
         return self._mutate("prepare_action", actor, kind, order_id, step, proposal, editing_token=editing_token, revision=revision, handler_name=handler_name, keep_open=keep_open, allow_repeat=allow_repeat)

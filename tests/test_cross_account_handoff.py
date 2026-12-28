@@ -209,7 +209,7 @@ def test_owner_confirms_delivery_lamp_directly(tmp_path, monkeypatch, card_kind)
     assert any(m["body"] == note for m in sessions.store.get("alice", sid)["messages"])
 
 
-def test_auto_injected_related_archived_cases_on_opening(tmp_path):
+def test_related_archives_remain_available_but_out_of_current_agent_context(tmp_path):
     app, admin, alice, chen, bob = _setup(tmp_path)
     sid_a = _session(alice)
     root_a, v_a = _open(alice, sid_a, intent="示例支付退款重复扣款核查", goal="report", ticket_id="INC-301")
@@ -227,7 +227,7 @@ def test_auto_injected_related_archived_cases_on_opening(tmp_path):
     fetched = _ok(bob.get(root_b))
     assert any(rc["order_id"] == oid_a for rc in fetched.get("related_cases") or [])
 
-    # Verify chat_request() injects the benchmark case + anti-copy guardrail into <work_context>.
+    # The owner can discover past cases without seeding this turn with another order’s facts.
     harness = app.state.harness
     req = chat_request(
         actor="bob",
@@ -242,9 +242,9 @@ def test_auto_injected_related_archived_cases_on_opening(tmp_path):
         work={"kind": "issue_triage", "order_id": oid_b},
         board=harness.sessions.workbench,
     )
-    assert "同模板历史归档" in req.system_prompt
+    assert "历史标杆" not in req.system_prompt
     assert "标杆案例" not in req.system_prompt
-    assert oid_a in req.system_prompt
+    assert oid_a not in req.system_prompt
     assert "本次真实材料为准" in req.system_prompt or "本次真实材料" in req.system_prompt
 
 

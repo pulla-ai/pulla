@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
+from pulla.tabular import TABLE_FIELDS
+from pulla.work.view import READS_FIELD
 from pulla.browser.runtime import BROWSER_TOOLS, UnavailableBrowser
 from pulla.executor.surface import EngineSurface
 from pulla.work.view import agent_receipts
@@ -491,6 +493,7 @@ def chat_request(
         prompt = "\n\n".join(part for part in (PULLA_MISSION, RESIDENT, profile.prompt) if part)
         prompt += "\n\n" + (_CURRENT_FILES_NOTICE if use_native_fs else _desktop_files_summary(workspace))
         if use_native_fs:
+            prompt += "\n读取上传的 .xlsx 优先直接用 ReadSpreadsheet，按工作表检索或分页，不必为简单查表运行命令。"
             if runtime_name == "docker":
                 prompt += (
                     "\n\n默认工作目录为 .，会话内用相对路径，可使用 Read、Write、Edit、Glob、Grep。"
@@ -516,6 +519,7 @@ def chat_request(
                     auto_allow=True,
                     names={
                         "ListSkills",
+                        "ReadSpreadsheet",
                         "ReadSkill",
                         "CheckoutPersonalSkill",
                         "SavePersonalSkill",
@@ -690,7 +694,6 @@ def chat_request(
         )
     work_view = None
     recommended = []
-    related_cases: list[dict] = []
     seen_step_guidance: dict[str, int] = (
         session_store.step_guidance_seen(actor, session_id)
         if session_store is not None and session_id
@@ -728,9 +731,6 @@ def chat_request(
                 handler.work_recommended = {s["name"]: s for s in recommended}
             handler.work_binding = work_view
             handler.work_service = work_service
-            related_cases = board.related_cases(
-                actor, kind, order_id, work_view.get("intent") or "", limit=3
-            )
         from pulla.executor.attention import focus
 
         if opening_queue:
@@ -743,7 +743,6 @@ def chat_request(
         ctx_text = work_context_block(
             work_view,
             recommended,
-            related_cases=related_cases,
             auto_dispatch=bool(authorize_dispatch),
             step_guidance=initial_guidance,
         )
@@ -973,7 +972,8 @@ def _work_tools(
             "sha256": {"type": "string", "description": "工单留档原件的 SHA-256"},
             "step": {"type": "string"},
             "filename": {"type": "string", "description": "和 step 一起使用，可省略 sha256"},
-            "offset": {"type": "integer", "description": "字符偏移，默认 0"},
+            **TABLE_FIELDS,
+            "offset": {"type": "integer", "description": "文本字符或 Excel 行偏移，从 0 开始"},
             "limit": {"type": "integer", "description": "本次读取最大字符数，默认 16000"},
             "revision": {"type": "integer", "description": "可选：指定历史修订号"},
         },
@@ -985,6 +985,7 @@ def _work_tools(
         "SkipWorkStep": {"step": {"type": "string"}, "reason": {"type": "string"}},
         "RefreshWorkSnapshot": {"step": {"type": "string"}, "handler": {"type": "string", "description": "可选：多能力节点指定复查的读取能力名"}},
         "CaptureWorkSlot": {
+            "reads": READS_FIELD,
             "step": {"type": "string"},
             "proposal": {"type": "object"},
             "handler": {"type": "string", "description": "可选：节点封印多个能力时指定要调用的能力名"},
@@ -1014,7 +1015,7 @@ def _work_tools(
         "ReadWorkHistory": {"before": {"type": "integer"}},
     }
     fields["PutWorkSlot"].update(
-        confirm_stale_receipt={"type": "boolean", "description": "已核对上游变更，确认沿用历史回执"},
+        confirm_stale_receipt={"type": "boolean", "description": "已核对上游变更或同一查询的新回执，确认沿用历史回执"},
         stale_receipt_note={"type": "string", "description": "沿用历史回执的原因"},
     )
     for field in ("files", "workspace_files", "confirm_modified_receipt", "modification_note",
@@ -1255,10 +1256,10 @@ def _work_tools(
                 _name in {"PutWorkSlot", "CaptureWorkSlot", "CompleteWorkStep", "RedoWorkStep", "RestoreWorkStep", "CloseWorkStep", "ReconcileWorkEffect"}
                 and not result.get("rejected")
             ):
-                refreshed = refresh_active(kind, order_id)
+                refreshed = work_service.read(actor, kind, order_id) if _name == "CaptureWorkSlot" else refresh_active(kind, order_id)
                 result = {
                     **focus_result(refreshed),
-                    **{k: result[k] for k in ("cleared", "rejected", "submitted_receipt", "receipt", "submission_status") if k in result},
+                    **{k: result[k] for k in ("cleared", "rejected", "read_results", "submitted_receipt", "receipt", "submission_status") if k in result},
                 }
             if _name in {"ReadWork", "PutWorkSlot"}:
                 if _name == "ReadWork" and not result.get("historical") and on_focus:
@@ -1271,7 +1272,7 @@ def _work_tools(
                 rec_names = [s["name"] for s in (recommended_skills or []) if s.get("name")]
                 if rec_names and not result.get("goal_met") and not result.get("historical"):
                     result.setdefault("recommended_skills", rec_names)
-            return agent_receipts(result) if result.get("receipt") else result
+            return agent_receipts(result) if result.get("receipt") or result.get("read_results") else result
 
         schema = {"type": "object", "properties": fields.get(name, {})}
         if name in required_fields:

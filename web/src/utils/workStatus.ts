@@ -14,7 +14,7 @@ export function externalStateBadge(t: typeof translate, pending?: PendingExterna
     if (!stopped.turn_test_attempts) parts.unshift(t("chat.progress.noNewTest"));
     return { cls: stopped.test_unconfirmed ? "pending" : "safe", text: parts.join(" · ") };
   }
-  const count = work?.external_write_count;
+  const count = work?.external_adopted_count ?? work?.external_write_count;
   const parts = count ? [t("chat.progress.extAdopted", { count })] : [];
   const received = work?.external_unadopted_count || 0;
   if (received) parts.push(t("chat.progress.extReceived", { count: received }));

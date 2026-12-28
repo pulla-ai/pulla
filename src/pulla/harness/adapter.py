@@ -7,6 +7,7 @@ the SDK's tool decorator. Tests and the engine stay free of that dependency.
 
 from __future__ import annotations
 
+from pulla.tabular import table_options
 from pulla.execution import ToolFailure
 from pulla.executor.attention import focus
 from pulla.executor.protocol import Delivery, Rejection
@@ -25,7 +26,7 @@ TOOL_SPECS = {
     "SkipWorkStep": "提议跳过当前可选步骤（填 step、reason），须本人确认。",
     "PrepareWorkAction": "按 proposal_schema 生成外部写入预览，多能力用 handler。按当前授权返回预览或原始 receipt。亲自核实内容再采纳。冻结时只能只读对账。",
     "RefreshWorkSnapshot": "只读复查已完成的 capture 步骤（不替换原件、不改预览），多能力节点可传 handler 指定。",
-    "CaptureWorkSlot": "读取本步外部数据，多能力用 handler。收到 receipt 后亲自判断业务含义，按需继续读取或调用其他能力。有效原件用 receipt_ids 采纳。",
+    "CaptureWorkSlot": "读取本步外部数据。单次查询用 handler，独立来源用 reads 并行。按 read_results 核对哪些来源有回执，阅读原文后判断业务含义。用 receipt_ids 采纳所选原件。",
     "CompleteWorkStep": "传本步有效原始回执的 receipt_ids 一次采纳并结步。已经采纳并保持开放的步骤可省略 receipt_ids。补充文件可与原件一并交付。同名替换、沿用历史回执均需明确确认。",
     "ConfirmWorkEvidence": "请本人在右侧确认卡认可当前待确认内容。",
     "RedoWorkStep": "要求某一步重做。回执未知时先对账；下游已有真实外部写入时不能回退上游。",
@@ -189,7 +190,7 @@ class HarnessAdapter:
                 order_id,
                 arguments["step"],
                 arguments.get("proposal"),
-                revision=arguments.get("revision"),
+                reads=arguments.get("reads"), revision=arguments.get("revision"),
                 handler_name=arguments.get("handler"),
                 keep_open=arguments.get("keep_open"),
             )
@@ -268,7 +269,7 @@ class HarnessAdapter:
                 order_id,
                 sha,
                 offset=arguments.get("offset", 0),
-                limit=arguments.get("limit", 16000),
+                limit=arguments.get("limit", 16000), **table_options(arguments),
                 revision=arguments.get("revision"),
             )
         if name == "ReadWorkHistory":

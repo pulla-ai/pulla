@@ -1,5 +1,12 @@
 <script setup lang="ts">
 import { describeFiles } from "../../utils/fileContract";
+import {
+  buildGoalOptions,
+  buildOpeningSnapshot,
+  diffOpeningSnapshots,
+  type OpeningChangeKey,
+  type OpeningSnapshot,
+} from "../../utils/openingQueue";
 import { domainText } from "../../workApi";
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
@@ -47,6 +54,9 @@ const missing = computed(() => [
   ...(preview.value?.missing_fields?.filter(f => f.name === "route") || []),
 ]);
 const ready = computed(() => Boolean(chosen.value && preview.value && !missing.value.length && !optionsLoading.value));
+const changes = computed(() => preview.value?.capability_sources?.filter(c =>
+  c.kind === "action" && preview.value?.steps?.includes(c.step)) || []);
+const goalOptions = computed(() => buildGoalOptions(preview.value));
 const parent = computed(() => props.card?.continues);
 function input(): OpeningInput {
   return {kind: kind.value, intent: intent.value, scope: { ...scope.value },
@@ -141,8 +151,59 @@ async function saveEdits() {
 }
 defineExpose({saveEdits});
 
+// A click while the assistant is finishing applies as long as substantive fields stay unchanged.
+const queuedSnapshot = ref<OpeningSnapshot | null>(null);
+const queued = computed(() => queuedSnapshot.value !== null);
+const snapshot = computed(() =>
+  buildOpeningSnapshot(props.sid, input(), useAssistant.value, preview.value, props.card),
+);
+const changeLabelMap = {
+  session: "work.opening.changeSession",
+  template: "work.opening.templateLabel",
+  version: "work.opening.changeVersion",
+  visibility: "work.opening.changeVisibility",
+  intent: "work.opening.intentLabel",
+  scope: "work.opening.changeScope",
+  files: "work.opening.changeFiles",
+  continues: "work.opening.changeContinues",
+  route: "work.opening.routeLabel",
+  goal: "work.opening.goalLabel",
+  steps: "work.opening.changeSteps",
+  checkpoints: "work.opening.changeCheckpoints",
+  impact: "work.opening.changeImpact",
+  mode: "work.opening.changeMode",
+} as const satisfies Record<OpeningChangeKey, Parameters<typeof t>[0]>;
+function cancelQueued() {
+  queuedSnapshot.value = null;
+}
+watch([snapshot, () => props.running, ready, optionsLoading], () => {
+  if (!queuedSnapshot.value || optionsLoading.value) return;
+  const diffs = diffOpeningSnapshots(queuedSnapshot.value, snapshot.value);
+  if (diffs.length || !ready.value) {
+    queuedSnapshot.value = null;
+    if (diffs.length) {
+      const fields = diffs.map((k) => t(changeLabelMap[k])).join(t("work.listSep"));
+      error.value = t("work.opening.changedFields", { fields });
+    } else {
+      error.value = t("work.opening.changed");
+    }
+  } else if (!props.running) {
+    queuedSnapshot.value = null;
+    void act("open");
+  }
+}, { flush: "post" });
+
 async function act(action: "open" | "cancel") {
-  if (props.draftPreview || busy.value || props.running || (action === "open" && !ready.value)) return;
+  if (props.draftPreview || busy.value || (action === "open" && !ready.value)) return;
+  if (props.running) {
+    if (action === "open") {
+      error.value = "";
+      queuedSnapshot.value = snapshot.value;
+    } else {
+      queuedSnapshot.value = null;
+    }
+    return;
+  }
   busy.value = true;
   error.value = "";
   try {
@@ -158,15 +219,9 @@ async function act(action: "open" | "cancel") {
       lastCard = card.id;
       edited.clear();
     }
-    const opened = await post<{relay_id?: string}>("/api/work/open", {
+    await post("/api/work/open", {
       session_id: sid, card_id: lastCard, relay: useAssistant.value ? t("work.opening.relayOpened") : undefined,
     });
-    if (opened.relay_id) {
-      // The server stores the instruction before we start. The session displays a
-      // retry action if this request fails, even after navigation or reload.
-      try { await api.startRelay(sid, opened.relay_id); }
-      catch { error.value = t("work.relayUnknown"); }
-    }
     emit("changed", undefined, sid);
   } catch (e) {
     error.value = e instanceof Error ? e.message : t("work.operationFailed");
@@ -244,7 +299,7 @@ async function act(action: "open" | "cancel") {
           <select :value="preview.goal" :class="{ 'opening-filled': highlights.includes('goal') }" @change="scope.goal = ($event.target as HTMLSelectElement).value; edit('goal')">
             <option :value="preview.route_type">{{ t("work.opening.fullRoute") }}</option>
             <option
-              v-for="o in (preview.choices || []).filter((x) => preview?.routes?.[preview.route_type || '']?.includes(x.value))"
+              v-for="o in goalOptions"
               :key="o.value"
               :value="o.value"
             >
@@ -255,6 +310,14 @@ async function act(action: "open" | "cancel") {
       </div>
 
       <p v-if="!preview.steps?.length" class="muted">{{ t("studio.board.openingPreviewNoSteps") }}</p>
+      <small v-if="preview.confirm_steps?.length || preview.action_steps?.length" class="muted">
+        {{ t("work.stage.checkpoints", { confirm: preview.confirm_steps?.filter(id => !preview?.action_steps?.includes(id)).length || 0,
+          writes: preview.action_steps?.length || 0 }) }}
+      </small>
+      <div v-if="changes.length" class="opening-impact">
+        <strong>{{ t("work.stage.impact") }}</strong>
+        <div v-for="c in changes" :key="c.step + c.handler">{{ [c.step_label, c.system, c.title].filter(Boolean).join(" · ") }}</div>
+      </div>
       <ul class="opening-deliverables">
         <li v-for="(stepId, idx) in preview.steps" :key="stepId">
           <b>{{ idx + 1 }}</b>
@@ -287,17 +350,19 @@ async function act(action: "open" | "cancel") {
         <RouterLink to="/me/settings?tab=model">{{ t("work.opening.configureModelLink") }}</RouterLink>
       </small>
       <small v-if="missing.length" class="opening-missing">{{ t("work.opening.stillMissing", { labels: missing.map(f => f.label).join(t("work.listSep")) }) }}</small>
-      <button class="btn ghost" type="button" @click="act('cancel')">
+      <button v-if="queued" class="btn ghost" type="button" @click="cancelQueued">{{ t("work.opening.cancelQueue") }}</button>
+      <button v-else class="btn ghost" type="button" :disabled="busy || running" @click="act('cancel')">
         {{ batch ? t("work.dismissOne") : launch ? t("work.opening.cancelEphemeral") : card?.type === "opening" ? t("work.opening.cancelInChat") : t("work.cancel") }}
       </button>
-      <button class="btn primary" type="submit" :disabled="busy || running || !ready" :aria-busy="busy || running">
-        {{ running ? t("work.opening.assistantBusy") : busy ? t("work.opening.opening") : t("work.opening.confirmOpen") }}
+      <button class="btn primary" type="submit" :disabled="busy || !!queued || !ready" :aria-busy="busy || !!queued">
+        {{ queued ? t("work.opening.queued") : running ? t("work.opening.assistantBusy") : busy ? t("work.opening.opening") : t("work.opening.confirmOpen") }}
       </button>
     </div>
   </form>
 </template>
 
 <style scoped>
+.opening-impact { border-left:3px solid var(--seal); padding:6px 12px; font-size:13px; line-height:1.65; overflow-wrap:anywhere; }
 .assist-toggle { display:flex; flex-wrap:wrap; gap:4px 14px; flex:1 0 100%; font-size:12px; }
 .assist-toggle label { display:flex; gap:5px; align-items:center; cursor:pointer; padding-block:3px; }
 .assist-toggle input { margin:0; accent-color:var(--ink); }

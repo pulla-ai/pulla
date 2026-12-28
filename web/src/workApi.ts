@@ -64,7 +64,17 @@ export function routeLabel(label: string, steps?: number) {
     : t("work.routeSteps", { name, count: steps });
 }
 
+export interface CapabilitySource {
+  step: string;
+  step_label: string;
+  handler: string;
+  kind: string;
+  connector_tool?: string;
+  system?: string;
+  title: string;
+}
 export interface CatalogueItem {
+  capability_sources?: CapabilitySource[];
   connector_unverified?: boolean;
   visibility?: 'enterprise_archive' | 'private';
   tags?: string[]; route_lengths?: Record<string,number>;
@@ -118,11 +128,13 @@ export interface OrderBrief {
   owner?: string;
 }
 export interface WorkCard {
+  capability_sources?: CapabilitySource[];
   pending_slots?: WorkCard[];
   session_id?: string;
   runtime_readiness?: { system: string; code: string; count: number }[];
   allow_new_from_active?: boolean;
   workspace_files?: string[];
+  version?: number;
   visibility?: "enterprise_archive" | "private";
   opening_fields?: Field[];
   ready?: boolean;
@@ -199,6 +211,10 @@ export interface EvidenceTimeFields {
   later_status?: "pending" | "replaced" | "removed";
 }
 export interface OriginalReceipt extends EvidenceTimeFields {
+  connector_tool?: string;
+  protocol_error?: boolean;
+  newer_receipt_id?: string;
+  body_changed?: boolean;
   stale_upstream?: boolean;
   baseline_revision?: number;
   dispatched_revision?: number;
@@ -257,6 +273,7 @@ export interface Lamp extends EvidenceTimeFields {
   modification_note?: string;
   action_params?: StepActionParams | null;
   capabilities?: StepCapability[];
+  ready_reads?: { handler: string }[];
   executions?: StepExecution[];
   write_count?: number;
   step_open?: boolean;
@@ -286,6 +303,9 @@ export interface Order {
   parent_chain?: ParentChainNode[];
   popped_from_sub_order?: { subject: string; parent_subject: string; step_label: string };
   result_summary?: string;
+  last_source_at?: string;
+  external_attempt_count?: number;
+  external_adopted_count?: number;
   kind: string;
   title: string;
   intent: string;
@@ -347,6 +367,7 @@ export interface Order {
       editable?: string[];
       field_sources?: Record<string, ParameterSource>;
     };
+    previous_values?: Record<string, unknown>;
     parameter_sources?: Record<string, ParameterSource>;
     order_revision?: number;
     target?: { system: string; identifier: string };
@@ -384,6 +405,10 @@ export interface LedgerRow {
   intent: string;
   subject?: string;
   result_summary?: string;
+  last_source_at?: string;
+  external_receipt_count?: number;
+  external_attempt_count?: number;
+  external_adopted_count?: number;
   confirmed_by?: string | null;
   confirmation_mode?: "manual" | "full_auto" | "step_authorized" | null;
   confirmation_event?: string | null;
@@ -428,7 +453,17 @@ export interface WorkDialogue {
   archived: boolean;
   saved_at?: string;
 }
-export interface ArtifactTextPage {
+export interface SheetWindow {
+  offset?: number;
+  column?: number;
+  find?: string;
+  row_numbers?: number[];
+  next_offset?: number | null;
+  next_column?: number | null;
+  sheets?: string[];
+  sheet?: string;
+}
+export interface ArtifactTextPage extends SheetWindow {
   sha256: string;
   size: number;
   kind: string;

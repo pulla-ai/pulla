@@ -201,6 +201,20 @@ const testSummary = computed(() => {
   const label = t(!value.ok ? "connector.testFailed" : value.passed ? "connector.testPassed" : "connector.protocolFailed");
   return id ? label + " · " + id : label;
 });
+const testHandoff = computed(() => {
+  if (!result.value?.passed || !edit.value) return "";
+  const matches = (result.value.visible_bindings || []).map((b: { title: string; step: string }) => b.title + " / " + b.step);
+  return [system.value?.name, edit.value.title || edit.value.name, t("work.stage.testOnly"),
+    matches.length ? matches.join(" · ") : t("work.stage.notBound")].filter(Boolean).join(" · ");
+});
+const copyStatus = ref("");
+watch(testHandoff, () => { copyStatus.value = ""; });
+async function copyTestHandoff() {
+  try {
+    await navigator.clipboard.writeText(testHandoff.value);
+    copyStatus.value = t("work.stage.copied");
+  } catch { copyStatus.value = t("work.stage.copyManually"); }
+}
 const preview = ref<Record<string, any>>();
 const file = ref<File>();
 
@@ -414,6 +428,7 @@ async function afterSave(cap: Capability, test: boolean) {
   move.value = undefined;
   await run(async () => {
     await refresh(selected.value);
+    if (cap.warning) recheckNotice.value = cap.warning;
     if (test) trial(cap);
   }, false);
 }
@@ -899,7 +914,7 @@ function credentialText(s: System, env: string) {
     <DetailDrawer
       v-if="drawer === 'test' && edit"
       :title="t('connector.testDrawerTitle', { title: edit.title })"
-      :subtitle="t('connector.testEnvSubtitle')"
+      :subtitle="[system?.name, t('connector.testEnvSubtitle')].filter(Boolean).join(' · ')" wide
       @close="close"
     >
       <label v-for="f in edit.param_schema" :key="f.name" class="field">
@@ -910,17 +925,24 @@ function credentialText(s: System, env: string) {
       <p v-if="!edit.param_schema.length" class="muted">{{ t("connector.noParamsHint") }}</p>
       <div v-if="result" ref="receipt">
         <strong>{{ testSummary }}</strong>
+        <p v-if="testHandoff" class="muted">{{ testHandoff }}
+          <button type="button" class="link-btn" @click="copyTestHandoff">{{ copyStatus || t("work.stage.copy") }}</button>
+        </p>
         <p v-if="result.truncated">{{ t("work.receipts.partial", { bytes: result.stored_bytes }) }}</p>
         <details>
           <summary>{{ t("connector.diagnostic") }}</summary>
           <p v-if="!result.ok">{{ result.message }}</p>
           <p v-if="result.expected_schema_keys">{{ t("connector.fieldsDeclared") }} · {{ result.expected_schema_keys.join(", ") || "—" }}</p>
           <p v-if="result.actual_sent_keys">{{ t("connector.fieldsSent") }} · {{ result.actual_sent_keys.join(", ") || "—" }}</p>
+          <details v-if="result.mapping_input" class="diag-card">
+            <summary>{{ t("work.stage.mapping") }}</summary>
+            <pre style="white-space: pre-wrap; overflow-wrap: anywhere">{{ JSON.stringify(result.mapping_input, null, 2) }}</pre>
+          </details>
           <RequestPreview :requests="result.request_preview" :logs="result.debug_logs" :trace="result.traceback" />
         </details>
         <template v-if="result.result !== undefined">
           <h3 class="receipt-heading">{{ t("connector.testReceiptTitle") }}</h3>
-          <pre class="code-preview">{{ JSON.stringify(result.result, null, 2) }}</pre>
+          <pre class="code-preview trial-original">{{ JSON.stringify(result.result, null, 2) }}</pre>
         </template>
       </div>
       <template #footer>
@@ -1177,6 +1199,7 @@ function credentialText(s: System, env: string) {
   max-height: 280px;
   overflow: auto;
 }
+.code-preview.trial-original { max-height: none; overflow-wrap: anywhere; }
 .code-area {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12.5px;

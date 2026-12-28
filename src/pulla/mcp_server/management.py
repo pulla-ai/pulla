@@ -215,6 +215,14 @@ def manage(ctx, name, a):
         op = a["op"]
         if op == "create":
             detail = templates.create(actor, title=a.get("title", ""))
+            card = template_card(ctx, detail)
+            card["next_save"] = {"op": "save", "template_id": card["id"], "draft_no": card["draft_no"],
+                                 "draft": {"kind": "my_delivery", "title": a.get("title") or "交接单",
+                                           "slots": [{"id": "result", "label": "交付成果", "description": "提交结论和原件",
+                                                      "kind": "delivery", "expected_files": ["any_file"]}],
+                                           "routes": [{"id": "full", "steps": ["result"]}], "goals": {"full": "可交接"}}}
+            card["note"] = "本次仅新建草稿。按实际业务修改 next_save 后保存，创建参数里的 draft 不会自动发布或应用。"
+            return card
         elif op == "revise":
             detail = templates.begin_revision(
                 actor, a["template_id"], from_version=a.get("from_version")
@@ -309,7 +317,8 @@ def manage(ctx, name, a):
         if op == "update_connector":
             directory.save_system(actor, a["connector"], cid)
         elif op == "save":
-            directory.save_cap(actor, cid, a["capability"])
+            saved = directory.save_cap(actor, cid, a["capability"])
+            return {**connector(ctx, cid), **select(saved, "ignored_fields warning clone_from changed_fields needs_test")}
         elif op == "probe":
             return {"mode": "connector", "id": cid, "probe": directory.probe(actor, cid, a["probe"])}
         elif op == "batch_save":

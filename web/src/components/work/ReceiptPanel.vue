@@ -23,24 +23,19 @@ const note = ref("");
 function isHttpError(r: OriginalReceipt): r is OriginalReceipt & { http_status: number } {
   return r.http_status != null && (r.http_status < 200 || r.http_status >= 300);
 }
-function isMcpError(raw: unknown) {
-  return typeof raw === "object" && raw !== null && (
-    ("isError" in raw && raw.isError === true) ||
-    ("jsonrpc" in raw && raw.jsonrpc === "2.0" && "error" in raw)
-  );
-}
 function isProtocolError(r: OriginalReceipt) {
-  return isHttpError(r) || isMcpError(r.raw_body);
+  return isHttpError(r) || r.protocol_error;
 }
 const pending = computed(() => (props.step.receipts || []).filter(r => !r.adopted));
 const adoptedStatuses = computed(() => [...new Set((props.step.receipts || []).flatMap(r =>
   r.adopted && r.kind === "action" && isHttpError(r)
     ? [r.http_status] : []))]);
 const chosen = computed(() => pending.value.filter(r => checked.value.includes(r.receipt_id)));
-const stale = computed(() => chosen.value.some(r => r.stale_upstream));
-watch(() => pending.value.map(r => [r.receipt_id, r.stale_upstream]).join("|"), () => {
+const replaced = computed(() => chosen.value.some(r => r.newer_receipt_id));
+const stale = computed(() => replaced.value || chosen.value.some(r => r.stale_upstream));
+watch(() => pending.value.map(r => [r.receipt_id, r.stale_upstream, r.newer_receipt_id]).join("|"), () => {
   const [only] = pending.value;
-  checked.value = pending.value.length === 1 && only.kind === "capture" && !only.stale_upstream && !only.truncated
+  checked.value = pending.value.length === 1 && only.kind === "capture" && !only.stale_upstream && !only.newer_receipt_id && !only.truncated
     && !isProtocolError(only) ? [only.receipt_id] : [];
 }, { immediate: true });
 watch(checked, () => { confirmed.value = false; note.value = ""; emit("change"); });
@@ -79,11 +74,15 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
           <input v-if="editable && !r.adopted" v-model="checked"
             type="checkbox" :value="r.receipt_id" :disabled="busy" />
           <strong>{{ r.capability_title || r.handler }}</strong>
+          <span v-if="r.connector_tool">{{ r.connector_tool }}</span>
           <span v-if="r.http_status != null" :class="{ 'http-warning': isHttpError(r) }">HTTP {{ r.http_status }}</span>
-          <span v-if="isMcpError(r.raw_body)" class="http-warning">{{ t("work.receipts.mcpError") }}</span>
+          <span v-if="r.protocol_error" class="http-warning">{{ t("work.receipts.mcpError") }}</span>
           <span v-if="r.adopted" class="accepted">{{ t("work.receipts.accepted") }}</span>
           <span v-if="r.provenance === 'manual_verified'">{{ t("work.track.provenanceManual") }}</span>
         </label>
+        <div v-if="r.newer_receipt_id" class="historical">
+          {{ t(r.body_changed ? "work.receipts.newValue" : "work.receipts.newRead", { id: r.newer_receipt_id }) }}
+        </div>
         <div v-if="r.stale_upstream" class="historical">{{ t("work.receipts.stale", { revision: r.baseline_revision ?? '' }) }}</div>
         <details :open="isProtocolError(r)">
           <summary>{{ r.recorded_at && formatTime(r.recorded_at, undefined, true) }} · {{ r.receipt_id }}</summary>
@@ -104,7 +103,7 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
         <slot />
         <div v-if="stale" class="historical">
           <label><input v-model="confirmed" type="checkbox" :disabled="busy" />{{ t("work.receipts.confirmStale") }}</label>
-          <input v-if="confirmed" v-model="note" :placeholder="t('work.receipts.staleNote')" :aria-label="t('work.receipts.staleNote')" :disabled="busy" />
+          <input v-if="confirmed" v-model="note" :placeholder="t(replaced ? 'work.receipts.reason' : 'work.receipts.staleNote')" :aria-label="t(replaced ? 'work.receipts.reason' : 'work.receipts.staleNote')" :disabled="busy" />
         </div>
         <button type="button" class="btn sm delivery-submit" :class="modifiedWarning ? 'warm' : 'primary'"
           :disabled="busy || (!chosen.length && !attachments?.length && !step.step_open) || (stale && !confirmed)"

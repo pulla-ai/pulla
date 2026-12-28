@@ -5,6 +5,8 @@ export interface Parameter {
   name: string; label: string; description?: string; type: PhysicalType; required?: boolean; default?: any; unit?: string; options?: string[];
 }
 export interface Capability {
+  warning?: string;
+  ignored_fields?: string[];
   name: string; title: string; description: string; kind: "capture" | "action"; driver: string;
   default_output_file: string; param_schema: Parameter[]; spec: Record<string, any>; verified_at?: string; http_status?: number | null; updated_at?: string;
 }

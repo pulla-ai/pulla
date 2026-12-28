@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { getToken, request } from "../../api";
 import { t } from "../../i18n";
 import { type Artifact, type ArtifactTextPage } from "../../workApi";
+import SheetNavigation from "../SheetNavigation.vue";
 import MarkdownText from "../MarkdownText.vue";
 
 const props = defineProps<{ root: string; file: Artifact; revision?: number; initiallyOpen?: boolean }>();
@@ -11,8 +12,7 @@ const kind = ref("");
 const image = ref("");
 const pdf = ref("");
 const rows = ref<string[][] | null>(null);
-const sheets = ref<string[]>([]);
-const activeSheet = ref("");
+const tablePage = ref<ArtifactTextPage>();
 const tableTruncated = ref(false);
 const formulaCached = ref(false);
 const tableSourceMode = ref(false);
@@ -72,8 +72,7 @@ function reset() {
   text.value = "";
   kind.value = "";
   rows.value = null;
-  sheets.value = [];
-  activeSheet.value = "";
+  tablePage.value = undefined;
   tableTruncated.value = false;
   formulaCached.value = false;
   tableSourceMode.value = false;
@@ -105,11 +104,11 @@ async function fetchBinaryPreview(mime: string, target: "image" | "pdf") {
   else pdf.value = url;
 }
 
-async function loadTextPage(offset = 0, sheet = 0) {
+async function loadTextPage(offset = 0, sheet = 0, column = 0, find = "") {
   busy.value = true;
   error.value = "";
   try {
-    const params = new URLSearchParams({ offset: String(offset), limit: "32000" });
+    const params = new URLSearchParams({ offset: String(offset), column: String(column), find, limit: "32000" });
     if (props.revision !== undefined) params.set("revision", String(props.revision));
     if (sheet > 0) params.set("sheet", String(sheet));
     const page = await request<ArtifactTextPage>(
@@ -128,14 +127,12 @@ async function loadTextPage(offset = 0, sheet = 0) {
     }
     if (Array.isArray(page.rows)) {
       rows.value = page.rows;
-      sheets.value = page.sheets || [];
-      activeSheet.value = page.sheet || "";
+      tablePage.value = page;
       tableTruncated.value = Boolean(page.truncated);
       formulaCached.value = Boolean(page.formula_cached_values);
     } else if (offset === 0) {
       rows.value = null;
-      sheets.value = [];
-      activeSheet.value = "";
+      tablePage.value = undefined;
       tableTruncated.value = false;
       formulaCached.value = false;
     }
@@ -196,15 +193,8 @@ async function preview() {
       <iframe v-else-if="pdf" :src="pdf" :title="file.filename" class="artifact-pdf" />
       <small v-else-if="binary" class="muted">{{ t("work.artifact.binaryHint") }}</small>
       <template v-else-if="rows && (!isCsvLike || !tableSourceMode)">
-        <div v-if="sheets.length > 1 || (isCsvLike && text)" class="table-bar">
-          <select
-            v-if="sheets.length > 1"
-            :value="Math.max(0, sheets.indexOf(activeSheet))"
-            :aria-label="t('files.sheetAria')"
-            @change="loadTextPage(0, Number(($event.target as HTMLSelectElement).value))"
-          >
-            <option v-for="(sheetName, idx) in sheets" :key="sheetName" :value="idx">{{ sheetName }}</option>
-          </select>
+        <SheetNavigation v-if="tablePage?.sheets?.length" :page="tablePage" :busy="busy" @read="loadTextPage" />
+        <div v-if="isCsvLike && text" class="table-bar">
           <button v-if="isCsvLike && text" type="button" class="link-btn" @click="tableSourceMode = true">
             {{ t("work.artifact.source") }}
           </button>
@@ -213,7 +203,7 @@ async function preview() {
           <table class="artifact-table">
             <tbody>
               <tr v-for="(r, rIdx) in rows" :key="rIdx">
-                <th>{{ rIdx + 1 }}</th>
+                <th>{{ tablePage?.row_numbers?.[rIdx] ?? rIdx + 1 }}</th>
                 <td v-for="(cell, cIdx) in r" :key="cIdx">{{ cell }}</td>
               </tr>
             </tbody>

@@ -9,6 +9,14 @@ from pulla.work.errors import Missing
 
 
 class JobStore(SqliteStore):
+    def __init__(self, path):
+        super().__init__(path)
+        self._startup_recovered = False
+        from pulla.persist import postgres_enabled
+
+        if postgres_enabled() or self.path.exists():
+            self.recover_interrupted_runs()
+
     def initialize(self, db):
         if self._ready:
             return
@@ -47,6 +55,44 @@ class JobStore(SqliteStore):
             )
             self._ready = True
 
+    @staticmethod
+    def _recover_interrupted_runs_in(db) -> int:
+        rows = db.execute("SELECT id, job_id FROM job_run WHERE status = 'running'").fetchall()
+        if not rows:
+            return 0
+        stamp = now()
+        db.execute(
+            """
+            UPDATE job_run
+            SET status = 'error',
+                finished_at = COALESCE(finished_at, ?),
+                error = COALESCE(NULLIF(error, ''), '服务重启中断，未自动重放，请核对结果后按需手动执行')
+            WHERE status = 'running'
+            """,
+            (stamp,),
+        )
+        # Disable orphaned one-time jobs that already cleared next_run_at before crashing.
+        job_ids = list({str(r["job_id"]) for r in rows})
+        placeholders = ",".join("?" for _ in job_ids)
+        db.execute(
+            f"""
+            UPDATE scheduled_job
+            SET enabled = 0, updated_at = ?
+            WHERE id IN ({placeholders})
+              AND enabled = 1
+              AND next_run_at IS NULL
+              AND LOWER(TRIM(schedule)) LIKE 'at %'
+            """,
+            [stamp, *job_ids],
+        )
+        return len(rows)
+
+    def recover_interrupted_runs(self) -> int:
+        with self.tx() as db:
+            count = self._recover_interrupted_runs_in(db)
+        self._startup_recovered = True
+        return count
+
     def create(self, actor: str, record: dict) -> dict:
         item = {
             "id": str(uuid4()),
@@ -80,7 +126,11 @@ class JobStore(SqliteStore):
     def get(self, actor: str, job_id: str) -> dict:
         with self.tx(write=False) as db:
             row = db.execute(
-                "SELECT * FROM scheduled_job WHERE id = ? AND actor = ?",
+                """
+                SELECT scheduled_job.*,
+                       EXISTS(SELECT 1 FROM job_run WHERE job_id = scheduled_job.id AND status = 'running') AS running
+                FROM scheduled_job WHERE id = ? AND actor = ?
+                """,
                 (job_id, actor),
             ).fetchone()
         if not row:
@@ -89,7 +139,14 @@ class JobStore(SqliteStore):
 
     def get_any(self, job_id: str) -> dict:
         with self.tx(write=False) as db:
-            row = db.execute("SELECT * FROM scheduled_job WHERE id = ?", (job_id,)).fetchone()
+            row = db.execute(
+                """
+                SELECT scheduled_job.*,
+                       EXISTS(SELECT 1 FROM job_run WHERE job_id = scheduled_job.id AND status = 'running') AS running
+                FROM scheduled_job WHERE id = ?
+                """,
+                (job_id,),
+            ).fetchone()
         if not row:
             raise Missing("没有这个定时任务")
         return _job(row)
@@ -97,7 +154,11 @@ class JobStore(SqliteStore):
     def list(self, actor: str) -> list[dict]:
         with self.tx(write=False) as db:
             rows = db.execute(
-                "SELECT * FROM scheduled_job WHERE actor = ? ORDER BY created_at DESC",
+                """
+                SELECT scheduled_job.*,
+                       EXISTS(SELECT 1 FROM job_run WHERE job_id = scheduled_job.id AND status = 'running') AS running
+                FROM scheduled_job WHERE actor = ? ORDER BY created_at DESC
+                """,
                 (actor,),
             ).fetchall()
         return [_job(r) for r in rows]
@@ -106,7 +167,9 @@ class JobStore(SqliteStore):
         with self.tx(write=False) as db:
             rows = db.execute(
                 """
-                SELECT * FROM scheduled_job
+                SELECT scheduled_job.*,
+                       EXISTS(SELECT 1 FROM job_run WHERE job_id = scheduled_job.id AND status = 'running') AS running
+                FROM scheduled_job
                 WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?
                 ORDER BY next_run_at
                 """,
@@ -169,6 +232,25 @@ class JobStore(SqliteStore):
             )
         return item
 
+    def update_run(self, run_id: str, fields: dict) -> dict:
+        allowed = {"finished_at", "status", "session_id", "error", "text"}
+        sets = []
+        values = []
+        for key, value in fields.items():
+            if key not in allowed:
+                continue
+            sets.append(f"{key} = ?")
+            values.append(value)
+        if not sets:
+            with self.tx(write=False) as db:
+                row = db.execute("SELECT * FROM job_run WHERE id = ?", (run_id,)).fetchone()
+            return row_dict(row)
+        values.append(run_id)
+        with self.tx() as db:
+            db.execute(f"UPDATE job_run SET {', '.join(sets)} WHERE id = ?", values)
+            row = db.execute("SELECT * FROM job_run WHERE id = ?", (run_id,)).fetchone()
+        return row_dict(row)
+
     def runs(self, actor: str, job_id: str, *, limit: int = 50) -> list[dict]:
         self.get(actor, job_id)
         with self.tx(write=False) as db:
@@ -194,4 +276,5 @@ class JobStore(SqliteStore):
 def _job(row) -> dict:
     item = row_dict(row)
     item["enabled"] = bool(item["enabled"])
+    item["running"] = bool(item.get("running"))
     return item

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SheetNavigation from "../SheetNavigation.vue";
 import { computed, onUnmounted, ref, watch } from 'vue';
 import DOMPurify from 'dompurify';
 import { fileApi, sizeLabel, type FileEntry, type Preview } from '../../fileApi';
@@ -14,10 +15,10 @@ const url = computed(() => fileApi.url([props.file.path], true) + '&v=' + encode
 const image = computed(() => ['png','jpg','jpeg','gif','webp','bmp','avif'].includes(ext.value));
 const safeHtml = computed(() => '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; base-uri \'none\'; form-action \'none\'">' + DOMPurify.sanitize(data.value?.text || '', { FORBID_TAGS: ['script','iframe','form','object','embed'], FORBID_ATTR: ['src','href','action'] }));
 
-async function load(offset = 0, sheet = 0) {
+async function load(offset = 0, sheet = 0, column = 0, find = "") {
   const g = ++generation; busy.value = true; error.value = '';
   try {
-    const result = await fileApi.preview(props.file.path, { offset, sheet, limit: 1024 * 1024 });
+    const result = await fileApi.preview(props.file.path, { offset, sheet, column, find, limit: 1024 * 1024 });
     if (g !== generation) return;
     if (offset && data.value) result.text = (data.value.text || '') + (result.text || '');
     data.value = result;
@@ -53,12 +54,13 @@ onUnmounted(() => generation++);
       <audio v-else-if="file.mime.startsWith('audio/')" :src="url" controls />
       <video v-else-if="file.mime.startsWith('video/')" :src="url" controls />
       <template v-else-if="data">
-        <div v-if="data.rows && !source" class="fp-table"><select v-if="data.sheets && data.sheets.length > 1" :value="data.sheets.indexOf(data.sheet || '')" :aria-label="t('files.sheetAria')" @change="load(0, Number(($event.target as HTMLSelectElement).value))"><option v-for="(sheet, index) in data.sheets" :key="sheet" :value="index">{{ sheet }}</option></select><table><tbody><tr v-for="(row, index) in data.rows" :key="index"><th>{{ index + 1 }}</th><td v-for="(cell, col) in row" :key="col">{{ cell }}</td></tr></tbody></table><p v-if="data.truncated" class="muted">{{ t('files.tableTruncated') }}</p></div>
+        <SheetNavigation v-if="data.sheets?.length" :page="data" :busy="busy" @read="load" />
+        <div v-if="data.rows && !source" class="fp-table"><table><tbody><tr v-for="(row, index) in data.rows" :key="index"><th>{{ data.row_numbers?.[index] ?? index + 1 }}</th><td v-for="(cell, col) in row" :key="col">{{ cell }}</td></tr></tbody></table><p v-if="data.truncated" class="muted">{{ t('files.tableTruncated') }}</p></div>
         <iframe v-else-if="['html','htm'].includes(ext) && !source" :srcdoc="safeHtml" sandbox="" referrerpolicy="no-referrer" :title="t('files.htmlPreviewTitle')" />
         <MarkdownText v-else-if="['md','markdown'].includes(ext) && !source" :source="data.text || ''" />
         <pre v-else-if="data.text !== undefined">{{ data.text || t('files.emptyFile') }}</pre>
         <div v-else class="fp-unavailable"><span>{{ t('files.previewUnsupported') }}</span><button class="btn" type="button" @click="fileApi.download([file.path])">{{ t('files.downloadFile') }}</button></div>
-        <button v-if="data.next_offset != null && !editing" class="btn" type="button" :disabled="busy" @click="load(data.next_offset)">{{ t('files.loadMoreContent') }}</button>
+        <button v-if="data.next_offset != null && !editing && !data.sheets?.length" class="btn" type="button" :disabled="busy" @click="load(data.next_offset)">{{ t('files.loadMoreContent') }}</button>
       </template>
     </div>
     <footer><span :title="file.path">{{ file.path }}</span><button class="btn ghost" type="button" @click="copyPath">{{ t('files.copyPath') }}</button></footer>

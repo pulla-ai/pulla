@@ -11,7 +11,7 @@ export type FileContext = {
   sessions: { id: string; title: string; path: string; updated_at: string; builder_id?: string }[];
 };
 export type FileListing = { path: string; parent: string; files: FileEntry[]; total: number; next_offset: number | null; truncated: boolean; readonly: boolean };
-export type Preview = Omit<FileEntry, 'kind'> & { kind: string; text?: string; binary?: boolean; rows?: string[][]; sheets?: string[]; sheet?: string; truncated?: boolean; next_offset?: number | null; editable?: boolean };
+export type Preview = import("./workApi").SheetWindow & Omit<FileEntry, 'kind'> & { kind: string; text?: string; binary?: boolean; rows?: string[][]; sheets?: string[]; sheet?: string; truncated?: boolean; next_offset?: number | null; editable?: boolean };
 export type TrashEntry = { id: string; name: string; path: string; deleted_at: number };
 
 function query(values: Record<string, string | number | boolean | undefined>) {

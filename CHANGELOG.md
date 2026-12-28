@@ -2,6 +2,17 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.4.0] - 2026-12-28
+
+### Highlights
+
+- Work orders surface the latest recorded conclusion, selected sources and outstanding work. Dispatch, receipt, adoption and manual verification are reported separately. Existing orders and originals remain readable.
+- Independent queries on the same step can run together. Each source keeps its own parameters, file and receipt. Repeating a query flags an earlier receipt only when the latest valid repeat query returns different content; adopting the earlier receipt requires explicit confirmation (with an optional note).
+- Excel previews support row and column paging, original row numbers and whole-sheet text search across work files, personal files, the assistant and MCP. A partial preview now identifies its limits.
+- The server starts assistant follow-up after committing a user action. Users can resume interrupted follow-up without replaying that action. Pending opening confirmations are bound to a specific card.
+- Template authors can check routes and file mappings and supply files during credentialed trials. Connector administrators can copy a capability, inspect ignored settings and compare test inputs with redacted requests.
+- Updated web views, localized controls, the MCP tool catalog and all four bundled MCP Apps. See the [0.4 guide and verification cases](docs/RESULTS_040.md) and [MCP reference](docs/MCP_SERVER.md).
+
 ## [0.3.1] - 2026-12-26
 
 ### Highlights

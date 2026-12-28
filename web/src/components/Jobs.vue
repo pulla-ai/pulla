@@ -298,8 +298,50 @@ async function toggleRuns(job: JobInfo) {
   runs.value[job.id] = (await api.jobRuns(job.id)).runs;
 }
 
+function isOnce(job: JobInfo) {
+  return (job.schedule || "").trim().startsWith("at ");
+}
+
+function isJobRunning(job: JobInfo) {
+  return runningJob.value === job.id || Boolean(job.running);
+}
+
+function jobStatusLabel(job: JobInfo) {
+  if (isJobRunning(job)) return t("jobs.statusRunning");
+  if (!job.enabled && isOnce(job) && job.last_run_at) return t("jobs.statusCompletedOnce");
+  if (job.enabled && isOnce(job) && !job.next_run_at) return t("jobs.statusRunning");
+  return job.enabled ? t("jobs.statusEnabled") : t("jobs.statusDisabled");
+}
+
+function jobStatusClass(job: JobInfo) {
+  if (isJobRunning(job) || (job.enabled && isOnce(job) && !job.next_run_at)) return "st-warn";
+  if (!job.enabled && isOnce(job) && job.last_run_at) return "st-done";
+  return job.enabled ? "st-done" : "st-disabled";
+}
+
+function nextRunText(job: JobInfo) {
+  if (isJobRunning(job) || (job.enabled && isOnce(job) && !job.next_run_at)) {
+    return t("jobs.nextRunRunning");
+  }
+  if (job.enabled && job.next_run_at) return formatTime(job.next_run_at);
+  if (isOnce(job)) return t("jobs.nextRunNoMore");
+  return job.enabled ? t("jobs.nextRunNone") : t("jobs.statusDisabled");
+}
+
+function runStatusLabel(run: JobRun) {
+  if (run.status === "ok") return t("jobs.runOk");
+  if (run.status === "running") return t("jobs.runRunning");
+  return t("jobs.runFail");
+}
+
+function runStatusClass(run: JobRun) {
+  if (run.status === "ok") return "published";
+  if (run.status === "running") return "draft";
+  return "disabled";
+}
+
 function kindLabel(job: JobInfo) {
-  return (job.schedule || "").trim().startsWith("at ") ? t("jobs.kindOnce") : t("jobs.kindRepeat");
+  return isOnce(job) ? t("jobs.kindOnce") : t("jobs.kindRepeat");
 }
 
 onMounted(load);
@@ -478,26 +520,28 @@ onMounted(load);
               <span>{{ formatSchedule(job.schedule) }}</span>
             </div>
           </div>
-          <span class="status-chip" :class="job.enabled ? 'st-done' : 'st-disabled'">
-            <i class="status-dot" />{{ job.enabled ? t("jobs.statusEnabled") : t("jobs.statusDisabled") }}
+          <span class="status-chip" :class="jobStatusClass(job)">
+            <i class="status-dot" />{{ jobStatusLabel(job) }}
           </span>
         </header>
 
         <p class="card-desc">{{ job.prompt }}</p>
 
         <div class="job-times">
-          <span>{{ t("jobs.nextRun", { time: job.enabled && job.next_run_at ? formatTime(job.next_run_at) : t("jobs.statusDisabled") }) }}</span>
+          <span>{{ t("jobs.nextRun", { time: nextRunText(job) }) }}</span>
           <span class="dot-sep">·</span>
           <span>{{ t("jobs.lastRun", { time: formatTime(job.last_run_at) }) }}</span>
         </div>
 
         <div v-if="openRuns === job.id" class="job-runs-card">
-          <p v-if="!(runs[job.id] || []).length" class="muted" style="margin: 0; font-size: 12.5px">{{ t("jobs.noRuns") }}</p>
+          <p v-if="!(runs[job.id] || []).length" class="muted" style="margin: 0; font-size: 12.5px">
+            {{ isJobRunning(job) ? t("jobs.runningNow") : t("jobs.noRuns") }}
+          </p>
           <ul v-else class="job-runs-list">
             <li v-for="run in runs[job.id]" :key="run.id || run.started_at">
               <span>{{ formatTime(run.started_at) }}</span>
-              <span class="pill" :class="run.status === 'ok' ? 'published' : 'disabled'">
-                {{ run.status === "ok" ? t("jobs.runOk") : t("jobs.runFail") }}
+              <span class="pill" :class="runStatusClass(run)">
+                {{ runStatusLabel(run) }}
               </span>
               <span v-if="run.error" class="muted">{{ run.error }}</span>
               <RouterLink v-if="run.session_id" class="link-btn" :to="`/chat/${run.session_id}`">{{ t("jobs.openChat") }}</RouterLink>

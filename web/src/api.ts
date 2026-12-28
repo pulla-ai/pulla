@@ -697,6 +697,7 @@ export type MessageResult = {
 };
 
 export type ChatSessionSummary = {
+  relay_pending?: boolean;
   work_brief?: { id: string; subject: string; intent: string; status: string };
   id: string;
   kind: string;
@@ -764,6 +765,8 @@ export type SkillOrigin = {
 
 export type WorkSummary = {
   external_write_count?: number;
+  external_adopted_count?: number;
+  external_attempt_count?: number;
   external_receipt_count?: number;
   external_unadopted_count?: number;
   last_external_write?: string;
@@ -1034,6 +1037,7 @@ export type JobInfo = {
   session_id: string | null;
   session_mode: string;
   enabled: boolean;
+  running?: boolean;
   last_run_at: string | null;
   next_run_at: string | null;
   created_at: string;

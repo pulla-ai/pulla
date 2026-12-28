@@ -695,6 +695,22 @@ class SessionStore(SqliteStore):
                        (sid, actor, key, kind, oid, rev, instruction.strip(), now()))
         return key
 
+    def recent_work_kinds(self, actor):
+        with self.tx(False) as db:
+            return [r[0] for r in db.execute("""SELECT work_kind FROM chat_session
+                WHERE actor=? AND work_id IS NOT NULL AND work_id!='' AND work_kind IS NOT NULL
+                GROUP BY work_kind ORDER BY MAX(updated_at) DESC LIMIT 12""", (actor,))]
+
+    def unfinished_relays(self, actor):
+        """List only identifiers. Scope retries to the session and its current order revision."""
+        with self.tx(False) as db:
+            rows = db.execute("""SELECT r.session_id,r.order_id,r.revision,t.status
+                FROM work_relay r JOIN chat_session s ON s.id=r.session_id AND s.actor=r.actor AND s.work_id=r.order_id
+                LEFT JOIN chat_turn t ON t.id=r.turn_id AND t.actor=r.actor AND t.session_id=r.session_id
+                WHERE r.actor=? ORDER BY r.created_at""", (actor,))
+            latest = {(r["session_id"], r["order_id"], r["revision"]): r["status"] for r in rows}
+        return {key for key, state in latest.items() if state not in ("running", "done")}
+
     def work_relay(self, actor, sid, *, key=None, oid=None):
         clause, value = ("r.relay_id=?", key) if key else ("r.order_id=?", oid)
         with self.tx(False) as db:

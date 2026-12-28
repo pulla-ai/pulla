@@ -54,6 +54,7 @@ function statusTone(code: unknown): string {
 </template>
 
 <style scoped>
+.diag-stack, .diag-card, .req-item, .diag-list, .diag-pre { min-width: 0; max-width: 100%; }
 .diag-stack {
   display: grid;
   gap: 12px;
@@ -148,8 +149,6 @@ function statusTone(code: unknown): string {
   line-height: 1.5;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
-  max-height: 280px;
-  overflow: auto;
 }
 .diag-trace {
   background: #fdf3f2;

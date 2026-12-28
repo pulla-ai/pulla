@@ -9,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
 
+from pulla.tabular import table_options
 from pulla.container.files import ContainerFiles, ContainerFileError
 from pulla.container.files_worker import UPLOAD_LIMIT
 from pulla.container.docker import runtime_mode
@@ -51,7 +52,7 @@ def filesystem_routes(app):
     async def preview(request):
         q = request.query_params
         return JSONResponse(await call(request, 'preview', path=q.get('path'), offset=int(q.get('offset') or 0),
-                                       limit=int(q.get('limit') or 65536), sheet=int(q.get('sheet') or 0)))
+                                       limit=int(q.get('limit') or 65536), **table_options(q)))
 
     async def download(request):
         q = request.query_params

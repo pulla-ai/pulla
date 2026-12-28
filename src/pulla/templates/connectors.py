@@ -39,7 +39,8 @@ def _db_meta(item):
 
 def _names(values, label, *, identifiers=False):
     if not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values):
-        raise ValueError(label + "应为字符串列表")
+        hint = '，例如 ["token"]。这里只填字段名，值在系统凭证表单录入' if identifiers else ""
+        raise ValueError(label + "应为字符串列表" + hint)
     names = list(dict.fromkeys(v.strip() for v in values))
     if identifiers and not all(SLOT_NAME.fullmatch(v) for v in names):
         raise ValueError(label + "中含无效标识")
@@ -186,6 +187,7 @@ class Connectors:
     def __init__(self, templates):
         self.store = templates.store
         self.forge = templates.forge
+        self.work_service = templates.work_service
 
     @staticmethod
     def _system(db, cid):
@@ -244,7 +246,7 @@ class Connectors:
 
     @staticmethod
     def public_tool(item):
-        return {k: item[k] for k in ("name", "title", "description", "kind", "param_schema", "default_output_file", "verified_at", "http_status")}
+        return {k: item[k] for k in ("name", "title", "description", "kind", "param_schema", "default_output_file", "verified_at", "http_status", "ignored_fields", "warning", "clone_from", "changed_fields", "needs_test") if k in item}
 
     def public_system(self, system, actor):
         """Connector metadata shared by the built-in assistant and external MCP clients."""
@@ -422,9 +424,21 @@ class Connectors:
     def save_cap(self, actor, cid, body):
         with self.store.tx() as db:
             system = self._system(db, cid)
+            original = None
+            if body.get("clone_from"):
+                original = self._tool(db, system, body["clone_from"])
+                if not body.get("name") or body.get("move_from"):
+                    raise ValueError("请为副本填写新的能力标识")
+                if not isinstance(body.get("spec", {}), dict):
+                    raise ValueError("spec 应为能力配置对象")
+                body = {**{k: original[k] for k in CAP}, **body, "create_only": True,
+                        "spec": {**original["spec"], **body.get("spec", {})}}
             self._guard_definition(system, {k: body.get(k) for k in CAP if k != "spec"} | {k: v for k, v in (body.get("spec") or {}).items() if k != "credential_headers"}, actor)
             cap = capability(system, body)
-            return self._save(
+            if original and db.execute("SELECT 1 FROM sealed_library WHERE name=?", (cap["name"],)).fetchone():
+                raise Conflict("副本请使用新标识，原能力保持不变")
+            ignored = sorted(set(body["spec"]) - IMPLEMENTATION - {"driver", "kind"})
+            saved = self._save(
                 db,
                 actor,
                 system,
@@ -433,6 +447,13 @@ class Connectors:
                 create_only=body.get("create_only") is True,
                 expected_updated_at=body.get("expected_updated_at"),
             )
+            if original:
+                keys = [k for k in CAP if k != "spec" and cap[k] != original[k]]
+                keys += ["spec." + k for k in sorted(cap["spec"]) if cap["spec"][k] != original["spec"].get(k)]
+                saved.update(clone_from=original["name"], changed_fields=keys, needs_test=True)
+            if ignored:
+                saved.update(ignored_fields=ignored, warning="以下配置未参与实际请求，请核对映射：" + "、".join(ignored))
+            return saved
 
     def _compiled(self, db, cid, name, bindings=None):
         system = self._system(db, cid)
@@ -473,7 +494,14 @@ class Connectors:
             stamp = now() if reusable else ""
             db.execute("UPDATE sealed_library SET verified_at=?, verified_snapshot=?, http_status=? WHERE name=?",
                        (stamp, fingerprint(snapshots) if reusable else "", status, row["name"]))
-        return {"ok": True, "passed": reusable, "verified_at": stamp, "request_preview": requests, **diagnostics, "result": result}
+        bindings = []
+        if reusable and self.work_service and actor:
+            visible = self.work_service.catalogue_page(actor=actor, summary=True, query=tool["name"])
+            bindings = [{"title": t["title"], "step": c["step_label"], "kind": t["kind"]}
+                        for t in visible["templates"] for c in t["capability_sources"]
+                        if c["connector_tool"] == tool["name"]]
+        return {"ok": True, "passed": reusable, "verified_at": stamp, "visible_bindings": bindings,
+                "request_preview": requests, **diagnostics, "result": result}
 
     def batch_save_caps(self, actor, cid, items, *, test_readonly=False):
         """Save multiple capabilities for one connector in a single call, optionally testing no-required-param captures."""
@@ -506,6 +534,7 @@ class Connectors:
                 saved_items.append({"name": pub["name"], "title": pub["title"], "kind": pub["kind"],
                                     "driver": pub.get("driver") or saved.get("driver") or "",
                                     "verified_at": pub.get("verified_at") or "",
+                                    **({k: pub[k] for k in ("warning", "ignored_fields", "clone_from", "changed_fields", "needs_test") if k in pub}),
                                     **({"test": trial} if trial is not None else {})})
             except ValueError as exc:
                 failed_items.append({"name": local_name, "error": str(exc)})

@@ -6,7 +6,7 @@ description: >-
   connecting company systems, or designing work order templates（处理企业正式办单、
   原件留档、跨人交接、查阅企业归档、封装企业连接器或设计工单模板时使用）.
 metadata:
-  pulla_skill_version: "6"
+  pulla_skill_version: "7"
 ---
 
 # Pulla 企业协作与事实坍缩指南
@@ -30,10 +30,14 @@ metadata:
 - 查企业进展用 `pulla_search_orders(scope="enterprise", status="all")`，可按业务号、`kind`、`domain` 和 `tag` 筛选。`can_open=false` 时只可看在办摘要，不能代同事办理。
 - 正式留档、同事交接、周期性核对或受控写入的新业务，用 `pulla_list_templates(query=短关键词)` 查可见模板。目录有 `more` 时用 `next_offset` 翻页；传 `kind` 读取完整要求。
 - 若命中合适模板，用一句话简短告知用户并询问是否按该模板开单办理；若用户希望先自由探索，立即尊重，不反复催促。
+- 先用本单材料回答用户最关心的问题，写清依据、截至时间和缺口。未取得的原件不能证明金额为零。先核对业务号和适用范围，再引用其他工单。缺少业务入口时说明缺什么，优先请用户粘贴或上传材料。
+- 需要接续时用 `pulla_get_order(compact=true)` 查看 `result_summary`、已采纳来源 `result_sources`、当前步骤的 `current.received` 和 `current.unread_sources`。判断之前再看所需原文。用户的目标已满足时，可以保留进度，说明哪些后续步骤尚未办理。
 - 文件交付节点用 `pulla_submit_step` 提交真实、可打开的原件，不交空壳文件，不以口头汇报替代原件。
 - 提交和准备写入时传最近核对的工单 `revision`。若冲突，先用 `pulla_get_order` 比较当前依据，不能只换修订号重试。长单提交默认只返回重点步骤，需要时用 `pulla_get_order` 展开。
 - 读取或写入收到 `receipt` 后，查看 `raw_body` 和原件，结合本单目标判断含义。`pulla_get_order` 的 `steps[].receipts` 可回看。收到回包只代表调用有返回。决定采纳时用 `pulla_submit_step` 提交 `receipt_ids` 和自己的结论，未确认时不要重复写入。
-- 读取原件用 `pulla_get_order(order_id, filename, sha256, offset=0)`。查看 `file.text`，用 `file.next_offset` 继续读取。Excel 用 `sheet` 从 0 选表，读取 `file.sheets` 和 `file.rows`，注意 `truncated`。查历史原件时每页带上同一 `revision`。
+- 同一步的独立查询可用 `pulla_submit_step(order_id, step, revision, reads=[{"handler":"a"},{"handler":"b","proposal":{}}])` 一并读取。对照 `read_results` 核对每个来源，按需补查失败项。相同查询返回内容变化的新回执时先看 `newer_receipt_id` 指向的原文。采用旧值需明确 `confirm_stale_receipt=true`（可选附带 `stale_receipt_note`）。核对后一次提交选中的 `receipt_ids` 及一句可供交接的 `summary`。
+- `protocol_error` 标记 MCP 工具层错误。用 `external_requests` 按请求号查看发出、收到、采纳和人工核实的记录。即使采纳了业务拒绝的回执，`external_adopted_count` 也会增加。业务是否实际生效需看原文或只读核对。接续整理时不要重发外部写入。
+- 读取原件用 `pulla_get_order(order_id, filename, sha256, offset=0)`。预览看 `file.text`，按 `next_offset` 续读。Excel 用 `sheet` 从 0 选表，按 `next_offset` 和 `next_column` 分别翻行和列，用 `find` 搜整张工作表，引用 `row_numbers` 中的原行号。局部预览查不到不能推断全表无记录。查历史原件时每页带同一 `revision`。省略偏移与表格参数可获取原件，读取 `content_text` 或 `content_base64`。
 - 一步有多项能力时用 `handler` 指定。采纳后还要继续办理，用 `keep_open=true`。已采纳的步骤显示 `step_open=true` 时，用 `pulla_submit_step(order_id, step, revision)` 直接完成，不必再传原件或重复执行。本人可在卡片恢复移出的步骤。
 - **凭 `submitted_receipt` 校验免回读**：`files` 含文件名、字节数和 SHA-256，`submitted_receipt.recorded_revision` 是本次原件登记修订；卡片顶层 `revision` 是刷新后的当前修订，两者可能不同。摘要一致无需下载回读，但只证明已收件，不能据此宣称整单归档或写入生效。
 - **按 `delivery_state` 如实汇报进度**：向员工汇报时，必须清楚区分「仅在本地生成」「已在 Pulla 企业归档（附单号与修订）」「已生成待本人确认预览（未写入外部）」「已收到外部系统回执（附回执号）」。
@@ -57,11 +61,12 @@ metadata:
 
 ### 3. 企业记忆与方法复用：读账号技能池、查归档原件、沉管控口径
 - **按需检索与读取本账号技能池**：技能用于沉淀**企业管控口径、核验要点与避坑提醒**（不替代实际交付或本人确认）。查找当前账号已启用的企业或个人技能，直接调用 `pulla_list_skills` 与 `pulla_read_skill`（可选传 `file` 读取配套参考文件），不要依赖客户端自动触发 `prompts/list`。
-- 遇到口径疑问或历史同类异常时，先调用 `pulla_search_archive` 检索当前账号权限内可见的归档原件作为参考，但最终结论必须立足于眼前真实材料。
+- 需要对照历史口径时，可调用 `pulla_search_archive` 检索当前账号权限内可见的归档原件作为参考，但最终结论必须立足于眼前真实材料。
 - 在协作中提炼出通用管控规则或核验要点时，征得用户同意后调用 `pulla_draft_skill` 脱敏保存为个人技能或提交企业技能池审核（严禁含单号、人名、密钥或令牌）。
 
 ### 4. 管理协作（仅当当前凭证拥有管理权限时）
 - **封装企业连接器（`pulla_connector_manage`）**：按真实业务系统建目录（如 ERP、WMS、工单系统、IM），把已跑通的 HTTP 接口、专用 MCP 源（`register_mcp_source`）或 Python 能力脚本封装为带清晰中文说明与强类型自定义入参的能力；需按操作人自身角色鉴权的系统，将对应令牌字段声明为办理人个人凭证；**严禁在工具参数或脚本中传明文凭据**，保存后交由管理员在 Pulla 加密凭证表单录入并在卡片内试跑验证。
+- 复用同系统能力可传 `clone_from`、新的 `name` 和改动项，核对 `ignored_fields` 与映射后的实际请求，重新试跑副本。新模板先用 `create` 取得 `next_save`，补全草稿再保存。
 - 用 `inspect_mcp_source` 按源名检索工具或查看入参。用 `probe` 在测试环境做临时查询，返回内容由你判断。`batch_save` 每次可保存 30 项能力，`test_readonly=true` 可试跑无必填参数的读取能力。兼有模板管理权限时可用 `bind` 把已试跑能力绑定到指定草稿步骤。
 - **设计工单模板（`pulla_template_draft`）**：**严禁把工单设计成传统 Workflow**（不要拆成「拉接口 → 清洗 → 算差异 → 发消息」这类过程步骤）。只围绕「业务意图 + 几个必须交齐的真实文件坍缩点 + 需本人确认的外部写入节点」来设计；少数关键分支（如超额需额外说明）用必交说明文件拉回注意力（未触发时交简短「未触发/不适用」说明）；出现大量细碎分支说明抽象过碎，应合并成单一决策交付物。日常小事与大批量小文件分析直接用自由对话办理，模板只收束真正需要正式归档、跨岗接力或外部写入的结果，避免把同一批无外部写入的小核单拆成几十张零散工单。
 - 如果现有上下文不足以确认「交付哪些文件、哪些写入需要人确认」，**先替 Pulla 用业务语言向用户提问聊清楚（一次聚焦 1~2 个关键问题）**，再落草稿；用 `pulla_template_insights(template_id)` 查看 `draft_diff`，向用户说明与已发布版本的差异。在线预演使用模拟原件和模拟回执，验收后由本人发布。预演不代表外部系统已接通。

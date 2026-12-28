@@ -46,7 +46,7 @@ STREAM_IDLE_SECONDS = int(os.environ.get("PULLA_STREAM_IDLE_SECONDS") or 300)
 _NATIVE_READONLY = frozenset({"Read", "Glob", "Grep", "LS"})
 _PULLA_READONLY = frozenset({
     "ListWorkspace",
-    "ReadWorkspaceFile",
+    "ReadSpreadsheet", "ReadWorkspaceFile", "ReadWorkFile",
     "ReadWork",
     "ListWorkTemplates",
     "ListAvailableActions",
@@ -1126,7 +1126,8 @@ def _consume(message, text_parts: list[str], tool_trace: list[dict], emit, crede
                 state.pop("cli_prefix", None)
                 sdk_error = message.get("error") if isinstance(message, dict) else getattr(message, "error", None)
                 if _CLI_422.match(text) or sdk_error:
-                    state["failure_code"] = classify_failure(text) if not sdk_error else classify_failure(f"{sdk_error} {text}")
+                    raw_err = text if not sdk_error else f"{sdk_error} {text}"
+                    state["failure_code"] = classify_failure(raw_err)
                     continue
                 text = redact(text, credential)
                 update_text(emit, state, text_parts, complete=text)

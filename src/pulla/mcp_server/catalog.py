@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from pulla.tabular import TABLE_FIELDS
+from pulla.work.view import READS_FIELD
 from pulla.mcp_server.ui import uri
 
 S = {"type": "string"}
@@ -119,12 +121,12 @@ TOOLS = {
         ),
         Tool(
             "get_order",
-            "读取工单当前状态（含 delivery_state、回执与归档可见性说明）；传 filename 可同时读取原件，传 revision 可读历史只读快照。",
+            "读取工单。compact=true 返回进度、待办和原件引用。filename 单独读取原件（content_text 或 content_base64），同名需 sha256。带 offset=0 预览 text / rows，按 next_offset 和 next_column 继续，保留 sheet。历史快照传 revision。",
             obj({
                 **ORDER,
                 "filename": desc(S, "可选：读取留档或尚未采纳的回执原件。"),
                 "offset": desc(I, "与 filename 和 sha256 一起使用，首段传 0，之后沿用 file.next_offset 读取 file.text。"),
-                "sheet": desc(I, "Excel 预览工作表序号，从 0 开始，返回 file.sheets 和 file.rows。"),
+                **TABLE_FIELDS,
                 "sha256": desc(S, "可选：同名文件多份时用于精确指定原件。"),
                 "revision": desc(I, "可选：指定历史修订号（只读快照）。"),
                 "compact": desc(B, "可选：true 只返回重点步骤与当前待办。"),
@@ -145,7 +147,7 @@ TOOLS = {
              }, ["order_id", "step", "child_order_id"]), OC),
         Tool(
             "submit_step",
-            "传 proposal 调用读取能力，传 files 交付文件，传 receipt_ids 采纳核对过的回执。回包含义由你判断。已采纳并保持开放的步骤传 step、order_id 和 revision 即可结步。带最新 revision，冲突先复核。submitted_receipt 仅证明收件。",
+            "独立只读查询用 reads 并行，单次查询传 proposal，传 files 交付文件，传 receipt_ids 采纳核对过的回执。回包含义由你判断。已采纳并保持开放的步骤传 step、order_id 和 revision 即可结步。带最新 revision，冲突先复核。submitted_receipt 仅证明收件。",
             obj(
                 {
                     **STEP,
@@ -154,12 +156,13 @@ TOOLS = {
                     "files": desc({"type": "array", "items": FILE}, "交付文件列表（每项 content_text 与 content_base64 二选一）。"),
                     "summary": desc(S, "可选：一句简短摘要；正文与明细必须写在文件里。"),
                     "proposal": desc(O, "调用本步读取能力时传入参数，无参数传 {}。"),
+                    "reads": READS_FIELD,
                     "handler": desc(S, "本步的读取能力名。"),
                     "receipt_ids": desc({"type": "array", "items": S}, "选择本步骤的有效原始回执。"),
                     "keep_open": desc(B, "采纳后保持本步骤开放。"),
                     "confirm_modified_receipt": desc(B, "确认已了解交付文件与原始回执不同。"),
                     "modification_note": desc(S, "修改回执的原因。"),
-                    "confirm_stale_receipt": desc(B, "确认沿用上游资料变更前的历史回执。"),
+                    "confirm_stale_receipt": desc(B, "已核对上游变更或同一查询的新回执，确认沿用历史回执。"),
                     "stale_receipt_note": desc(S, "沿用历史回执的原因。"),
                 },
                 ["order_id", "step"],
@@ -267,10 +270,10 @@ TOOLS = {
                                     "inspect_mcp_source", "probe", "save", "batch_save", "bind"), "默认 list。"),
                     "connector_id": desc(S, "可选：连接器 ID。"),
                     "connector_slug": desc(S, "可选：连接器标识 slug。"),
-                    "connector": desc(O, "创建或更新时传入 slug, name, description, base_url_test/prod, allowed_hosts, credential_fields, personal_credential_fields, common_source 等。更新可传 expected_updated_at 校验版本。"),
-                    "source": desc(O, "登记传 name, title, transport, url/command/args, auth_schema, connector_slug 等，sync=false 只保存配置。inspect_mcp_source 传 name，可选 query、tool_name、readonly_only、offset、limit。"),
+                    "connector": desc(O, "创建或更新时传入 slug, name, description, base_url_test/prod, allowed_hosts, credential_fields, personal_credential_fields, common_source 等。凭证仅声明字段名，例如 [\"token\"]，在网页录入值。更新可传 expected_updated_at 校验版本。"),
+                    "source": desc(O, "可用 http/sse/stdio，示例 {\"name\":\"erp\",\"title\":\"ERP\",\"transport\":\"http\",\"url\":\"https://erp.example/mcp\",\"auth_schema\":[{\"key\":\"token\",\"header\":\"Authorization\",\"prefix\":\"Bearer \"}],\"connector_slug\":\"erp\"}。stdio 传 command/args。sync=false 只保存配置。inspect_mcp_source 传 name，可选 query、tool_name、readonly_only、offset、limit。"),
                     "probe": desc(O, "probe 时填写测试环境请求。mode=http 用 endpoint、method、params 等，mcp 用 service、tool、arguments，python 用 source、payload。"),
-                    "capability": desc(O, "save 传 name, title, description, kind(capture|action), driver, default_output_file, param_schema, spec 等。更新可传 expected_updated_at 校验版本。"),
+                    "capability": desc(O, "save 传 name, title, description, kind(capture|action), driver, default_output_file, param_schema, spec 等。示例 param_schema=[{\"name\":\"order_id\",\"type\":\"string\",\"label\":\"业务单号\"}]，http_declarative 用 spec={\"endpoint\":\"lookup\",\"method\":\"GET\"}，mcp_sealed 用 spec={\"service\":\"erp\",\"capture\":\"lookup\"}。更新可传 expected_updated_at 校验版本。同一系统另存传 clone_from、新 name 和要覆盖的 spec 字段，原能力不变，副本待试跑。"),
                     "capabilities": desc({"type": "array", "items": O}, "batch_save 的能力列表，最多 30 项。"),
                     "test_readonly": desc(B, "批量保存时试跑无必填参数的读取能力。"),
                     "template_id": desc(S, "bind 目标模板 ID，需同时具备模板和连接器管理权限。"),
@@ -388,7 +391,7 @@ def validate(value, schema, field="参数"):
                 raise ValueError(f"请填写 {name}")
         for name, v in value.items():
             if name not in schema["properties"]:
-                raise ValueError("包含未声明的参数")
+                raise ValueError(f"包含未声明的参数：{name}")
             validate(v, schema["properties"][name], name)
     if "items" in schema:
         for v in value:

@@ -1,13 +1,12 @@
 """Adapt the existing work service and scoped ledger; all file and receipt rules live there."""
 
 import base64
-import binascii
 from urllib.parse import urlencode
 
+from pulla.tabular import table_options
 from pulla.work.view import agent_receipts
 from pulla.work.errors import Conflict, Missing
-
-FILE_LIMIT = 64 * 1024 * 1024
+from pulla.work.uploads import FILE_LIMIT, uploads
 
 
 def select(data, keys):
@@ -26,7 +25,7 @@ def catalogue(ctx, args):
     result = []
     for row in page["templates"]:
         if not detailed:
-            result.append(select(row, "kind title domain trigger_hint tags version visibility connector_names connector_unverified sealed_capabilities"))
+            result.append(select(row, "kind title domain trigger_hint tags version visibility connector_names connector_unverified sealed_capabilities capability_sources"))
             continue
         pack = ctx.work.registry.get(row["kind"], version=row["version"])
         item = select(
@@ -88,9 +87,24 @@ def order_card(ctx, view, *, revision=None, receipt=None):
         view,
         "kind order_id intent title subject revision current_revision template_version visibility historical status goal_met "
         "outcome steps closed_steps not_reached_steps next frozen last_cascade unresolved_receipts can_write can_approve "
-        "result_summary parent_chain parent_lit external_write_count external_receipt_count external_unadopted_count external_attempted",
+        "result_summary result_sources external_requests parent_chain parent_lit external_attempt_count external_adopted_count external_write_count external_receipt_count external_unadopted_count external_attempted",
     )
     result["delivery_state"] = delivery_state(view)
+    current = next((s for s in result["steps"] if s["state"] == "todo"), None)
+    if current:
+        result["current"] = {"step": current["id"], "label": current["label"],
+                             "received": [r["receipt_id"] for r in current.get("receipts", [])],
+                             "missing": current.get("missing"), "open": current.get("step_open", False)}
+        if not view.get("frozen") and revision is None and view.get("can_write") is not False:
+            seen = {r["handler"] for r in current.get("receipts", ()) if r["kind"] == "capture"}
+            card = result["current"]
+            card["unread_sources"] = [c["handler"] for c in current.get("capabilities", ())
+                                      if c["kind"] == "capture" and c["handler"] not in seen]
+            card["can_pause"] = True
+            card["can_close_from_here"] = current is not result["steps"][0]
+            card["guidance"] = "可保留当前进度。先核对已有原件，缺资料时再查。后续步骤超出用户目标时可由本人在工单卡收尾。"
+    if view.get("capture_notice"):
+        result["capture_notice"] = view["capture_notice"]
     if result.get("visibility"):
         result["archive_notice"] = ("私密归档：仅办理人和有权查看的总管理员可查阅原件。" if result["visibility"] == "private"
                                     else "企业归档：有模板使用权的成员可查阅原件。") + "如有来源会话，可见人也能查阅全部用户与助手正文。"
@@ -111,7 +125,7 @@ def order_card(ctx, view, *, revision=None, receipt=None):
         preview = view["preview"]
         result["preview"] = {
             **select(preview, "step handler capability_title keep_open prepared target current_snapshot snapshot_metadata "
-                              "prior_executions parameter_sources order_revision"),
+                              "prior_executions parameter_sources previous_values order_revision"),
             "preview_digest": preview["token"],
         }
     if receipt:
@@ -128,6 +142,16 @@ def compact_card(card, *, submitted=None):
                         "skipped": sum(s["state"] == "skipped" for s in steps)}
     card["steps"] = [s for s in steps if s["id"] in (submitted, latest) or s["state"] == "todo"
                      or s.get("waiting_confirm") or s["id"] == (card.get("frozen") or {}).get("step")]
+    if submitted is None:
+        for row in card["steps"]:
+            row.pop("evidence", None)
+            row.pop("executions", None)
+            row["receipts"] = [select(r, "handler connector_tool receipt_id request_id recorded_at http_status "
+                                         "protocol_error adopted kind transport_status files sha256 stale_upstream "
+                                         "newer_receipt_id truncated") for r in row.get("receipts", ())]
+        for key in ("closed_steps", "not_reached_steps"):
+            card[key] = [select(s, "id label state") for s in card.get(key, [])]
+        card["read_with"] = "pulla_get_order(order_id, filename, sha256, offset=0)"
     card["compact"] = True
     return card
 
@@ -167,32 +191,6 @@ def open_order(ctx, a):
     return order_card(ctx, ctx.board.refresh(ctx.actor, kind, view["order_id"]))
 
 
-def uploads(files):
-    result = {}
-    for f in files:
-        name = f["filename"]
-        if (
-            not name.strip()
-            or name in (".", "..")
-            or any(ch in name for ch in ("/", "\\", "\0"))
-            or name in result
-        ):
-            raise ValueError("文件名必须有效且不重复")
-        if ("content_text" in f) == ("content_base64" in f):
-            raise ValueError("请为每个文件选择文本或 Base64 内容")
-        if "content_text" in f:
-            raw = f["content_text"].encode()
-        else:
-            try:
-                raw = base64.b64decode(f["content_base64"], validate=True)
-            except (ValueError, binascii.Error):
-                raise ValueError("文件的 Base64 内容无效") from None
-        if len(raw) > FILE_LIMIT:
-            raise ValueError(f"单份文件最多 {FILE_LIMIT // (1024 * 1024)} MiB")
-        result[name] = raw
-    return result
-
-
 def search_orders(ctx, a):
     scope, status = a.get("scope", "mine"), a.get("status", "active")
     page = ctx.ledger.search(ctx.actor, scope=scope, status="" if status == "all" else status,
@@ -204,11 +202,17 @@ def search_orders(ctx, a):
         item["step"] = next((s for s in row["lamps"] if s["state"] in {"todo", "pending"}), None)
         # Other people's active work is discoverable, but its drafts remain private.
         item["can_open"] = row["role"] == "owner" or row["status"] == "goal_met"
+        item.update(select(row, "external_attempt_count external_receipt_count external_adopted_count last_source_at"))
+        if row.get("result_summary"):
+            item["result_summary"] = row["result_summary"]
         if item["can_open"]:
             item.update(select(row, "outcome result_summary confirmed_by confirmation_mode continues continued_count"))
             item["web_url"] = url + "&" + urlencode({"kind": row["kind"], "order": row["order_id"], "in_progress": "1"})
         result.append(item)
-    return {**page, "items": result, "scope": scope, "status": status, "web_url": url}
+    payload = {**page, "items": result, "scope": scope, "status": status, "web_url": url}
+    if not result and status == "active":
+        payload["hint"] = '当前默认仅搜索在办工单（status="active"）；如需查找已归档工单，请传 status="all" 或调用 pulla_search_archive。'
+    return payload
 
 
 def archive(ctx, a):
@@ -222,7 +226,7 @@ def archive(ctx, a):
             "items": [
                 select(
                     row,
-                    "order_id kind title subject intent owner updated revision status outcome",
+                    "order_id kind title subject intent owner updated revision status outcome result_summary last_source_at",
                 )
                 for row in result["items"]
             ],
@@ -242,27 +246,65 @@ def with_file(ctx, result, args, *, archived=False, paged=False):
     filename = args.get("filename")
     if not filename:
         return result
-    hashes = {
-        f["sha256"]
-        for s in [*result["steps"], *result.get("closed_steps", [])]
-        for f in [*s["files"], *(item for r in s.get("receipts", []) for item in r["files"])]
-        if f["filename"] == filename
-    }
+    candidates: dict[str, dict] = {}
+    for s in [*result["steps"], *result.get("closed_steps", [])]:
+        step_id = s.get("id") or ""
+        step_label = s.get("label") or step_id
+        for f in s.get("files", []):
+            if f.get("filename") == filename and f.get("sha256"):
+                candidates.setdefault(
+                    f["sha256"],
+                    {
+                        "sha256": f["sha256"],
+                        "step": step_id,
+                        "step_label": step_label,
+                        "receipt_id": f.get("receipt_id"),
+                        "revision": f.get("recorded_revision") or s.get("recorded_revision") or result.get("revision"),
+                        "adopted": True,
+                    },
+                )
+        for r in s.get("receipts", []):
+            for f in r.get("files", []):
+                if f.get("filename") == filename and f.get("sha256"):
+                    candidates.setdefault(
+                        f["sha256"],
+                        {
+                            "sha256": f["sha256"],
+                            "step": step_id,
+                            "step_label": step_label,
+                            "receipt_id": r.get("receipt_id"),
+                            "revision": r.get("recorded_revision"),
+                            "adopted": bool(r.get("adopted")),
+                        },
+                    )
+    hashes = set(candidates)
     if args.get("sha256"):
         hashes &= {args["sha256"]}
     if not hashes:
         raise Missing("没有找到这份原件")
     if len(hashes) != 1:
-        raise ValueError("有多份同名原件，请提供文件摘要或在工单网页查看")
-    if paged and ("offset" in args or "sheet" in args):
+        lines = []
+        for sha, info in candidates.items():
+            parts = [f"sha256={sha}（前12位 {sha[:12]}）", f"步骤 {info['step']}（{info['step_label']}）"]
+            if info.get("receipt_id"):
+                parts.append(f"回执 {info['receipt_id']}")
+            if info.get("revision") is not None:
+                parts.append(f"修订 r{info['revision']}")
+            parts.append("已采纳" if info.get("adopted") else "未采纳")
+            lines.append("- " + " · ".join(parts))
+        raise ValueError(
+            f"有多份同名原件「{filename}」，请提供文件摘要 sha256（或在工单网页查看）：\n" + "\n".join(lines)
+        )
+    if paged and ("offset" in args or table_options(args)):
         page = ctx.ledger.artifact_text if archived else ctx.work.read_artifact_text
-        result["file"] = {"filename": filename, "offset": args.get("offset", 0), **page(
+        result["file"] = {"filename": filename, "sha256": next(iter(hashes)), "representation": "preview", "offset": args.get("offset", 0), **page(
             ctx.actor, result["kind"], result["order_id"], hashes.pop(),
-            offset=args.get("offset", 0), revision=args.get("revision"), sheet=args.get("sheet", 0),
+            offset=args.get("offset", 0), revision=args.get("revision"), **table_options(args),
         )}
         return result
     read = ctx.ledger.artifact if archived else ctx.work.get_artifact
-    body = read(ctx.actor, result["kind"], result["order_id"], hashes.pop(),
+    sha = hashes.pop()
+    body = read(ctx.actor, result["kind"], result["order_id"], sha,
                 **({"revision": args.get("revision")} if archived else {}))
     if len(body) > FILE_LIMIT:
         raise ValueError(f"原件超过 {FILE_LIMIT // (1024 * 1024)} MiB，请从工单网页下载")
@@ -270,7 +312,7 @@ def with_file(ctx, result, args, *, archived=False, paged=False):
         content = {"content_text": body.decode("utf-8")}
     except UnicodeDecodeError:
         content = {"content_base64": base64.b64encode(body).decode("ascii")}
-    result["file"] = {"filename": filename, **content}
+    result["file"] = {"filename": filename, "representation": "original", "sha256": sha, "size": len(body), **content}
     return result
 
 
@@ -322,10 +364,10 @@ def handle_order(ctx, name, a):
     ctx.work.writable(actor, kind, oid)
     accepted = {}
     if name == "submit_step":
-        if "proposal" in a:
+        if "proposal" in a or "reads" in a:
             if a.get("files") or a.get("receipt_ids"):
                 raise ValueError("读取步骤只需提供读取参数")
-            accepted = ctx.work.capture(actor, kind, oid, step, a["proposal"], revision=a.get("revision"),
+            accepted = ctx.work.capture(actor, kind, oid, step, a.get("proposal"), reads=a.get("reads"), revision=a.get("revision"),
                                         handler_name=a.get("handler"), keep_open=a.get("keep_open"))
         elif (not any(a.get(k) for k in ("files", "receipt_ids", "keep_open"))
               and any(s["id"] == step and s["step_open"] for s in ctx.work.read(actor, kind, oid)["steps"])):
@@ -404,7 +446,10 @@ def handle_order(ctx, name, a):
         else:
             method = {"skip": ctx.work.skip, "redo": ctx.work.redo, "close": ctx.work.close_step, "restore": ctx.work.restore_step}[op]
             method(actor, kind, oid, a["step"], a.get("reason"), revision=rev)
-    card = order_card(ctx, ctx.board.refresh(actor, kind, oid), receipt=accepted.get("receipt"))
+    read = ctx.work.read if "read_results" in accepted else ctx.board.refresh
+    card = order_card(ctx, read(actor, kind, oid), receipt=accepted.get("receipt"))
+    if "read_results" in accepted:
+        card["read_results"] = accepted["read_results"]
     if accepted.get("submission_status"):
         card["submission_status"] = accepted["submission_status"]
     if accepted.get("submitted_receipt"):

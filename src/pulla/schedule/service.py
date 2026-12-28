@@ -18,6 +18,8 @@ class JobService:
         self.clock = clock or (lambda: datetime.now(UTC))
         self.runner = runner
         self._run_lock = threading.RLock()
+        if not getattr(store, "_startup_recovered", False) and hasattr(store, "recover_interrupted_runs"):
+            store.recover_interrupted_runs()
 
     def _now(self) -> datetime:
         value = self.clock()
@@ -151,6 +153,17 @@ class JobService:
         status = "ok"
         error = None
         text = None
+        pending = self.store.add_run(
+            {
+                "job_id": job["id"],
+                "started_at": started,
+                "finished_at": None,
+                "status": "running",
+                "session_id": session_id,
+                "error": None,
+                "text": None,
+            }
+        )
         try:
             if self.runner is None:
                 raise RuntimeError("还没有接上会话运行器")
@@ -178,16 +191,15 @@ class JobService:
             if getattr(exc, "text", None) is not None:
                 text = exc.text
         finished = self._now().isoformat()
-        record = self.store.add_run(
+        record = self.store.update_run(
+            pending["id"],
             {
-                "job_id": job["id"],
-                "started_at": started,
                 "finished_at": finished,
                 "status": status,
                 "session_id": session_id,
                 "error": error,
                 "text": text,
-            }
+            },
         )
         schedule = parse_schedule(job["schedule"])
         enabled = bool(job.get("enabled", True))

@@ -199,6 +199,10 @@ defineExpose({ load });
     </div>
     <template v-if="!collapsed">
       <input v-model="query" class="search" type="search" :aria-label="t('chat.searchPlaceholder')" :placeholder="t('chat.searchPlaceholder')" @input="onQuery" />
+      <button v-if="query.trim()" type="button" class="btn compact ghost"
+        @click="$router.push({ path: '/ledger', query: { tab: 'mine' }, state: { orderSearch: query.trim() } })">
+        {{ t("work.stage.searchOrders") }}
+      </button>
       <p v-if="error" class="error">{{ error }}</p>
       <p v-else-if="loading" class="muted">{{ t("chat.loading") }}</p>
       <ul class="session-list">
@@ -213,8 +217,9 @@ defineExpose({ load });
           </div>
           <template v-else>
             <button class="session-item" type="button" @click="openHit(item)">
-              <strong><span v-if="item.pinned" class="pin-mark" :title="t('chat.pinnedTitle')">{{ t("chat.pinnedBadge") }}</span>{{ item.title }}</strong>
-              <span v-if="item.work_brief" class="session-business" :title="sessionBusiness(item)">{{ sessionBusiness(item) }}</span>
+              <strong><span v-if="item.pinned" class="pin-mark" :title="t('chat.pinnedTitle')">{{ t("chat.pinnedBadge") }}</span>{{ item.title_locked ? item.title : item.work_brief?.subject || item.title }}</strong>
+              <span v-if="item.relay_pending" class="session-recovery">{{ t("work.stage.resume") }}</span>
+              <span v-if="item.work_brief" class="session-business" :title="sessionBusiness(item)">{{ sessionBusiness(item, !!item.title_locked) }}</span>
               <span v-if="item.match || !item.work_brief" class="muted session-meta">{{ previewOf(item) }}</span>
             </button>
             <div class="session-menu" @keydown.esc="menuId = ''">
@@ -248,6 +253,7 @@ defineExpose({ load });
 </template>
 
 <style scoped>
+.session-item .session-recovery { color: var(--accent); font-weight: 600; font-size: 12px; }
 .session-item .session-business {
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
   white-space: normal; overflow-wrap: anywhere; color: var(--muted); margin-top: 3px; font-size: 12px; line-height: 1.45;

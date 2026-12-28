@@ -17,6 +17,7 @@ from pulla.work.hashing import fingerprint
 from pulla.work.registry import Registry
 from pulla.work.connector_slots import slot_key
 from pulla.work.service import WorkService
+from pulla.work.uploads import uploads as decode_uploads
 
 
 def _format_friction_brief(detail: dict, version: int, record: dict) -> str:
@@ -91,19 +92,19 @@ def run_trial(board, actor, tid, data):
         oid = svc.open(actor, pack.kind, "在线预演", scope, approved_goal=goal)["order_id"]
     else:
         step = data.get("step")
+        uploads = {} if visual else decode_uploads(data.get("files", []))
         if op == "sub-order" and visual:
             child = svc.spawn_sub_order(actor, pack.kind, oid, step)["child"]
             svc.put(actor, child["kind"], child["order_id"], "sample", uploads={
                 "sub_order_preview.txt": "仅模拟子单归档与父单联动；未运行真实子模板，也未执行外部操作。".encode()})
         elif op == "deliver":
-            uploads = {name: "工单模板预演示例".encode() for name in sample_names(pack.slot(step).expected_files, step)} if visual else {}
+            uploads = {name: "工单模板预演示例".encode() for name in sample_names(pack.slot(step).expected_files, step)} if visual else uploads
             svc.put(actor, pack.kind, oid, step, data=data.get("data"), uploads=uploads)
         elif op == "capture":
             svc.capture(actor, pack.kind, oid, step, data.get("proposal"),
-                        handler_name=data.get("handler"), keep_open=data.get("keep_open"))
+                        handler_name=data.get("handler"), reads=data.get("reads"), keep_open=data.get("keep_open"))
         elif op == "complete":
             ids = data.get("receipt_ids")
-            uploads = {}
             if visual and ids and data.get("simulate_supplements") is True:
                 row = next((s for s in svc.read(actor, pack.kind, oid)["steps"] if s["id"] == step), None)
                 if not row:
@@ -400,7 +401,7 @@ def builder_routes(board):
             files.append((upload.filename, raw))
         items = await run_in_threadpool(import_files, templates, actor, tid, files)
         if not items:
-            raise ValueError("没有可读取的文本或脚本材料")
+            raise ValueError("没有可读取的参考材料（支持 txt、md、csv、tsv、json、yaml、xlsx、常见脚本及 zip 压缩包）")
         return JSONResponse({"materials": items})
 
     async def duplicate(request):

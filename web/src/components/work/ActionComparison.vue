@@ -1,21 +1,42 @@
 <script setup lang="ts">
 import EvidenceTime from "./EvidenceTime.vue";
+import StructuredValuePreview from "./StructuredValuePreview.vue";
 import { computed } from "vue";
 import { t } from "../../i18n";
 import { actionPreviewRows, type Order } from "../../workApi";
+import { extractPreparedPayload, inspectStructuredValue } from "../../utils/structuredPreview";
 
 const props = defineProps<{ preview: NonNullable<Order["preview"]> }>();
 const proposed = computed(() => actionPreviewRows(props.preview.prepared, props.preview.parameter_sources));
+const payload = computed(() => extractPreparedPayload(props.preview.prepared as Record<string, any> | undefined));
+const agentSummary = computed(() => {
+  const prepared = props.preview.prepared as Record<string, any> | undefined;
+  const text = typeof prepared?.summary === "string" ? prepared.summary.trim() : "";
+  if (!text) return "";
+  if (proposed.value.length === 1 && !proposed.value[0].name && proposed.value[0].value.trim() === text) {
+    return "";
+  }
+  return text;
+});
+
+function rowRaw(name?: string): unknown {
+  return name ? payload.value[name] : undefined;
+}
+
+function isStructured(value: unknown): boolean {
+  return inspectStructuredValue(value).kind !== "scalar";
+}
+
 const snapshot = computed(() => {
-  const rows: { label: string; value: string; detail: boolean }[] = [];
+  const rows: { label: string; raw: unknown; scalar: string; detail: boolean }[] = [];
   function add(label: string, value: unknown, depth: number) {
     if (value === undefined) return;
     if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length && depth === 0) {
       for (const [key, nested] of Object.entries(value)) add(label + "." + key, nested, depth + 1);
       return;
     }
-    const detail = typeof value === "object";
-    rows.push({ label, value: detail ? JSON.stringify(value, null, 2) : String(value), detail });
+    const detail = isStructured(value);
+    rows.push({ label, raw: value, scalar: detail ? "" : String(value), detail });
   }
   for (const [key, value] of Object.entries(props.preview.current_snapshot || {})) add(key, value, 0);
   return rows;
@@ -38,12 +59,22 @@ const snapshot = computed(() => {
       <dl v-else>
         <template v-for="r in snapshot" :key="r.label">
           <dt>{{ r.label }}</dt>
-          <dd><details v-if="r.detail"><summary>{{ t("work.compare.viewContent") }}</summary><pre>{{ r.value }}</pre></details><template v-else>{{ r.value }}</template></dd>
+          <dd>
+            <details v-if="r.detail">
+              <summary>{{ t("work.compare.viewContent") }}</summary>
+              <StructuredValuePreview :value="r.raw" />
+            </details>
+            <template v-else>{{ r.scalar }}</template>
+          </dd>
         </template>
       </dl>
     </section>
     <section>
       <strong>{{ t("work.compare.afterTitle") }}</strong>
+      <div v-if="agentSummary" class="agent-summary">
+        <span class="agent-summary-label">{{ t("work.compare.agentSummary") }}</span>
+        <p>{{ agentSummary }}</p>
+      </div>
       <dl>
         <template v-for="r in proposed" :key="r.name || r.label">
           <dt class="param-head">
@@ -55,9 +86,24 @@ const snapshot = computed(() => {
             >{{ r.sourceLabel }}</span>
           </dt>
           <dd>
-            <span class="param-val">{{ r.value }}</span>
-            <span v-if="r.unit" class="param-unit">{{ r.unit }}</span>
-            <details v-if="r.content !== undefined"><summary>{{ t("work.compare.viewFileContent") }}</summary><pre>{{ r.content }}</pre></details>
+            <span v-if="r.name && preview.previous_values?.[r.name] !== undefined" class="hint">
+              {{ t("work.compare.previous") }} {{ preview.previous_values[r.name] }} →
+            </span>
+            <template v-if="r.content !== undefined">
+              <span class="param-val">{{ r.value }}</span>
+              <span v-if="r.unit" class="param-unit">{{ r.unit }}</span>
+              <details>
+                <summary>{{ t("work.compare.viewFileContent") }}</summary>
+                <StructuredValuePreview :value="r.content" />
+              </details>
+            </template>
+            <template v-else-if="r.name && isStructured(rowRaw(r.name))">
+              <StructuredValuePreview :value="rowRaw(r.name)" />
+            </template>
+            <template v-else>
+              <span class="param-val">{{ r.value }}</span>
+              <span v-if="r.unit" class="param-unit">{{ r.unit }}</span>
+            </template>
           </dd>
         </template>
       </dl>
@@ -68,8 +114,11 @@ const snapshot = computed(() => {
 <style scoped>
 .action-target { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
 .rev-badge { font-size: 11px; line-height: 1.3; padding: 1px 6px; border-radius: 999px; background: rgba(120, 113, 108, 0.12); color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 12px; }
+.compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; }
 .compare section { background: var(--paper); border: 1px solid var(--line); padding: 12px; border-radius: 8px; min-width: 0; }
+.agent-summary { margin: 8px 0; padding: 8px 10px; border-radius: 6px; border-left: 3px solid var(--brand, #b67c34); background: rgba(182, 124, 52, 0.08); }
+.agent-summary-label { display: block; font-size: 11px; font-weight: 600; color: #8c5319; margin-bottom: 2px; }
+.agent-summary p { margin: 0; font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 dl { margin: 6px 0; }
 dt { color: var(--muted); font-size: 12px; }
 .param-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }

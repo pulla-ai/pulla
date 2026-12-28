@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -127,6 +128,7 @@ _TOOL_ACTIONS = {
 _WORK_REFRESH_TOOLS = frozenset({
     "OpenWork",
     "PutWorkSlot",
+    "CompleteWorkStep",
     "PrepareWorkAction",
     "ConfirmWorkEvidence",
     "SkipWorkStep",
@@ -188,26 +190,50 @@ def _extract_produced_files(name: str, arguments: dict | None = None) -> list[st
     return found
 
 
+_SCAN_IGNORED_DIRS = frozenset({
+    ".pulla",
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+})
+_WORKSPACE_SCAN_COOLDOWN_SECONDS = 3.0
+_USAGE_PERSIST_INTERVAL_SECONDS = 5.0
+_USAGE_PERSIST_RATIO_DELTA = 0.02
+
+
 def _scan_recent_workspace_files(workspace_root: Path, since_ts: float, *, limit: int = 8) -> list[str]:
     found: list[tuple[float, str]] = []
     try:
         checked = 0
-        for item in workspace_root.rglob("*"):
-            checked += 1
+        for root, dirs, filenames in os.walk(workspace_root, followlinks=False):
+            dirs[:] = [
+                d for d in dirs
+                if not d.startswith(".") and d not in _SCAN_IGNORED_DIRS
+            ]
+            for name in filenames:
+                checked += 1
+                if checked > 240:
+                    break
+                if name.startswith("."):
+                    continue
+                item = Path(root) / name
+                if item.is_symlink():
+                    continue
+                try:
+                    mtime = item.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime >= since_ts - 0.5:
+                    fn = _clean_filename(name)
+                    if fn:
+                        found.append((mtime, fn))
             if checked > 240:
                 break
-            if any(part.startswith(".") for part in item.relative_to(workspace_root).parts):
-                continue
-            if item.is_symlink() or not item.is_file():
-                continue
-            try:
-                mtime = item.stat().st_mtime
-            except OSError:
-                continue
-            if mtime >= since_ts - 0.5:
-                fn = _clean_filename(item.name)
-                if fn:
-                    found.append((mtime, fn))
     except OSError:
         return []
     found.sort(key=lambda pair: pair[0])
@@ -349,6 +375,7 @@ class SessionService:
         if not bindings:
             return items
         briefs = self.work.session_briefs(actor, bindings)
+        pending = self.store.unfinished_relays(actor)
         if query:
             seen = {s["id"] for s in items}
             for s in candidates:
@@ -362,6 +389,9 @@ class SessionService:
             brief = briefs.get((item.get("work_kind"), item.get("work_id")))
             if brief:
                 item["work_brief"] = brief
+                if (brief["status"] == "in_progress" and not item.get("active_turn_id")
+                        and (item["id"], brief["id"], brief["revision"]) in pending):
+                    item["relay_pending"] = True
         return items
 
     def builder_session(self, actor: str, template_id: str) -> str:
@@ -953,6 +983,51 @@ class SessionService:
         suspended = threading.Event()
         scope = ExecutionScope(lambda: self._running.get(session_id) != turn_id or turn_id in self._stops, timeout=3600)
         scope_token = CURRENT.set(scope)
+        workspace = None
+        turn_model_name = ""
+        turn_model_preset = str(item.get("model_preset") or "")
+        cached_usage = dict(load_usage(item.get("usage")))
+        last_usage_persist_mono = 0.0
+        last_persisted_ratio = float(cached_usage.get("ratio") or 0.0)
+        usage_dirty = False
+        last_workspace_scan_mono = 0.0
+        bash_ran_since_scan = False
+
+        def _push_produced_files(names: list[str]) -> None:
+            if not names:
+                return
+            cur = list(progress_state["produced_files"])
+            for fn in names:
+                if fn in cur:
+                    cur.remove(fn)
+                cur.append(fn)
+            progress_state["produced_files"] = cur[-8:]
+
+        def _scan_workspace_if_due(*, force: bool = False) -> None:
+            nonlocal last_workspace_scan_mono, bash_ran_since_scan
+            if workspace is None:
+                bash_ran_since_scan = False
+                return
+            now_mono = time.monotonic()
+            if not force and last_workspace_scan_mono and (now_mono - last_workspace_scan_mono) < _WORKSPACE_SCAN_COOLDOWN_SECONDS:
+                bash_ran_since_scan = True
+                return
+            last_workspace_scan_mono = now_mono
+            bash_ran_since_scan = False
+            _push_produced_files(_scan_recent_workspace_files(workspace.root, turn_started_wall))
+
+        def _flush_cached_usage() -> None:
+            nonlocal usage_dirty, last_usage_persist_mono, last_persisted_ratio
+            if not usage_dirty:
+                return
+            try:
+                self.store.set_usage(actor, session_id, dict(cached_usage))
+                usage_dirty = False
+                last_usage_persist_mono = time.monotonic()
+                last_persisted_ratio = float(cached_usage.get("ratio") or 0.0)
+            except Exception:
+                LOGGER.debug("cached usage flush skipped for session %s", session_id, exc_info=True)
+
         with self._lock:
             if self._running.get(session_id) == turn_id:
                 self._execution_scopes[session_id] = scope
@@ -1042,17 +1117,6 @@ class SessionService:
             explicit_requests: set[str] = set()
 
             turn_model_name = (turn_cred.model or "").strip() if turn_cred else ""
-            turn_model_preset = str(item.get("model_preset") or "")
-
-            def _push_produced_files(names: list[str]) -> None:
-                if not names:
-                    return
-                cur = list(progress_state["produced_files"])
-                for fn in names:
-                    if fn in cur:
-                        cur.remove(fn)
-                    cur.append(fn)
-                progress_state["produced_files"] = cur[-8:]
 
             def _sync_progress_external() -> None:
                 if not self.work:
@@ -1096,13 +1160,30 @@ class SessionService:
                     with self._lock:
                         explicit_requests.add(payload["data"]["request_id"])
                 if event.type == "context":
+                    nonlocal last_usage_persist_mono, last_persisted_ratio, usage_dirty
                     ctx = self.record_context(
                         actor,
                         session_id,
                         event.data,
                         model_name=turn_model_name,
                         model_preset=turn_model_preset,
+                        cached_current=cached_usage,
+                        persist=False,
                     )
+                    now_mono = time.monotonic()
+                    cur_ratio = float(ctx.get("ratio") or 0.0)
+                    should_persist = (
+                        last_usage_persist_mono == 0.0
+                        or (now_mono - last_usage_persist_mono) >= _USAGE_PERSIST_INTERVAL_SECONDS
+                        or abs(cur_ratio - last_persisted_ratio) >= _USAGE_PERSIST_RATIO_DELTA
+                    )
+                    if should_persist:
+                        self.store.set_usage(actor, session_id, dict(cached_usage))
+                        last_usage_persist_mono = now_mono
+                        last_persisted_ratio = cur_ratio
+                        usage_dirty = False
+                    else:
+                        usage_dirty = True
                     payload["data"] = {**payload["data"], **ctx}
                 events.emit(payload["type"], payload["data"])
                 if event.type == "status":
@@ -1129,9 +1210,9 @@ class SessionService:
                     else:
                         if edata.get("ok") is not False:
                             extracted = _extract_produced_files(name, edata.get("arguments"))
-                            if short_name == "Bash":
-                                extracted.extend(_scan_recent_workspace_files(workspace.root, turn_started_wall))
                             _push_produced_files(extracted)
+                            if short_name == "Bash":
+                                _scan_workspace_if_due()
                             if short_name in _WORK_REFRESH_TOOLS:
                                 _sync_progress_external()
                         _emit_progress()
@@ -1299,6 +1380,10 @@ class SessionService:
             }
             self.store.append_event(turn_id, "error", {"message": result["text"], "code": result.get("error_code", "internal")})
         finally:
+            if bash_ran_since_scan:
+                _scan_workspace_if_due(force=True)
+                with self._lock:
+                    self._turn_progress[turn_id] = dict(progress_state)
             scope.cancel()
             CURRENT.reset(scope_token)
             with self._lock:
@@ -1310,9 +1395,11 @@ class SessionService:
 
         was_stopped = self._running.get(session_id) != turn_id or turn_id in self._stops
         if was_stopped:
+            if usage_dirty:
+                _flush_cached_usage()
             try:
-                self.store.record_tool_metrics(actor, session_id, turn_id, result.get("tool_trace") or [],
-                                               timing=timing.snapshot(result, "stopped"))
+                snap = timing.snapshot(result, "stopped")
+                self.store.record_tool_metrics(actor, session_id, turn_id, result.get("tool_trace") or [], timing=snap)
             except Exception:
                 LOGGER.info("stop metrics not recorded", exc_info=True)
             return {"status": "stopped", "text": "", "tool_trace": []}
@@ -1353,15 +1440,31 @@ class SessionService:
                 break
         try:
             self.store.maybe_autotitle(actor, session_id, user_text, result.get("text") or "")
-            self.store.record_tool_metrics(actor, session_id, turn_id, result.get("tool_trace") or [],
-                                           timing=timing.snapshot(result, status))
+            snap = timing.snapshot(result, status)
+            self.store.record_tool_metrics(actor, session_id, turn_id, result.get("tool_trace") or [], timing=snap)
+            if snap.get("tool_count", 0) >= 10:
+                LOGGER.info(
+                    "turn timing session=%s turn=%s status=%s elapsed_ms=%s tools=%s tool_total_ms=%s model_api_ms=%s first10_ms=%s last10_ms=%s",
+                    session_id,
+                    turn_id,
+                    status,
+                    snap.get("elapsed_ms"),
+                    snap.get("tool_count"),
+                    snap.get("tool_total_ms"),
+                    snap.get("model_api_ms"),
+                    snap.get("first_10_avg_ms"),
+                    snap.get("last_10_avg_ms"),
+                )
         except Exception:
             LOGGER.warning("turn metadata not recorded session=%s turn=%s", session_id, turn_id, exc_info=True)
         if result.get("usage"):
             try:
                 self.record_usage(actor, session_id, result["usage"], model_name=turn_model_name)
+                usage_dirty = False
             except Exception:
                 LOGGER.info("usage not recorded", exc_info=True)
+        elif usage_dirty:
+            _flush_cached_usage()
         return {
             "text": result.get("text") or "",
             "tool_trace": result.get("tool_trace") or [],
@@ -1765,8 +1868,12 @@ class SessionService:
         *,
         model_name: str = "",
         model_preset: str = "",
+        cached_current: dict | None = None,
+        persist: bool = True,
     ) -> dict:
-        current = dict(load_usage(self.store.get(actor, session_id, message_limit=0).get("usage")))
+        current = cached_current if cached_current is not None else dict(
+            load_usage(self.store.get(actor, session_id, message_limit=0).get("usage"))
+        )
         limit, verified = self._resolve_context_limit(
             usage.get("context_limit"),
             current,
@@ -1790,7 +1897,8 @@ class SessionService:
             current["turn_output_tokens"] = int(usage.get("turn_output_tokens") or 0)
         if "turn_cache_tokens" in usage:
             current["turn_cache_tokens"] = int(usage.get("turn_cache_tokens") or 0)
-        self.store.set_usage(actor, session_id, current)
+        if persist:
+            self.store.set_usage(actor, session_id, current)
         return {
             "context_tokens": ctx_tokens,
             "context_source": "model_request",

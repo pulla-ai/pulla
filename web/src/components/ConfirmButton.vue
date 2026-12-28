@@ -24,6 +24,7 @@ const props = withDefaults(
 const emit = defineEmits<{ confirm: [] }>();
 
 const open = ref(false);
+const host = ref<HTMLElement | string>("body");
 const trigger = ref<HTMLButtonElement | null>(null);
 const popover = ref<HTMLElement | null>(null);
 const pos = ref<{ top: number; left: number; placement: "top" | "bottom" }>({
@@ -50,6 +51,7 @@ function position() {
 }
 
 function close() {
+  if (open.value && popover.value?.contains(document.activeElement)) trigger.value?.focus({ preventScroll: true });
   open.value = false;
   window.removeEventListener("mousedown", onOutside);
   window.removeEventListener("keydown", onKey);
@@ -73,9 +75,13 @@ async function toggle() {
     close();
     return;
   }
+  // Modal dialogs put the rest of the document in the inert layer.
+  host.value = trigger.value?.closest("dialog[open]") as HTMLElement || "body";
   open.value = true;
   await nextTick();
   position();
+  await nextTick();
+  popover.value?.querySelector("button")?.focus({ preventScroll: true });
   window.addEventListener("mousedown", onOutside);
   window.addEventListener("keydown", onKey);
   window.addEventListener("scroll", close, true);
@@ -102,12 +108,14 @@ onBeforeUnmount(close);
   >
     <slot>{{ label || t("confirm.delete") }}</slot>
   </button>
-  <Teleport to="body">
+  <Teleport :to="host">
     <div
       v-if="open"
       ref="popover"
       class="confirm-pop"
       role="alertdialog"
+      :aria-label="message"
+      @keydown.esc.stop.prevent="close"
       aria-modal="false"
       :style="{ top: pos.top + 'px', left: pos.left + 'px' }"
       @click.stop

@@ -568,7 +568,10 @@ class SealedHandler:
 
     def _output(self):
         expected = self.spec.get("output_files") or ([self.spec["output_file"]] if self.spec.get("output_file") else [])
-        return _OUTPUT.get() or ("output", expected)
+        step, files = _OUTPUT.get() or ("output", expected)
+        if len(files) > 1 and self.spec.get("output_file") in files:
+            files = [self.spec["output_file"]]
+        return step, files
 
     def check_environment(self, *, actor=None):
         values = self.shared_credentials() if actor is None else self.credentials(actor=actor)
@@ -966,6 +969,8 @@ class SealedHandler:
             service_name = (
                 spec.get("test_service", spec["service"]) if self.environment == "test" else spec["service"]
             )
+            if self.diagnostics is not None:
+                self.diagnostics["mapping_input"] = _redact(payload, credentials)
             if phase != "reconcile" and "mcp_arg_map" in spec:
                 optional = {f["name"] for f in spec.get("param_schema", []) if not f["required"]}
                 payload = _render_json(spec["mcp_arg_map"], payload, credentials, payload.get("request"), optional)
@@ -1108,7 +1113,8 @@ class SealedHandler:
             if method != "GET" and isinstance(body, dict):
                 sent.update(body)
             expected = ["request"] if phase == "reconcile" else sorted(f["name"] for f in self.spec.get("param_schema", []))
-            self.diagnostics.update(expected_schema_keys=expected, actual_sent_keys=sorted(sent), phase=phase)
+            self.diagnostics.update(expected_schema_keys=expected, actual_sent_keys=sorted(sent), phase=phase,
+                                    mapping_input=_redact(payload_data, credentials))
         req_tag = f"，request_id={request_id}" if request_id else ""
         started = time.monotonic()
         try:

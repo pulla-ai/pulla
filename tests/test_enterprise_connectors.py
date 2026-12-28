@@ -750,7 +750,9 @@ def test_multi_source_board_edits_keep_route_membership_and_exact_capabilities(e
     assert [r["steps"] for r in renamed["draft"]["body"]["routes"]] == [["first"], ["lookup"]]
     bad = run("UpdateBoardMeta", meta={"select": [{"when": {"x": 1}, "outcome": "b"}]})
     message = next(item["message"] for item in bad["issues"] if item["code"] == "select")
-    assert '{"when": {"开单字段名": "值"}, "route": "路线ID"}' in message
+    assert '{"when": {"equals": ["开单字段名", "值"]}, "route": "路线ID"}' in message
+    invalid = run("UpdateBoardMeta", meta={"select": [{"when": {"开通范围": "完整上线"}, "route": "a"}]})
+    assert not invalid["ready"] and any("开通范围" in i["message"] for i in invalid["issues"])
     run("UpdateBoardMeta", meta={"select": []})
     names = ["erp.query_receipt", "crm.query_receipt"]
     for name in names:

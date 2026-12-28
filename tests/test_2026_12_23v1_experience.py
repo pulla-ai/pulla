@@ -458,6 +458,10 @@ def test_scope_binding_overridable_by_default_and_locked_protection(tmp_path):
     )
     assert prev_edited["prepared"]["after"]["name"] == "昆山童悦婴童用品有限公司（总部）"
     assert prev_edited["parameter_sources"]["name"]["overrode_scope"] == "悦婴"
+    assert prev_edited["previous_values"] == {"name": "昆山童悦婴童用品有限公司"}
+    restored = svc.read(actor, "srm_supplier_reg", oid)["preview"]
+    assert restored["previous_values"] == prev_edited["previous_values"]
+    assert restored["token"] == prev_edited["token"] and "_previous_values" not in restored["prepared"]
 
     # 4. Locked scope field (`locked_code`) and `const` field (`channel`) reject overrides & name the exact field!
     with pytest.raises(ValueError, match="locked_code"):

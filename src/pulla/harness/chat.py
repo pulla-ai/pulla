@@ -10,6 +10,7 @@ from __future__ import annotations
 
 
 from pulla.execution import ToolFailure
+from pulla.tabular import TABLE_FIELDS, workbook_page
 from pulla.browser.net import NET_TOOL_NAMES, NET_TOOLS, default_web
 from pulla.browser.runtime import BROWSER_TOOLS, BrowserNotReady, UnavailableBrowser, bind_browser
 from pulla.harness.session import Session, SessionProfile, ToolDenied
@@ -39,6 +40,12 @@ CHAT_TOOL_SPECS = (
         "name": "ListWorkspace",
         "description": "列出本会话工作目录里的文件和文件夹。",
         "input_schema": {"type": "object", "properties": {"subdir": {"type": "string"}}, "additionalProperties": False},
+    },
+    {
+        "name": "ReadSpreadsheet",
+        "description": "只读查询本会话的 Excel 文件。先传相对路径，按 sheet 选表，find 跨列查整张表，行列偏移从 0 开始。公式仅读取缓存值。",
+        "input_schema": {"type": "object", "properties": {"path": {"type": "string"},
+                         "offset": {"type": "integer"}, **TABLE_FIELDS}, "required": ["path"]},
     },
     {
         "name": "ReadWorkspaceFile",
@@ -212,6 +219,11 @@ class ChatHandler:
         try:
             if name == "ListWorkspace":
                 return {"items": self.workspace.list(arguments.get("subdir") or "")}
+            if name == "ReadSpreadsheet":
+                path = self.workspace.resolve(arguments["path"])
+                if path.suffix.lower() != ".xlsx" or not path.is_file():
+                    raise WorkspaceError("请提供本会话中的 .xlsx 文件")
+                return {"path": arguments["path"], **workbook_page(path, arguments)}
             if name == "ReadWorkspaceFile":
                 return self.workspace.read(arguments["path"])
             if name == "WriteWorkspaceFile":

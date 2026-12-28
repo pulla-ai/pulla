@@ -64,7 +64,7 @@ const root = ref<HTMLElement>();
 const scope = ref<TabScope>(saved?.tab ?? initialTab());
 const kind = ref(saved?.kind ?? "");
 const domain = ref(saved?.domain ?? "");
-const q = ref(saved?.q ?? "");
+const q = ref(saved?.q ?? String(history.state?.orderSearch || ""));
 const status = ref(saved?.status ?? "");
 const tplDomain = ref(saved?.tplDomain ?? "");
 const tplQuery = ref(saved?.tplQuery ?? "");
@@ -908,7 +908,11 @@ function closeDetail() {
           <div class="toolbar" v-if="r.tags?.length"><span v-for="tagItem in r.tags" :key="tagItem" class="pill">{{ tagItem }}</span></div>
 
           <OutcomeNotes :outcome="r.outcome" />
-          <p v-if="r.result_summary" class="result-summary" :title="r.result_summary"><b>{{ t("ledger.submittedSummary") }}</b> · {{ r.result_summary }}</p>
+          <p v-if="r.result_summary" class="result-summary" :title="r.result_summary"><b>{{ t(r.status === "goal_met" ? "ledger.submittedSummary" : "work.stage.open") }}</b> · {{ r.result_summary }}</p>
+          <p v-if="r.external_attempt_count || r.last_source_at" class="muted stage-source">
+            <span v-if="r.external_attempt_count">{{ t("work.stage.counts", { sent: r.external_attempt_count, received: r.external_receipt_count || 0, used: r.external_adopted_count || 0 }) }}</span>
+            <span v-if="r.last_source_at">{{ t("work.stage.asOf") }} · {{ formatTime(r.last_source_at) }}</span>
+          </p>
           <div v-if="r.continues_summary || r.continued_count" class="lineage-row">
             <span v-if="r.continues_summary" class="lineage-chip" :title="r.continues_summary">{{ t("ledger.continuesFrom", { summary: r.continues_summary }) }}</span>
             <span v-if="r.continued_count" class="lineage-chip">{{ t("ledger.continuedCount", { count: r.continued_count }) }}</span>
@@ -1357,6 +1361,7 @@ function closeDetail() {
 </template>
 
 <style scoped>
+.stage-source { display:flex; flex-wrap:wrap; gap:6px 14px; margin:0; font-size:12px; }
 .handoff { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--line); font-size: 13px; }
 .handoff p { flex-basis: 100%; margin: 0; }
 .handoff input { width: min(100%, 240px); }

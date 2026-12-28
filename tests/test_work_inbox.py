@@ -98,18 +98,54 @@ def test_suggestions_revision_guard_and_no_writeback(tmp_path, backend):
     assert item["revision"] == done["revision"] and "未执行后续写回" in str(item)
 
 
+def test_open_starts_relay_without_client_ack(tmp_path, backend, monkeypatch):
+    app, _, alice, _, _ = _setup(tmp_path)
+    sessions = app.state.harness.sessions
+    sid = _session(alice)
+    card = _draft(sessions.workbench, sid, 1)
+    calls = []
+
+    class Assistant:
+        name = "local"
+
+        def run(self, request, controller):
+            calls.append(1)
+            return {"text": "接续", "runtime": "local"}
+
+    monkeypatch.setattr(sessions, "_runtime", lambda credential: Assistant())
+    body = {"session_id": sid, "card_id": card["id"], "relay": "继续"}
+    first = _ok(alice.post("/api/work/open", json=body))
+    second = _ok(alice.post("/api/work/open", json=body))
+    assert second["order_id"] == first["order_id"]
+    assert sessions.start_relay("alice", sid, first["relay_id"])["turn_id"] == first["relay_turn_id"]
+    for _ in range(100):
+        if sessions.store.recent_timings():
+            break
+        time.sleep(.04)
+    assert calls == [1]
+
+
 def test_redo_relay_only_once_after_missing_ack(tmp_path, backend, monkeypatch):
     app, _, alice, _, _ = _setup(tmp_path)
     sessions = app.state.harness.sessions
     sid = _session(alice)
     root, view = _open(alice, sid, "交付原件", ticket_id="INC-124")
-    view = app.state.work.put("alice", view["kind"], view["order_id"], "evidence", uploads={"evidence.log": b"log"})
+    kind = view["kind"]
+    view = app.state.work.put("alice", kind, view["order_id"], "evidence", uploads={"evidence.log": b"log"})
     reason = "退回补签收照片"
     body = {"session_id": sid, "reason": reason, "revision": view["revision"], "relay": reason}
-    redone = _ok(alice.post(root + "/steps/evidence/redo", json=body))
+    # Simulate the server failing to spawn after the operation has committed.
+    with monkeypatch.context() as patch:
+        def unavailable(*args):
+            raise RuntimeError("worker offline")
+        patch.setattr(sessions, "start_relay", unavailable)
+        redone = _ok(alice.post(root + "/steps/evidence/redo", json=body))
+    assert redone["relay_pending"]
     assert alice.post(root + "/steps/evidence/redo", json=body).status_code == 409
     pending = sessions.get("alice", sid)["work_relay"]
     assert pending["status"] == "pending" and pending["instruction"] == reason
+    assert next(s for s in sessions.list("alice") if s["id"] == sid)["relay_pending"]
+    assert _ok(alice.get("/api/work/templates?summary=1&recent=1&limit=1"))["templates"][0]["kind"] == kind
     context = work_context_block(redone, [])
     assert reason in context and "evidence.log" in context
     calls, release = [], threading.Event()

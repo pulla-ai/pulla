@@ -8,6 +8,15 @@ from pulla.work.pack import BusinessPack
 from pulla.work.parameters import is_locked_binding, proposal_fields
 
 
+READS_FIELD = {
+    "type": "array", "minItems": 1, "maxItems": 12,
+    "description": "同一步的独立查询并行读取，每项指定读取 handler 和可选 proposal。按请求顺序返回 read_results，失败项可单独重查。",
+    "items": {"type": "object", "required": ["handler"], "properties": {
+        "handler": {"type": "string"}, "proposal": {"type": "object"},
+    }},
+}
+
+
 def agent_receipts(view, *, read_with="ReadWorkFile(sha256, offset) / RestoreWorkFile(sha256)"):
     """Inline each receipt once, newest first. Keep large originals addressable by digest."""
     remaining = 72 * 1024
@@ -18,7 +27,7 @@ def agent_receipts(view, *, read_with="ReadWorkFile(sha256, offset) / RestoreWor
         if "raw_body" not in receipt:
             return receipt
         size = len(json.dumps(receipt["raw_body"], ensure_ascii=False).encode())
-        if size <= remaining:
+        if size <= remaining and not receipt.get("newer_receipt_id"):
             remaining -= size
             return receipt
         meta = {k: v for k, v in receipt.items() if k != "raw_body"}
@@ -32,7 +41,7 @@ def agent_receipts(view, *, read_with="ReadWorkFile(sha256, offset) / RestoreWor
         if key not in view:
             continue
         out[key] = []
-        for row in view[key]:
+        for row in reversed(view[key]):
             if row.get("receipts"):
                 originals = []
                 for receipt in reversed(row["receipts"]):
@@ -44,6 +53,7 @@ def agent_receipts(view, *, read_with="ReadWorkFile(sha256, offset) / RestoreWor
                 if row.get("receipt_ids"):
                     row.pop("evidence", None)  # Already available in adopted receipts.
             out[key].append(row)
+        out[key].reverse()
     return out
 
 
@@ -248,9 +258,37 @@ def _last_unapplied_action(doc: dict, step: str) -> dict | None:
     return None
 
 
+def _is_valid_read_comparison(receipt: dict) -> bool:
+    if receipt.get("transport_status") != "received":
+        return False
+    if receipt.get("protocol_error") or receipt.get("truncated"):
+        return False
+    http_status = receipt.get("http_status")
+    if http_status is not None and not (200 <= int(http_status) < 300):
+        return False
+    return True
+
+
+def newer_read(doc, step, receipt):
+    """Inspect only the latest valid query with the same inputs; flag only if its body differs."""
+    if receipt["kind"] == "capture":
+        for other in reversed(doc.get("receipts", {}).get(step, ())):
+            if other["receipt_id"] == receipt["receipt_id"]:
+                break
+            if (other["kind"] == "capture" and other["handler"] == receipt["handler"]
+                    and other.get("effective_inputs") == receipt.get("effective_inputs")
+                    and other.get("recorded_revision", 0) > receipt.get("recorded_revision", 0)
+                    and _is_valid_read_comparison(other)):
+                return other if other.get("sha256") != receipt.get("sha256") else None
+    return None
+
+
 def receipt_view(doc, step, receipt, *, adopted=False):
     stale = line.stale_receipt(doc, step, receipt)
+    newer = newer_read(doc, step, receipt)
     return {**receipt, "adopted": adopted, "stale_upstream": stale,
+            **({"newer_receipt_id": newer["receipt_id"], "newer_at": newer["recorded_at"],
+                "body_changed": newer["sha256"] != receipt["sha256"]} if newer else {}),
             **({"baseline_revision": doc["step_baseline_revision"][step]} if stale else {})}
 
 
@@ -331,6 +369,24 @@ def _step_entry_epoch(doc, step: str) -> int:
     return count
 
 
+def external_requests(doc, received, writes):
+    """Only explicit manual resolutions establish effect. Never interpret a business reply."""
+    adopted = {h["completed"] for h in writes}
+    manual = {h["released"]: h["manual_resolution"] for h in doc["history"]
+              if h.get("released") and h.get("manual_resolution")}
+    for entries in doc.get("receipts", {}).values():
+        for r in entries:
+            if r.get("provenance") == "manual_verified":
+                manual[r["request_id"]] = "confirmed_done"
+    for r in doc.get("unresolved_receipts", ()):
+        if r.get("verified_by") and r.get("status") in ("absent", "done"):
+            manual[r["request"]] = "confirmed_not_applied" if r["status"] == "absent" else "confirmed_done"
+    return [{"request_id": h["dispatched"], "step": h["step"], "sent_at": h.get("at"),
+             "received": h["dispatched"] in received, "adopted": h["dispatched"] in adopted,
+             "manual_resolution": manual.get(h["dispatched"], "unknown")}
+            for h in doc["history"] if h.get("dispatched")]
+
+
 def view(doc, pack: BusinessPack):
     labels, descriptions, tools = pack.labels(), pack.descriptions(), pack.tools()
     needs_confirm, actions_on_line = doc["needs_confirm"], doc["actions"]
@@ -338,6 +394,7 @@ def view(doc, pack: BusinessPack):
     received = {r["request_id"] for records in doc.get("receipts", {}).values() for r in records
                 if r["kind"] == "action" and r["transport_status"] == "received" and r["provenance"] == "system_issued"}
     writes = [entry for entry in doc["history"] if entry.get("completed")]
+    requests = external_requests(doc, received, writes)
     latest = writes[-1] if writes else {}
     rows = []
     states = line.states(doc)
@@ -395,6 +452,7 @@ def view(doc, pack: BusinessPack):
                 "kind": bcap.kind,
                 "title": pack.capability_title(step, bcap.name, h_obj),
                 "connector_tool": ref,
+                "output_file": (getattr(h_obj, "spec", {}) or {}).get("output_file"),
                 "connector_name": pack.connector_names.get(ref, "") if ref else "",
                 **({"action_params": entry_params} if entry_params is not None else {}),
             })
@@ -456,6 +514,17 @@ def view(doc, pack: BusinessPack):
         )
         if step_caps_meta:
             row_data["capabilities"] = step_caps_meta
+            if current == step and not pending and not waiting:
+                seen = {r["handler"] for r in originals if r["kind"] == "capture"}
+                ready = []
+                for cap in step_caps_meta:
+                    params = cap.get("action_params", {})
+                    if (cap["kind"] == "capture" and cap["handler"] not in seen
+                            and not params.get("proposal_keys")
+                            and not any(b.get("unresolved") for b in params.get("bound_preview", ()))):
+                        ready.append({"handler": cap["handler"]})
+                if 1 < len(ready) <= 12:
+                    row_data["ready_reads"] = ready
         row_data.update(evidence_metadata(value))
         if slot_kind == "sub_order":
             spec_slot = pack.slot(step)
@@ -563,7 +632,13 @@ def view(doc, pack: BusinessPack):
                 last_cascade["previous_files"] = [f["filename"] for f in prior.get("files", []) if f.get("filename")]
     ended = not pending and current is None
     receipts = [_enrich_unresolved_receipt(u) for u in (doc.get("unresolved_receipts") or []) if isinstance(u, dict)]
+    from pulla.work.ledger import result_summary
     outcome = summarize(rows, closed, receipts, ended=ended)
+    # Only the selected originals support the operator's conclusion.
+    sources = [{"step": row["id"], **{key: r[key] for key in (
+        "receipt_id", "handler", "connector_tool", "capability_title", "request_id", "recorded_at",
+        "recorded_revision", "sha256", "protocol_error", "http_status", "newer_receipt_id", "stale_upstream"
+    ) if key in r}} for row in rows for r in row["receipts"] if r["adopted"]]
     if ended and (endpoint := actual_endpoint(rows, closed, receipts, doc["history"])):
         outcome["endpoint"] = endpoint
     return {
@@ -584,9 +659,14 @@ def view(doc, pack: BusinessPack):
         "frozen": frozen,
         "last_cascade": last_cascade,
         "unresolved_receipts": receipts,
+        "result_summary": result_summary(rows),
+        "result_sources": sources,
         "external_receipt_count": len(received),
         "external_unadopted_count": len(received - {h["completed"] for h in writes}),
-        "external_write_count": len(writes),
+        "external_write_count": len(writes),  # v0.3 alias, never a business-success count
+        "external_adopted_count": len(writes),
+        "external_attempt_count": len(requests),
+        "external_requests": requests,
         "last_external_write_at": latest.get("at"),
         "last_external_write": latest.get("capability_title") or labels.get(latest.get("step"), ""),
         "external_attempted": bool(received or writes or pending or receipts or any(

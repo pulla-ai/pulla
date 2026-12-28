@@ -70,7 +70,7 @@ BUILDER = {
     "RemoveLamp": ("移除指定步骤", {"step": "string"}),
     "UpdateBoardMeta": ("配置名称、业务域、路线、开单条件与配套只读工具", {
         "meta": {"type": "object", "properties": {"select": {
-            "type": "array", "description": '每项只允许 when 和 route，例如 {"when": {"开单字段名": "值"}, "route": "路线ID"}',
+            "type": "array", "description": '每项只允许 when 和 route，例如 {"when": {"equals": ["开单字段名", "值"]}, "route": "路线ID"}',
             "items": {"type": "object", "properties": {"when": {"type": "object"}, "route": {"type": "string"}},
                       "required": ["route"], "additionalProperties": False},
         }}},
@@ -104,7 +104,7 @@ BUILDER = {
 
 CONNECTOR_TOOLS = {
     "ListEnterpriseConnectors": ("查找正式系统、凭证字段状态、公共模块摘要和已试跑能力", {"query": "string", "slug": "string"}),
-    "UpsertEnterpriseConnector": ("建立或更新正式系统。仅声明凭证字段名，公共登录或签名函数放 common_source", {
+    "UpsertEnterpriseConnector": ("建立或更新正式系统。credential_fields 仅填字符串列表（如 [\"token\"]），公共登录或签名函数放 common_source", {
         "slug": "string", "name": "string", "description": "string", "base_url_test": "string", "base_url_prod": "string",
         "allowed_hosts": "array", "credential_fields": "array", "personal_credential_fields": "array",
         "allow_insecure_http": "boolean", "skip_tls_verify": "boolean", "common_source": "string"}),
@@ -118,9 +118,9 @@ CONNECTOR_TOOLS = {
         "connector_slug": "string", "mode": "string", "method": "string", "endpoint": "string", "url": "string",
         "headers": "object", "credential_headers": "object", "params": "object", "json": "object", "body": "object",
         "service": "string", "tool": "string", "arguments": "object", "source": "string", "payload": "object", "timeout_seconds": "integer"}),
-    "SaveConnectorCapability": ("保存正式能力。kind 为 capture/action。HTTP 用 endpoint，MCP 用 service + capture/execute，Python 用 source", {
+    "SaveConnectorCapability": ("保存正式能力。kind 为 capture/action。HTTP 用 http_declarative + spec.endpoint，MCP 用 mcp_sealed + spec.service + capture/execute。param_schema 示例 [{\"name\":\"order_id\",\"type\":\"string\"}]。传 clone_from、新 name 和需要修改的 spec 字段可在同系统另存副本，须重新试跑", {
         "connector_slug": "string", "name": "string", "title": "string", "description": "string", "kind": "string",
-        "driver": "string", "default_output_file": "string", "param_schema": "array", "spec": "object", "timeout_seconds": "integer"}),
+        "driver": "string", "default_output_file": "string", "param_schema": "array", "spec": "object", "timeout_seconds": "integer", "clone_from": "string"}),
     "BatchSaveConnectorCapabilities": ("一次性批量保存最多 30 项正式能力；可选 test_readonly=true 自动试跑无必填参数的只读能力", {
         "connector_slug": "string", "capabilities": "array", "test_readonly": "boolean"}),
     "TestConnectorCapability": ("使用测试凭证和样例参数真实运行。查看已脱敏的请求预览与脚本日志，以及未经改写的原始回执。passed 只表示传输与协议检查是否通过。", {

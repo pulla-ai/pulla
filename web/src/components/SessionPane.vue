@@ -18,13 +18,20 @@ import { designSession, post, type CatalogueItem } from "../workApi";
 import OpeningCard from "./work/OpeningCard.vue";
 import CredentialSlotCard from "./work/CredentialSlotCard.vue";
 import MarkdownText from "./MarkdownText.vue";
+import TurnElapsed from "./TurnElapsed.vue";
 import ModelSwitcher from "./ModelSwitcher.vue";
 import ExecutionModePicker from "./ExecutionModePicker.vue";
 import { executionApi, type ExecutionMode, type SessionPermission, type FullAutoConsent } from "../api";
 const FileManager = defineAsyncComponent(() => import("./files/FileManager.vue"));
 import MakeSkillButton from "./skills/MakeSkillButton.vue";
 import ConfirmButton from "./ConfirmButton.vue";
-import { mergeTextDelta } from "../stream";
+import {
+  LIVE_TOOLS_COLLAPSE_THRESHOLD,
+  StreamTextBuffer,
+  createThrottledRefresh,
+  windowLiveTools,
+  type LiveToolItem,
+} from "../utils/livePerformance";
 import { toolsOpenDefault } from "../prefs";
 import { RouterLink, useRouter } from "vue-router";
 import { t } from "../i18n";
@@ -52,37 +59,16 @@ const searchHit = inject(chatSearchKey, ref(null));
 const liveProgress = ref<TurnProgress | null>(null);
 const interruptSummary = ref<TurnInterruptSummary | null>(null);
 const progressExpanded = ref(false);
-const turnStartedMs = ref(0);
-const elapsedNow = ref(Date.now());
-let elapsedTimer: ReturnType<typeof setInterval> | undefined;
+const turnStartedAt = ref<string | number>(0);
 
-function startElapsedTicker(iso?: string) {
+function setTurnStarted(iso?: string) {
   const parsed = iso ? Date.parse(iso) : NaN;
-  turnStartedMs.value = Number.isFinite(parsed) ? parsed : Date.now();
-  elapsedNow.value = Date.now();
-  if (elapsedTimer) clearInterval(elapsedTimer);
-  elapsedTimer = setInterval(() => {
-    elapsedNow.value = Date.now();
-  }, 1000);
+  turnStartedAt.value = Number.isFinite(parsed) ? parsed : Date.now();
 }
 
-function stopElapsedTicker() {
-  if (elapsedTimer) {
-    clearInterval(elapsedTimer);
-    elapsedTimer = undefined;
-  }
+function clearTurnStarted() {
+  turnStartedAt.value = 0;
 }
-
-const elapsedLabel = computed(() => {
-  if (!turnStartedMs.value) return "00:00";
-  const sec = Math.max(0, Math.floor((elapsedNow.value - turnStartedMs.value) / 1000));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  const mm = String(m).padStart(2, "0");
-  const ss = String(s).padStart(2, "0");
-  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
-});
 
 const activeExternalBadge = computed(() =>
   externalStateBadge(t, liveProgress.value?.pending_external, detail.value?.work, undefined, liveProgress.value?.started_at),
@@ -430,9 +416,33 @@ const stopping = ref(false);
 const pumpGen = ref(0);
 let turnStreamAbort: AbortController | null = null;
 let sending: { session: string | undefined; cancelled: boolean; posted: boolean } | null = null;
+const streamBuffer = new StreamTextBuffer((next) => {
+  streamText.value = next;
+}, 120);
+let syncWorkTimer: ReturnType<typeof setTimeout> | null = null;
+let lastWorkPushAt = 0;
+
+function clearWorkSyncTimer() {
+  if (syncWorkTimer !== null) {
+    clearTimeout(syncWorkTimer);
+    syncWorkTimer = null;
+  }
+}
+
+function scheduleWorkSync() {
+  if (Date.now() - lastWorkPushAt < 300) return;
+  clearWorkSyncTimer();
+  syncWorkTimer = setTimeout(() => {
+    syncWorkTimer = null;
+    void syncWork();
+  }, 300);
+}
+
 function leaveTurn() {
   pumpGen.value++;
   turnStreamAbort?.abort();
+  streamBuffer.flush();
+  clearWorkSyncTimer();
   sending = null;
   turnId.value = "";
   busy.value = stopping.value = false;
@@ -461,16 +471,36 @@ function sourceLabel(skill: { mandatory?: boolean; source?: string; override?: s
   return skill.source || "";
 }
 
-async function refreshFiles() {
+const filesDirty = ref(false);
+async function doRefreshFiles() {
   if (!props.sessionId) {
     files.value = [];
+    filesDirty.value = false;
     return;
   }
   const id = props.sessionId;
   const list = await api.listFiles(id);
   if (id !== props.sessionId) return;
   files.value = list.files.filter(file => file.path !== 'shared');
-  void fileManager.value?.refresh();
+  filesDirty.value = false;
+  if (showFiles.value) void fileManager.value?.refresh();
+}
+const fileRefresher = createThrottledRefresh(doRefreshFiles, 1500);
+async function refreshFiles() {
+  if (!props.sessionId) {
+    files.value = [];
+    filesDirty.value = false;
+    return;
+  }
+  await fileRefresher.trigger({ immediate: true });
+}
+function scheduleToolFileRefresh() {
+  if (showFiles.value) {
+    void fileRefresher.trigger({ minIntervalMs: 1500 });
+  } else {
+    filesDirty.value = true;
+    void fileRefresher.trigger({ minIntervalMs: 4000 });
+  }
 }
 
 const failureLabels: Record<string, MessageKey> = {
@@ -520,14 +550,14 @@ async function load() {
       interruptSummary.value = null;
       if (detail.value.turn_progress) {
         liveProgress.value = { ...detail.value.turn_progress };
-        startElapsedTicker(detail.value.turn_progress.started_at);
+        setTurnStarted(detail.value.turn_progress.started_at);
       }
       await pump(props.sessionId, detail.value.active_turn_id, detail.value.pending_permissions || []);
     } else {
       busy.value = false;
       status.value = "";
       liveProgress.value = null;
-      stopElapsedTicker();
+      clearTurnStarted();
       failed.value = detail.value.work?.goal_met ? null : savedFailure(detail.value.messages.at(-1));
       interruptSummary.value = detail.value.last_interrupt_summary || null;
     }
@@ -670,9 +700,11 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
   turnStreamAbort = streamAbort;
   let after = 0;
   let finalStatus = "running";
+  streamBuffer.reset();
   streamText.value = "";
   failed.value = null;
   liveTools.value = [];
+  showAllLiveTools.value = false;
   liveWorkLinks.value = [];
   liveTasks.value = [];
   queuedSupplements.value = [];
@@ -692,8 +724,15 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
       ? { ...detail.value.turn_progress }
       : { action: t("chat.statusReplying"), started_at: new Date().toISOString(), produced_files: [], pending_external: null };
   }
-  startElapsedTicker(liveProgress.value.started_at);
-  const mine = () => pumpGen.value === gen;
+  setTurnStarted(liveProgress.value.started_at);
+  const mine = () => pumpGen.value === gen && props.sessionId === sessionId;
+  // Reattach by the server's current turn ID. Never replay an input or a work command.
+  function reconnect() {
+    if (!mine() || busy.value) return;
+    void syncWork().catch(() => {
+      if (mine()) window.addEventListener("online", reconnect, { once: true });
+    });
+  }
   try {
     const deadline = Date.now() + 65 * 60 * 1000;
     for await (const page of streamTurn(sessionId, id, streamAbort.signal)) {
@@ -704,18 +743,22 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
         const data = event.data || {};
         if (stopping.value && !["text", "text_delta", "stopped"].includes(event.type)) continue;
         if (event.type === "text_delta" && typeof data.text === "string") {
-          streamText.value = mergeTextDelta(streamText.value, data.text);
+          streamBuffer.appendDelta(data.text);
         }
         if (event.type === "text" && typeof data.text === "string") {
-          streamText.value = data.text;
+          streamBuffer.replace(data.text);
         }
         if (event.type === "work_focus" && data.work && detail.value?.id === sessionId) {
           const nextWork = data.work as import("../workApi").Order;
+          lastWorkPushAt = Date.now();
+          clearWorkSyncTimer();
           ++workSync;
           detail.value = { ...detail.value, work: nextWork, work_kind: nextWork.kind, work_id: nextWork.order_id, work_card: undefined };
           emit("updated", detail.value);
         }
         if (event.type === "work_card" && data.card && detail.value && detail.value.id === sessionId) {
+          lastWorkPushAt = Date.now();
+          clearWorkSyncTimer();
           detail.value = { ...detail.value, work_card: data.card as import("../workApi").WorkCard, work_queue: (data.queue as ChatSessionDetail["work_queue"]) ?? detail.value.work_queue };
           emit("updated", detail.value);
         }
@@ -761,8 +804,7 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
             pending_external: (data.pending_external as PendingExternalState | null) ?? null,
           };
           if (typeof data.started_at === "string" && data.started_at) {
-            const parsed = Date.parse(data.started_at);
-            if (Number.isFinite(parsed)) turnStartedMs.value = parsed;
+            setTurnStarted(data.started_at);
           }
         }
         if ((event.type === "stopped" || event.type === "error") && data.interrupt_summary && typeof data.interrupt_summary === "object") {
@@ -792,21 +834,46 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
           }
         }
         if (event.type === "tool" && data.name) {
+          const toolName = String(data.name);
           if (data.phase === "start") {
-            liveTools.value = [...liveTools.value, { name: String(data.name), arguments: (data.arguments as Record<string, unknown>) || {}, running: true }];
+            const args = (data.arguments as Record<string, unknown>) || {};
+            liveTools.value.push({
+              stepNumber: liveTools.value.length + 1,
+              name: toolName,
+              title: toolTitle(toolName),
+              argsSummary: summarizeArgs(args),
+              arguments: args,
+              running: true,
+            });
           } else {
-            const index = typeof data.index === "number" ? data.index : liveTools.value.length - 1;
-            const steps = [...liveTools.value];
-            const step = steps[index] || { name: String(data.name) };
-            steps[index >= 0 ? index : steps.length] = {
-              ...step,
-              running: false,
-              ok: data.ok !== false,
-              error: (data.error as string) || null,
-              output: typeof data.output === "string" ? data.output : data.output ? JSON.stringify(data.output) : "",
-              duration_ms: (data.duration_ms as number) ?? null,
-            };
-            liveTools.value = steps;
+            const rawIndex = typeof data.index === "number" ? data.index : liveTools.value.length - 1;
+            const targetIndex = rawIndex >= 0 ? rawIndex : liveTools.value.length;
+            const existing = liveTools.value[targetIndex];
+            const outText =
+              typeof data.output === "string"
+                ? data.output
+                : data.output
+                  ? JSON.stringify(data.output)
+                  : "";
+            if (existing) {
+              existing.running = false;
+              existing.ok = data.ok !== false;
+              existing.error = (data.error as string) || null;
+              existing.output = outText;
+              existing.duration_ms = (data.duration_ms as number) ?? null;
+            } else {
+              liveTools.value[targetIndex] = {
+                stepNumber: targetIndex + 1,
+                name: toolName,
+                title: toolTitle(toolName),
+                argsSummary: "",
+                running: false,
+                ok: data.ok !== false,
+                error: (data.error as string) || null,
+                output: outText,
+                duration_ms: (data.duration_ms as number) ?? null,
+              };
+            }
           }
         }
         if (event.type === "tool" && data.phase !== "start") {
@@ -841,7 +908,7 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
               "RequestCredentialSlot",
             ].includes(shortName)
           ) {
-            void syncWork();
+            scheduleWorkSync();
           }
           if (
             [
@@ -855,7 +922,7 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
               "Bash",
             ].includes(shortName)
           ) {
-            void refreshFiles();
+            scheduleToolFileRefresh();
           }
         }
         if (event.type === "confirmation_pending") {
@@ -901,20 +968,26 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
         }
       }
       finalStatus = page.turn.status;
-      if (page.turn.status !== "running") break;
+      if (page.turn.status !== "running") {
+        streamBuffer.flush();
+        break;
+      }
 
     }
   } catch (item) {
     if (mine()) failed.value = { ...failFrom(item), code: "stream", message: t("chat.errStreamDisconnected") };
   } finally {
     streamAbort.abort();
+    streamBuffer.flush();
+    clearWorkSyncTimer();
     if (mine()) {
       status.value = "";
       stopping.value = false;
-      stopElapsedTicker();
+      clearTurnStarted();
       permissions.value = [];
       turnId.value = "";
       busy.value = false;
+      if (filesDirty.value) void refreshFiles();
       if (finalStatus === "error" && !failed.value) failed.value = { message: t("chat.errServerRetry"), code: "internal" };
       if (finalStatus === "stopped" && !failed.value) failed.value = { message: t("chat.errStoppedRetry"), code: "stopped" };
       try {
@@ -925,7 +998,15 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
           detail.value = mergeHistory(detail.value, latest);
           titleDraft.value = latest.title;
           emit("updated", detail.value);
-          if (latest.active_turn_id === id && finalStatus === "running") return;
+          if (latest.active_turn_id) {
+            if (latest.active_turn_id === id) window.setTimeout(reconnect, 1500);
+            else {
+              busy.value = true;
+              liveProgress.value = null;
+              void pump(sessionId, latest.active_turn_id, latest.pending_permissions || []);
+            }
+            return;
+          }
           liveProgress.value = null;
           if (finalStatus === "done") {
             interruptSummary.value = null;
@@ -936,14 +1017,20 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
           if (failed.value?.code === "stream" && last?.role === "assistant") {
             failed.value = savedFailure(last);
           }
-          if (last?.role === "assistant") streamText.value = "";
+          if (last?.role === "assistant") {
+            streamBuffer.reset();
+            streamText.value = "";
+          }
           liveTools.value = [];
+          showAllLiveTools.value = false;
           liveWorkLinks.value = [];
           liveTasks.value = [];
           queuedSupplements.value = [];
           liveTurnUserMessages.value = [];
         }
-      } catch { /* Keep the streamed reply when refreshing the transcript is unavailable. */ }
+      } catch {
+        if (mine()) window.setTimeout(reconnect, 1500);
+      }
     }
   }
 }
@@ -1222,6 +1309,22 @@ async function send() {
       detail.value = { ...detail.value!, messages: msgs.slice(0, -1) };
     }
   }
+}
+
+async function applyCorrection(sup: {input_id: string; text: string; state: string}) {
+  const sid = props.sessionId, id = turnId.value;
+  if (!sid || !id || stopping.value || sup.state !== "queued" || text.value || supplementing.value) return;
+  try {
+    await api.cancelSupplement(sid, id, sup.input_id);
+    if (sid !== props.sessionId) return;
+    sup.state = "cancelled";
+    if (turnId.value !== id || text.value || pendingFiles.value.length || uploadedDraftPaths.value.length) {
+      text.value = [text.value, sup.text].filter(Boolean).join("\n");
+      return;
+    }
+    text.value = sup.text;
+    await stopAndRedirect();
+  } catch (err) { error.value = err instanceof Error ? err.message : t("chat.cancelSupplementFailed"); }
 }
 
 async function stopAndRedirect() {
@@ -1554,7 +1657,9 @@ const follow = ref(true);
 const showJump = ref(false);
 const moreOpen = ref(false);
 const toolsOpen = toolsOpenDefault();
-const liveTools = ref<ToolStep[]>([]);
+const liveTools = ref<LiveToolItem[]>([]);
+const showAllLiveTools = ref(false);
+const liveToolWindow = computed(() => windowLiveTools(liveTools.value, showAllLiveTools.value));
 const liveWorkLinks = ref<WorkLinkItem[]>([]);
 
 const editingSeq = ref<number | null>(null);
@@ -1583,12 +1688,23 @@ const openingGreeting = computed(() => {
   return required ? t("work.opening.greetingRequired", { title, fields: required,
     optional: optional ? t("work.opening.greetingOptional", {fields: optional}) : "" }) : t("work.opening.greeting", {title});
 });
-let landingLoaded = false;
+const templateSearch = ref("");
+let searchTimer: ReturnType<typeof setTimeout>;
+let landingRequest = 0;
+watch(templateSearch, () => {
+  clearTimeout(searchTimer);
+  landingRequest++;
+  searchTimer = setTimeout(loadLandingContext, 180);
+});
+onUnmounted(() => { clearTimeout(searchTimer); landingRequest++; });
 async function loadLandingContext() {
-  if (props.sessionId || props.studio || props.openingKind || landingLoaded) return;
-  landingLoaded = true;
+  if (props.sessionId || props.studio || props.connectorStudio || props.openingKind) return;
+  const version = ++landingRequest;
+  const q = templateSearch.value.trim();
   try {
-    const tplRes = await request<{ templates: CatalogueItem[]; total: number }>("/api/work/templates?summary=1&limit=3");
+    const tplRes = await request<{ templates: CatalogueItem[]; total: number }>(
+      "/api/work/templates?summary=1&recent=1&limit=3&q=" + encodeURIComponent(q));
+    if (version !== landingRequest) return;
     enterpriseTemplates.value = tplRes.templates || [];
     templateTotal.value = tplRes.total ?? enterpriseTemplates.value.length;
   } catch {
@@ -1600,8 +1716,8 @@ watch(
   (sid) => {
     if (!sid && !props.studio) {
       pendingModel.value = "";
-      landingLoaded = false;
-      void loadLandingContext();
+      if (templateSearch.value) templateSearch.value = "";
+      else void loadLandingContext();
     }
   },
   { immediate: true },
@@ -1708,14 +1824,29 @@ function onScroll() {
   if (!near && el.scrollTop < 32 && hasEarlier.value) void loadEarlier();
 }
 
+let scrollRaf: number | null = null;
+function cancelScrollRaf() {
+  if (scrollRaf !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(scrollRaf);
+  }
+  scrollRaf = null;
+}
+
 function scrollToBottom() {
   searchEnd.value = undefined;
-  nextTick(() => {
+  if (scrollRaf !== null) return;
+  const run = () => {
+    scrollRaf = null;
     const el = scroller.value;
     if (el) el.scrollTop = el.scrollHeight;
     follow.value = true;
     showJump.value = false;
-  });
+  };
+  if (typeof requestAnimationFrame === "function") {
+    scrollRaf = requestAnimationFrame(run);
+  } else {
+    void nextTick(run);
+  }
 }
 
 watch(
@@ -2204,15 +2335,20 @@ watch(
     detail.value = null;
     showFiles.value = false;
     showBind.value = false;
+    streamBuffer.reset();
     streamText.value = "";
     permissions.value = [];
     liveTools.value = [];
+    showAllLiveTools.value = false;
     liveWorkLinks.value = [];
     liveTurnUserMessages.value = [];
     liveProgress.value = null;
     interruptSummary.value = null;
     progressExpanded.value = false;
-    stopElapsedTicker();
+    clearTurnStarted();
+    clearWorkSyncTimer();
+    fileRefresher.cancel();
+    filesDirty.value = false;
     editingSeq.value = null;
     moreOpen.value = false;
     contextOpen.value = false;
@@ -2239,7 +2375,11 @@ onMounted(() => {
 onUnmounted(() => {
   modeGeneration++;
   clearInterval(modeRefreshTimer);
-  stopElapsedTicker();
+  clearTurnStarted();
+  clearWorkSyncTimer();
+  fileRefresher.cancel();
+  streamBuffer.reset();
+  cancelScrollRaf();
   window.removeEventListener("focus", refreshMode);
   window.removeEventListener("storage", executionStorage);
   leaveTurn();
@@ -2347,20 +2487,26 @@ onUnmounted(() => {
       <div v-else-if="!turns.length && !streamText" class="empty">
         <template v-if="connectorStudio">
           <strong>{{ t("connector.author.empty") }}</strong>
+          <p v-if="executionMode && executionMode.effective_permission_level !== 'full_auto'" class="muted">
+            {{ t(('chat.mode.' + executionMode.effective_permission_level) as 'chat.mode.default') }} ·
+            {{ t(('chat.mode.hint.' + executionMode.effective_permission_level) as 'chat.mode.hint.default') }}
+          </p>
           <p class="muted">{{ t("connector.author.emptyDesc") }}</p>
         </template>
         <template v-else-if="studio"><strong>{{ t("chat.studioEmptyTitle") }}</strong><p>{{ t("chat.studioEmptyDesc") }}</p></template>
         <template v-else-if="sessionId">{{ t("chat.continuePrompt") }}</template>
         <template v-else>
           <p class="empty-lead">{{ t("chat.landingLead") }}</p>
-          <p v-if="enterpriseTemplates.length" class="muted">{{ t("chat.commonTemplates") }}</p>
+          <input v-if="enterpriseTemplates.length || templateSearch" v-model="templateSearch" class="landing-search" type="search"
+            :aria-label="t('chat.commonTemplates')" :placeholder="t('work.stage.searchTemplate')" />
+          <p v-if="!enterpriseTemplates.length && templateSearch" class="muted">{{ t("work.stage.noTemplate") }}</p>
           <div v-if="enterpriseTemplates.length" class="examples">
             <button
               v-for="tpl in enterpriseTemplates.slice(0, 3)"
               :key="tpl.kind"
               class="example-chip tpl-chip"
               type="button"
-              @click="emit('launchTemplate', tpl)"
+              :title="tpl.trigger_hint || tpl.title" @click="emit('launchTemplate', tpl)"
             >
 
               <span>{{ tpl.title }}</span>
@@ -2423,6 +2569,7 @@ onUnmounted(() => {
         <details><summary>{{ t("work.relayInstruction") }}</summary>{{ workRelay.instruction }}</details>
         <button v-if="workRelay.status !== 'unknown'" class="btn compact" type="button" :disabled="actionBusy || busy"
           @click="relayWork(workRelay.instruction, workRelay.relay_id, workRelay.turn_id, true)">{{ t("work.retryRelay") }}</button>
+          <p v-if="detail?.work?.external_unadopted_count" class="muted">{{ t("work.stage.pending") }}</p>
       </div>
       <div v-if="suggestion" class="work-response" tabindex="-1" data-work-response="suggestion" :key="suggestion.id">
         <strong>{{ suggestion.subject }} · #{{ suggestion.revision }}</strong>
@@ -2490,10 +2637,24 @@ onUnmounted(() => {
       <div v-if="liveTools.length || streamText || liveWorkLinks.length" class="message assistant">
         <details v-if="liveTools.length" class="tool-timeline" open>
           <summary>{{ t("chat.usingToolsCount", { count: liveTools.length }) }}</summary>
+          <div v-if="liveToolWindow.hiddenCount > 0" class="tool-window-toggle">
+            <button type="button" class="link-btn" @click="showAllLiveTools = true">
+              {{
+                liveToolWindow.hiddenFailedCount > 0
+                  ? t("chat.showEarlierToolsFailed", { count: liveToolWindow.hiddenCount, failed: liveToolWindow.hiddenFailedCount })
+                  : t("chat.showEarlierTools", { count: liveToolWindow.hiddenCount })
+              }}
+            </button>
+          </div>
+          <div v-else-if="showAllLiveTools && liveTools.length > LIVE_TOOLS_COLLAPSE_THRESHOLD" class="tool-window-toggle">
+            <button type="button" class="link-btn" @click="showAllLiveTools = false">
+              {{ t("chat.collapseEarlierTools") }}
+            </button>
+          </div>
           <ol>
-            <li v-for="(step, index) in liveTools" :key="index" :class="{ failed: step.ok === false }">
-              <strong>{{ toolTitle(step.name) }}</strong>
-              <span v-if="summarizeArgs(step.arguments || null)" class="muted"> · {{ summarizeArgs(step.arguments || null) }}</span>
+            <li v-for="step in liveToolWindow.visible" :key="step.stepNumber" :value="step.stepNumber" :class="{ failed: step.ok === false }">
+              <strong>{{ step.title }}</strong>
+              <span v-if="step.argsSummary" class="muted"> · {{ step.argsSummary }}</span>
               <span class="step-state"> · {{ stepState(step) }}<template v-if="step.duration_ms != null"> · {{ durationLabel(step.duration_ms) }}</template></span>
             </li>
           </ol>
@@ -2516,6 +2677,8 @@ onUnmounted(() => {
         <span v-for="sup in queuedSupplements" :key="sup.input_id" class="tag">
           {{ t("chat.supplementChip", { text: sup.text.slice(0, 18) + (sup.text.length > 18 ? "…" : "") }) }}
           {{ sup.state === "delivered" ? t("chat.supplementDelivered") : sup.state === "rejected" ? t("chat.supplementRejected") : sup.state === "cancelled" ? t("chat.supplementCancelled") : t("chat.supplementQueued") }}
+          <button v-if="sup.state === 'queued' && !text && !pendingFiles.length && !uploadedDraftPaths.length" class="link-btn" type="button"
+            :disabled="stopping || supplementing" @click="applyCorrection(sup)">{{ t("chat.stopAndRedirect") }}</button>
           <button v-if="sup.state === 'queued'" class="link-btn" @click="cancelSupplement(sup.input_id)">{{ t("chat.cancelChip") }}</button>
         </span>
       </div>
@@ -2526,7 +2689,7 @@ onUnmounted(() => {
         <div class="tp-row">
           <span class="tp-dot" aria-hidden="true" />
           <span class="tp-action">{{ permissions.length ? t("chat.waitingConfirmStatus") : (liveProgress?.action || status) }}</span>
-          <span class="tp-elapsed">{{ elapsedLabel }}</span>
+          <TurnElapsed :started-at="turnStartedAt" />
           <span v-if="liveProgress?.retry_reason" class="tp-pill retry">{{ liveProgress.retry_reason }}</span>
           <button
             v-if="(liveProgress?.produced_files?.length || 0) > 3"
@@ -2998,6 +3161,8 @@ onUnmounted(() => {
   border-radius:14px; padding:14px; overflow-wrap:anywhere; font-size:14px; }
 .work-response p { margin:0; }
 .work-response button { justify-self:start; }
+.landing-search { display: block; width: min(100%, 430px); margin: 14px auto 10px; padding: 9px 12px; font-size: 13px; }
 .suggestion-buttons { display:flex; flex-wrap:wrap; gap:8px; }
 .card-close-btn { margin-left: auto; padding: 2px 7px; font-size: 13px; line-height: 1.2; }
+.tool-window-toggle { margin: 6px 0 4px; font-size: 12px; }
 </style>

@@ -330,7 +330,7 @@ async function continueWork(order: Order, step: string, text: string) {
 async function onWorkChanged(relay?: string, focused?: Order) {
   if (focused) pane.value?.applyWork(focused);
   showFocusNotice(focused);
-  if (relay) await pane.value?.relayWork(relay, (focused as (Order & {relay_id?:string}) | undefined)?.relay_id);
+  if (relay) await pane.value?.relayWork(relay);
   else await sync();
 }
 
@@ -412,8 +412,19 @@ async function bind(w: WorkSummary) {
 
 let timer: ReturnType<typeof setInterval>;
 let lastFocusSync = 0;
+async function pollBrowserStatus() {
+  if (document.hidden || !session.value?.browser?.available) return;
+  if (active.value !== "browser" && !browserSeen.value) return;
+  try {
+    const result = await api.browserStatus();
+    if (result.control === "human" && !handoff.value) show("browser");
+    handoff.value = result.control === "human";
+  } catch {}
+}
 function onWindowFocus() {
-  if (document.hidden || !props.sessionId || !work.value) return;
+  if (document.hidden) return;
+  void pollBrowserStatus();
+  if (!props.sessionId || !work.value) return;
   const nowTs = Date.now();
   if (nowTs - lastFocusSync < 3000) return;
   lastFocusSync = nowTs;
@@ -429,14 +440,9 @@ onMounted(() => {
     .catch(() => {});
   window.addEventListener("focus", onWindowFocus);
   document.addEventListener("visibilitychange", onWindowFocus);
-  timer = setInterval(async () => {
-    if (!session.value?.browser?.available) return;
-    try {
-      const result = await api.browserStatus();
-      if (result.control === "human" && !handoff.value) show("browser");
-      handoff.value = result.control === "human";
-    } catch {}
-  }, 2000);
+  timer = setInterval(() => {
+    void pollBrowserStatus();
+  }, 3500);
 });
 onUnmounted(() => {
   clearInterval(timer);
@@ -459,8 +465,8 @@ onUnmounted(() => {
       @changed="emit('changed')"
       @deleted="emit('deleted')"
       @created="emit('created', $event)"
-      @browser="show('browser')"
-      @handoff="show('browser')"
+      @browser="show('browser'); void pollBrowserStatus()"
+      @handoff="show('browser'); void pollBrowserStatus()"
       @workbench="openWorkbench"
       @launch-template="launchTemplate"
       @files-open="onFilesOpen"
@@ -574,7 +580,7 @@ onUnmounted(() => {
           :card="session?.work_card"
           :batch="queue.length > 1" :running="!!session?.active_turn_id || continuing || selecting"
           :model-configured="hasModel"
-          :initial-kind="preselectedTemplate" :key="session?.work_card?.id || launchKey || sessionId"
+          :initial-kind="preselectedTemplate" :key="sessionId || launchKey || 'opening'"
           :launch="Boolean(launchKind)" :parent-id="launchKind ? draft?.continues : undefined" :parent-kind="launchKind ? draft?.continues_kind : undefined"
           ref="form" :ensure-session="ensureFormSession" @draft="setDraft" @metadata="launchMeta = $event"
           @changed="onOpeningChanged"

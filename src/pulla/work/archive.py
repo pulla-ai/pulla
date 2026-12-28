@@ -12,6 +12,7 @@ from io import BytesIO
 from pathlib import PurePosixPath
 
 from pulla import blobs
+from pulla.tabular import workbook_page
 from pulla.work.errors import Missing
 from pulla.work.hashing import pack
 from pulla.work.line import current
@@ -147,7 +148,7 @@ def sniff_kind(raw: bytes, filename: str = "") -> str:
 
 
 def read_text_page(
-    db, oid: str, sha: str, *, offset: int = 0, limit: int = 32000, filename: str = "", sheet: int = 0
+    db, oid: str, sha: str, *, offset: int = 0, limit: int = 32000, filename: str = "", sheet: int = 0, **table
 ) -> dict:
     """Read a bounded character page (or bounded read-only spreadsheet table) from an archived artifact."""
     offset = max(0, int(offset or 0))
@@ -171,39 +172,14 @@ def read_text_page(
         base = {"sha256": str(sha), "size": size, "kind": kind, "next_offset": None}
         if kind == "xlsx" and size <= 32 * 1024 * 1024:
             try:
-                import openpyxl
-
                 blob.seek(0)
-                raw = blob.read()
-                book = openpyxl.load_workbook(BytesIO(raw), read_only=True, data_only=True)
-                try:
-                    names = list(book.sheetnames)
-                    if names:
-                        active = book[names[min(sheet_idx, len(names) - 1)]]
-                        max_col = min(active.max_column or 40, 40)
-                        rows = [
-                            [str(v) if v is not None else "" for v in row_vals]
-                            for row_vals in active.iter_rows(
-                                min_row=1, max_row=201, max_col=max_col, values_only=True
-                            )
-                        ]
-                        truncated = (active.max_row or 0) > 201 or (active.max_column or 0) > 40
-                        return base | {
-                            "binary": False,
-                            "kind": "table",
-                            "text": "",
-                            "sheets": names,
-                            "sheet": active.title,
-                            "rows": rows,
-                            "truncated": truncated,
-                            "formula_cached_values": True,
-                        }
-                finally:
-                    book.close()
+                return base | workbook_page(BytesIO(blob.read()), dict(table, sheet=sheet_idx, offset=offset))
+            except ValueError:
+                raise
             except Exception:
-                return base | {"binary": True, "text": ""}
+                return base | {"binary": True, "truncated": True, "text": ""}
         if kind in {"binary", "pdf", "png", "jpeg", "gif", "webp", "zip", "docx", "xlsx", "pptx"}:
-            return base | {"binary": True, "text": ""}
+            return base | {"binary": True, "truncated": True, "text": ""}
         try:
             encoding = (
                 tokenize.detect_encoding(BytesIO(prefix).readline)[0]
@@ -227,7 +203,7 @@ def read_text_page(
                 if seen > end or not chunk:
                     break
         except (UnicodeError, LookupError, SyntaxError):
-            return base | {"binary": True, "text": ""}
+            return base | {"binary": True, "truncated": True, "text": ""}
     text_body = "".join(pieces)
     result = base | {
         "binary": False,
@@ -239,15 +215,18 @@ def read_text_page(
         from io import StringIO
 
         rows = []
+        clipped = False
         delim = "\t" if ext == ".tsv" else ","
         try:
             for row_vals in csv.reader(StringIO(text_body), delimiter=delim):
-                rows.append(row_vals[:80])
-                if len(rows) >= 201:
+                if len(rows) == 201:
+                    clipped = True
                     break
+                clipped |= len(row_vals) > 80
+                rows.append(row_vals[:80])
             if rows:
                 result["rows"] = rows
-                result["truncated"] = result["next_offset"] is not None or len(rows) >= 201
+                result["truncated"] = result["next_offset"] is not None or clipped
         except csv.Error:
             pass
     return result

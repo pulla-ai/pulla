@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from uuid import uuid4
@@ -11,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
+from pulla.tabular import table_options
 from pulla.persist import postgres_enabled
 from pulla.work.outcome import skill_completion
 from pulla.work.errors import Conflict, Missing
@@ -271,6 +273,14 @@ class Workbench:
         draft_scope = self._scope(scope)
         scope = {f["name"]: f["default"] for f in pack.opening_fields if "default" in f}
         scope.update(draft_scope)
+        for field in pack.opening_fields:
+            name = field["name"]
+            value = scope.get(name)
+            if field.get("type") in ("switch", "bool", "boolean") and isinstance(value, str):
+                if value.strip().lower() in ("true", "false"):
+                    scope[name] = value.strip().lower() == "true"
+                    if name in draft_scope:
+                        draft_scope[name] = scope[name]
         missing = [] if intent else [{"name": "intent", "label": "本单意图"}]
         missing.extend({"name": f["name"], "label": f.get("label") or f["name"]} for f in pack.opening_fields
                        if f.get("required") and scope.get(f["name"]) in (None, ""))
@@ -684,6 +694,10 @@ class Workbench:
                 summaries = []
                 for row in result["items"]:
                     entry = {k: row[k] for k in ("kind", "order_id", "title", "subject", "status", "revision", "next")}
+                    for key in ("result_summary", "external_attempt_count", "external_adopted_count",
+                                "external_receipt_count", "external_unadopted_count", "updated_at"):
+                        if key in row:
+                            entry[key] = row[key]
                     lamp = next((s for s in row["lamps"] if s["state"] in {"todo", "pending"}), {})
                     entry["step"] = lamp.get("label")
                     entry["waiting_confirm"] = lamp.get("waiting_confirm", False)
@@ -733,11 +747,23 @@ class Workbench:
 def work_routes(board):
     app, work = board.app, board.work
 
+    async def relay_response(actor, sid, result):
+        # A recorded operation survives navigation, disconnect and assistant failure.
+        if result.get("relay_id"):
+            try:
+                started = await run_in_threadpool(app.sessions.start_relay, actor, sid, result["relay_id"])
+                result["relay_turn_id"] = started["turn_id"]
+            except Exception:
+                logging.getLogger(__name__).exception("Continuation pending for order %s", result["order_id"])
+                result["relay_pending"] = True
+        return JSONResponse(result)
+
     async def catalogue(request):
         actor = app._actor(request)
         query = request.query_params
+        recent = await run_in_threadpool(app.sessions.store.recent_work_kinds, actor) if query.get("recent") == "1" else ()
         page = await run_in_threadpool(
-            board.templates.catalogue_page, actor, kind=query.get("kind"), query=query.get("q", ""),
+            board.templates.catalogue_page, actor, kind=query.get("kind"), query=query.get("q", ""), preferred=recent,
             offset=max(0, int(query.get("offset", 0))), summary=query.get("summary") == "1",
             limit=min(100, max(1, int(query["limit"]))) if "limit" in query else None,
         )
@@ -810,7 +836,8 @@ def work_routes(board):
                     raise Conflict("跳过提议已过期")
             app.sessions.store.set_work_card(actor, sid, None, cancel_opening=True)
             return JSONResponse({"ok": True})
-        return JSONResponse(await run_in_threadpool(board.open, actor, sid, body.get("card_id"), relay=body.get("relay")))
+        result = await run_in_threadpool(board.open, actor, sid, body.get("card_id"), relay=body.get("relay"))
+        return await relay_response(actor, sid, result)
 
     async def order(request):
         actor = app._actor(request)
@@ -827,11 +854,11 @@ def work_routes(board):
         if "sha" in args and request.url.path.endswith("/text"):
             offset = int(request.query_params.get("offset", 0))
             limit = int(request.query_params.get("limit", 32000))
-            sheet = int(request.query_params.get("sheet", 0))
+            table = table_options(request.query_params)
             try:
-                page = await run_in_threadpool(work.read_artifact_text, actor, kind, oid, args["sha"], offset=offset, limit=limit, revision=rev, sheet=sheet)
+                page = await run_in_threadpool(work.read_artifact_text, actor, kind, oid, args["sha"], offset=offset, limit=limit, revision=rev, **table)
             except Missing:
-                page = await run_in_threadpool(board.ledger.artifact_text, actor, kind, oid, args["sha"], offset=offset, limit=limit, revision=rev, sheet=sheet)
+                page = await run_in_threadpool(board.ledger.artifact_text, actor, kind, oid, args["sha"], offset=offset, limit=limit, revision=rev, **table)
             return JSONResponse(page)
         if "sha" in args:
             try:
@@ -930,13 +957,13 @@ def work_routes(board):
             await run_in_threadpool(board.app.skills.store.set_order_completed, kind, oid, skill_completion(redone))
             if body.get("relay"):
                 redone["relay_id"] = app.sessions.store.prepare_relay(actor, body.get("session_id"), redone, op, body["relay"])
-            return JSONResponse(redone)
+            return await relay_response(actor, body.get("session_id"), redone)
         elif op in {"close", "restore"}:
             method = {"close": work.close_step, "restore": work.restore_step}[op]
             await run_in_threadpool(method, actor, kind, oid, step, body.get("reason"), revision=body.get("revision"))
         elif op == "capture":
             accepted = await run_in_threadpool(
-                work.capture, actor, kind, oid, step, body.get("proposal"),
+                work.capture, actor, kind, oid, step, body.get("proposal"), reads=body.get("reads"),
                 revision=body.get("revision"), handler_name=body.get("handler"),
                 keep_open=body.get("keep_open"),
             )
@@ -994,13 +1021,21 @@ def work_routes(board):
             return JSONResponse(await run_in_threadpool(board.distill, actor, kind, oid))
         elif op != "capture":
             raise Missing("未知工单操作")
-        result = await run_in_threadpool(board.refresh, actor, kind, oid, session_id=body.get("session_id"))
-        result.update({k: accepted[k] for k in ("receipt", "submission_status", "submitted_receipt") if k in accepted})
+        # A capture never advances the step. Refreshing with auto-read could issue
+        # a second query with default inputs after a failed explicit query.
+        if op == "capture":
+            result = await run_in_threadpool(work.read, actor, kind, oid)
+        else:
+            result = await run_in_threadpool(board.refresh, actor, kind, oid, session_id=body.get("session_id"))
+        result.update({k: accepted[k] for k in ("receipt", "read_results", "submission_status", "submitted_receipt") if k in accepted})
         if result.get("receipt") and body.get("relay"):
             body["relay"] += " receipt_id=" + result["receipt"]["receipt_id"]
+        if result.get("read_results") and body.get("relay"):
+            refs = [r["handler"] + " → " + r.get("receipt_id", "未取得回执") for r in result["read_results"]]
+            body["relay"] += "\n本次查询 " + "、".join(refs)
         if not result.get("goal_met") and body.get("relay"):
             result["relay_id"] = app.sessions.store.prepare_relay(actor, body.get("session_id"), result, op, body["relay"])
-        return JSONResponse(result)
+        return await relay_response(actor, body.get("session_id"), result)
 
     async def focus_work(request):
         body = await request.json()
@@ -1049,7 +1084,7 @@ def work_routes(board):
                         offset=int(args.get("offset", 0)),
                         limit=int(args.get("limit", 32000)),
                         revision=rev,
-                        sheet=int(args.get("sheet", 0)),
+                        **table_options(args),
                     )
                 )
             allow_ip = args.get("include_in_progress") in {"1", "true", "yes"}

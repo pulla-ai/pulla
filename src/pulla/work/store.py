@@ -7,6 +7,8 @@ Core advancement actions are executed through the pack's handlers.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from contextlib import ExitStack, nullcontext
 import hashlib
 import json
@@ -361,6 +363,14 @@ class Store(RecordStore):
             metadata["reconciled_at"] = reconciled_at
         spec = self.pack_for(doc).slot(step)
         handler = handler or source.get("handler_name") or spec.handler or ""
+        pack_obj = self.pack_for(doc)
+        bound = (pack_obj.action_handlers if request else pack_obj.capture_handlers)(step).get(handler)
+        binding = getattr(bound, "spec", {}) or {}
+        expected = spec.expected_files
+        if len(expected) > 1 and binding.get("output_file") in expected:
+            expected = [binding["output_file"]]
+        if ref := binding.get("connector_tool"):
+            metadata["connector_tool"] = ref
         raw = getattr(data, "raw", data)
         body = getattr(data, "body", None)
         if body is None:
@@ -371,16 +381,20 @@ class Store(RecordStore):
         files = []
         # Only the declared adapter may issue attachments. HTTP JSON is opaque.
         driver = getattr(data, "source", None)
+        if driver == "mcp_sealed":
+            metadata.update(protocol="mcp", protocol_error=connector_files.mcp_error(raw))
+        elif getattr(data, "http_status", None) is not None:
+            metadata["protocol"] = "http"
         if driver in {"mcp_sealed", "python_isolated"} and isinstance(raw, dict):
             try:
-                attachments = (connector_files.mcp_files(raw, spec.expected_files, step)
+                attachments = (connector_files.mcp_files(raw, expected, step)
                                if driver == "mcp_sealed" else raw.get("_files", []))
                 files = connector_files.collect_files({"_files": attachments},
                                                       lambda b: self.store_bytes(db, doc, b))
             except (ValueError, TypeError, KeyError):
                 files = []
         if not name:
-            name = connector_files.download_name(_missing_expected_files(spec.expected_files, files), step, mime)
+            name = connector_files.download_name(_missing_expected_files(expected, files), step, mime)
         files = self._merge_files(files, [{"filename": name, "sha256": sha, "size": len(body), "type": mime}])
         receipt_id = "rcpt_" + uuid4().hex[:8]
         for f in files:
@@ -422,6 +436,13 @@ class Store(RecordStore):
                  if r["receipt_id"] not in old_ids and line.stale_receipt(doc, step, r)]
         if stale and confirmed is not True:
             raise StaleReceipt(step, stale, doc["step_baseline_revision"][step])
+        replaced = [r["receipt_id"] for r in selected if r["receipt_id"] not in old_ids
+                    and policy.newer_read(doc, step, r)]
+        if replaced and confirmed is not True:
+            raise Conflict(
+                f"同一查询已有内容变化的新回执。沿用 {', '.join(replaced)} 请传 confirm_stale_receipt=true（可选附带 stale_receipt_note 说明用途）。"
+            )
+        stale.extend(i for i in replaced if i not in stale)
         if not (old_ids or stale):
             return {}
         notes = [prior.get("stale_receipt_note") if old_ids else "", str(note or "").strip() if stale else ""]
@@ -817,11 +838,7 @@ class Store(RecordStore):
                 row = db.execute("SELECT body FROM line_review WHERE work_id=? AND step=? AND revision=?",
                                  (oid, step, doc["revision"])).fetchone()
                 if row:
-                    prepared, saved_fp, meta = self.unpack_review_meta(row[0])
-                    rendered["preview"] = self.action_preview(
-                        doc, step, prepared, dispatch_fp=saved_fp,
-                        handler_name=meta.get("handler_name"), keep_open=bool(meta.get("keep_open")),
-                    )
+                    rendered["preview"] = self.action_preview(doc, step, row[0])
                     next(s for s in rendered["steps"] if s["id"] == step)["waiting_confirm"] = True
             return rendered
 
@@ -844,7 +861,7 @@ class Store(RecordStore):
                 return "receipt.json"
         return ""
 
-    def read_artifact_text(self, actor, oid, sha, *, offset=0, limit=32000, revision=None, sheet=0):
+    def read_artifact_text(self, actor, oid, sha, *, offset=0, limit=32000, revision=None, sheet=0, **table):
         with self.tx(False) as db:
             doc = self.load(db, actor, oid, access="read")
             target = doc
@@ -857,7 +874,7 @@ class Store(RecordStore):
                     raise Missing("该修订未记录此文件")
             else:
                 filename = self.artifact_filename(doc, sha)
-            page = archive.read_text_page(db, oid, sha, offset=offset, limit=limit, filename=filename, sheet=sheet)
+            page = archive.read_text_page(db, oid, sha, offset=offset, limit=limit, filename=filename, sheet=sheet, **table)
             page.update(revision=target["revision"], current_revision=doc["revision"])
             refs = [{"id": sid, "files": value.get("files", []), **policy.evidence_metadata(value)}
                     for sid, value in target["slots"].items()
@@ -912,7 +929,7 @@ class Store(RecordStore):
         if inputs(doc) != inputs(original):
             raise Conflict("卡上展示的内容已改变，请重新核对")
 
-    _REVIEW_META_KEYS = ("_dispatch_fingerprint", "_handler_name", "_keep_open", "_allow_repeat")
+    _REVIEW_META_KEYS = ("_dispatch_fingerprint", "_handler_name", "_keep_open", "_allow_repeat", "_previous_values")
 
     @classmethod
     def unpack_review_meta(cls, raw) -> tuple[dict, str | None, dict]:
@@ -924,6 +941,7 @@ class Store(RecordStore):
             "handler_name": data.get("_handler_name") or None,
             "keep_open": bool(data.get("_keep_open")),
             "allow_repeat": bool(data.get("_allow_repeat")),
+            "previous_values": data.get("_previous_values"),
         }
         clean = {k: v for k, v in data.items() if k not in cls._REVIEW_META_KEYS}
         return clean, (str(saved_fp) if saved_fp is not None else None), meta
@@ -1023,38 +1041,66 @@ class Store(RecordStore):
             merged.append(item)
         return merged
 
-    def capture(self, actor, order_id, step, proposal=None, *, revision=None, handler_name: str | None = None, keep_open: bool | None = None):
-        """The work order itself records a fact from an external system outside the write tx."""
+    def capture(self, actor, order_id, step, proposal=None, *, revision=None, handler_name=None,
+                keep_open=None, reads=None):
+        batch = reads is not None
+        if batch:
+            if (proposal is not None or handler_name or not isinstance(reads, list) or not 1 <= len(reads) <= 12
+                    or any(not isinstance(r, dict) or not isinstance(r.get("handler"), str) or not r["handler"]
+                           or not isinstance(r.get("proposal", {}), dict) for r in reads)):
+                raise Conflict("reads 单独使用，请提供 1–12 组 handler 和可选 proposal")
+        else:
+            reads = [{"handler": handler_name, "proposal": proposal}]
+        jobs = []
         with self.tx(False) as db:
             doc = self.load(db, actor, order_id)
             self._check_revision(doc, revision)
             if line.current(doc) != step:
                 raise Conflict("只能读取当前待办节点")
             pack_obj = self.pack_for(doc)
-            resolved_name, handler = pack_obj.resolve_capture(step, handler_name)
-            if handler is None:
-                raise Conflict("此步骤不是由工单读取的事实")
             line.require(doc, pack_obj.labels(), step)
-            base_revision = doc["revision"]
-            slot_spec = pack_obj.slot(step)
-            expected_files = slot_spec.expected_files
-            inline_files = self._preload_inline_files(db, doc, handler)
-            cap_title = pack_obj.capability_title(step, resolved_name or "", handler)
-        ctx = (
-            handler.blob_context(None, inline_files, output=(step, expected_files))
-            if hasattr(handler, "blob_context")
-            else nullcontext()
-        )
-        proposal = proposal if hasattr(handler, "resolve_inputs") else None
-        with ctx:
-            data = handler.capture(doc, proposal) if proposal else handler.capture(doc)
+            output = (step, pack_obj.slot(step).expected_files)
+            for read in reads:
+                name, handler = pack_obj.resolve_capture(step, read["handler"])
+                if handler is None:
+                    raise Conflict("此步骤不是由工单读取的事实")
+                args = read.get("proposal") if hasattr(handler, "resolve_inputs") else None
+                jobs.append((name, handler, args, self._preload_inline_files(db, doc, handler)))
+
+        def fetch(job):
+            _, handler, args, inline = job
+            ctx = handler.blob_context(None, inline, output=output) if hasattr(handler, "blob_context") else nullcontext()
+            with ctx:
+                return handler.capture(doc, args) if args else handler.capture(doc)
+
+        # No database connection or write handler enters the pool. Save at one revision.
+        if batch:
+            with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as pool:
+                futures = [pool.submit(copy_context().run, fetch, job) for job in jobs]
+        else:
+            data = fetch(jobs[0])
         with self.tx() as db:
             fresh = self.load(db, actor, order_id)
-            if fresh["revision"] != base_revision or line.current(fresh) != step:
+            if fresh["revision"] != doc["revision"] or line.current(fresh) != step:
                 raise Conflict("工单在读取期间已更新，请重新读取")
-            return self._save_captured(
-                db, fresh, step, data, proposal=proposal, handler_name=resolved_name, capability_title=cap_title
-            )
+            results = []
+            for index, (name, handler, args, _) in enumerate(jobs):
+                if batch:
+                    try:
+                        data = futures[index].result()
+                    except (Conflict, ValueError, OSError) as exc:
+                        results.append({"handler": name, "error": str(exc)})
+                        continue
+                title = pack_obj.capability_title(step, name or "", handler)
+                receipt = self._record_receipt(db, fresh, step, data, handler=name, title=title)
+                receipt.update(self._matched_dispatch_revision(db, fresh, step, receipt.get("effective_inputs", args)))
+                results.append({"handler": name, "receipt_id": receipt["receipt_id"]})
+            ids = [item["receipt_id"] for item in results if "receipt_id" in item]
+            if ids:
+                self.save(db, fresh, "receipt_recorded", {"stage": step, "by": actor, "status": "received",
+                          **({"receipt_ids": ids} if batch else {"handler_name": name, "receipt_id": ids[0]})})
+            return self.render(fresh) | ({"read_results": results} if batch
+                                         else {"receipt": policy.receipt_view(fresh, step, receipt)})
 
     def capture_in(self, db, doc, step, proposal=None, *, handler_name: str | None = None, keep_open: bool = False):
         pack_obj = self.pack_for(doc)
@@ -1173,6 +1219,8 @@ class Store(RecordStore):
             result["capability_title"] = pack_obj.capability_title(step, resolved_name, handler)
         if keep_open:
             result["keep_open"] = True
+        if embedded_meta.get("previous_values"):
+            result["previous_values"] = embedded_meta["previous_values"]
         if parameter_sources:
             result["parameter_sources"] = parameter_sources
         return result
@@ -1209,6 +1257,7 @@ class Store(RecordStore):
             line.require(doc, pack_obj.labels(), step)
             if line.current(doc) != step:
                 raise Conflict("只能准备当前待办动作")
+            previous = None
             if editing_token is not None and (editing_token or "param_schema" in getattr(handler, "spec", {})):
                 previous, saved_fp, prev_meta = self.prepared_with_meta(db, doc, step)
                 current_fp = handler.dispatch_fingerprint(doc, previous) if hasattr(handler, "dispatch_fingerprint") else None
@@ -1235,11 +1284,19 @@ class Store(RecordStore):
                     db.commit()
                 raise
             self.save(db, doc, "action_prepared", {"stage": step, **({"handler_name": resolved_name} if multi_cap and resolved_name else {})})
+            review = dict(prepared)
+            if previous and prepared.get("editable"):
+                before, after = previous.get("after", {}), prepared.get("after", {})
+                # Preview metadata only. Never include prior values in the dispatched request.
+                changed = {key: before[key] for key in prepared["editable"]
+                           if key in before and key in after and before[key] != after[key]}
+                if changed:
+                    review["_previous_values"] = changed
             self.remember_review(
                 db,
                 doc,
                 step,
-                prepared,
+                review,
                 dispatch_fp=dispatch_fp,
                 handler_name=resolved_name if multi_cap else None,
                 keep_open=stay_open,
@@ -1248,7 +1305,7 @@ class Store(RecordStore):
             return {
                 "order_id": doc["order_id"],
                 "revision": doc["revision"],
-                **self.action_preview(doc, step, prepared, dispatch_fp=dispatch_fp, handler_name=resolved_name, keep_open=stay_open),
+                **self.action_preview(doc, step, review, dispatch_fp=dispatch_fp, handler_name=resolved_name, keep_open=stay_open),
             }
 
     @staticmethod

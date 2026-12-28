@@ -126,6 +126,19 @@ const dismissedCascadeRev = ref<number | null>(null);
 const lastSeenStates = ref<Record<string, string>>({});
 
 const displayOrder = computed(() => snapshot.value || props.order);
+const copied = ref("");
+const handoff = computed(() => {
+  const order = displayOrder.value;
+  return [order.subject || order.intent, order.result_summary,
+    order.external_unadopted_count ? t("work.stage.verify") : ""].filter(Boolean).join(" · ");
+});
+async function copyHandoff() {
+  try {
+    await navigator.clipboard.writeText(handoff.value);
+    copied.value = t("work.stage.copied");
+  } catch { copied.value = t("work.stage.copyManually"); }
+}
+watch(handoff, () => { copied.value = ""; });
 const activeCascade = computed(() => {
   if (relightBanner.value) return relightBanner.value;
   const lc = displayOrder.value.last_cascade;
@@ -353,7 +366,15 @@ async function perform(
   }
   try {
     if (props.trial) {
+      const attachments = op === "deliver" || op === "complete" ? await Promise.all(
+        files.value.map(file => new Promise<{ filename: string; content_base64: string }>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve({ filename: file.name, content_base64: String(reader.result).split(",")[1] });
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(file);
+        }))) : [];
       const value = await post<Order>(props.trial, {
+        files: attachments,
         op,
         order_id: props.order.order_id,
         step: s.id,
@@ -394,6 +415,10 @@ async function perform(
       const canRelay = props.modelConfigured !== false;
       if (!opts?.silent && props.sid && canRelay) body.relay = relayTextFor(op, s, body);
       const res = await post<Record<string, any>>(root.value + path, body);
+      if (op === "capture" && res.read_results) {
+        error.value = res.read_results.filter((r: { error?: string }) => r.error)
+          .map((r: { handler: string; error: string }) => r.handler + " · " + r.error).join(" / ");
+      }
       if (op === "revoke_auto") {
         notice.value = t("work.track.stepAutoRevokedNotice", { label: s.label });
       }
@@ -422,12 +447,7 @@ async function perform(
       } else {
         relightBanner.value = null;
       }
-      const reachedGoal = Boolean(res?.goal_met);
-      const suppressRelay =
-        !canRelay ||
-        Boolean(opts?.silent) ||
-        (reachedGoal && ["confirm", "submit", "skip", "close", "reconcile", "resolve-pending"].includes(op));
-      emit("changed", suppressRelay || !res.relay_id ? undefined : relayTextFor(op, s, body), res as Order);
+      emit("changed", undefined, res as Order);
     }
   } catch (e) {
     const status = (e as { status?: number }).status;
@@ -656,6 +676,18 @@ async function focusParent(kind: string, oid: string) {
     </nav>
     <WorkSubject v-if="!trial" class="run-subject" :key="displayOrder.order_id" compact :order="displayOrder" :editable="!isHistorical && displayOrder.can_write !== false"
       @renamed="emit('result', $event); emit('changed')" />
+    <div v-if="displayOrder.result_summary || displayOrder.external_attempted" class="stage-answer">
+      <div>
+        <p v-if="displayOrder.result_summary" class="stage-text">{{ displayOrder.result_summary }}</p>
+        <strong v-if="displayOrder.external_unadopted_count">{{ t("work.stage.verify") }}</strong>
+        <small v-if="displayOrder.external_attempt_count">{{ t("work.stage.counts", {
+          sent: displayOrder.external_attempt_count, received: displayOrder.external_receipt_count || 0,
+          used: displayOrder.external_adopted_count || 0 }) }}</small>
+      </div>
+      <button v-if="displayOrder.result_summary" class="link-btn" type="button" @click="copyHandoff">
+        {{ copied || t("work.stage.copy") }}
+      </button>
+    </div>
     <div v-if="isHistorical" class="run-banner historical" role="status">
       <strong>{{ t("work.track.historicalTitle", { rev: displayOrder.revision }) }}</strong>
       <span>{{ t("work.track.historicalHint", { rev: props.order.revision }) }}</span>
@@ -905,11 +937,11 @@ async function focusParent(kind: string, oid: string) {
                   <EvidenceTime :item="s" />
                   <ReceiptPanel :step="s" :editable="!readOnly && s.state === 'todo' && !displayOrder.frozen"
                     :busy="busy || running" :root="trial ? undefined : root" :revision="isHistorical ? displayOrder.revision : undefined"
-                    :attachments="trial ? undefined : files" :modified-warning="modifiedWarning"
+                    :attachments="files" :modified-warning="modifiedWarning"
                     @change="modifiedWarning = false; modificationNote = ''"
                     @adopt="perform($event.receipt_ids || s.step_open ? 'complete' : 'deliver', s, {
                       ...$event, confirm_modified_receipt: modifiedWarning, modification_note: modificationNote })">
-                  <div v-if="!trial" class="manual-box">
+                  <div class="manual-box">
                     <label class="btn sm delivery-picker">
                       {{ t("work.track.addFile") }}
                       <input type="file" multiple :disabled="busy" @change="addFiles" />
@@ -1171,6 +1203,12 @@ async function focusParent(kind: string, oid: string) {
                       </ul>
                     </div>
 
+                    <button
+                      v-if="!trial && !readOnly && s.ready_reads?.length"
+                      class="btn warm sm"
+                      :disabled="busy"
+                      @click="perform('capture', s, { reads: s.ready_reads })"
+                    >{{ t("work.track.readTogether", { count: s.ready_reads.length }) }}</button>
                     <template v-if="s.kind === 'capture'">
                       <p>{{ t("work.track.captureDesc") }}</p>
                       <label v-if="(s.capabilities?.length || 0) > 1" class="field" style="margin-bottom: 8px">
@@ -1359,11 +1397,11 @@ async function focusParent(kind: string, oid: string) {
                           {{ t("work.track.deliverySummaryLabel") }}
                           <textarea v-model="summary" :disabled="busy" rows="3" @input="deliveryError = ''" :placeholder="t('work.track.deliverySummaryPlaceholder')" />
                         </label>
-                        <label v-if="!trial" class="btn sm delivery-picker">
+                        <label class="btn sm delivery-picker">
                           {{ t("work.track.addFile") }}
                           <input type="file" multiple :disabled="busy" @change="addFiles" />
                         </label>
-                        <div v-if="!trial" class="delivery-files">
+                        <div class="delivery-files">
                           <div v-for="(file, index) in files" :key="file.name">
                             <span>{{ file.name }}</span>
                             <button type="button" class="btn ghost compact" :disabled="busy"
@@ -1373,12 +1411,9 @@ async function focusParent(kind: string, oid: string) {
                           <small v-else-if="files.length">{{ t("work.track.filesReady") }}</small>
                           <p v-if="deliveryError" class="error" role="alert">{{ deliveryError }}</p>
                         </div>
-                        <small v-else-if="s.expected_files?.length" class="muted">
-                          {{ t("work.track.expectedFiles", { files: describeFiles(s.expected_files, t("work.filesOr"), t("work.listSep"), t("work.anyFileLabel")) }) }}
-                        </small>
                         <button
                           class="btn primary sm delivery-submit"
-                          :disabled="busy || (trial ? !summary.trim() : !files.length || !!outstanding.length || (provisional && !provisionalNote.trim()))"
+                          :disabled="busy || !files.length || !!outstanding.length || (provisional && !provisionalNote.trim())"
                           @click="perform('deliver', s, { data: { summary, ...(provisional ? { provisional: true, provisional_note: provisionalNote.trim() } : {}) } })"
                         >
                           {{ t("work.track.submitDelivery") }}
@@ -1594,6 +1629,14 @@ async function focusParent(kind: string, oid: string) {
   overflow-wrap: anywhere;
   background: var(--card);
 }
+.stage-answer {
+  display: flex; align-items: start; justify-content: space-between; gap: 10px;
+  padding: 10px 16px; border-bottom: 1px solid var(--line); font-size: 13px; line-height: 1.55;
+}
+.stage-text { margin: 0; white-space: pre-wrap; }
+.stage-answer .link-btn { flex: none; }
+.stage-answer strong, .stage-answer small { display: block; }
+.stage-answer small { font-size: 12px; color: var(--muted); }
 .run-subject {
   padding: 4px 16px 9px;
   border-bottom: 1px solid var(--line);

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-_STATUS_429 = re.compile(r"(?:http|status|error|code|返回|[（(])\s*429\b|\b429\s*(?:too many|rate|error)", re.I)
+_STATUS_429 = re.compile(r"(?:http|status|error|code|返回|[（(])\s*429\b|\b429\s*(?:too many|rate|quota|error)", re.I)
 _STATUS_UPSTREAM = re.compile(
     r"(?:http|status|error|code|返回|[（(])\s*(?:500|502|503|504|529)\b|\b(?:500|502|503|504|529)\s*(?:internal|bad gateway|service unavailable|gateway|overloaded|error)",
     re.I,
@@ -12,6 +12,28 @@ _STATUS_UPSTREAM = re.compile(
 _STATUS_AUTH = re.compile(
     r"(?:http|status|error|code|返回|[（(])\s*(?:401|403)\b|\b(?:401|403)\s*(?:unauthorized|forbidden|invalid|error)",
     re.I,
+)
+
+# Only match unambiguous upstream quota/billing error codes and phrases—never generic words
+# like "insufficient", "balance", or "credit" that match disk/load-balancer/business errors.
+QUOTA = (
+    "insufficient_quota",
+    "insufficient quota",
+    "exceeded your current quota",
+    "quota exceeded",
+    "quota_exceeded",
+    "insufficient_balance",
+    "insufficient balance",
+    "account balance is insufficient",
+    "credit balance is too low",
+    "out of credits",
+    "billing_hard_limit_reached",
+    "额度不足",
+    "额度用完",
+    "额度已用完",
+    "余额不足",
+    "账户余额不足",
+    "欠费",
 )
 
 NETWORK = (
@@ -82,8 +104,9 @@ MODEL = (
 )
 
 MESSAGES = {
-    "rate_limit": "模型请求过于频繁，请稍后重试或切换模型",
-    "upstream": "模型服务暂时不可用，请稍后重试或切换模型",
+    "quota": "本轮因上游模型额度不足而中断，请核对当前工单与文件状态后，检查模型额度或切换模型再继续。",
+    "rate_limit": "本轮因上游模型接口返回限流或额度受限（HTTP 429）而中断，请核对当前工单与文件状态后稍后重试或切换模型。",
+    "upstream": "本轮因上游模型服务暂时不可用而中断，请核对当前工单与文件状态后稍后重试或切换模型。",
     "timeout": "模型响应超时，可点击重试；已保存的文件仍然保留",
     "context": "模型上下文已满，请点击整理上下文后继续",
     "budget": "本轮已达到执行预算，已停止；可检查当前文件后继续",
@@ -91,7 +114,7 @@ MESSAGES = {
 
     "network": "连不上服务，请检查网络后重试",
     "auth": "密钥无效或已失效，请到个人设置检查",
-    "model": "模型暂时不可用（可能是限流、额度用完或模型名配置有误），可稍后点「重试」",
+    "model": "上游模型暂时不可用（可能是限流、额度用完或模型名有误），请核对当前工单与文件状态后重试或切换模型。",
     "container": "云电脑容器当前不可用，请确认 Docker / Colima 与容器镜像正常后重试",
     "session": "会话上下文已自动重置，请点击「重试」继续",
     "protocol": "模型接口拒绝了请求格式（HTTP 422），请重试或切换模型。",
@@ -104,24 +127,26 @@ MESSAGES = {
 
 def classify(error) -> str:
     status = error.get("status_code") if isinstance(error, dict) else getattr(error, "status_code", None)
+    text = (str(error) if error is not None else "").lower()
+    name = error.__class__.__name__.lower() if isinstance(error, BaseException) else ""
+    blob = f"{name} {text}"
     if isinstance(status, int):
         if status in (401, 403):
             return "auth"
         if status == 422:
             return "protocol"
         if status == 429:
-            return "rate_limit"
+            return "quota" if any(k in blob for k in QUOTA) else "rate_limit"
         if 500 <= status < 600:
             return "upstream"
-    text = (str(error) if error is not None else "").lower()
-    name = error.__class__.__name__.lower() if isinstance(error, BaseException) else ""
-    blob = f"{name} {text}"
     if re.search(r"\b(?:api error|http|status(?: code)?)[: ]+422\b|\b422 unprocessable (?:entity|content)\b", blob):
         return "protocol"
     if any(k in blob for k in ("context length", "context_length", "prompt is too long", "context window", "too many tokens")):
         return "context"
     if any(k in blob for k in ("turn_budget_exceeded", "max_budget", "max_turns")):
         return "budget"
+    if any(k in blob for k in QUOTA):
+        return "quota"
     if _STATUS_429.search(blob) or "rate limit" in blob or "rate_limit" in blob:
         return "rate_limit"
     if "overloaded" in blob or _STATUS_UPSTREAM.search(blob):

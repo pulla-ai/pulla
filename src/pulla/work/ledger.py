@@ -47,8 +47,10 @@ def _adopted_http_statuses(steps):
 
 def result_summary(steps):
     """Keep the submitted conclusion separate from the transport facts."""
-    done = [s for s in steps if s["state"] == "done"]
-    return " · ".join(filter(None, (_conclusion(done), _adopted_http_statuses(done))))
+    done = [s for s in steps if s["state"] == "done" or s.get("step_open")]
+    mcp_error = any(r.get("adopted") and r.get("protocol_error") for s in done for r in s.get("receipts", ()))
+    return " · ".join(filter(None, (_conclusion(done), _adopted_http_statuses(done),
+                                   "含 MCP 工具错误回执" if mcp_error else "")))
 
 
 def _conclusion(done):
@@ -550,7 +552,10 @@ class Ledger:
                 s["kind"] in {"capture", "action"} and s["provenance"] == "system_issued"
                 for s in view["steps"] if s["state"] == "done"
             ),
-            "result_summary": result_summary(view["steps"]), "confirmed_by": confirmation[0] if confirmation else None,
+            "result_summary": view["result_summary"], "confirmed_by": confirmation[0] if confirmation else None,
+            "last_source_at": max((s["recorded_at"] for s in view["result_sources"] if s.get("recorded_at")), default=None),
+            **{k: view[k] for k in ("external_attempt_count", "external_adopted_count",
+                                    "external_receipt_count", "external_unadopted_count")},
             "confirmation_mode": confirmation[1] if confirmation else None,
             "confirmation_event": confirmation[2] if confirmation else None, "continues": None,
             "lamps": lamps, "lit_count": done, "done_count": done, "total_count": len(lamps),
@@ -558,6 +563,10 @@ class Ledger:
             "can_write": owner == actor and permitted, "can_approve": owner == actor and permitted and row["status"] != "goal_met",
             "can_delete": owner == actor and permitted and row["status"] != "pending",
         }
+        if owner != actor and not view["goal_met"]:
+            # Share only an explicitly adopted stage, never an unfinished draft or raw payload.
+            stages = [s for s in view["steps"] if s.get("receipt_ids") and s.get("summary")]
+            item["result_summary"] = result_summary(stages)
         if origin.get("continues"):
             item["continues"] = {"kind": origin.get("continues_kind") or store.kind, "order_id": origin["continues"]}
         if owner == actor and origin.get("kind") == "session" and origin.get("session_id"):
@@ -632,8 +641,7 @@ class Ledger:
                         (order_id, cur_step, doc["revision"]),
                     ).fetchone()
                     if row:
-                        prepared_body, saved_fp = store.unpack_review(row[0])
-                        preview = store.action_preview(doc, cur_step, prepared_body, dispatch_fp=saved_fp)
+                        preview = store.action_preview(doc, cur_step, row[0])
                         for s in view["steps"]:
                             if s["id"] == cur_step:
                                 s["waiting_confirm"] = True
@@ -643,7 +651,7 @@ class Ledger:
                 "can_write": writable,
                 "can_approve": writable,
                 "current_revision": current_rev,
-                "result_summary": result_summary(view["steps"]),
+                "result_summary": view["result_summary"],
                 "last_confirmed_at": last_confirmation[0] if last_confirmation else None,
                 "historical": historical,
                 "has_dialogue": has_dialogue,
@@ -664,7 +672,7 @@ class Ledger:
                         "outcome",
                         "unresolved_receipts",
                         "external_receipt_count", "external_unadopted_count",
-                        "external_write_count",
+                        "external_write_count", "external_requests", "external_attempt_count", "external_adopted_count", "result_sources",
                         "external_attempted",
                         "last_external_write",
                         "last_external_write_at",
@@ -724,7 +732,7 @@ class Ledger:
                     return store.blob(db, share, sha)
         raise Missing("该原件未列入归档交付单")
 
-    def artifact_text(self, actor, kind, order_id, sha, *, offset=0, limit=32000, revision=None, sheet=0):
+    def artifact_text(self, actor, kind, order_id, sha, *, offset=0, limit=32000, revision=None, sheet=0, **table):
         share = self.archived(actor, kind, order_id, revision=revision)
         for step in [*share["steps"], *share.get("closed_steps", [])]:
             filename = self._artifact_name(step, sha)
@@ -734,7 +742,7 @@ class Ledger:
             raise Missing("该原件未列入归档交付单")
         store = self.work.store(kind)
         with store.tx(False) as db:
-            page = archive.read_text_page(db, order_id, sha, offset=offset, limit=limit, filename=filename, sheet=sheet)
+            page = archive.read_text_page(db, order_id, sha, offset=offset, limit=limit, filename=filename, sheet=sheet, **table)
         from pulla.work.view import evidence_metadata
         page.update(revision=share["revision"], current_revision=share["current_revision"],
                     sources=[{"id": step["id"], **evidence_metadata(step),

@@ -470,7 +470,7 @@ def bash_requires_explicit_confirm(
 
 
 _READ_ONLY_TOOLS = frozenset({
-    "ListSkills", "ReadSkill", "CheckoutPersonalSkill", "ReadWork", "WorkTemplate", "ReadWorkFile",
+    "ReadSpreadsheet", "ListSkills", "ReadSkill", "CheckoutPersonalSkill", "ReadWork", "WorkTemplate", "ReadWorkFile",
     "ReadWorkHistory", "ListWorkTemplates", "SearchWorkLedger", "ReadArchivedWork", "ListSealedLibrary",
     "ReadLampBoard", "ReadBoardMaterial", "ListEnterpriseConnectors", "CheckCredentialSlot",
     "TaskList", "TaskGet", "TaskOutput",

@@ -14,6 +14,11 @@ MAX_FILES = 20
 MAX_TOTAL_BYTES = 64 * 1024**2
 
 
+def mcp_error(raw):
+    return isinstance(raw, dict) and (raw.get("isError") is True
+                                     or (raw.get("jsonrpc") == "2.0" and "error" in raw))
+
+
 def filename(value):
     if (not isinstance(value, str) or not value.strip() or value.strip() != value or value == "."
             or PureWindowsPath(value).drive or ".." in value or any(ch in "/\\" or ord(ch) < 32 or ord(ch) == 127 for ch in value)):

@@ -101,6 +101,11 @@ def call(ctx, full_name, args, meta):
     tool = TOOLS.get(name)
     if not tool or full_name != "pulla_" + name or not ctx.permits(tool.role):
         raise Forbidden("没有此工具的访问权限")
+    if name == "open_order" and isinstance(args, dict):
+        misplaced = [k for k in ("route", "goal") if k in args]
+        if misplaced:
+            targets = " / ".join(f"scope.{k}" for k in misplaced)
+            raise ValueError(f"{', '.join(misplaced)} 不是 open_order 顶层参数，请放入 {targets}")
     validate(args, tool.schema)
     if name.startswith("app_"):
         if name == "app_admin_action" and not ctx.permits(

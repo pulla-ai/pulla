@@ -207,6 +207,7 @@ Pulla 内置标准 **MCP Server + 4 个 MCP Apps**，不强迫团队更换原有
 | [后 Workflow 时代（长文）](docs/POST_WORKFLOW.md) | 为什么现有三条路都卡壳，以及高频问题 Q&A |
 | [快速开始与运维](docs/QUICKSTART.md) | 部署、升级、备份与健康探针 |
 | [个人 Agent 接入（MCP）](docs/MCP_SERVER.md) | Cursor / Claude Code / Codex / Antigravity 与 MCP Apps 卡片 |
+| [0.4 办理与交接](docs/RESULTS_040.md) | 原件、并行读取、写回核对及升级复验 |
 | [企业连接器开发](docs/CONNECTORS.md) | 域名白名单、加密凭证槽与 `.connector.json` 规范 |
 | [账号与权限](docs/ACCOUNTS_AND_PERMISSIONS.md) | 5 类多选模块管理员、扁平分组与跨部门归档严格隔离 |
 | [容器与安全](docs/CONTAINER_AND_SECURITY.md) | 本地与 Docker 账号隔离、Socket 代理与运行限制 |

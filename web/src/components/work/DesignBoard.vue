@@ -517,8 +517,20 @@ function move(from: string, to: string) {
   steps.splice(b, 0, from);
 }
 
+const sharing = computed(() => draft.value.routes.filter((r: Config) => r.steps.includes(selected.value))
+  .map((r: Config) => r.label || r.id));
+const references = ref<string[]>([]);
 function remove() {
   const id = selected.value;
+  const tokens = [lamp.value?.label, id, ...(lamp.value?.expected_files || [])].filter(Boolean);
+  const mentions = (s: string) => tokens.some(term => s.includes(term));
+  references.value = draft.value.slots.filter((s: Config) => s.id !== id &&
+    [s.description, s.prompt, JSON.stringify(s.capabilities)].some(t => t && mentions(t))).map((s: Config) => s.label);
+  if (mentions(draft.value.trigger_hint || "")) references.value.push(draft.value.title);
+  for (const [name, label] of Object.entries(draft.value.goals || {}))
+    if (name !== id && typeof label === "string" && mentions(label)) references.value.push(label);
+  for (const r of draft.value.routes)
+    if (mentions(r.label || "") || (r.when && mentions(JSON.stringify(r.when)))) references.value.push(r.label || r.id);
   if (lamp.value) changeHandler("");
   draft.value.slots = draft.value.slots.filter((s: Config) => s.id !== id);
   for (const r of draft.value.routes) {
@@ -867,6 +879,10 @@ const switchOptions = computed<Record<string, string>>(() => ({
 
 <template>
   <div class="design-board-root">
+  <div v-if="references.length" class="notice-bar" role="status">
+    {{ t("work.stage.checkRefs", { items: references.join(" / ") }) }}
+    <button class="btn ghost compact" type="button" @click="references = []">{{ t("drawer.close") }}</button>
+  </div>
   <TemplateAccess v-if="accessOpen" :path="base + '/access'" :title="detail.title" @close="accessOpen=false" @saved="refresh(true)" />
   <section class="stage-pane" @dragover.prevent @drop.prevent="dropped($event)">
     <header class="stage-head">
@@ -999,6 +1015,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
 
           <!-- 1. Lamp Inspector Drawer -->
           <template v-if="drawer === 'lamp' && lamp">
+            <small v-if="sharing.length > 1" class="muted">{{ t('work.stage.shared') }} · {{ sharing.join(" / ") }}</small>
             <label class="field">{{ t("studio.board.stepNameLabel") }}<input v-model="lamp.label" :placeholder="t('studio.board.stepNamePlaceholder')" /></label>
             <label class="field">{{ t("studio.board.stepDescLabel") }}<textarea v-model="lamp.description" rows="3" :placeholder="t('studio.board.stepDescPlaceholder')" /></label>
             <div class="kind-grid" :aria-label="t('studio.board.stepKindAria')">
@@ -1196,6 +1213,8 @@ const switchOptions = computed<Record<string, string>>(() => ({
                 </label>
                 <label class="field">
                   {{ t("studio.board.routeConditionLabel") }}
+                  <button v-if="route?.available_when && Object.keys(route.available_when).length" class="btn ghost sm"
+                    type="button" @click="delete route.available_when">{{ t("work.stage.removeRule") }}</button>
                   <select
                     :value="route?.available_when?.truthy || ''"
                     @change="
@@ -1211,6 +1230,10 @@ const switchOptions = computed<Record<string, string>>(() => ({
                     </option>
                   </select>
                 </label>
+              </div>
+              <div v-for="(rule, i) in draft.select" :key="i" class="toolbar">
+                <code>{{ JSON.stringify(rule.when) }} → {{ rule.route }}</code>
+                <button class="btn ghost sm" type="button" @click="draft.select.splice(Number(i), 1)">{{ t('work.stage.removeRule') }}</button>
               </div>
             </div>
 

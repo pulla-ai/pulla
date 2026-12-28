@@ -461,7 +461,11 @@ class ContainerFiles:
         except ContainerError as exc:
             raise ContainerFileError(str(exc), 503) from exc
         manager.begin(self.actor)
-        code = Path(files_worker.__file__).read_text(encoding='utf-8')
+        # The account container runs this as a standalone program without the server package.
+        from pulla import tabular
+        code = Path(files_worker.__file__).read_text(encoding='utf-8').replace(
+            "from pulla.tabular import workbook_page", Path(tabular.__file__).read_text(encoding='utf-8'))
+
         temporary, lease = None, None
         try:
             cmd, lease = manager.managed_command(self.actor, ['python3', '-I', '-c', code])

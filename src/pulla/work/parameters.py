@@ -46,7 +46,7 @@ def coerce(field, value):
 
 def schema(fields):
     if not isinstance(fields, list):
-        raise ValueError("自定义入参应为数组")
+        raise ValueError('自定义入参应为数组，例如 [{"name":"order_id","label":"业务单号","type":"string","required":true}]')
     result, names = [], set()
     for item in fields:
         if not isinstance(item, dict):

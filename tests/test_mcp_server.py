@@ -689,6 +689,8 @@ def test_mcp_batch_grant_requires_confirmation_and_explicit_dispatch(site):
              "preview_digest": first["preview"]["preview_digest"]}
     first = s.tool(pat, "app_confirm_action", grant)
     assert first["steps"][-1]["step_auto_active"] and len(s.effect.receipts) == 1
+    assert first["external_attempt_count"] == 1 and first["external_adopted_count"] == 0
+    assert first["external_requests"][0]["manual_resolution"] == "unknown"
     s.tool(pat, "app_confirm_action", grant, error=True)
     preview = s.tool(pat, "prepare_action", {**ref, "proposal": {"note": "第二条"}})
     assert preview["preview"] and len(s.effect.receipts) == 1
@@ -1110,6 +1112,14 @@ def test_mcp_probe_batch_and_bind_use_test_environment_and_current_draft(site, e
     assert "试跑" in s.tool(pat, "connector_manage", bind, error=True)
     checked = s.tool(pat, "connector_manage", {**batch, "capabilities": [cap], "test_readonly": True})
     assert checked["batch"]["saved"][0]["verified_at"]
+    copy = {**ref, "op": "save", "capability": {"clone_from": "lookup", "name": "lookup_v2",
+                                                 "spec": {"endpoint": "lookup/v2"}}}
+    cloned = s.tool(pat, "connector_manage", copy)
+    assert cloned["needs_test"] and "spec.endpoint" in cloned["changed_fields"]
+    tools = {t["name"]: t for t in cloned["capabilities"]}
+    assert tools["reports.lookup"]["verified_at"] and not tools["reports.lookup_v2"]["verified_at"]
+    assert "spec" not in tools["reports.lookup_v2"]
+    s.tool(pat, "connector_manage", copy, error=True)
     assert [path for path, _, _ in calls] == ["/test/query", "/test/lookup"]
     bound = s.tool(pat, "connector_manage", bind)
     assert "reports.lookup" in str(bound["draft"]["slots"]) and "forged_handlers" not in bound["draft"]
@@ -1509,3 +1519,73 @@ def test_connector_optimistic_lock_and_xlsx_artifact_preview(site):
         "order_id": oid, "filename": "report.xlsx", "sha256": sha, "sheet": 1,
     })["file"]
     assert file["sheet"] == "明细" and file["rows"] == page1["rows"] and not file["binary"]
+
+
+def test_mcp_sheet_window_and_compact_original(site):
+    from test_resultflow_v4 import workbook
+
+    staff = site.create("staff")["token"]
+    order = site.tool(staff, "open_order", {"kind": BODY["kind"], "intent": "查看原表"})
+    ref = {"kind": order["kind"], "order_id": order["order_id"]}
+    body = workbook()
+    encoded = base64.b64encode(body).decode()
+    site.tool(staff, "submit_step", {**ref, "step": "file", "files": [
+        {"filename": "brief.md", "content_text": "记录"},
+        {"filename": "bank.xlsx", "content_base64": encoded}]})
+    args = {**ref, "filename": "bank.xlsx", "sha256": hashlib.sha256(body).hexdigest(), "compact": True}
+    page = site.tool(staff, "get_order", {**args, "sheet": 1})
+    assert page["compact"] and page["file"]["representation"] == "preview"
+    assert page["file"]["next_offset"] == 201 and page["file"]["next_column"] == 40
+    tail = site.tool(staff, "get_order", {**args, "sheet": 1, "column": 40, "find": "TX-205"})["file"]
+    assert tail["rows"] == [["Ref 205"]] and tail["row_numbers"] == [205]
+    original = site.tool(staff, "get_order", args)["file"]
+    assert original["content_base64"] == encoded and original["sha256"] == args["sha256"]
+
+
+def test_web_and_mcp_share_partial_read_results(site):
+    from test_resultflow_v4 import source_pack
+
+    pack = source_pack()
+    site.app.state.work.registry.register(pack)
+    token = site.create("staff")["token"]
+    opened = site.tool(token, "open_order", {"kind": pack.kind, "intent": "核对三个来源"})
+    oid = opened["order_id"]
+    reads = opened["steps"][0]["ready_reads"]
+    reads[1]["proposal"] = {"unavailable": True}
+    response = site.web.post(f"/api/work/{pack.kind}/{oid}/steps/proof/capture",
+                             headers=bearer(site.sessions["staff"]),
+                             json={"revision": opened["revision"], "reads": reads})
+    assert response.status_code == 200, response.text
+    partial = response.json()
+    assert partial["read_results"][1] == {"handler": "erp", "error": "source offline"}
+    view = site.tool(token, "get_order", {"order_id": oid, "compact": True})
+    assert view["current"]["unread_sources"] == ["erp"]
+    assert len(view["current"]["received"]) == 2
+    ref = {"order_id": oid, "step": "proof"}
+    filled = site.tool(token, "submit_step", {**ref, "revision": view["revision"], "reads": [{"handler": "erp"}]})
+    [item] = filled["read_results"]
+    assert item["receipt_id"] in filled["current"]["received"] and not filled["current"]["unread_sources"]
+    done = site.tool(token, "submit_step", {**ref, "revision": filled["revision"],
+                     "receipt_ids": filled["current"]["received"], "summary": "ERP 报错，保留三方原件"})
+    assert done["goal_met"] and len(done["result_sources"]) == 3 and done["external_attempt_count"] == 0
+
+
+def test_failed_read_does_not_trigger_a_second_default_query(site):
+    from test_resultflow_v4 import source_pack
+
+    pack = source_pack(names=("erp",))
+    work = site.app.state.work
+    work.registry.register(pack)
+    opened = work.open("staff", pack.kind, "核对指定编号", {"goal": "full"}, approved_goal="full")
+    token = site.create("staff")["token"]
+    failed = site.tool(token, "submit_step", {
+        "order_id": opened["order_id"], "step": "proof", "revision": opened["revision"],
+        "reads": [{"handler": "erp", "proposal": {"unavailable": True}}],
+    })
+    assert failed["read_results"][0]["error"] == "source offline"
+    assert not failed["current"]["received"] and failed["revision"] == opened["revision"]
+    response = site.web.post(f"/api/work/{pack.kind}/{opened['order_id']}/steps/proof/capture",
+                             headers=bearer(site.sessions["staff"]),
+                             json={"revision": opened["revision"],
+                                   "reads": [{"handler": "erp", "proposal": {"unavailable": True}}]})
+    assert response.status_code == 200 and not response.json()["steps"][0]["receipts"]

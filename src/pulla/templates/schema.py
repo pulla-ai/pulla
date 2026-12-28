@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from pulla.work.declaration import KIND_RE, capture_binding_issue, missing_handlers, slot_capabilities
+from pulla.work.declaration import KIND_RE, condition_holds, capture_binding_issue, missing_handlers, slot_capabilities
 from pulla.work.handlers import HandlerRegistry
 from pulla.work.file_contract import require_files
 
@@ -102,6 +102,16 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None, *, 
     known = set(ids)
     sub_orders = {s.get("id") for s in slots if isinstance(s, dict) and s.get("kind") == "sub_order"}
     route_ids = []
+    def check_condition(condition, code):
+        try:
+            condition_holds(condition, {})
+            if isinstance(condition, dict):
+                for key in ("all", "any"):
+                    for child in condition.get(key, []):
+                        check_condition(child, code)
+        except (TypeError, ValueError) as exc:
+            issues.append({"code": code, "message": f"开单条件无效。{exc}。请用 equals 或删除该条件"})
+
     for index, route in enumerate(routes):
         if not isinstance(route, dict):
             issues.append({"code": "routes", "message": f"第 {index + 1} 种结局格式不对"})
@@ -113,6 +123,7 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None, *, 
         if route_id in route_ids:
             issues.append({"code": "routes", "message": f"结局编号「{route_id}」重复了"})
         route_ids.append(route_id)
+        check_condition(route.get("available_when"), f"route:{route_id}")
         steps = list(route.get("steps") or [])
         if not steps:
             issues.append({"code": f"route:{route_id}", "message": f"结局「{route_id}」还没有要完成的项"})
@@ -174,7 +185,7 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None, *, 
         issues.append({"code": "goals", "message": "还没有写完成时告诉用户的话"})
 
     select = draft.get("select") or []
-    select_help = 'select 是规则数组，每项只允许 when 和 route，例如 {"when": {"开单字段名": "值"}, "route": "路线ID"}'
+    select_help = 'select 是规则数组，每项只允许 when 和 route，例如 {"when": {"equals": ["开单字段名", "值"]}, "route": "路线ID"}'
     if select and not isinstance(select, list):
         issues.append({"code": "select", "message": select_help})
     elif isinstance(select, list):
@@ -184,6 +195,9 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None, *, 
                 issues.append({"code": "select", "message": f"第 {index + 1} 条选择规则格式不对。{select_help}"})
             elif rule["route"] not in route_ids and route_ids:
                 issues.append({"code": "select", "message": f"选择规则指向了不存在的结局「{rule['route']}」"})
+
+            else:
+                check_condition(rule.get("when"), f"select:{index}")
 
     return issues
 
@@ -200,7 +214,9 @@ def sub_order_audit(data, published):
         label = slot.get("label") or slot.get("id")
         code = "sub_order:" + str(slot.get("id"))
         if not isinstance(target, str) or not KIND_RE.fullmatch(target):
-            issues.append({"code": code, "message": f"「{label}」请选择子工单模板"})
+            choices = sorted(k for k in (published or {}) if k != root)
+            issues.append({"code": code, "message": f"「{label}」请选择子工单模板，填写 slots 中的 sub_kind。"
+                           "child_kind 只用于关联已有工单。", "choices": choices})
             continue
         if target != root and target not in (published or {}):
             issues.append({"code": code, "message": f"「{label}」引用的子模板「{target}」尚未发布或已停用"})

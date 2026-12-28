@@ -207,6 +207,7 @@ For the full product philosophy (artifacts vs receipts, upstream revisions, and 
 | [Post-Workflow Essay (ZH)](docs/POST_WORKFLOW.md) | Why existing enterprise agent approaches stall, plus Q&A |
 | [Quick Start & Ops](docs/QUICKSTART.md) | Deployment, upgrades, backups, and health probes |
 | [Personal Agent (MCP)](docs/MCP_SERVER.md) | Connecting Cursor / Claude Code / Codex / Antigravity + MCP Apps cards |
+| [0.4 work orders and handoff (Chinese)](docs/RESULTS_040.md) | Sources, concurrent reads, write verification and upgrade checks |
 | [Enterprise Connectors](docs/CONNECTORS.md) | Host allowlists, encrypted credential slots, and `.connector.json` packs |
 | [Accounts & Permissions](docs/ACCOUNTS_AND_PERMISSIONS.md) | 5 combinable admin roles, flat groups, and cross-department isolation |
 | [Container & Security](docs/CONTAINER_AND_SECURITY.md) | Local & Docker account isolation, socket proxy, and limitations |

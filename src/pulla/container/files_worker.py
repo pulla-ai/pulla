@@ -19,6 +19,8 @@ import time
 import uuid
 import zipfile
 
+from pulla.tabular import workbook_page
+
 UPLOAD_LIMIT = 256 * 1024 * 1024
 TEXT_LIMIT = 1024 * 1024
 ROOT = Path('/pulla')
@@ -140,16 +142,7 @@ def preview(p, q):
     limit = min(TEXT_LIMIT, max(1024, int(q.get('limit') or 65536)))
     if ext in {'.xlsx', '.docx', '.pptx'} and p.stat().st_size <= 32 * 1024 * 1024:
         if ext == '.xlsx':
-            import openpyxl
-            book = openpyxl.load_workbook(p, read_only=True, data_only=True)
-            try:
-                sheet = book[book.sheetnames[min(int(q.get('sheet') or 0), len(book.sheetnames) - 1)]]
-                result.update(kind='table', sheets=book.sheetnames, sheet=sheet.title,
-                              rows=[[str(v) if v is not None else '' for v in row]
-                                    for row in sheet.iter_rows(min_row=1, max_row=201, max_col=min(sheet.max_column or 1, 40), values_only=True)],
-                              truncated=(sheet.max_row or 0) > 201)
-            finally:
-                book.close()
+            result.update(workbook_page(p, q))
         else:
             import xml.etree.ElementTree as ET
             with zipfile.ZipFile(p) as z:
@@ -166,7 +159,7 @@ def preview(p, q):
         f.seek(offset)
         data = f.read(limit)
     if b'\x00' in data or result['mime'].startswith(('image/', 'audio/', 'video/')) or ext == '.pdf':
-        return dict(result, binary=True)
+        return dict(result, binary=True, truncated=True)
     try:
         # Keep UTF-8 page boundaries intact.
         import codecs
@@ -174,16 +167,19 @@ def preview(p, q):
         text = decoder.decode(data, final=offset + len(data) >= p.stat().st_size)
         used = len(data) - len(decoder.getstate()[0])
     except UnicodeDecodeError:
-        return dict(result, binary=True)
+        return dict(result, binary=True, truncated=True)
     result.update(text=text, offset=offset, next_offset=offset + used if offset + used < p.stat().st_size else None,
                   editable=offset == 0 and p.stat().st_size <= TEXT_LIMIT and not result['readonly'])
     if ext in {'.csv', '.tsv'} and offset == 0:
         rows = []
+        clipped = False
         for row in csv.reader(io.StringIO(text), delimiter='\t' if ext == '.tsv' else ','):
-            rows.append(row[:80])
-            if len(rows) >= 201:
+            if len(rows) == 201:
+                clipped = True
                 break
-        result.update(kind='table', rows=rows, truncated=result['next_offset'] is not None or len(rows) >= 201)
+            clipped |= len(row) > 80
+            rows.append(row[:80])
+        result.update(kind='table', rows=rows, truncated=result['next_offset'] is not None or clipped)
     return result
 
 
