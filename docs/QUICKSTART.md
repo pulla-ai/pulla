@@ -21,7 +21,7 @@ Manage the service with `pulla start`, `pulla stop`, `pulla restart`, `pulla sta
 
 - **Supported platforms** include macOS 11+ with sandbox-exec and glibc Linux with bubblewrap. Native Windows 10/11 x64 uses AppContainer and Job Objects. Use a local NTFS data directory outside Program Files.
 - **Built-in browser (automatic on first `pulla start`)**: Local mode automatically downloads a verified portable Node LTS (`~/.pulla/browser/node`, `.tar.gz`/`.zip`), installs `playwright-core`, reuses system Chrome/Edge if present (total footprint ~600 MB with Pulla), or downloads Chromium with `--no-shell` into `~/.pulla/browser/browsers` (total footprint ~900 MB–1 GB). Subsequent starts skip in <1 ms. Use `--no-browser` (or `"browser": "off"` in `~/.pulla/config.json`) to skip, or `pulla setup-browser --force` to repair/reinstall. On headless Linux (no `DISPLAY`/`WAYLAND_DISPLAY`), Pulla automatically runs headless Chromium; minimal Linux servers missing shared libraries (`libnss3`, `libgbm1`, etc.) may need `sudo ~/.pulla/browser/node/bin/node ~/.pulla/browser/node_modules/playwright-core/cli.js install-deps chromium`.
-- **Account isolation** is checked on local startup, including after `pulla upgrade` from 0.2.12. Work orders and the ledger stay available during setup. Local agent execution starts only after the check passes. If the check fails, use `pulla doctor` for the reason and `pulla restart` to retry. See [file access, browser isolation and connector settings](CONTAINER_AND_SECURITY.md).
+- **Account isolation** is checked on local startup, including after `pulla upgrade` from 0.2.12. Resultflows and the archive ledger stay available during setup. Local agent execution starts only after the check passes. If the check fails, use `pulla doctor` for the reason and `pulla restart` to retry. See [file access, browser isolation and connector settings](CONTAINER_AND_SECURITY.md).
 
 ## Docker Compose (Team / Multi-User Production)
 
@@ -38,7 +38,7 @@ sh install.sh --docker --with-browser
 - **Linux tips**: Non-root Linux users may need `sudo usermod -aG docker $USER && newgrp docker`. For rootless Docker, set `PULLA_DOCKER_SOCK=$XDG_RUNTIME_DIR/docker.sock` in `.env`. On SELinux-enforcing hosts (Fedora/RHEL), verify bind-mount labeling for `PULLA_HOST_DATA_DIR`.
 - **Upgrading v0.1.0 Docker installs**: Rerunning `install.sh` automatically detects existing Docker deployments and preserves your `.env` runner image flavor unless `--slim` or `--with-browser` is passed explicitly.
 
-Open `http://localhost:8780`, create the first administrator and follow the guide in the work-order lobby. Verify one model, import the two local example orders, then configure a real enterprise template or connector. Examples can be tried before adding a model. The deployment directory contains the Compose file, a private `.env` (with `PULLA_RUNTIME=docker`) and the mounted data directory. A first deployment on a shared network should be initialized locally before opening remote access.
+Open `http://localhost:8780`, create the first administrator and follow the onboarding guide. Verify one model, import the two local example Resultflows, then configure a real enterprise template or connector. Examples can be tried before adding a model. The deployment directory contains the Compose file, a private `.env` (with `PULLA_RUNTIME=docker`) and the mounted data directory. A first deployment on a shared network should be initialized locally before opening remote access.
 
 ### Windows with Docker Desktop
 

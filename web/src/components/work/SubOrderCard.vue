@@ -5,6 +5,7 @@ import { RouterLink } from "vue-router";
 import { t } from "../../i18n";
 import { focusSessionWork, progressText, spawnSubOrder, type Lamp, type Order } from "../../workApi";
 import AttachSubOrderModal from "./AttachSubOrderModal.vue";
+import NavIcon from "../NavIcon.vue";
 
 const props = defineProps<{ order: Order; step: Lamp; sid?: string; readonly?: boolean; trial?: boolean }>();
 const emit = defineEmits<{ changed: [focused?: Order]; redo: [] }>();
@@ -31,7 +32,7 @@ function enter() {
 
 <template>
   <section class="sub-order-card" :class="{ frozen: child?.frozen }">
-    <strong class="sub-title">▧ {{ child?.subject || child?.sub_title || child?.sub_kind || t('work.sub.kind') }}</strong>
+    <strong class="sub-title"><NavIcon name="layers" :size="13" />{{ child?.subject || child?.sub_title || child?.sub_kind || t('work.sub.kind') }}</strong>
     <div v-if="child?.order_id" class="sub-badges">
       <span class="badge soft">{{ child.mode === 'attached' ? t('work.sub.attached', { revision: child.revision || 1 }) : t('work.sub.derived') }}</span>
       <span v-if="!child.outcome && child.truncated" class="badge soft">{{ t('work.sub.truncated') }}</span>
@@ -74,7 +75,7 @@ function enter() {
 
 <style scoped>
 .sub-order-card { border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 12px; background: var(--surface-soft); min-width: 0; overflow-wrap: anywhere; }
-.sub-order-card.frozen { border-color: #c69238; } .sub-title { display: block; line-height: 1.5; }
+.sub-order-card.frozen { border-color: #c69238; } .sub-title { display: inline-flex; align-items: center; gap: 6px; line-height: 1.5; }
 .sub-badges { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
 .sub-opening { display: grid; gap: 10px; margin: 12px 0; } .sub-opening button { justify-self: start; }
 .sub-update { font-size: 12px; line-height: 1.6; margin-bottom: 0; } p { line-height: 1.6; }

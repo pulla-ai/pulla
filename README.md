@@ -10,7 +10,7 @@
 
 ### From Workflow to Resultflow.<br/>We must assume everything in an enterprise is chaos.
 
-*Self-hosted, source-available Pull-based enterprise AI workbench — free reasoning for the harness, backed by attention pull-back, sealed capabilities, work-order flywheel, and skill flywheel.*
+*Self-hosted, source-available Pull-based enterprise AI workbench — define a Resultflow and let Pulla run it: free reasoning for the harness, backed by attention pull-back, sealed capabilities, Resultflow flywheel, and skill flywheel.*
 
 [![Release](https://img.shields.io/github/v/release/pulla-ai/pulla?style=flat-square&color=256c42)](https://github.com/pulla-ai/pulla/releases)
 [![License](https://img.shields.io/badge/license-Source--Available-2F5D42?style=flat-square)](LICENSE)
@@ -40,7 +40,7 @@ X is enterprise **responsibility** (control, compounding assets, flywheel); Y is
 
 > **First principle for enterprise AI in the Agent era**: because everything is chaos, hand everything that can belong to the agent back to the agent — enumerating cases in workflows or code can never keep up with reality. Give problem-solving freedom to intelligence, and leave **control, compounding assets, and the flywheel** to the system.
 
-![Conventional Workflow DAG vs Harness + Giant Skill vs Pulla Work Order](docs/assets/architecture-vs-workflow-3col-en.png)
+![Conventional Workflow DAG vs Harness + Giant Skill vs Pulla Resultflow](docs/assets/architecture-vs-workflow-3col-en.png)
 
 | | Conventional Workflow DAG (Push) | Harness + Giant Skill / Hook Cage | Pulla Resultflow (Pull) |
 | :--- | :--- | :--- | :--- |
@@ -64,7 +64,7 @@ An end-to-end run against a live internal enterprise SRM system — **the harnes
       <sub><b>1. Pre-flight green</b> · 7 live SRM MCP capabilities verified; test &amp; prod credential slots ready</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/cases/srm/02_order_running_4of10.png" alt="Work order running step 4 of 10" /><br/>
+      <img src="docs/assets/cases/srm/02_order_running_4of10.png" alt="Resultflow running step 4 of 10" /><br/>
       <sub><b>2. Long run in progress (4/10)</b> · First 4 steps lit green; step 5 paused for write confirmation (6.7% context)</sub>
     </td>
   </tr>
@@ -106,7 +106,7 @@ pulla start
 irm https://raw.githubusercontent.com/pulla-ai/pulla/main/install.ps1 | iex
 ```
 
-Open **`http://localhost:8780`**, create your first admin account, add a model API key, and open a work order. Both local and Docker modes enforce per-account isolation (see [Container & Security](docs/CONTAINER_AND_SECURITY.md)).
+Open **`http://localhost:8780`**, create your first admin account, add a model API key, and run your first Resultflow. Both local and Docker modes enforce per-account isolation (see [Container & Security](docs/CONTAINER_AND_SECURITY.md)).
 
 ### Team / Production Deployment (Docker)
 
@@ -148,10 +148,10 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for upgrades, backups, and hardenin
 
 **Free process. Anchored results.**
 
-- **Attention Pull-Back** — Work-order state lives outside the conversation in an independent engine. Even after noisy long runs or context compaction, compact focus views and structured rejections (naming the exact missing file) pull harness attention back to objective gaps.
-- **Sealed Capabilities** — Enterprise connectors (`HTTP`, `MCP`, `Python`) stay physically separated from daily chat MCP tools. High-risk external tools stay hidden in the backend until prerequisites exist, then preview parameters for confirmation, execute through the engine proxy, and store raw receipts.
-- **Work-Order Flywheel** — Completed orders archive real originals (SHA-256 digests, cross-department template isolation) into the enterprise ledger so future runs start from verified evidence; real redo/skip/rejection friction guides template iteration instead of subjective scoring.
-- **Skill Flywheel** — Once process rules leave `SKILL.md` for the work order, the enterprise skill pool returns to pure domain craft; refined personal skills can be submitted back into the shared pool, compounding team know-how across real runs.
+- **Attention Pull-Back** — Resultflow state lives outside the conversation in an independent engine. Even after noisy long runs or context compaction, compact focus views and structured rejections (naming the exact missing file) pull harness attention back to objective gaps.
+- **Sealed Capabilities** — Enterprise connectors (`HTTP`, `MCP`, `Python`) stay physically separated from daily chat MCP tools. High-risk external tools stay hidden in the backend until prerequisites exist, then preview parameters for confirmation, execute through the Resultflow engine proxy, and store raw receipts.
+- **Resultflow Flywheel** — Completed Resultflows archive real originals (SHA-256 digests, cross-department template isolation) into the enterprise ledger so future runs start from verified evidence; real redo/skip/rejection friction guides template iteration instead of subjective scoring.
+- **Skill Flywheel** — Once process rules leave `SKILL.md` for the Resultflow, the enterprise skill pool returns to pure domain craft; refined personal skills can be submitted back into the shared pool, compounding team know-how across real runs.
 
 <details>
 <summary><b>Expand engineering details for all four mechanisms</b></summary>
@@ -164,13 +164,13 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for upgrades, backups, and hardenin
   - **Physical pool isolation**: exploratory chat tools and high-risk enterprise writes live in separate pools so drifted agents cannot misfire.
   - **Prerequisite-gated unlock**: sealed tools stay invisible until real originals land; once unlocked, exact parameters are previewed before proxy execution.
   - **Isolated slots & raw receipts**: per-user encrypted credentials with test/prod separation; every external call archives its raw response.
-- **Work-Order Flywheel**
-  - **Verified originals in the ledger**: every completed order seals SHA-256-hashed deliverables with template-level isolation across departments.
+- **Resultflow Flywheel**
+  - **Verified originals in the ledger**: every completed Resultflow seals SHA-256-hashed deliverables with template-level isolation across departments.
   - **Reusable into the next run**: past archived outputs can be pulled directly into new sessions as grounded evidence.
   - **Friction-driven iteration**: tracks real redo, skip, and rejection counts objectively to guide the next template version.
 - **Skill Flywheel**
-  - **Skills return to craft**: stop stuffing step-by-step control flow into brittle 10k-word prompts — orders hold boundaries, skills hold judgment.
-  - **Personal refinements flow back**: proven edits and scripts discovered during real orders can be submitted into the shared enterprise pool.
+  - **Skills return to craft**: stop stuffing step-by-step control flow into brittle 10k-word prompts — Resultflows hold boundaries, skills hold judgment.
+  - **Personal refinements flow back**: proven edits and scripts discovered during real runs can be submitted into the shared enterprise pool.
   - **Co-evolves with templates**: removing or editing a node lets the agent scan and clean leftover references inside paired skills automatically.
 
 </details>
@@ -182,7 +182,7 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for upgrades, backups, and hardenin
 Pulla includes a built-in **MCP Server + 4 MCP Apps** so engineers keep using the tools they love:
 
 - **Works with Cursor, Claude Code, Codex, and Antigravity** — Generate a personal config in **Settings → External Agent Access (MCP)**.
-- **Inline confirmation cards** — Compatible hosts render live progress and approval cards right inside chat; terminal clients receive direct links to the same order.
+- **Inline confirmation cards** — Compatible hosts render live progress and approval cards right inside chat; terminal clients receive direct links to the same Resultflow.
 - **Built-in Resultflow skill** — Install `pulla://skill/SKILL.md` so external agents naturally follow Pull-based delivery instead of turning tasks into rigid flows.
 - **Per-user credentials** — Connectors run with encrypted enterprise slots or personal credentials without leaking shared admin keys.
 
@@ -207,7 +207,7 @@ For the full product philosophy (artifacts vs receipts, upstream revisions, and 
 | [Post-Workflow Essay (ZH)](docs/POST_WORKFLOW.md) | Why existing enterprise agent approaches stall, plus Q&A |
 | [Quick Start & Ops](docs/QUICKSTART.md) | Deployment, upgrades, backups, and health probes |
 | [Personal Agent (MCP)](docs/MCP_SERVER.md) | Connecting Cursor / Claude Code / Codex / Antigravity + MCP Apps cards |
-| [0.4 work orders and handoff (Chinese)](docs/RESULTS_040.md) | Sources, concurrent reads, write verification and upgrade checks |
+| [0.4 Resultflow Guide & Handoff (Chinese)](docs/RESULTS_040.md) | Sources, concurrent reads, write verification and upgrade checks |
 | [Enterprise Connectors](docs/CONNECTORS.md) | Host allowlists, encrypted credential slots, and `.connector.json` packs |
 | [Accounts & Permissions](docs/ACCOUNTS_AND_PERMISSIONS.md) | 5 combinable admin roles, flat groups, and cross-department isolation |
 | [Container & Security](docs/CONTAINER_AND_SECURITY.md) | Local & Docker account isolation, socket proxy, and limitations |
@@ -226,7 +226,7 @@ Over the past two years rolling out AI in e-commerce and supply-chain operations
 
 Yet anyone who has used a personal harness knows how explosive that productivity is. **I refuse to believe enterprises only get two choices** — let it run wild, or tie its hands back to a flowchart.
 
-Pulla is a simple bet: turn "what real outputs must exist, and when external tools unlock" into a hard lamp track outside the chat — and hand every bit of problem-solving freedom right back to intelligence. It is still being honed inside real business runs. If brittle workflows or forgetful long runs have burned you too, spin it up on one real task and tell me what broke on [Issues](https://github.com/pulla-ai/pulla/issues).
+Pulla is a simple bet: define a Resultflow that turns "what real outputs must exist, and when external tools unlock" into a hard lamp track outside the chat — and hand every bit of problem-solving freedom right back to intelligence. It is still being honed inside real business runs. If brittle workflows or forgetful long runs have burned you too, spin it up on one real task and tell me what broke on [Issues](https://github.com/pulla-ai/pulla/issues).
 
 *— Minjian Meng · Creator of Pulla*
 

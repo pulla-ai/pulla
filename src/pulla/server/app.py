@@ -70,7 +70,7 @@ def create_app(
         starter_handlers(data_dir / "work" / "starter_ledger.sqlite", registry=handlers)
         initial_packs.extend(starter_packs(handlers))
     registry = registry or Registry(initial_packs)
-    work = WorkService(data_dir / "work", registry, access=access)
+    work = WorkService(data_dir / "work", registry, access=access, environ=environ)
 
     from pulla.server.harness_api import HarnessApp
 

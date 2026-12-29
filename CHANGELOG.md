@@ -2,6 +2,15 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.4.2] - 2026-12-29
+
+### Highlights
+
+- **Async External Receipts & Session Wake-up**: Added async dispatch tracking (`async_dispatch` in `src/pulla/work/store.py` and `src/pulla/pg.py`) for capabilities that return later. External systems can post a receipt to `POST /api/webhooks/work/{dispatch_id}` with a per-dispatch callback token (stored only as a hash), and a background poller checks due open dispatches. `{{callback_url}}` can be interpolated for async actions in `http_declarative`, `mcp_sealed`, and `python_isolated` handlers (`src/pulla/work/sealed_runner.py`, `src/pulla/work/connector_worker.py`). A new receipt is recorded as an in-app `async_receipt` notification and delivered to the originating session when that session is still focused on the same open step; delivery is deferred while a turn is running, deduplicated, and recovered after restart (`src/pulla/sessions/service.py`, `src/pulla/sessions/store.py`, `src/pulla/server/workbench.py`, `src/pulla/server/harness_api.py`).
+- **Chat Landing, Icons & Visual Polish**: Reworked the new-chat landing layout in `SessionPane.vue`, restyled user message bubbles, the execution-mode banner, composer menus and scrollbars in `web/src/styles.css`, and replaced text arrows, lock and redo glyphs, and close marks with shared `NavIcon` icons (`NavIcon.vue`, `AppShell.vue`, and related views). Updated matching labels in `web/src/i18n/locales/{admin,chat,settings,studio,work}.{en,zh}.ts`.
+- **Resultflow Terminology in Docs**: Updated `README.md`, `README_CN.md`, `ROADMAP.md`, guides under `docs/`, `skills/pulla/SKILL.md`, and `src/pulla/mcp_server/assets/SKILL.md` to describe work orders as Resultflows (成果流) while keeping the existing work-order behavior.
+- **Tests**: Added `tests/test_2026_12_29v1.py` for async receipt webhooks, polling, session wake-up, focus isolation, callback URL injection and redaction, and restart recovery.
+
 ## [0.4.1] - 2026-12-28
 
 ### Highlights

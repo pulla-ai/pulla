@@ -420,8 +420,8 @@ onMounted(() => load().catch((e) => (error.value = formatErr(e))));
   color: #8a4b12;
   border: 1px solid #e6c68f;
   font-size: 11px;
-  padding: 1px 7px;
-  border-radius: 999px;
+  padding: 1px 6px;
+  border-radius: 4px;
 }
 .src-no-tools {
   margin: 10px 0 0;
@@ -462,8 +462,8 @@ onMounted(() => load().catch((e) => (error.value = formatErr(e))));
 }
 .tool-kind-pill {
   font-size: 11px;
-  padding: 1px 7px;
-  border-radius: 999px;
+  padding: 1px 6px;
+  border-radius: 4px;
   font-weight: 500;
 }
 .tool-kind-pill.readonly {

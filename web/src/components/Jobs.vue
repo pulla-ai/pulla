@@ -352,9 +352,9 @@ onMounted(load);
 <template>
   <section class="page">
     <div class="page-head">
-      <div>
+      <div class="page-head-title-row">
         <h1 class="title">{{ t("jobs.title") }}</h1>
-        <p>{{ t("jobs.subtitle", { timezone }) }}</p>
+        <span class="page-head-meta">{{ timezone }}</span>
       </div>
       <button class="btn primary" type="button" @click="openCreate()">{{ t("jobs.createBtn") }}</button>
     </div>
@@ -387,7 +387,7 @@ onMounted(load);
               resetForm();
             "
           >
-            ✕
+            <NavIcon name="close" :size="15" />
           </button>
         </header>
         <div class="modal-body">
@@ -493,8 +493,8 @@ onMounted(load);
       </div>
     </div>
 
-    <div class="section-head">
-      <div class="segmented" style="max-width: 260px">
+    <div v-if="jobs.length || runNotice" class="section-head">
+      <div v-if="jobs.length" class="segmented" style="max-width: 260px">
         <button class="seg-btn" :class="{ active: filter === 'all' }" type="button" @click="filter = 'all'">{{ t("jobs.filterAll") }}</button>
         <button class="seg-btn" :class="{ active: filter === 'repeat' }" type="button" @click="filter = 'repeat'">{{ t("jobs.filterRepeat") }}</button>
         <button class="seg-btn" :class="{ active: filter === 'once' }" type="button" @click="filter = 'once'">{{ t("jobs.filterOnce") }}</button>

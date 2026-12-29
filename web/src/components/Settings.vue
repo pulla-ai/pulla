@@ -205,7 +205,6 @@ onMounted(() => {
     <header class="page-head">
       <div>
         <h1 class="page-title">{{ t("settings.title") }}</h1>
-        <p class="page-sub">{{ t("settings.subtitle") }}</p>
       </div>
     </header>
     <div class="settings-layout">
@@ -276,7 +275,6 @@ onMounted(() => {
     <ShortcutsPanel v-if="tab === 'shortcuts'" />
 
     <div v-if="tab === 'tools'" class="settings-tab">
-      <p class="hint">{{ t("settings.toolsLead") }}</p>
       <section class="card-block">
         <h2 class="card-title">{{ t("settings.builtInToolsTitle") }}</h2>
         <p class="hint">{{ t("settings.builtInToolsHint") }}</p>

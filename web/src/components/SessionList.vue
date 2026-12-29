@@ -105,7 +105,7 @@ async function saveRename(item: ChatSessionSummary) {
 
 function toggleMenu(id: string, event: MouseEvent) {
   const button = event.currentTarget as HTMLElement;
-  const pane = button.closest(".session-sidebar")?.getBoundingClientRect();
+  const pane = (button.closest(".session-list") || button.closest(".session-sidebar"))?.getBoundingClientRect();
   const rect = button.getBoundingClientRect();
   menuAbove.value = !!pane && pane.bottom - rect.bottom < 240 && rect.top - pane.top > pane.bottom - rect.bottom;
   error.value = "";
@@ -239,7 +239,7 @@ defineExpose({ load });
               <span v-if="item.match || !item.work_brief" class="muted session-meta" :title="formatTime(item.updated_at)">{{ previewOf(item) }}</span>
             </button>
             <div class="session-menu" @keydown.esc="menuId = ''">
-              <button class="session-menu-btn" type="button" :aria-label="t('chat.moreActionsFor', { title: item.title })" :aria-expanded="menuId === item.id" @click.stop="toggleMenu(item.id, $event)">⋯</button>
+              <button class="session-menu-btn" type="button" :aria-label="t('chat.moreActionsFor', { title: item.title })" :aria-expanded="menuId === item.id" @click.stop="toggleMenu(item.id, $event)"><NavIcon name="more" :size="15" /></button>
               <div v-if="menuId === item.id" class="chat-more-menu session-menu-list" :class="{ 'open-up': menuAbove }" role="menu">
                 <button type="button" role="menuitem" @click="act(() => togglePin(item))">{{ item.pinned ? t("chat.unpin") : t("chat.pin") }}</button>
                 <button type="button" role="menuitem" @click="act(() => startRename(item))">{{ t("chat.rename") }}</button>

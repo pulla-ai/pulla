@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { t } from "../../i18n";
 import type { TemplateLampPreview } from "../../workApi";
+import NavIcon from "../NavIcon.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -83,7 +84,7 @@ watch(count, async () => {
             ]"
             :title="lampTitle(lamp, idx)"
           >
-            <span class="mini-bead">{{ lamp.kind === "sub_order" ? "▧" : idx + 1 }}</span>
+            <span class="mini-bead"><NavIcon v-if="lamp.kind === 'sub_order'" name="layers" :size="11" /><template v-else>{{ idx + 1 }}</template></span>
             <span class="mini-label">{{ lamp.label || t("work.unnamedStep") }}</span>
           </div>
         </template>
@@ -115,17 +116,17 @@ watch(count, async () => {
   position: relative;
 }
 .lamp-scroll-box {
-  padding: 11px 12px 9px;
+  padding: 8px 0 4px;
   overflow-x: auto;
   scrollbar-width: thin;
   scrollbar-color: rgba(138, 120, 96, 0.28) transparent;
 }
 .lamp-scroll-box::-webkit-scrollbar {
-  height: 4px;
+  height: 3px;
 }
 .lamp-scroll-box::-webkit-scrollbar-thumb {
   background: rgba(138, 120, 96, 0.28);
-  border-radius: 999px;
+  border-radius: 2px;
 }
 .lamp-scroll-box::-webkit-scrollbar-track {
   background: transparent;
@@ -165,13 +166,12 @@ watch(count, async () => {
   max-width: 24px;
 }
 .mini-node.design-node.has-confirm.kind-delivery .mini-bead {
-  border-color: var(--confirm, #c97a16);
-  box-shadow: 0 0 0 2px rgba(201, 122, 22, 0.16);
+  border-color: var(--confirm, #b86c0e);
+  color: var(--confirm, #b86c0e);
 }
 .mini-node.design-node.has-confirm.kind-action .mini-bead {
-  border-color: var(--confirm, #c97a16);
-  box-shadow: 0 0 0 2px rgba(201, 122, 22, 0.22);
-  color: #ffd99b;
+  border-color: var(--confirm, #b86c0e);
+  color: #f3d7ab;
 }
 .rail-nudge {
   position: absolute;

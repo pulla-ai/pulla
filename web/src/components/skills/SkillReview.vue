@@ -55,10 +55,13 @@ defineExpose({ load });
 </script>
 
 <template>
-  <section class="card-block">
+  <section class="card-block review-section" :class="{ 'is-compact': !items.length && !viewing && !error }">
     <div class="skill-editor-head">
-      <h2 class="title">{{ t("skill.reviewTitle") }}</h2>
-      <select v-model="status" @change="load">
+      <div class="review-head-main">
+        <h2 class="review-title">{{ t("skill.reviewTitle") }}</h2>
+        <span v-if="!items.length && !viewing && !error" class="review-empty-inline">{{ status ? t("skill.noSubmissionsStatus", { status: submissionLabel(status) }) : t("skill.noSubmissionsAll") }}</span>
+      </div>
+      <select v-model="status" class="review-status-select" @change="load">
         <option value="pending">{{ t("skill.subPending") }}</option>
         <option value="approved">{{ t("skill.subApproved") }}</option>
         <option value="rejected">{{ t("skill.subRejected") }}</option>
@@ -66,7 +69,7 @@ defineExpose({ load });
       </select>
     </div>
     <p v-if="error" class="error">{{ error }}</p>
-    <p v-if="!items.length" class="muted">{{ status ? t("skill.noSubmissionsStatus", { status: submissionLabel(status) }) : t("skill.noSubmissionsAll") }}</p>
+    <p v-else-if="!items.length && viewing" class="muted">{{ status ? t("skill.noSubmissionsStatus", { status: submissionLabel(status) }) : t("skill.noSubmissionsAll") }}</p>
     <div v-for="item in items" :key="item.id" class="slot-card">
       <div class="meta">
         <strong>{{ item.title || item.name }}</strong>
@@ -97,6 +100,14 @@ defineExpose({ load });
 </template>
 
 <style scoped>
-.skill-editor-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.review-section.is-compact {
+  padding: 10px 16px;
+  background: rgba(255, 255, 255, 0.72);
+}
+.skill-editor-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.review-head-main { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.review-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--ink); }
+.review-empty-inline { font-size: 12.5px; color: var(--muted); }
+.review-status-select { width: auto; min-width: 92px; height: 30px; padding: 0 8px; font-size: 12.5px; }
 .skill-preview { white-space: pre-wrap; max-height: 320px; overflow: auto; font-size: 12px; background: var(--seal-soft); padding: 8px; border-radius: 8px; }
 </style>

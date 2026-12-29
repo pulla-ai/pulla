@@ -46,6 +46,7 @@ class HarnessApp:
         self.access = access
         self.data_dir = data_dir
         self.work = work
+        self.clock = clock
         self._environ = environ
         db = data_dir / "harness.sqlite"
         self.accounts = accounts or AccountStore(db)
@@ -68,38 +69,120 @@ class HarnessApp:
         self.jobs = JobService(JobStore(db), clock=clock, runner=self.sessions.run_job)
         _migrate_accounts(data_dir, db)
         self._scheduler = None
+        self._async_poller = None
+        import threading
+        self._async_poll_lock = threading.Lock()
+        self._async_poll_inflight: set[str] = set()
         attach_error_wrappers(self)
 
-    def start_scheduler(self, interval: float = 15.0):
-        """Run due jobs in the background. Started by the server entry point."""
+    def tick_async_receipts(self, *, now_dt=None) -> list[dict]:
+        """Poll due open async work dispatches once and deliver any new receipts to sessions."""
+        from concurrent.futures import ThreadPoolExecutor
+        import logging
+
+        if self.work is None:
+            return []
+        log = logging.getLogger("pulla.work.async")
+        effective_now = now_dt if now_dt is not None else (self.clock() if callable(self.clock) else None)
+        due = self.work.list_due_async_dispatches(now_dt=effective_now)
+        if not due:
+            return []
+        claimed: list[tuple[str, str]] = []
+        with self._async_poll_lock:
+            for kind, row in due:
+                did = row["dispatch_id"]
+                if did not in self._async_poll_inflight:
+                    self._async_poll_inflight.add(did)
+                    claimed.append((kind, did))
+        if not claimed:
+            return []
+
+        def _run_one(kind: str, dispatch_id: str) -> dict:
+            try:
+                outcome = self.work.poll_async_dispatch(kind, dispatch_id, now_dt=effective_now)
+                if outcome.get("recorded"):
+                    try:
+                        outcome["delivery"] = self.sessions.deliver_async_receipt(
+                            outcome["actor"],
+                            outcome["session_id"],
+                            outcome["kind"],
+                            outcome["order_id"],
+                            outcome["step"],
+                            outcome["step_label"],
+                            outcome["request_id"],
+                            outcome["receipt_id"],
+                        )
+                    except Exception:  # noqa: BLE001 — keep poller alive
+                        log.exception("async receipt delivery failed dispatch_id=%s", dispatch_id)
+                return outcome
+            except Exception:  # noqa: BLE001 — keep poller alive
+                log.exception("async receipt poll failed kind=%s dispatch_id=%s", kind, dispatch_id)
+                return {"recorded": False, "error": True}
+            finally:
+                with self._async_poll_lock:
+                    self._async_poll_inflight.discard(dispatch_id)
+
+        if len(claimed) == 1:
+            return [_run_one(*claimed[0])]
+        with ThreadPoolExecutor(max_workers=min(4, len(claimed)), thread_name_prefix="pulla-async-poll") as pool:
+            futures = [pool.submit(_run_one, kind, did) for kind, did in claimed]
+            return [f.result() for f in futures]
+
+    def start_scheduler(self, interval: float = 15.0, async_interval: float = 10.0):
+        """Run due jobs and async receipt polls in separate background threads."""
         import logging
         import threading
 
-        if self._scheduler is not None:
-            return self._scheduler
-        log = logging.getLogger("pulla.schedule")
-        stop = threading.Event()
+        if self._scheduler is None:
+            log = logging.getLogger("pulla.schedule")
+            stop = threading.Event()
 
-        def loop():
-            while not stop.is_set():
-                try:
-                    runs = self.jobs.tick()
-                    if runs:
-                        log.info("scheduled jobs ran: %d", len(runs))
-                except Exception:  # noqa: BLE001 — keep the loop alive
-                    log.exception("scheduled job tick failed")
-                stop.wait(interval)
+            def loop():
+                while not stop.is_set():
+                    try:
+                        runs = self.jobs.tick()
+                        if runs:
+                            log.info("scheduled jobs ran: %d", len(runs))
+                    except Exception:  # noqa: BLE001 — keep the loop alive
+                        log.exception("scheduled job tick failed")
+                    stop.wait(interval)
 
-        thread = threading.Thread(target=loop, name="pulla-scheduler", daemon=True)
-        thread.start()
-        self._scheduler = (thread, stop)
+            thread = threading.Thread(target=loop, name="pulla-scheduler", daemon=True)
+            thread.start()
+            self._scheduler = (thread, stop)
+
+        if self._async_poller is None and self.work is not None:
+            async_log = logging.getLogger("pulla.work.async")
+            async_stop = threading.Event()
+
+            def async_loop():
+                while not async_stop.is_set():
+                    try:
+                        results = self.tick_async_receipts()
+                        recorded = sum(1 for r in results if r.get("recorded"))
+                        if recorded:
+                            async_log.info("async receipts recorded: %d", recorded)
+                    except Exception:  # noqa: BLE001 — keep the loop alive
+                        async_log.exception("async receipt poll tick failed")
+                    async_stop.wait(async_interval)
+
+            async_thread = threading.Thread(target=async_loop, name="pulla-async-receipts", daemon=True)
+            async_thread.start()
+            self._async_poller = (async_thread, async_stop)
+
         return self._scheduler
 
     def _shutdown(self):
         import time
-        if self._scheduler:
-            thread, stop = self._scheduler
-            stop.set()
+        threads = []
+        for attr in ("_scheduler", "_async_poller"):
+            pair = getattr(self, attr, None)
+            if pair:
+                thread, stop = pair
+                stop.set()
+                threads.append(thread)
+                setattr(self, attr, None)
+        for thread in threads:
             thread.join(timeout=1)
         with self.sessions._lock:
             running = list(self.sessions._running.items())
@@ -982,7 +1065,10 @@ class HarnessApp:
 
 def attach_error_wrappers(app: HarnessApp):
     """Wrap every route handler so Forbidden/Missing/Conflict become HTTP errors."""
-    skip = {"routes", "accounts", "start_scheduler", "access", "secrets", "settings", "skills", "mcp", "browser", "sessions", "jobs", "work", "data_dir"}
+    skip = {
+        "routes", "accounts", "start_scheduler", "tick_async_receipts", "clock",
+        "access", "secrets", "settings", "skills", "mcp", "browser", "sessions", "jobs", "work", "data_dir",
+    }
     for name in dir(app):
         if name.startswith("_") or name in skip:
             continue

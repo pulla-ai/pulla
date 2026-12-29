@@ -19,7 +19,7 @@ Each account has one file space. Chat folders set the starting directory and kee
 
 Full Auto skips permission prompts for enabled tools. Out-of-scope paths and disabled tools are denied. Requests for missing business information and reconciliation of an unknown write result still apply.
 
-At startup Pulla checks that a process can write to its own folder and cannot read or overwrite a sibling file. The CLI, browser, shell and Python connectors require a successful check. The web app, work orders and ledger remain available if local execution is paused. Check `checks.sandbox` on `/readyz` for `preparing`, `ok` or `unavailable`. The authenticated `/readyz?deep=1` returns HTTP 503 when execution is unavailable.
+At startup Pulla checks that a process can write to its own folder and cannot read or overwrite a sibling file. The CLI, browser, shell and Python connectors require a successful check. The web app, Resultflows and archive ledger remain available if local execution is paused. Check `checks.sandbox` on `/readyz` for `preparing`, `ok` or `unavailable`. The authenticated `/readyz?deep=1` returns HTTP 503 when execution is unavailable.
 
 - On macOS, Chromium inherits the outer Seatbelt profile and runs without an additional renderer sandbox. Use the Docker browser when that extra layer is required.
 - On Linux, Pulla prefers the distribution's `/usr/bin/bwrap` and otherwise uses the binary installed with the harness. Bash and working user namespaces are required. Pulla leaves system security policy unchanged.

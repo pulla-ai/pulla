@@ -1236,11 +1236,13 @@ def _work_tools(
                     dispatched = work_service.submit_action(
                         actor, kind, order_id, args["step"], token=result["token"],
                         authorize_dispatch=authorize_dispatch, keep_open=args.get("keep_open"),
+                        session_id=session_id,
                     )
                 elif work_service.is_step_auto(actor, kind, order_id, args["step"]):
                     dispatched = work_service.submit_action(
                         actor, kind, order_id, args["step"], token=result["token"],
                         step_auto_authorized=True, keep_open=args.get("keep_open"),
+                        session_id=session_id,
                     )
                 else:
                     dispatched = None

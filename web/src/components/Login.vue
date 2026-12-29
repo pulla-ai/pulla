@@ -134,7 +134,6 @@ async function submit() {
       <template v-else>
         <div class="login-title-group">
           <h1>{{ t("login.title") }}</h1>
-          <p class="muted">{{ t("login.subtitle") }}</p>
         </div>
         <div class="login-fields">
           <label class="field">

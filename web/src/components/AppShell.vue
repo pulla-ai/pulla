@@ -6,7 +6,7 @@ import BrandMark from "./BrandMark.vue";
 import NavIcon from "./NavIcon.vue";
 import { composerDraftsKey } from "../utils/composerDrafts";
 import { chatSearchKey } from "../utils/chatHistory";
-import { api, clearSession, formatTime, getActor, getToken, toolTitle, type ModelSettings, type NotificationItem } from "../api";
+import { api, clearSession, formatShortTime, formatTime, getActor, getToken, toolTitle, type ModelSettings, type NotificationItem } from "../api";
 import { locale, t, toggleLocale } from "../i18n";
 
 const route = useRoute();
@@ -422,11 +422,11 @@ const initial = computed(() => (actor.value || "?").slice(0, 1).toUpperCase());
           </div>
           <div style="display: flex; align-items: center; gap: 6px">
             <button v-if="unreadCount" class="btn ghost compact" type="button" @click="markAllRead">{{ t("notice.markAllRead") }}</button>
-            <button class="btn ghost icon-btn" type="button" :aria-label="t('notice.close')" @click="showNotices = false">✕</button>
+            <button class="btn ghost icon-btn" type="button" :aria-label="t('notice.close')" @click="showNotices = false"><NavIcon name="close" :size="15" /></button>
           </div>
         </header>
         <div class="modal-body notice-drawer-body">
-          <div class="notice-tools"><span>{{ t("notice.keepOriginals") }}</span><button v-if="readNoticeIds.length" class="btn ghost compact" :disabled="noticeBusy" @click="dismissNotices(readNoticeIds)">{{ t("notice.clearRead") }}</button></div>
+          <div v-if="notifications.length" class="notice-tools"><span>{{ t("notice.keepOriginals") }}</span><button v-if="readNoticeIds.length" class="btn ghost compact" :disabled="noticeBusy" @click="dismissNotices(readNoticeIds)">{{ t("notice.clearRead") }}</button></div>
           <p v-if="noticeError" class="error" role="alert">{{ noticeError }}</p>
           <div v-if="!notifications.length" class="card-block empty-card">
             <strong>{{ t("notice.emptyTitle") }}</strong>
@@ -440,9 +440,9 @@ const initial = computed(() => (actor.value || "?").slice(0, 1).toUpperCase());
                   <strong>{{ noticeTitle(item) }}</strong>
                 </div>
                 <p class="notice-card-body">{{ noticeBody(item) }}</p>
-                <span v-if="item.created_at" class="muted notice-card-time">{{ formatTime(item.created_at) }}</span>
+                <span v-if="item.created_at" class="muted notice-card-time" :title="formatTime(item.created_at)">{{ formatShortTime(item.created_at) }}</span>
               </button>
-              <button class="notice-delete btn ghost icon-btn" type="button" :disabled="noticeBusy" :aria-label="t('notice.deleteAria', { title: noticeTitle(item) })" :title="t('notice.deleteTitle')" @click="dismissNotices([item.id])">✕</button>
+              <button class="notice-delete btn ghost icon-btn" type="button" :disabled="noticeBusy" :aria-label="t('notice.deleteAria', { title: noticeTitle(item) })" :title="t('notice.deleteTitle')" @click="dismissNotices([item.id])"><NavIcon name="close" :size="13" /></button>
             </li>
           </ul>
         </div>

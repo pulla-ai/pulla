@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ReceiptPanel from "./ReceiptPanel.vue";
+import NavIcon from "../NavIcon.vue";
 import { validFiles } from "../../utils/fileContract";
 import { computed, nextTick, ref, watch } from "vue";
 import { t } from "../../i18n";
@@ -89,7 +90,6 @@ function inspect(id: string) {
 </script>
 <template>
   <div class="lamp-canvas" :class="order ? 'mode-trial' : 'mode-design'">
-    <div v-if="!order && lamps.length" class="canvas-subtitle">{{ t("studio.canvas.subtitle") }}</div>
     <div class="lamp-column">
       <section v-if="!order && !lamps.length" class="empty-guide">
         <h3>{{ t("studio.canvas.emptyTitle") }}</h3>
@@ -190,7 +190,7 @@ function inspect(id: string) {
             </div>
             <p class="pod-desc">{{ s.description || t("studio.canvas.emptyStepDesc") }}</p>
             <div v-if="!order" class="pod-badges">
-              <span class="badge" :class="s.kind === 'delivery' ? 'soft' : 'seal'">{{
+              <span class="badge" :class="s.kind === 'delivery' ? 'soft' : 'seal'"><NavIcon v-if="['capture', 'action'].includes(s.kind)" name="lock" :size="11" />{{
                 types[s.kind || "delivery"]
               }}</span>
               <span v-if="(s.capabilities?.length || 0) > 1" class="badge seal">{{
@@ -201,8 +201,8 @@ function inspect(id: string) {
               >
               <span v-if="s.optional" class="badge soft">{{ t("studio.canvas.badgeOptional") }}</span
               ><span v-if="s.stoppable" class="badge good">{{ t("studio.canvas.badgeStoppable") }}</span>
-              <span v-if="s.skill" class="badge soft">💡 {{ s.skill }}</span>
-              <span v-if="s.prompt" class="badge soft">📝 {{ t("studio.board.canvasPromptBadge") }}</span>
+              <span v-if="s.skill" class="badge soft"><NavIcon name="skills" :size="11" />{{ s.skill }}</span>
+              <span v-if="s.prompt" class="badge soft"><NavIcon name="file-text" :size="11" />{{ t("studio.board.canvasPromptBadge") }}</span>
               <span v-if="sources?.[s.id]" class="badge source">{{ sources[s.id] }}</span>
             </div>
             <div v-else-if="state(s.id) === 'todo'" class="trial-box trial-btns">
@@ -280,7 +280,7 @@ function inspect(id: string) {
               :disabled="busy || !!order.frozen"
               @click="emit('perform', 'redo', s.id)"
             >
-              {{ t("studio.canvas.trialRedoBtn") }}
+              <NavIcon name="refresh" :size="12" />{{ t("studio.canvas.trialRedoBtn") }}
             </button>
           </div>
           <div v-if="!order" class="pod-hover-actions">

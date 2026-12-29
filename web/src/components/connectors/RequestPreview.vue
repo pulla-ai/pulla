@@ -122,8 +122,8 @@ function statusTone(code: unknown): string {
 .status-pill {
   font-size: 11.5px;
   font-weight: 600;
-  padding: 1px 8px;
-  border-radius: 999px;
+  padding: 1px 7px;
+  border-radius: 4px;
   background: #ece8e0;
   color: var(--ink);
 }

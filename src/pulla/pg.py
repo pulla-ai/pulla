@@ -63,6 +63,16 @@ WORK_TABLES = {
         "work_id text, request text, body text NOT NULL",
         "work_id,request",
     ),
+    "async_dispatch": (
+        "dispatch_id text, work_id text NOT NULL, request text NOT NULL, step text NOT NULL, "
+        "actor text NOT NULL, session_id text NOT NULL DEFAULT '', handler_name text NOT NULL DEFAULT '', "
+        "capability_title text NOT NULL DEFAULT '', callback_token_hash text NOT NULL DEFAULT '', "
+        "last_receipt_sha256 text NOT NULL DEFAULT '', next_poll_at text NOT NULL DEFAULT '', "
+        "poll_interval integer NOT NULL DEFAULT 30, expires_at text NOT NULL DEFAULT '', "
+        "wake_count integer NOT NULL DEFAULT 0, closed_at text NOT NULL DEFAULT '', "
+        "created_at text NOT NULL DEFAULT ''",
+        "dispatch_id",
+    ),
     "event": ("work_id text, revision integer, body text NOT NULL", "work_id,revision"),
     "work_snapshot": (
         "work_id text, revision integer, state bytea NOT NULL",

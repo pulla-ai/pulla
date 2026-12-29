@@ -97,6 +97,25 @@ def add_step_guidance_seen(db):
         db.execute("ALTER TABLE chat_session ADD COLUMN step_guidance_seen TEXT")
 
 
+def add_async_receipt_notifications(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS async_receipt_notification (
+        id TEXT PRIMARY KEY,
+        actor TEXT NOT NULL,
+        session_id TEXT NOT NULL DEFAULT '',
+        work_kind TEXT NOT NULL,
+        work_id TEXT NOT NULL,
+        step TEXT NOT NULL,
+        step_label TEXT NOT NULL DEFAULT '',
+        request_id TEXT NOT NULL,
+        receipt_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(actor, work_kind, work_id, receipt_id))""")
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS async_receipt_notif_actor "
+        "ON async_receipt_notification(actor, created_at DESC)"
+    )
+
+
 class SessionStore(SqliteStore):
     schema_upgrades = (
         add_connector_studio,
@@ -105,6 +124,7 @@ class SessionStore(SqliteStore):
         add_work_inbox,
         add_turn_timings,
         add_step_guidance_seen,
+        add_async_receipt_notifications,
     )
 
     def __init__(self, path, *, connector_guard=None):
@@ -684,16 +704,27 @@ class SessionStore(SqliteStore):
             self.notify_events(row["id"])
         return rows
 
-    def prepare_relay(self, actor, sid, view, op, instruction):
+    def prepare_relay(self, actor, sid, view, op, instruction, *, relay_id=None):
         if not (sid and instruction and isinstance(instruction, str) and instruction.strip()):
             return None
         oid, kind, rev = view["order_id"], view["kind"], view["revision"]
-        key = f"{oid}:{rev}:{op}"
+        key = relay_id or f"{oid}:{rev}:{op}"
         with self.tx() as db:
             db.execute("""INSERT INTO work_relay(session_id,actor,relay_id,kind,order_id,revision,instruction,created_at)
                           VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
                        (sid, actor, key, kind, oid, rev, instruction.strip(), now()))
         return key
+
+    def record_delivered_relay(self, actor, sid, view, relay_id, instruction, turn_id):
+        if not (sid and relay_id and turn_id):
+            return
+        with self.tx() as db:
+            db.execute(
+                """INSERT INTO work_relay(session_id,actor,relay_id,kind,order_id,revision,instruction,turn_id,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                (sid, actor, relay_id, view["kind"], view["order_id"], view["revision"],
+                 str(instruction or "").strip(), turn_id, now()),
+            )
 
     def recent_work_kinds(self, actor):
         with self.tx(False) as db:
@@ -935,6 +966,48 @@ class SessionStore(SqliteStore):
                 """SELECT id,sender,work_kind,work_id,revision,created_at FROM archive_handoff
                    WHERE recipient=? ORDER BY created_at DESC LIMIT 25""", (actor,)
             ).fetchall()
+
+    def record_async_receipt_notification(
+        self,
+        actor: str,
+        session_id: str,
+        kind: str,
+        order_id: str,
+        step: str,
+        step_label: str,
+        request_id: str,
+        receipt_id: str,
+    ) -> bool:
+        with self.tx() as db:
+            result = db.execute(
+                """INSERT INTO async_receipt_notification(
+                       id, actor, session_id, work_kind, work_id, step, step_label, request_id, receipt_id, created_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(actor, work_kind, work_id, receipt_id) DO NOTHING""",
+                (
+                    str(uuid4()),
+                    actor,
+                    str(session_id or ""),
+                    kind,
+                    order_id,
+                    step,
+                    str(step_label or step),
+                    request_id,
+                    receipt_id,
+                    now(),
+                ),
+            )
+            return result.rowcount == 1
+
+    def async_receipt_notifications(self, actor: str, *, limit: int = 25) -> list[dict]:
+        with self.tx(write=False) as db:
+            rows = db.execute(
+                """SELECT id, session_id, work_kind, work_id, step, step_label, request_id, receipt_id, created_at
+                   FROM async_receipt_notification
+                   WHERE actor=? ORDER BY created_at DESC LIMIT ?""",
+                (actor, int(limit)),
+            ).fetchall()
+        return [row_dict(r) for r in rows]
 
     def read_notification_ids(self, actor: str) -> set[str]:
         with self.tx(write=False) as db:

@@ -7,6 +7,7 @@ import { useRouter } from "vue-router";
 import { api, formatShortTime, formatTime, type TemplateSummary } from "../../api";
 import { t } from "../../i18n";
 import { designSession } from "../../workApi";
+import NavIcon from "../NavIcon.vue";
 
 const emit = defineEmits<{ open: [id: string] }>();
 const router = useRouter();
@@ -225,7 +226,6 @@ onUnmounted(() => {
     <div class="page-head">
       <div>
         <h1 class="title">{{ t("studio.list.title") }}</h1>
-        <p>{{ t("studio.list.subtitle") }}</p>
       </div>
       <div class="toolbar">
         <input ref="importInput" type="file" accept=".json,.yaml,.yml" hidden @change="onImportFile" />
@@ -323,7 +323,7 @@ onUnmounted(() => {
                 :disabled="busyId === item.id"
                 @click="toggleMenu(item.id, $event)"
               >
-                ⋯
+                <NavIcon name="more" :size="15" />
               </button>
               <div v-if="openMenuId === item.id" class="card-menu" :class="{ 'open-up': menuAbove }" role="menu">
                 <button

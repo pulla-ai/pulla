@@ -526,7 +526,6 @@ function credentialText(s: System, env: string) {
     <header class="page-head">
       <div>
         <h1 class="title">{{ embedded ? t("connector.author.workspace") : t("connector.title") }}</h1>
-        <p v-if="!embedded">{{ t("connector.subtitle") }}</p>
       </div>
       <div class="toolbar">
         <button class="btn ghost sm" type="button" @click="sourcesOpen = true">{{ t("connector.author.sources") }}</button>
@@ -558,28 +557,30 @@ function credentialText(s: System, env: string) {
             <NavIcon name="upload" :size="15" />
           </button>
         </div>
-        <label class="field">
+        <label class="field index-search">
           <input v-model="search" type="search" :aria-label="t('connector.searchAria')" :placeholder="t('connector.searchPlaceholder')" />
         </label>
-        <button v-for="s in matches" :key="s.id" class="system" type="button" :aria-pressed="selected === s.id" @click="select(s.id)">
-          <span>
-            <strong>{{ s.name }} </strong>
-            <small v-if="s.matches?.length">{{ s.matches.join(" · ") }}</small>
-            <small>{{ t("connector.capCount", { count: s.capability_count ?? 0 }) }}</small>
-          </span>
-          <small class="muted"><span :title="health(s).label" :style="{ color: health(s).color }">● {{ health(s).label }}</span></small>
-        </button>
-        <button
-          v-if="directory.ungrouped.length"
-          class="system"
-          type="button"
-          :aria-pressed="selected === '_ungrouped'"
-          @click="select('_ungrouped')"
-        >
-          <span>{{ t("connector.ungrouped") }} <small>{{ directory.ungrouped.length }}</small></span>
-        </button>
-        <p v-if="search && !matches.length" class="muted">{{ t("connector.noMatch") }}</p>
-        <div v-if="page || directory.more" class="toolbar">
+        <div class="index-list">
+          <button v-for="s in matches" :key="s.id" class="system" type="button" :aria-pressed="selected === s.id" @click="select(s.id)">
+            <span>
+              <strong>{{ s.name }} </strong>
+              <small v-if="s.matches?.length">{{ s.matches.join(" · ") }}</small>
+              <small>{{ t("connector.capCount", { count: s.capability_count ?? 0 }) }}</small>
+            </span>
+            <small class="muted conn-health"><span class="conn-dot" :style="{ backgroundColor: health(s).color }" aria-hidden="true" /><span>{{ health(s).label }}</span></small>
+          </button>
+          <button
+            v-if="directory.ungrouped.length"
+            class="system"
+            type="button"
+            :aria-pressed="selected === '_ungrouped'"
+            @click="select('_ungrouped')"
+          >
+            <span>{{ t("connector.ungrouped") }} <small>{{ directory.ungrouped.length }}</small></span>
+          </button>
+          <p v-if="search && !matches.length" class="muted">{{ t("connector.noMatch") }}</p>
+        </div>
+        <div v-if="page || directory.more" class="toolbar index-pager">
           <button class="btn compact" type="button" :disabled="!page" @click="page--">{{ t("admin.prevPage") }}</button>
           <span>{{ t("connector.totalCount", { count: directory.total ?? 0 }) }}</span>
           <button class="btn compact" type="button" :disabled="!directory.more" @click="page++">{{ t("admin.nextPage") }}</button>
@@ -823,7 +824,7 @@ function credentialText(s: System, env: string) {
         </p>
       </section>
 
-      <section v-else class="card-block empty">
+      <section v-else class="card-block empty-card empty">
         <p>{{ loading ? t("connector.loadingSystems") : selected ? t("connector.loadingConnector") : t("connector.emptyGuide") }}</p>
       </section>
     </div>
@@ -1136,9 +1137,25 @@ function credentialText(s: System, env: string) {
 }
 .index {
   padding: 14px;
-  max-height: min(60dvh, 690px);
+  max-height: min(68dvh, 720px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.index-search {
+  flex: 0 0 auto;
+  margin: 0 0 8px;
+}
+.index-list {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+.index-pager {
+  flex: 0 0 auto;
+  padding-top: 8px;
+  border-top: 1px solid #f0ebe2;
 }
 .system {
   display: grid;
@@ -1258,10 +1275,22 @@ function credentialText(s: System, env: string) {
   gap: 6px;
   margin-top: 4px;
 }
+.conn-health {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.conn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
 .policy-pill {
   font-size: 11.5px;
-  padding: 2px 7px;
-  border-radius: 5px;
+  padding: 2px 6px;
+  border-radius: 4px;
   background: #efeae0;
   color: var(--ink-soft, #474139);
 }

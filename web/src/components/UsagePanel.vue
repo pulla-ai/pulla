@@ -52,26 +52,25 @@ onMounted(load);
 
 <template>
   <section class="settings-tab usage-panel">
-    <p class="hint tab-lead">{{ t("settings.usage.lead") }}</p>
     <p v-if="error" class="error">{{ error }}</p>
 
-    <div class="usage-stat-grid">
-      <article class="card-block usage-stat">
+    <div class="list-surface usage-metric-strip">
+      <div class="usage-stat">
         <span class="muted">{{ t("settings.usage.totalInput") }}</span>
         <strong>{{ n(totals.input) }}</strong>
-      </article>
-      <article class="card-block usage-stat">
+      </div>
+      <div class="usage-stat">
         <span class="muted">{{ t("settings.usage.totalOutput") }}</span>
         <strong>{{ n(totals.output) }}</strong>
-      </article>
-      <article class="card-block usage-stat">
+      </div>
+      <div class="usage-stat">
         <span class="muted">{{ t("settings.usage.cacheTokens") }}</span>
         <strong>{{ n(totals.cache) }}</strong>
-      </article>
-      <article class="card-block usage-stat">
+      </div>
+      <div class="usage-stat">
         <span class="muted">{{ t("settings.usage.activeChats") }}</span>
         <strong>{{ used.length }}</strong>
-      </article>
+      </div>
     </div>
 
     <div v-if="loading" class="card-block empty-card">{{ t("settings.usage.loading") }}</div>
@@ -93,38 +92,45 @@ onMounted(load);
 </template>
 
 <style scoped>
-.usage-stat-grid {
+.usage-metric-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
   margin-bottom: 16px;
-}
-@media (max-width: 1170px) {
-  .usage-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .usage-stat {
   overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 16px;
+  gap: 6px;
+  padding: 14px 18px;
+  border-right: 1px solid #f0ebe2;
+}
+.usage-stat:last-child {
+  border-right: 0;
+}
+@media (max-width: 1170px) {
+  .usage-metric-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .usage-stat:nth-child(2n) { border-right: 0; }
+  .usage-stat:nth-child(-n + 2) { border-bottom: 1px solid #f0ebe2; }
 }
 .usage-stat span {
   font-size: 12px;
   font-weight: 500;
 }
 .usage-stat strong {
-  font-size: 26px;
+  font-size: 22px;
   font-weight: 600;
-  line-height: 1.15;
-  letter-spacing: -0.025em;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
   color: var(--ink);
 }
 .usage-session-row {
   display: flex;
+  flex-direction: row;
   align-items: center;
   justify-content: space-between;
+  padding: 12px 18px;
   gap: 8px 16px;
   flex-wrap: wrap;
   text-decoration: none;

@@ -245,6 +245,11 @@ def personal_workspace_tool(board, actor: str, session_id: str, workspace=None) 
                         "SELECT id, sender, work_kind, work_id, revision, created_at FROM archive_handoff WHERE recipient=? ORDER BY created_at DESC LIMIT 30",
                         (actor,),
                     ).fetchall()
+                    async_rows = db.execute(
+                        "SELECT id, session_id, work_kind, work_id, step, step_label, request_id, receipt_id, created_at "
+                        "FROM async_receipt_notification WHERE actor=? ORDER BY created_at DESC LIMIT 30",
+                        (actor,),
+                    ).fetchall()
                     read_ids = {
                         r[0] for r in db.execute("SELECT item_id FROM notification_read WHERE actor=?", (actor,)).fetchall()
                     }
@@ -264,8 +269,25 @@ def personal_workspace_tool(board, actor: str, session_id: str, workspace=None) 
                     }
                     for r in rows
                     if f"handoff:{r['id']}" not in dismissed_ids
+                ] + [
+                    {
+                        "id": f"async_receipt:{r['receipt_id']}",
+                        "type": "async_receipt",
+                        "session_id": r["session_id"] or None,
+                        "work_kind": r["work_kind"],
+                        "work_id": r["work_id"],
+                        "step": r["step"],
+                        "step_label": r["step_label"],
+                        "request_id": r["request_id"],
+                        "receipt_id": r["receipt_id"],
+                        "created_at": r["created_at"],
+                        "read": f"async_receipt:{r['receipt_id']}" in read_ids,
+                    }
+                    for r in async_rows
+                    if f"async_receipt:{r['receipt_id']}" not in dismissed_ids
                 ]
-                return {"notifications": items}
+                items.sort(key=lambda item: item["created_at"], reverse=True)
+                return {"notifications": items[:30]}
             if action in {"mark_read", "dismiss"}:
                 item_id = str(payload.get("item_id") or payload.get("id") or "").strip()
                 if not item_id:

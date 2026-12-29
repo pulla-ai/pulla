@@ -1,6 +1,6 @@
 # Connector packages
 
-Open **Enterprise → Connectors → Import** and select a `.connector.json` file. Review its destinations and capabilities before confirming. Use separate credentials for test and production. Every write from a work order requires a person to confirm its prepared request.
+Open **Enterprise → Connectors → Import** and select a `.connector.json` file. Review its destinations and capabilities before confirming. Use separate credentials for test and production. Every external write from a Resultflow requires a person to confirm its prepared request.
 
 | Package | Inputs and destination |
 | --- | --- |

@@ -58,7 +58,6 @@ async function start(path: string) {
             {{ t("onboarding.progress", { done: doneCount }) }}
           </span>
         </div>
-        <p v-if="!collapsed" class="guide-subtitle">{{ t("onboarding.subtitle") }}</p>
       </div>
       <div class="guide-head-actions">
         <button class="btn ghost compact" type="button" @click="collapsed = !collapsed">

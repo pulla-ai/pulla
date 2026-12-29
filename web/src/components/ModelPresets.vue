@@ -144,7 +144,6 @@ defineExpose({ load });
     <div class="card-head">
       <div>
         <h2 class="card-title">{{ props.scope === 'enterprise' ? t('models.titleEnterprise') : t('models.titlePersonal') }}</h2>
-        <p class="hint">{{ t('models.subtitle') }}</p>
       </div>
       <button v-if="canEdit" class="btn" type="button" :disabled="busy" @click="edit()">{{ t('models.addProvider') }}</button>
     </div>

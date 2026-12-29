@@ -663,8 +663,8 @@ async function save(trial: boolean) {
 .var-chip {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11.5px;
-  padding: 3px 8px;
-  border-radius: 999px;
+  padding: 2px 7px;
+  border-radius: 4px;
   border: 1px solid #dfcfb8;
   background: #fff;
   color: #6b4118;

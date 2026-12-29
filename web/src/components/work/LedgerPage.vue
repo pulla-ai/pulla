@@ -32,6 +32,7 @@ import {
 import { historyActionLabel, isBusinessHistory } from "../../utils/evidence";
 import ConfirmButton from "../ConfirmButton.vue";
 import MarkdownText from "../MarkdownText.vue";
+import NavIcon from "../NavIcon.vue";
 import ArtifactPreview from "./ArtifactPreview.vue";
 import Onboarding from "./Onboarding.vue";
 import TemplatePreview from "./TemplatePreview.vue";
@@ -692,7 +693,6 @@ function closeDetail() {
     <div class="page-head">
       <div>
         <h1 class="title">{{ t("ledger.title") }}</h1>
-        <p>{{ t("ledger.subtitle") }}</p>
       </div>
       <div class="segmented" role="tablist" :aria-label="t('ledger.viewAria')">
         <button
@@ -792,7 +792,7 @@ function closeDetail() {
                 <small v-if="tpl.tags.length > 3">+{{ tpl.tags.length - 3 }}</small>
               </div>
             </div>
-            <span class="status-chip" :class="tpl.connector_unverified ? 'st-waiting' : 'st-done'"><i class="status-dot" />{{ tpl.connector_unverified ? t("ledger.connectorUnverified") : t("ledger.readyToStart") }}</span>
+            <span v-if="tpl.connector_unverified" class="status-chip st-waiting"><i class="status-dot" />{{ t("ledger.connectorUnverified") }}</span>
           </header>
           <p v-if="tpl.trigger_hint" class="tpl-hint" :title="tpl.trigger_hint">{{ tpl.trigger_hint }}</p>
           <MiniLampStrip :lamps="tpl.lamps" />
@@ -1026,7 +1026,7 @@ function closeDetail() {
     >
       <div class="modal-panel modal-wide archive-modal">
         <header class="modal-head">
-          <button class="btn ghost icon-btn" type="button" :aria-label="t('work.close')" @click="closeDetail">✕</button>
+          <button class="btn ghost icon-btn" type="button" :aria-label="t('work.close')" @click="closeDetail"><NavIcon name="close" :size="15" /></button>
           <div style="min-width: 0">
             <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
               <WorkSubject compact :order="detail" :editable="!!detail.can_write && !detail.historical && route.query.resume_reason !== 'busy'"
@@ -1190,7 +1190,7 @@ function closeDetail() {
             class="approval-preview-box"
           >
             <PriorExecutionNotice :prior="detail.preview.prior_executions" />
-            <div class="approval-preview-title">{{ t("ledger.approvalPreviewTitle") }}</div>
+            <div class="approval-preview-title"><NavIcon name="lock" :size="13" /><span>{{ t("ledger.approvalPreviewTitle") }}</span></div>
             <ActionComparison :preview="detail.preview" />
           </div>
 
@@ -1272,8 +1272,8 @@ function closeDetail() {
                   <template v-else>{{ idx + 1 }}</template>
                 </span>
                 <strong>{{ idx + 1 }}. {{ s.label }}</strong>
-                <span v-if="s.kind === 'sub_order'" class="tag">▧ {{ t("work.sub.kind") }}</span>
-                <span v-else-if="s.kind !== 'delivery'" class="tag">🔒 {{ s.kind === "action" ? t("ledger.tagAction") : t("ledger.tagCapture") }}</span>
+                <span v-if="s.kind === 'sub_order'" class="tag icon-tag"><NavIcon name="layers" :size="11" />{{ t("work.sub.kind") }}</span>
+                <span v-else-if="s.kind !== 'delivery'" class="tag icon-tag"><NavIcon name="lock" :size="11" />{{ s.kind === "action" ? t("ledger.tagAction") : t("ledger.tagCapture") }}</span>
                 <span v-if="s.is_fallback && s.state !== 'done'" class="tag fallback-tag">{{ t("ledger.stepBadge.fallback") }}</span>
                 <span class="muted archive-step-status" :class="{ fallback: s.state === 'done' && s.is_fallback }">
                   {{ stepStateBadge(s, detail).text }}
@@ -1842,6 +1842,16 @@ function closeDetail() {
 .archive-tabs { flex: none; flex-wrap: wrap; }
 .filter-tags { gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 .filter-tags button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.filter-tags button[aria-pressed="true"] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #fff;
+}
+.filter-tags button[aria-pressed="true"]:hover {
+  background: #2f2a24;
+  border-color: #2f2a24;
+  color: #fff;
+}
 @media(min-width: 1121px) { .filter-select.narrow-tags { display: none; } }
 @media(max-width: 1120px) { .filter-tags { display: none; } }
 @media(max-width: 650px) {
@@ -1862,7 +1872,6 @@ function closeDetail() {
   .archive-step-head { gap: 6px; }
   .ledger-page { padding: 14px 12px 24px; }
   .ledger-page .page-head { flex-wrap: wrap; gap: 8px; margin-bottom: 0; }
-  .ledger-page .page-head p { display: none; }
   .ledger-page form.filter-bar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
   form.filter-bar .filter-search { grid-column: 1 / 3; grid-row: 1; }
   form.filter-bar button[type="submit"] { grid-column: 3; grid-row: 1; }
@@ -1873,6 +1882,7 @@ function closeDetail() {
   .entity-foot, .entity-foot-actions { flex-wrap: wrap; }
   .segmented { display: flex; max-width: 100%; flex-wrap: wrap; }
 }
+.icon-tag { display: inline-flex; align-items: center; gap: 4px; }
 .archive-modal .modal-head > .icon-btn { position: absolute; inset: 10px 10px auto auto; }
 @media (max-width: 650px) { .filter-select { max-width: 100%; } .filter-search { flex-basis: 100%; } }
 </style>

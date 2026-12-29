@@ -274,8 +274,8 @@ function onToggleRaw(event: Event) {
 .sp-badge {
   font-size: 11.5px;
   font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 999px;
+  padding: 1px 6px;
+  border-radius: 4px;
   background: rgba(182, 124, 52, 0.14);
   color: #8c5319;
 }
@@ -349,7 +349,7 @@ function onToggleRaw(event: Event) {
   display: inline-block;
   margin-left: 4px;
   padding: 0 5px;
-  border-radius: 999px;
+  border-radius: 4px;
   font-size: 10.5px;
   font-weight: 600;
   background: rgba(182, 124, 52, 0.16);

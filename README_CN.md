@@ -8,9 +8,9 @@
   </picture>
 </h1>
 
-### 从 Workflow，进化到 Resultflow。<br/>我们必须假设，企业中的一切皆为混沌。
+### 从 Workflow，进化到 Resultflow（成果流）。<br/>我们必须假设，企业中的一切皆为混沌。
 
-*源码开放（Source-Available）、可自部署的 Pull 式企业 AI 工作台 —— 把解题自由还给 Harness，把注意力拉回、能力封印、工单飞轮与技能飞轮交给系统。*
+*源码开放（Source-Available）、可自部署的 Pull 式企业 AI 工作台 —— 建一个成果流，让 Pulla 执行：把解题自由还给 Harness，把注意力拉回、能力封印、成果流飞轮与技能飞轮交给系统。*
 
 [![Release](https://img.shields.io/github/v/release/pulla-ai/pulla?style=flat-square&color=256c42)](https://github.com/pulla-ai/pulla/releases)
 [![License](https://img.shields.io/badge/license-Source--Available-2F5D42?style=flat-square)](LICENSE)
@@ -26,23 +26,23 @@
 
 ---
 
-![Pulla 实机运行：左侧 Harness 自由解题，右侧工单逐盏亮绿灯](docs/assets/demo-green-lamps.gif)
+![Pulla 实机运行：左侧 Harness 自由解题，右侧成果流逐盏亮绿灯](docs/assets/demo-green-lamps.gif)
 
-*左侧保留 Harness 自由探索解题；右侧沿着 Resultflow 持续锚定「现在还需要什么？」——每份真实原件落盘后逐盏点亮绿灯，前置齐备后解封外部工具。*
+*左侧保留 Harness 自由探索解题；右侧沿着成果流（Resultflow）持续锚定「现在还需要什么？」——每份真实原件落盘后逐盏点亮绿灯，前置齐备后解封外部工具。*
 
 ---
 
 ## 为什么是 Pulla？
 
-横轴是企业必须扛的**责任**（可控 · 可沉淀 · 飞轮），纵轴是 Agent 释放的**效率**（自主解题）。四条路线落在同一张第一象限里——`Workflow` 局势危险但企业离不开，`开放 Harness` 个人很爽但落不下地，`强约束 Harness` 硬焊死两头不讨好，只有右上角的 **Resultflow** 同时站住高效率与高责任。
+横轴是企业必须扛的**责任**（可控 · 可沉淀 · 飞轮），纵轴是 Agent 释放的**效率**（自主解题）。四条路线落在同一张第一象限里——`Workflow` 局势危险但企业离不开，`开放 Harness` 个人很爽但落不下地，`强约束 Harness` 硬焊死两头不讨好，只有右上角的 **Resultflow（成果流）** 同时站住高效率与高责任。
 
 ![第一象限：责任 × 效率（Workflow、开放 Harness、强约束 Harness 与 Pulla Resultflow 的位置）](docs/assets/quadrant-responsibility-efficiency-cn.png)
 
 > **Agent 时代企业化的第一性原理**：既然一切皆为混沌，能交给 Agent 的就全部交给 Agent——在流程或代码里穷举 case 注定追不上现实。把解题自由还给智能，把**可控、可沉淀与飞轮**交给系统。
 
-![传统 Workflow vs Harness + 大 Skill vs Pulla 工单工作台](docs/assets/architecture-vs-workflow-3col-cn.png)
+![传统 Workflow vs Harness + 大 Skill vs Pulla 成果流工作台](docs/assets/architecture-vs-workflow-3col-cn.png)
 
-| 维度 | 传统 Workflow DAG（Push） | Harness + 大 Skill / 重型状态机 | Pulla Resultflow（Pull） |
+| 维度 | 传统 Workflow DAG（Push） | Harness + 大 Skill / 重型状态机 | Pulla 成果流 / Resultflow（Pull） |
 | :--- | :--- | :--- | :--- |
 | **预先设计什么** | 分支、循环与异常补丁 | 万字 SOP Prompt，或层层 Hook/HITL | 业务意图、必交原件与外部能力边界 |
 | **谁来解题** | 编排者提前写死路径 | 靠模型“不失忆”，或沦为“是否继续”机器 | 人与 Harness 自由探索，系统不设限 |
@@ -53,7 +53,7 @@
 
 ## 真实生产闭环：企业内部 SRM 的 10 步 Resultflow
 
-接入企业内部真实 SRM 系统的一次端到端运行——**Harness 全程自主解题（查重、匹配模板、核对回读），同时沿着 10 步 Resultflow 稳稳交付并真实落库**（已移除环境边栏并对后台敏感信息做脱敏）：
+接入企业内部真实 SRM 系统的一次端到端运行——**Harness 全程自主解题（查重、匹配模板、核对回读），同时沿着 10 步成果流稳稳落地并真实落库**（已移除环境边栏并对后台敏感信息做脱敏）：
 
 > 7 项 SRM MCP 能力发布前测通 → Harness 自主推进 10 / 10 步（每步以真实原件收口、仅用 24% 上下文）→ 7 份原件自动归档 → 外部 SRM 后台实证落库
 
@@ -64,8 +64,8 @@
       <sub><b>① 发布预检全绿</b> · 7 项真实 SRM MCP 能力全测通，测试/生产双凭证槽就绪</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/cases/srm/02_order_running_4of10.png" alt="10步工单推进至第4步" /><br/>
-      <sub><b>② 长工单自主推进（4/10）</b> · 前 4 步亮绿灯，第 5 步待确认写回（上下文 6.7%）</sub>
+      <img src="docs/assets/cases/srm/02_order_running_4of10.png" alt="10步成果流推进至第4步" /><br/>
+      <sub><b>② 长任务成果流自主推进（4/10）</b> · 前 4 步亮绿灯，第 5 步待确认写回（上下文 6.7%）</sub>
     </td>
   </tr>
   <tr>
@@ -106,7 +106,7 @@ pulla start
 irm https://raw.githubusercontent.com/pulla-ai/pulla/main/install.ps1 | iex
 ```
 
-启动后访问 **`http://localhost:8780`** 创建首个管理员账号，填好模型 API Key 即可开单体验。本地模式与 Docker 模式均支持账号级隔离（详见[容器与安全](docs/CONTAINER_AND_SECURITY.md)）。
+启动后访问 **`http://localhost:8780`** 创建首个管理员账号，填好模型 API Key 即可启动第一条成果流体验。本地模式与 Docker 模式均支持账号级隔离（详见[容器与安全](docs/CONTAINER_AND_SECURITY.md)）。
 
 ### 团队生产部署（Docker）
 
@@ -148,10 +148,10 @@ pulla upgrade          # 一键升级到最新版本
 
 **过程自由，结果锚定。**
 
-- **注意力拉回** — 工单状态与缺口活在对话之外的独立引擎里。即便经历多轮噪音或上下文压缩，引擎也会通过精简焦点视图与结构化拒绝（缺件或文件名不符直接报错）把 Harness 注意力拉回客观缺口。
-- **能力封印** — 企业连接器（`HTTP` / `MCP` / `Python`）与日常对话 MCP 池物理隔离。高风险外部工具默认封存在后端，前置原件齐备前 Agent 不可见、不可调；解封后预览参数、经确认由工单引擎代理执行并留存原始回执。
-- **工单飞轮** — 完结工单的真实原件自动归档进企业台账（带 SHA-256 摘要，跨部门按模板权限隔离），成为下一次任务的有力依据；同时只如实记录重做/跳过/拒绝等真实摩擦数据，持续驱动模板演化。
-- **技能飞轮** — 把流程约束从 `SKILL.md` 剥离交给工单后，企业技能池终于回归纯粹的专业手艺；个人在办理中沉淀的有效修订可直接提审回流企业技能池，让团队手艺随真实任务越跑越厚。
+- **注意力拉回** — 成果流状态与缺口活在对话之外的独立引擎里。即便经历多轮噪音或上下文压缩，引擎也会通过精简焦点视图与结构化拒绝（缺件或文件名不符直接报错）把 Harness 注意力拉回客观缺口。
+- **能力封印** — 企业连接器（`HTTP` / `MCP` / `Python`）与日常对话 MCP 池物理隔离。高风险外部工具默认封存在后端，前置原件齐备前 Agent 不可见、不可调；解封后预览参数、经确认由成果流引擎代理执行并留存原始回执。
+- **成果流飞轮** — 完结成果流的真实原件自动归档进企业台账（带 SHA-256 摘要，跨部门按模板权限隔离），成为下一次任务的有力依据；同时只如实记录重做/跳过/拒绝等真实摩擦数据，持续驱动模板演化。
+- **技能飞轮** — 把流程约束从 `SKILL.md` 剥离交给成果流后，企业技能池终于回归纯粹的专业手艺；个人在执行中沉淀的有效修订可直接提审回流企业技能池，让团队手艺随真实任务越跑越厚。
 
 <details>
 <summary><b>展开查看四大机制的工程细节</b></summary>
@@ -164,14 +164,14 @@ pulla upgrade          # 一键升级到最新版本
   - **物理池隔离**：日常探索工具与企业高风险写入能力完全分离，避免开放工具池下注意力涣散后的误调。
   - **按前置原件解封**：齐备前工具根本不暴露给模型；解封后先展示实际调用参数预览，再由引擎代理发出。
   - **隔离凭证 + 原始回执**：按办理人加密凭证槽隔离，测试/生产双槽切换，每次外部调用原样归档回执。
-- **工单飞轮**
-  - **真原件入账**：每单结束后产出物带 SHA-256 摘要自动归档，按模板权限控制跨部门可见范围，而非散落在聊天记录里。
-  - **一键喂给下一单**：历史成功工单的交付件可直接带入新对话作参考依据，形成越跑越准的企业资产台账。
+- **成果流飞轮**
+  - **真原件入账**：每条成果流结束后产出物带 SHA-256 摘要自动归档，按模板权限控制跨部门可见范围，而非散落在聊天记录里。
+  - **一键喂给下一轮**：历史归档的成果原件可直接带入新对话作参考依据，形成越跑越准的企业资产台账。
   - **基于摩擦迭代模板**：只记录客观发生的重做、跳过与拒绝次数，帮负责人定位卡点并收敛下一版模板。
 - **技能飞轮**
-  - **技能瘦身回本质**：不再把「先做 A 再做 B」硬塞进万字提示词；流程边界交给工单，`SKILL.md` 只装判断与手艺。
-  - **个人沉淀可回流**：一线办理时改顺手的口径、脚本与经验，可直接提审合入企业技能池，不再锁死在个人终端。
-  - **伴随模板协同演化**：删改工单节点后可自动扫描并清理配套技能里的残留引用，减少规则打架。
+  - **技能瘦身回本质**：不再把「先做 A 再做 B」硬塞进万字提示词；流程边界交给成果流，`SKILL.md` 只装判断与手艺。
+  - **个人沉淀可回流**：一线执行时改顺手的口径、脚本与经验，可直接提审合入企业技能池，不再锁死在个人终端。
+  - **伴随模板协同演化**：删改成果流节点后可自动扫描并清理配套技能里的残留引用，减少规则打架。
 
 </details>
 
@@ -182,8 +182,8 @@ pulla upgrade          # 一键升级到最新版本
 Pulla 内置标准 **MCP Server + 4 个 MCP Apps**，不强迫团队更换原有工具：
 
 - **直连 Cursor、Claude Code、Codex、Antigravity** —— 在「我的设置 → 外部接入（MCP）」一键生成个人配置。
-- **对话内原地弹出确认卡** —— 支持 MCP Apps 的宿主直接渲染进度与确认卡；纯文本终端自动附带同一张工单的网页直链。
-- **内置 Resultflow 技能包** —— 可一键安装 `pulla://skill/SKILL.md`，让外部 Agent 原生按 Pull 方式建单办单。
+- **对话内原地弹出确认卡** —— 支持 MCP Apps 的宿主直接渲染进度与确认卡；纯文本终端自动附带同一条成果流的网页直链。
+- **内置成果流技能包** —— 可一键安装 `pulla://skill/SKILL.md`，让外部 Agent 原生按 Pull 方式创建并执行成果流。
 - **按办理人身份调用** —— 使用加密企业凭证槽或个人凭证，不泄露共享管理员密钥。
 
 👉 [个人 Agent（MCP）接入指南](docs/MCP_SERVER.md)
@@ -203,11 +203,11 @@ Pulla 内置标准 **MCP Server + 4 个 MCP Apps**，不强迫团队更换原有
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| [产品哲学](docs/PHILOSOPHY.md) | 从 Workflow 到 Resultflow、假设一切皆混沌、适用边界 |
+| [产品哲学](docs/PHILOSOPHY.md) | 从 Workflow 到 Resultflow（成果流）、假设一切皆混沌、适用边界 |
 | [后 Workflow 时代（长文）](docs/POST_WORKFLOW.md) | 为什么现有三条路都卡壳，以及高频问题 Q&A |
 | [快速开始与运维](docs/QUICKSTART.md) | 部署、升级、备份与健康探针 |
 | [个人 Agent 接入（MCP）](docs/MCP_SERVER.md) | Cursor / Claude Code / Codex / Antigravity 与 MCP Apps 卡片 |
-| [0.4 办理与交接](docs/RESULTS_040.md) | 原件、并行读取、写回核对及升级复验 |
+| [0.4 成果流办理与交接](docs/RESULTS_040.md) | 原件、并行读取、写回核对及升级复验 |
 | [企业连接器开发](docs/CONNECTORS.md) | 域名白名单、加密凭证槽与 `.connector.json` 规范 |
 | [账号与权限](docs/ACCOUNTS_AND_PERMISSIONS.md) | 5 类多选模块管理员、扁平分组与跨部门归档严格隔离 |
 | [容器与安全](docs/CONTAINER_AND_SECURITY.md) | 本地与 Docker 账号隔离、Socket 代理与运行限制 |
@@ -226,7 +226,7 @@ Pulla 内置标准 **MCP Server + 4 个 MCP Apps**，不强迫团队更换原有
 
 但只要在个人终端里用过一次 Harness，谁都看得见那种效率爆炸。**我不相信企业落地只能二选一**——要么放任它裸奔，要么把它的手脚绑回流程图。
 
-Pulla 做的是一件很朴素的尝试：把「必须交出什么结果、什么时候才能碰外部系统」变成独立于对话的硬灯轨，其余所有怎么解题的自由，原封不动还给智能。它还在真实业务里持续打磨，如果你也正被碎裂的 Workflow 或失忆的长任务折磨，欢迎装起来试一单，或者来 [Issues](https://github.com/pulla-ai/pulla/issues) 直接拍砖。
+Pulla 做的是一件很朴素的尝试：建一个成果流（Resultflow），把「必须交出什么成果、什么时候才能碰外部系统」变成独立于对话的硬灯轨，其余所有怎么解题的自由，原封不动还给智能。它还在真实业务里持续打磨，如果你也正被碎裂的 Workflow 或失忆的长任务折磨，欢迎装起来跑一条成果流，或者来 [Issues](https://github.com/pulla-ai/pulla/issues) 直接拍砖。
 
 *— 孟敏健 · Pulla 发起人*
 

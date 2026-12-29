@@ -84,28 +84,31 @@ watch(() => props.sessionId, loadChoices);
   flex-direction: column;
   align-items: stretch;
   gap: 4px;
-  min-width: 84px;
-  max-width: 210px;
-  flex: 0 1 200px;
+  min-width: 96px;
+  max-width: 300px;
+  flex: 0 1 auto;
+  max-width: 280px;
 }
 .ms-select {
   height: 30px;
   font-size: 12.5px;
   line-height: 1;
-  padding: 0 24px 0 9px;
-  border: 1px solid #e7e0d2;
+  padding: 0 22px 0 8px;
+  border: 1px solid transparent;
   border-radius: 6px;
-  background-color: #f7f3eb;
-  color: var(--ink);
-  width: 100%;
-  max-width: 210px;
+  background-color: transparent;
+  color: var(--muted, #645d53);
+  width: auto;
+  max-width: 280px;
   min-width: 0;
   text-overflow: ellipsis;
   cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
-.ms-select:hover {
-  background-color: #f1ebe0;
-  border-color: #d6ccba;
+.ms-select:hover,
+.ms-select:focus {
+  background-color: #f3eee5;
+  border-color: transparent;
+  color: var(--ink);
 }
 </style>

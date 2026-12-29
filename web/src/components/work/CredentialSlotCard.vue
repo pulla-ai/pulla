@@ -2,6 +2,7 @@
 import { ref, watch } from "vue";
 import { request } from "../../api";
 import { t } from "../../i18n";
+import NavIcon from "../NavIcon.vue";
 import type { WorkCard } from "../../workApi";
 
 const props = defineProps<{ card: WorkCard; sessionId: string }>();
@@ -85,7 +86,7 @@ async function dismiss() {
   <section class="cred-card" role="region" :aria-label="t('work.cred.regionLabel')">
     <header class="cred-head">
       <div>
-        <strong>🔒 {{ card.title || t("work.cred.defaultTitle") }}</strong>
+        <strong class="cred-title"><NavIcon name="lock" :size="14" />{{ card.title || t("work.cred.defaultTitle") }}</strong>
         <span class="pill" :class="card.environment === 'prod' ? 'published' : 'draft'" style="margin-left: 8px">
           {{ card.environment === "prod" ? t("work.cred.envProd") : t("work.cred.envTest") }} · {{ card.slot }}
         </span>
@@ -131,6 +132,11 @@ async function dismiss() {
   border-radius: 12px;
   background: var(--card);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.05);
+}
+.cred-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 .cred-head {
   display: flex;

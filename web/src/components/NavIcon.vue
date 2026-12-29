@@ -13,6 +13,7 @@ export type NavIconName =
   | "mcp"
   | "enterprise"
   | "menu"
+  | "arrow-left"
   | "arrow-right"
   | "panel-left"
   | "panel-left-close"
@@ -31,7 +32,16 @@ export type NavIconName =
   | "history"
   | "trash"
   | "play"
-  | "sliders";
+  | "sliders"
+  | "zap"
+  | "lock"
+  | "file-text"
+  | "folder"
+  | "arrow-up"
+  | "refresh"
+  | "layers"
+  | "circle-dot"
+  | "chevron-right";
 
 withDefaults(
   defineProps<{
@@ -110,6 +120,9 @@ withDefaults(
     <template v-else-if="name === 'menu'">
       <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" />
     </template>
+    <template v-else-if="name === 'arrow-left'">
+      <path d="M15.5 10h-11M8.8 5.8 4.5 10l4.3 4.2" />
+    </template>
     <template v-else-if="name === 'arrow-right'">
       <path d="M4.5 10h11M11.2 5.8 15.5 10l-4.3 4.2" />
     </template>
@@ -175,6 +188,38 @@ withDefaults(
       <path d="M4 6.2h8M14.5 6.2H16M4 13.8h3.5M10 13.8h6" />
       <circle cx="13.2" cy="6.2" r="1.5" />
       <circle cx="8.8" cy="13.8" r="1.5" />
+    </template>
+    <template v-else-if="name === 'zap'">
+      <path d="M11 2.8 4.8 11h4.8l-.6 6.2L15.2 9h-4.8l.6-6.2Z" />
+    </template>
+    <template v-else-if="name === 'lock'">
+      <rect x="4.5" y="9" width="11" height="7.5" rx="1.6" />
+      <path d="M7 9V6.6a3 3 0 0 1 6 0V9" />
+    </template>
+    <template v-else-if="name === 'file-text'">
+      <path d="M5.2 3.2h6.6l3 3v10.6a1.2 1.2 0 0 1-1.2 1.2H5.2A1.2 1.2 0 0 1 4 16.8V4.4a1.2 1.2 0 0 1 1.2-1.2Z" />
+      <path d="M11.6 3.2v3.2h3.2M7 10h6M7 13h4" />
+    </template>
+    <template v-else-if="name === 'folder'">
+      <path d="M3.2 5.5A1.6 1.6 0 0 1 4.8 3.9h3.4l1.4 1.6h5.6a1.6 1.6 0 0 1 1.6 1.6v7.4a1.6 1.6 0 0 1-1.6 1.6H4.8a1.6 1.6 0 0 1-1.6-1.6V5.5Z" />
+    </template>
+    <template v-else-if="name === 'arrow-up'">
+      <path d="M10 15.5V4.8M5.8 8.8 10 4.5l4.2 4.3" />
+    </template>
+    <template v-else-if="name === 'refresh'">
+      <path d="M15.8 10a5.8 5.8 0 1 1-1.4-3.8" />
+      <path d="M15.8 4.2v2.8h-2.8" />
+    </template>
+    <template v-else-if="name === 'layers'">
+      <path d="M10 3.6 3.6 7l6.4 3.4L16.4 7 10 3.6Z" />
+      <path d="M3.6 10.2 10 13.6l6.4-3.4M3.6 13.4 10 16.8l6.4-3.4" />
+    </template>
+    <template v-else-if="name === 'circle-dot'">
+      <circle cx="10" cy="10" r="6.2" />
+      <circle cx="10" cy="10" r="2" fill="currentColor" stroke="none" />
+    </template>
+    <template v-else-if="name === 'chevron-right'">
+      <path d="m7.6 5.2 4.8 4.8-4.8 4.8" />
     </template>
   </svg>
 </template>

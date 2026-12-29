@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, onMounted, ref, watch } from "vue";
 import { api, type EnterpriseSkill, type McpHealth, type McpServiceInfo, type McpTool } from "../api";
 import { formatDateTime, t } from "../i18n";
 import SkillReview from "./skills/SkillReview.vue";
+import NavIcon from "./NavIcon.vue";
 const SkillEditor = defineAsyncComponent(() => import("./skills/SkillEditor.vue"));
 const McpDetail = defineAsyncComponent(() => import("./McpDetail.vue"));
 
@@ -298,7 +299,6 @@ onMounted(() => { void loadActiveTab(true); });
     <div class="page-head">
       <div>
         <h1 class="title">{{ tab === "mcp" ? t("mcp.poolTitle") : t("skill.poolTitle") }}</h1>
-        <p>{{ tab === "mcp" ? t("mcp.poolSubtitle") : t("skill.poolSubtitle") }}</p>
       </div>
       <div class="toolbar">
         <button v-if="tab === 'skills'" class="btn primary" type="button" @click="error = ''; showSkillModal = true">{{ t("skill.publishBtn") }}</button>
@@ -332,18 +332,18 @@ onMounted(() => { void loadActiveTab(true); });
         <strong>{{ t("skill.emptyEnterpriseTitle") }}</strong>
         <p class="hint">{{ t("skill.emptyEnterpriseHint") }}</p>
       </div>
-      <div v-else class="lamp-card-grid">
+      <div v-else class="list-surface pool-list">
         <article
           v-for="item in skills"
           :key="item.name"
-          class="entity-card static-card"
+          class="list-surface-row pool-row"
           :class="{ 'is-disabled': item.status !== 'published' }"
         >
-          <header class="entity-head">
-            <div class="entity-title-wrap">
-              <h2 class="entity-title"><button class="resource-title" type="button" @click="viewSkill(item.name)">{{ item.title || item.name }}</button></h2>
+          <header class="pool-row-head">
+            <div class="pool-row-ident">
+              <h2 class="pool-row-title"><button class="resource-title" type="button" @click="viewSkill(item.name)">{{ item.title || item.name }}</button></h2>
               <div class="entity-meta">
-                <span>{{ item.name }}</span>
+                <code>{{ item.name }}</code>
                 <span class="dot-sep">·</span>
                 <span>{{ item.current_version ? `v${item.current_version}` : t("skill.unpublished") }}</span>
                 <template v-if="item.usage_count">
@@ -353,19 +353,19 @@ onMounted(() => { void loadActiveTab(true); });
                 </template>
               </div>
             </div>
-            <div class="chip-stack">
+            <div class="chip-stack-inline">
+              <span v-if="item.mandatory" class="tag mandatory-tag">{{ t("skill.mandatoryTag") }}</span>
               <span class="status-chip" :class="item.status === 'published' ? 'st-done' : 'st-disabled'">
                 <i class="status-dot" />{{ item.status === "published" ? t("admin.published") : t("admin.disabled") }}
               </span>
-              <span v-if="item.mandatory" class="tag mandatory-tag">{{ t("skill.mandatoryTag") }}</span>
             </div>
           </header>
 
           <p class="card-desc">{{ item.description || t("admin.noDescription") }}</p>
 
-          <footer class="entity-foot">
-            <button class="btn ghost compact" type="button" @click="viewSkill(item.name)">{{ t("admin.viewDetailArrow") }}</button>
-            <div class="toolbar">
+          <footer class="pool-row-foot">
+            <div class="toolbar wrap">
+              <button class="btn ghost compact" type="button" @click="viewSkill(item.name)">{{ t("admin.viewDetailArrow") }}</button>
               <button class="btn soft compact" type="button" @click="toggleMandatory(item)">
                 {{ item.mandatory ? t("skill.unsetMandatory") : t("skill.setMandatory") }}
               </button>
@@ -381,7 +381,7 @@ onMounted(() => { void loadActiveTab(true); });
         <div class="modal-panel">
           <header class="modal-head">
             <h3 class="modal-title">{{ t("skill.publishModalTitle") }}</h3>
-            <button class="btn ghost icon-btn" type="button" :aria-label="t('admin.close')" @click="showSkillModal = false">✕</button>
+            <button class="btn ghost icon-btn" type="button" :aria-label="t('admin.close')" @click="showSkillModal = false"><NavIcon name="close" :size="15" /></button>
           </header>
           <div class="modal-body">
             <p v-if="error" class="error">{{ error }}</p>
@@ -421,41 +421,41 @@ onMounted(() => { void loadActiveTab(true); });
         <strong>{{ t("mcp.emptyEnterpriseTitle") }}</strong>
         <p class="hint">{{ t("mcp.emptyEnterpriseHint") }}</p>
       </div>
-      <div v-else class="lamp-card-grid">
+      <div v-else class="list-surface pool-list">
         <article
           v-for="item in services"
           :key="item.name"
-          class="entity-card static-card"
+          class="list-surface-row pool-row"
           :class="{ 'is-disabled': item.status !== 'published' }"
         >
-          <header class="entity-head">
-            <div class="entity-title-wrap">
-              <h2 class="entity-title"><button class="resource-title" type="button" @click="serviceDetail = item.name">{{ item.title || item.name }}</button></h2>
+          <header class="pool-row-head">
+            <div class="pool-row-ident">
+              <h2 class="pool-row-title"><button class="resource-title" type="button" @click="serviceDetail = item.name">{{ item.title || item.name }}</button></h2>
               <div class="entity-meta">
                 <span class="tag">{{ item.transport === "http" ? "HTTP" : item.transport }}</span>
                 <span>{{ toolSummary(item) }}</span>
               </div>
             </div>
-            <div class="chip-stack">
-              <span class="status-chip" :class="item.status === 'published' ? 'st-done' : 'st-disabled'">
-                <i class="status-dot" />{{ item.status === "published" ? t("admin.published") : t("admin.disabled") }}
-              </span>
+            <div class="chip-stack-inline">
               <span class="pill" :class="'health-' + healthOf(item).status">
                 {{ healthLabel[healthOf(item).status] || healthOf(item).status }}
+              </span>
+              <span class="status-chip" :class="item.status === 'published' ? 'st-done' : 'st-disabled'">
+                <i class="status-dot" />{{ item.status === "published" ? t("admin.published") : t("admin.disabled") }}
               </span>
             </div>
           </header>
 
           <p class="card-desc">{{ item.description || t("mcp.noServiceDesc") }}</p>
 
-          <div v-if="healthOf(item).checked_at || healthOf(item).error" class="mcp-health-box">
-            <div v-if="healthOf(item).checked_at" class="muted">
+          <div v-if="healthOf(item).checked_at || healthOf(item).error" class="mcp-health-line">
+            <span v-if="healthOf(item).checked_at" class="muted">
               {{ t("mcp.lastChecked", { time: when(healthOf(item).checked_at), source: sourceLabel[healthOf(item).source || ""] || t("mcp.sourceDefault") }) }}
-            </div>
-            <div v-if="healthOf(item).error" class="health-error">{{ healthOf(item).error }}</div>
+            </span>
+            <span v-if="healthOf(item).error" class="health-error">{{ healthOf(item).error }}</span>
           </div>
 
-          <footer class="entity-foot">
+          <footer class="pool-row-foot">
             <div class="toolbar wrap">
               <button class="btn ghost compact" type="button" @click="serviceDetail = item.name">{{ t("admin.viewDetail") }}</button>
               <button class="btn soft compact" type="button" :disabled="checking[item.name]" @click="check(item)">
@@ -484,7 +484,7 @@ onMounted(() => { void loadActiveTab(true); });
         <div class="modal-panel modal-wide">
           <header class="modal-head">
             <h3 class="modal-title">{{ t("mcp.rwModalTitle", { name: editingService.title || editingService.name }) }}</h3>
-            <button class="btn ghost icon-btn" type="button" :aria-label="t('admin.close')" @click="editingService = null">✕</button>
+            <button class="btn ghost icon-btn" type="button" :aria-label="t('admin.close')" @click="editingService = null"><NavIcon name="close" :size="15" /></button>
           </header>
           <div class="modal-body">
             <p v-if="!editTools.length" class="muted">{{ t("mcp.emptyToolsSyncHint") }}</p>
@@ -518,7 +518,7 @@ onMounted(() => { void loadActiveTab(true); });
         <div class="modal-panel modal-wide">
           <header class="modal-head">
             <h3 class="modal-title">{{ t("mcp.registerModalTitle") }}</h3>
-            <button class="btn ghost icon-btn" type="button" :aria-label="t('admin.close')" @click="showMcpModal = false">✕</button>
+            <button class="btn ghost icon-btn" type="button" :aria-label="t('admin.close')" @click="showMcpModal = false"><NavIcon name="close" :size="15" /></button>
           </header>
           <div class="modal-body">
             <p v-if="error" class="error">{{ error }}</p>
@@ -597,21 +597,53 @@ onMounted(() => { void loadActiveTab(true); });
 </template>
 
 <style scoped>
-.static-card {
-  cursor: default;
+.pool-row {
+  gap: 8px;
 }
-.static-card:hover {
-  transform: none;
+.pool-row-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 16px;
+  flex-wrap: wrap;
 }
-.entity-card.is-disabled {
-  opacity: 0.78;
-}
-.chip-stack {
+.pool-row-ident {
   display: flex;
   flex-direction: column;
-  align-items: flex-end;
-  gap: 5px;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.pool-row-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.pool-row-ident .entity-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 0;
+}
+.pool-row-ident code {
+  font-size: 12px;
+  color: var(--muted);
+}
+.chip-stack-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex-shrink: 0;
+}
+.pool-row-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin-top: 2px;
 }
 .mandatory-tag {
   background: var(--brand-soft, #f4e6d3);
@@ -623,16 +655,15 @@ onMounted(() => { void loadActiveTab(true); });
   line-height: 1.55;
   color: var(--muted);
 }
-.mcp-health-box {
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: var(--surface-soft, #faf7f2);
-  border: 1px solid var(--line);
+.mcp-health-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
   font-size: 12px;
 }
 .health-error {
   color: var(--danger);
-  margin-top: 3px;
   word-break: break-word;
 }
 .pill.health-ok { background: #e5f2ea; color: var(--good); }

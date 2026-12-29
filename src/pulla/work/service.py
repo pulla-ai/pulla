@@ -6,6 +6,7 @@ This module depends on packs and storage, nowhere on an Agent SDK.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from threading import RLock
 from uuid import uuid4
@@ -23,18 +24,30 @@ from pulla.work.sub_orders import SubOrders
 class WorkService(SubOrders):
     """Isolate each work kind in SQLite files or scoped PostgreSQL relations."""
 
-    def __init__(self, path, registry: Registry, *, access=None):
+    def __init__(self, path, registry: Registry, *, access=None, environ=None):
         from pulla.templates.access import Access
         self.access = access or Access(frozenset())
         self.path = Path(path)
         self.registry = registry
+        self._environ = environ
         self._sub_locks_guard = RLock()
         self._sub_locks = {}
+        self._dispatch_kinds: dict[str, str] = {}
         self._locations = None if postgres_enabled() else OrderLocations()
         self._stores = {pack.kind: self._new_store(pack) for pack in registry}
 
+    def public_base_url(self) -> str:
+        env = os.environ if self._environ is None else self._environ
+        return str(env.get("PULLA_PUBLIC_BASE_URL") or "").strip().rstrip("/")
+
     def _new_store(self, pack):
-        return Store(self.path / f"{pack.kind}.sqlite", pack, registry=self.registry, locations=self._locations)
+        return Store(
+            self.path / f"{pack.kind}.sqlite",
+            pack,
+            registry=self.registry,
+            locations=self._locations,
+            public_base_url=self.public_base_url,
+        )
 
     def candidate_kinds(self, *, owner=None, parents=(), order_id=None):
         kinds = self.kinds()
@@ -644,6 +657,7 @@ class WorkService(SubOrders):
         keep_open: bool | None = None,
         auto_step: bool = False,
         step_auto_authorized: bool = False,
+        session_id: str | None = None,
     ):
         return self._mutate(
             "submit_action",
@@ -657,6 +671,7 @@ class WorkService(SubOrders):
             keep_open=keep_open,
             auto_step=auto_step,
             step_auto_authorized=step_auto_authorized,
+            session_id=session_id,
         )
 
     def revoke_step_auto(self, actor, kind, order_id, step, *, revision=None):
@@ -706,3 +721,84 @@ class WorkService(SubOrders):
             except Missing as exc:
                 last = exc
         raise last or Missing("没有这张工单")
+
+    def _existing_stores(self):
+        pg = postgres_enabled()
+        for kind in self.kinds():
+            if not pg and kind not in self._stores and not (self.path / f"{kind}.sqlite").is_file():
+                continue
+            try:
+                yield kind, self.store(kind)
+            except Missing:
+                continue
+
+    def find_async_dispatch(self, dispatch_id: str) -> tuple[str, dict] | None:
+        key = str(dispatch_id or "").strip()
+        if not key:
+            return None
+        with self._sub_locks_guard:
+            cached_kind = self._dispatch_kinds.get(key)
+        if cached_kind:
+            try:
+                row = self.store(cached_kind).get_async_dispatch(key)
+                if row is not None:
+                    return cached_kind, row
+            except Missing:
+                pass
+        for kind, store in self._existing_stores():
+            if kind == cached_kind:
+                continue
+            row = store.get_async_dispatch(key)
+            if row is not None:
+                with self._sub_locks_guard:
+                    self._dispatch_kinds[key] = kind
+                return kind, row
+        return None
+
+    def list_due_async_dispatches(self, *, now_dt=None, limit: int = 50) -> list[tuple[str, dict]]:
+        due: list[tuple[str, dict]] = []
+        for kind, store in self._existing_stores():
+            for row in store.list_due_async_dispatches(now_dt=now_dt, limit=limit):
+                with self._sub_locks_guard:
+                    self._dispatch_kinds[row["dispatch_id"]] = kind
+                due.append((kind, row))
+        due.sort(key=lambda item: item[1].get("next_poll_at") or "")
+        return due[:limit]
+
+    def ingest_async_webhook(
+        self,
+        dispatch_id: str,
+        raw_bytes: bytes,
+        content_type: str = "application/json",
+        *,
+        kind: str | None = None,
+        row: dict | None = None,
+        now_dt=None,
+    ) -> dict:
+        if kind is None or row is None:
+            found = self.find_async_dispatch(dispatch_id)
+            if found is None:
+                return {"ok": False, "active": False, "recorded": False}
+            kind, row = found
+        store = self.store(kind)
+        with self._tree_lock(kind, row["work_id"]):
+            return store.ingest_async_receipt(
+                row["actor"],
+                row["work_id"],
+                row["step"],
+                row["request"],
+                raw_bytes,
+                content_type,
+                dispatch_id=dispatch_id,
+                now_dt=now_dt,
+            )
+
+    def poll_async_dispatch(self, kind: str, dispatch_id: str, *, now_dt=None) -> dict:
+        store = self.store(kind)
+        prepared = store.prepare_async_poll(dispatch_id, now_dt=now_dt)
+        if prepared is None:
+            return {"recorded": False, "closed": True}
+        polled = store.execute_async_poll(prepared)
+        order_id = prepared["dispatch"]["work_id"]
+        with self._tree_lock(kind, order_id):
+            return store.commit_async_poll(prepared, polled, now_dt=now_dt)

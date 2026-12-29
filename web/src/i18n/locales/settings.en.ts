@@ -554,7 +554,7 @@ export const settingsEn = {
   "files.noMatchingSessions": "No matching chats",
   "files.untitledSession": "Untitled Chat",
   "files.templateBuilderTag": "Template Studio",
-  "files.enterFolder": "Open →",
+  "files.enterFolder": "Open",
   "files.trashEmpty": "Trash is empty",
   "files.restore": "Restore",
   "files.expandPreview": "Expand Preview",

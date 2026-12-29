@@ -2,6 +2,7 @@
 import { nextTick, onMounted, ref, useId } from "vue";
 import { t } from "../i18n";
 import type { FullAutoConsent } from "../api";
+import NavIcon from "./NavIcon.vue";
 
 const props = defineProps<{ saving: boolean; error?: string }>();
 const emit = defineEmits<{ cancel: []; accept: [consent: FullAutoConsent] }>();
@@ -36,7 +37,7 @@ onMounted(() => dialog.value?.showModal());
       <form @submit.prevent="advance">
         <header class="consent-head">
           <div class="consent-top">
-            <span class="mode-stage">⚡ {{ t("chat.mode.full_auto") }} · {{ step }} / 2</span>
+            <span class="mode-stage"><NavIcon name="zap" :size="12" />{{ t("chat.mode.full_auto") }} · {{ step }} / 2</span>
             <div class="step-bars" aria-hidden="true">
               <span v-for="n in 2" :key="n" class="step-bar" :class="{ done: n <= step }" />
             </div>
@@ -118,9 +119,12 @@ onMounted(() => dialog.value?.showModal());
   gap: 12px;
 }
 .mode-stage {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   color: #8a4b12;
   font-size: 12px;
-  font-weight: 650;
+  font-weight: 600;
 }
 .step-bars {
   display: flex;
@@ -128,8 +132,8 @@ onMounted(() => dialog.value?.showModal());
 }
 .step-bar {
   width: 24px;
-  height: 4px;
-  border-radius: 999px;
+  height: 3px;
+  border-radius: 2px;
   background: #e7d4b3;
 }
 .step-bar.done {

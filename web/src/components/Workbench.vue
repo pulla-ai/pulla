@@ -555,7 +555,6 @@ onUnmounted(() => {
             </button>
           </div>
         </div>
-        <h2 v-if="active === 'work' && !work?.steps" class="wb-opening-title">{{ work?.title || t("work.workbench.defaultTitle") }}</h2>
       </header>
 
       <BrowserPane embedded v-if="active === 'browser'" :status="session?.browser" @close="show('')" />
@@ -575,7 +574,8 @@ onUnmounted(() => {
           </button>
         </div>
         <button v-if="work?.steps && (pendingSuggestion || pendingRelay)" class="work-in-chat" type="button" @click="showResponse">
-          {{ pendingSuggestion ? t(pendingSuggestion.action === "finish" ? "work.reviewFinish" : "work.reviewHandoff") : t("work.reviewRelay") }} →
+          <span>{{ pendingSuggestion ? t(pendingSuggestion.action === "finish" ? "work.reviewFinish" : "work.reviewHandoff") : t("work.reviewRelay") }}</span>
+          <NavIcon name="chevron-right" :size="14" />
         </button>
         <p v-if="focusNotice && work?.steps" class="notice-bar" role="status">{{ focusNotice }}</p>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
@@ -603,14 +603,16 @@ onUnmounted(() => {
           @changed="onOpeningChanged"
           @cancel="onOpeningCancel"
         />
-        <div v-else-if="!resumingTarget" class="wb-empty-stack">
-          <article class="wb-guide-card primary-guide">
+        <div v-else-if="!resumingTarget" class="list-surface wb-empty-stack">
+          <article class="list-surface-row wb-guide-row">
             <h3>{{ t("work.workbench.startTitle") }}</h3>
             <p class="muted">{{ t("work.workbench.startDesc") }}</p>
-            <button class="btn primary" type="button" @click="opening = true">{{ t("work.workbench.startBtn") }}</button>
+            <div>
+              <button class="btn primary" type="button" @click="opening = true">{{ t("work.workbench.startBtn") }}</button>
+            </div>
           </article>
 
-          <article v-if="works.length" class="wb-guide-card">
+          <article v-if="works.length" class="list-surface-row wb-guide-row">
             <h3>{{ t("work.workbench.resumeTitle") }}</h3>
             <p class="muted">{{ t("work.workbench.resumeDesc") }}</p>
             <select @change="bind(works[Number(($event.target as HTMLSelectElement).value)])">
@@ -621,7 +623,7 @@ onUnmounted(() => {
             </select>
           </article>
 
-          <article v-if="admin" class="wb-guide-card">
+          <article v-if="admin" class="list-surface-row wb-guide-row">
             <h3>{{ t("work.workbench.designTitle") }}</h3>
             <p class="muted">{{ t("work.workbench.designDesc") }}</p>
             <div class="wb-design-row">
@@ -654,13 +656,14 @@ onUnmounted(() => {
 .wb-head {
   flex: 0 0 auto;
   min-width: 0;
+  height: 56px;
   min-height: 56px;
-  padding: 10px 16px;
+  padding: 0 12px 0 16px;
   display: flex;
   flex-direction: column;
   justify-content: center;
-  background: var(--card, #fff);
-  border-bottom: 1px solid var(--line);
+  background: #faf8f4;
+  border-bottom: 1px solid #ece6dc;
 }
 .wb-top {
   flex-wrap: wrap;
@@ -690,16 +693,15 @@ onUnmounted(() => {
 .wb-icon-btn:hover {
   color: var(--ink);
 }
-.wb-opening-title { margin: 8px 0 0; font-size: 17px; }
-.wb-running { min-height: 56px; padding: 8px 12px 8px 16px; border-bottom: 1px solid var(--line); max-height: 32%; overflow-y: auto; }
-.wb-running .wb-top { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; align-items: start; }
+.wb-running { height: auto; min-height: 56px; padding: 8px 12px 8px 16px; border-bottom: 1px solid #ece6dc; max-height: 32%; overflow-y: auto; }
+.wb-running .wb-top { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 4px; align-items: center; }
 .wb-running .segmented { grid-column: 1; grid-row: 1; justify-self: start; max-width: 100%; }
 .wb-running .wb-controls { grid-column: 2; grid-row: 1; }
 .wb-info { grid-column: 1 / -1; min-width: 0; }
 .wb-info:first-child { grid-row: 1; grid-column: 1; }
 .wb-info:first-child[open] { grid-column: 1 / -1; }
 .wb-info:first-child[open] summary { padding-right: 108px; }
-.wb-info summary { display: flex; gap: 4px; align-items: center; min-height: 32px; color: var(--muted); font-size: 12px; }
+.wb-info summary { display: flex; gap: 4px; align-items: center; min-height: 24px; color: var(--muted); font-size: 12px; }
 .wb-info summary::before { flex-shrink: 0; }
 .wb-info summary span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .wb-info summary small { color: var(--brand); white-space: nowrap; font-size: 11px; }
@@ -768,7 +770,7 @@ onUnmounted(() => {
   color: #8a4b12;
   text-decoration: underline;
 }
-.work-in-chat { flex:none; padding:9px 14px; border:0; border-bottom:1px solid var(--line); text-align:left;
+.work-in-chat { flex:none; width:100%; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:9px 14px; border:0; border-bottom:1px solid var(--line); text-align:left;
   background:var(--surface-soft, #faf7f2); color:var(--accent, #874510); font-size:13px; font-weight:600; cursor:pointer; }
 .work-in-chat:hover { text-decoration:underline; }
 .work-queue { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:7px 10px; flex:none;
@@ -789,37 +791,26 @@ onUnmounted(() => {
   overflow: hidden;
 }
 .wb-empty-stack {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
-  gap: 12px;
 }
-.wb-guide-card {
+.wb-guide-row {
   min-width: 0;
-  grid-template-columns: minmax(0, 1fr);
   overflow-wrap: anywhere;
-  background: #fff;
-  border: 1px solid var(--line);
-  border-radius: 12px;
   padding: 16px;
   display: grid;
   gap: 8px;
 }
-.wb-guide-card.primary-guide {
-  border-color: #dec9ae;
-  background: #fffdf9;
-}
-.wb-guide-card h3 {
+.wb-guide-row h3 {
   margin: 0;
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: 600;
 }
-.wb-guide-card p {
+.wb-guide-row p {
   margin: 0;
   font-size: 12.5px;
   line-height: 1.5;
 }
-.wb-guide-card select { width: 100%; min-width: 0; }
+.wb-guide-row select { width: 100%; min-width: 0; }
 .wb-design-row {
   display: flex;
   gap: 8px;

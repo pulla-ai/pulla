@@ -314,6 +314,7 @@ class SessionService:
         self._permission_meta: dict[str, dict] = {}
         self._active_runtimes: dict[str, object] = {}
         self._pending_supplements: dict[str, list[tuple[str, str]]] = {}
+        self._deferred_relays: dict[str, list[dict]] = {}
         self._unfinalized_turns: set[str] = set()
         self._session_generations: dict[str, int] = {}
         self._turn_generations: dict[str, int] = {}
@@ -948,7 +949,194 @@ class SessionService:
             result = self._fail_worker(session_id, turn_id)
         finally:
             self._release_turn(session_id, turn_id)
+            self._drain_deferred_relays(turn_id)
         return {**result, "turn_id": turn_id, **({"session": self.get(actor, session_id)} if include_session else {})}
+
+    @staticmethod
+    def _async_receipt_prompt(step_label: str, request_id: str, receipt_id: str) -> str:
+        return (
+            f"工单步骤「{step_label}」的外部请求 {request_id} 收到新回执（{receipt_id}）。"
+            "请先读取最新回执原文，结合当前工单目标判断进展并决定后续处理"
+            "（如已满足条件可采纳结步，如仍在流转中可汇报进展并继续等待，如已拒绝请说明原因）。"
+        )
+
+    def _async_delivery_target(self, actor: str, session_id: str, kind: str, order_id: str, step: str) -> tuple[dict | None, str]:
+        if not session_id or self.work is None:
+            return None, "no_session"
+        try:
+            ctx = self.store.work_context(actor, session_id)
+        except Missing:
+            return None, "session_missing"
+        if (
+            ctx.get("work_kind") != kind
+            or ctx.get("work_id") != order_id
+            or (ctx.get("work_card") or {}).get("type") == "opening"
+        ):
+            return None, "focus_changed"
+        try:
+            view = self.work.read(actor, kind, order_id)
+        except Missing:
+            return None, "order_missing"
+        if view.get("can_write") is False:
+            return None, "readonly"
+        if view.get("goal_met") or not any(
+            s.get("id") == step and s.get("state") == "todo" for s in (view.get("steps") or ())
+        ):
+            return None, "step_not_todo"
+        return view, ""
+
+    def _queue_deferred_relay(self, running_turn_id: str, entry: dict) -> bool:
+        with self._lock:
+            if self._running.get(entry["session_id"]) != running_turn_id:
+                return False
+            bucket = self._deferred_relays.setdefault(running_turn_id, [])
+            if not any(item.get("relay_id") == entry["relay_id"] for item in bucket):
+                bucket.append(entry)
+            return True
+
+    def _drain_deferred_relays(self, finished_turn_id: str) -> None:
+        with self._lock:
+            deferred = self._deferred_relays.pop(finished_turn_id, [])
+        for entry in deferred:
+            try:
+                self._deliver_async_idle(
+                    entry["actor"],
+                    entry["session_id"],
+                    entry["kind"],
+                    entry["order_id"],
+                    entry["step"],
+                    entry["request_id"],
+                    entry["receipt_id"],
+                    entry["prompt"],
+                )
+            except Exception:
+                LOGGER.warning(
+                    "deferred async receipt wake failed session=%s relay=%s",
+                    entry.get("session_id"),
+                    entry.get("relay_id"),
+                    exc_info=True,
+                )
+
+    def _deliver_async_idle(
+        self,
+        actor: str,
+        session_id: str,
+        kind: str,
+        order_id: str,
+        step: str,
+        request_id: str,
+        receipt_id: str,
+        prompt: str,
+    ) -> dict:
+        relay_id = f"async:{request_id}:{receipt_id}"
+        view, reason = self._async_delivery_target(actor, session_id, kind, order_id, step)
+        if view is None:
+            return {"notified": True, "delivered": False, "mode": "notify_only", "reason": reason}
+        existing = self.store.work_relay(actor, session_id, key=relay_id)
+        if existing and existing.get("turn_id"):
+            return {"notified": True, "delivered": False, "mode": "duplicate", "relay_id": relay_id, "turn_id": existing["turn_id"]}
+        self.store.prepare_relay(actor, session_id, view, "async_receipt", prompt, relay_id=relay_id)
+        try:
+            started = self.start_relay(actor, session_id, relay_id)
+            return {
+                "notified": True,
+                "delivered": True,
+                "mode": "relay",
+                "relay_id": relay_id,
+                "turn_id": started["turn_id"],
+            }
+        except StaleContinuation:
+            return {"notified": True, "delivered": False, "mode": "notify_only", "reason": "stale"}
+        except Conflict:
+            # Another turn may have started in the gap; try live supplement or defer onto it.
+            with self._lock:
+                new_running = self._running.get(session_id)
+            if new_running:
+                if not new_running.startswith("compact-"):
+                    try:
+                        sup = self.supplement(actor, session_id, new_running, prompt)
+                        self.store.record_delivered_relay(actor, session_id, view, relay_id, prompt, new_running)
+                        return {
+                            "notified": True,
+                            "delivered": True,
+                            "mode": "supplement",
+                            "relay_id": relay_id,
+                            "turn_id": new_running,
+                            "input_id": sup["input_id"],
+                        }
+                    except (SessionInputClosed, Conflict):
+                        pass
+                entry = {
+                    "actor": actor,
+                    "session_id": session_id,
+                    "kind": kind,
+                    "order_id": order_id,
+                    "step": step,
+                    "request_id": request_id,
+                    "receipt_id": receipt_id,
+                    "relay_id": relay_id,
+                    "prompt": prompt,
+                }
+                if self._queue_deferred_relay(new_running, entry):
+                    return {"notified": True, "delivered": True, "mode": "deferred_relay", "relay_id": relay_id}
+            return {"notified": True, "delivered": False, "mode": "notify_only", "reason": "conflict"}
+
+    def deliver_async_receipt(
+        self,
+        actor: str,
+        session_id: str | None,
+        kind: str,
+        order_id: str,
+        step: str,
+        step_label: str,
+        request_id: str,
+        receipt_id: str,
+    ) -> dict:
+        """Persist an in-app notification and deliver a neutral receipt prompt to the originating session."""
+        clean_sid = str(session_id or "").strip()
+        label = str(step_label or step)
+        self.store.record_async_receipt_notification(
+            actor, clean_sid, kind, order_id, step, label, request_id, receipt_id
+        )
+        view, reason = self._async_delivery_target(actor, clean_sid, kind, order_id, step)
+        if view is None:
+            return {"notified": True, "delivered": False, "mode": "notify_only", "reason": reason}
+        relay_id = f"async:{request_id}:{receipt_id}"
+        existing = self.store.work_relay(actor, clean_sid, key=relay_id)
+        if existing and existing.get("turn_id"):
+            return {"notified": True, "delivered": False, "mode": "duplicate", "relay_id": relay_id, "turn_id": existing["turn_id"]}
+        prompt = self._async_receipt_prompt(label, request_id, receipt_id)
+        with self._lock:
+            running_turn_id = self._running.get(clean_sid)
+        if running_turn_id:
+            if not running_turn_id.startswith("compact-"):
+                try:
+                    sup = self.supplement(actor, clean_sid, running_turn_id, prompt)
+                    self.store.record_delivered_relay(actor, clean_sid, view, relay_id, prompt, running_turn_id)
+                    return {
+                        "notified": True,
+                        "delivered": True,
+                        "mode": "supplement",
+                        "relay_id": relay_id,
+                        "turn_id": running_turn_id,
+                        "input_id": sup["input_id"],
+                    }
+                except (SessionInputClosed, Conflict):
+                    pass
+            entry = {
+                "actor": actor,
+                "session_id": clean_sid,
+                "kind": kind,
+                "order_id": order_id,
+                "step": step,
+                "request_id": request_id,
+                "receipt_id": receipt_id,
+                "relay_id": relay_id,
+                "prompt": prompt,
+            }
+            if self._queue_deferred_relay(running_turn_id, entry):
+                return {"notified": True, "delivered": True, "mode": "deferred_relay", "relay_id": relay_id}
+        return self._deliver_async_idle(actor, clean_sid, kind, order_id, step, request_id, receipt_id, prompt)
 
     def _run_worker(
         self,
@@ -1786,6 +1974,24 @@ class SessionService:
                 "body": (endpoint + " · " if endpoint else "") + f"在台账查看修订 #{revision}，按需继续办理",
                 "created_at": stamp, "read": nid in read_ids, "urgent": False,
             })
+        for row in self.store.async_receipt_notifications(actor):
+            nid = f"async_receipt:{row['receipt_id']}"
+            step_lbl = row.get("step_label") or row.get("step") or ""
+            items.append({
+                "id": nid,
+                "kind": "async_receipt",
+                "session_id": row.get("session_id") or None,
+                "work_kind": row["work_kind"],
+                "work_id": row["work_id"],
+                "step": row["step"],
+                "request_id": row["request_id"],
+                "receipt_id": row["receipt_id"],
+                "title": f"外部新回执 · {step_lbl}",
+                "body": f"外部请求 {row['request_id']} 收到新回执（{row['receipt_id']}），点击查看最新进展",
+                "created_at": row["created_at"],
+                "read": nid in read_ids,
+                "urgent": False,
+            })
         items.sort(key=lambda item: (item["urgent"], item["created_at"]), reverse=True)
         dismissed = self.store.dismissed_notification_ids(actor)
         items = [item for item in items if item["id"] not in dismissed]
@@ -1995,6 +2201,7 @@ class SessionService:
                 self._execution_scopes.pop(session_id, None)
                 self._stops.discard(turn_id)
                 self._stops.discard(session_id)
+            self._drain_deferred_relays(turn_id)
         result["session"] = self.get(actor, session_id)
         return result
 

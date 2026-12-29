@@ -7,25 +7,146 @@ Core advancement actions are executed through the pack's handlers.
 
 from __future__ import annotations
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from contextlib import ExitStack, nullcontext
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
+import logging
+import os
 from pathlib import PurePosixPath
+import secrets
 from uuid import uuid4
 
 from pulla import blobs
-from pulla.persist import table_columns
+from pulla.persist import parse_time, table_columns
 from pulla.work import archive, connector_files, line, preview, view as policy
 from pulla.work.outcome import archive_label
-from pulla.work.errors import Conflict, OpeningConfirmationRequired, ModifiedReceipt, NotDispatched, StaleReceipt
+from pulla.work.errors import Conflict, Missing, OpeningConfirmationRequired, ModifiedReceipt, NotDispatched, StaleReceipt
 from pulla.work.hashing import fingerprint, pack
 from pulla.work.file_contract import describe_files, require_files, missing_files as _missing_expected_files
 from pulla.work.pack import ActionResult, BusinessPack
 from pulla.work.records import RecordStore, deletion_receipt, now
 
 MAX_ARTIFACT = 64 * 1024**2
+WEBHOOK_MAX_BODY_BYTES = 16 * 1024**2
+ASYNC_INITIAL_POLL_SECONDS = 30
+ASYNC_MAX_POLL_SECONDS = 180
+ASYNC_TTL_SECONDS = 7 * 86400
+ASYNC_MAX_WAKES = 20
+
+ASYNC_DISPATCH_SCHEMA = """
+CREATE TABLE IF NOT EXISTS async_dispatch (
+    dispatch_id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL,
+    request TEXT NOT NULL,
+    step TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    handler_name TEXT NOT NULL DEFAULT '',
+    capability_title TEXT NOT NULL DEFAULT '',
+    callback_token_hash TEXT NOT NULL DEFAULT '',
+    last_receipt_sha256 TEXT NOT NULL DEFAULT '',
+    next_poll_at TEXT NOT NULL DEFAULT '',
+    poll_interval INTEGER NOT NULL DEFAULT 30,
+    expires_at TEXT NOT NULL DEFAULT '',
+    wake_count INTEGER NOT NULL DEFAULT 0,
+    closed_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    UNIQUE(work_id, request)
+);
+CREATE INDEX IF NOT EXISTS async_dispatch_open ON async_dispatch(closed_at, next_poll_at);
+"""
+
+
+class _RawReply:
+    """Minimal receipt payload wrapper matching sealed_runner._Reply for webhook ingestion."""
+
+    def __init__(self, raw, *, http_status=200, body=b"", mime="application/json", binary=False, truncated=False, source="webhook"):
+        self.raw = raw
+        self.http_status = http_status
+        self.body = body
+        self.mime = mime
+        self.filename = None
+        self.binary = binary
+        self.truncated = truncated
+        self.source = source
+
+
+def _utc_now(now_dt: datetime | None = None) -> datetime:
+    if now_dt is None:
+        return datetime.now(UTC)
+    if now_dt.tzinfo is None:
+        return now_dt.replace(tzinfo=UTC)
+    return now_dt.astimezone(UTC)
+
+
+def _iso_after(seconds: int, *, base: datetime | None = None) -> str:
+    return (_utc_now(base) + timedelta(seconds=seconds)).isoformat()
+
+
+def _next_poll_interval(current: int | None) -> int:
+    cur = max(ASYNC_INITIAL_POLL_SECONDS, int(current or ASYNC_INITIAL_POLL_SECONDS))
+    return min(ASYNC_MAX_POLL_SECONDS, cur * 2 if cur < 60 else cur + 30)
+
+
+def _is_async_action_handler(handler) -> bool:
+    spec = getattr(handler, "spec", None)
+    if isinstance(spec, dict):
+        return spec.get("kind") == "action" and spec.get("sync_receipt") is False
+    return getattr(handler, "sync_receipt", True) is False
+
+
+def _reply_bytes_and_valid(data) -> tuple[bytes, str, bool]:
+    raw = getattr(data, "raw", data)
+    body = getattr(data, "body", None)
+    if body is None:
+        body = (raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)).encode()
+    sha = hashlib.sha256(body).hexdigest()
+    http_status = getattr(data, "http_status", None)
+    if http_status is not None and not (200 <= int(http_status) < 300):
+        return body, sha, False
+    if getattr(data, "truncated", False):
+        return body, sha, False
+    if getattr(data, "source", None) == "mcp_sealed" and connector_files.mcp_error(raw):
+        return body, sha, False
+    return body, sha, True
+
+
+def _decode_webhook_reply(raw_bytes: bytes, content_type: str = "application/json", *, http_status: int | None = 200, source: str = "webhook") -> _RawReply:
+    from decimal import InvalidOperation
+    from pulla.network import _json_number, _unique_object
+
+    mime = (content_type or "").partition(";")[0].strip().lower()
+    binary = False
+    if not raw_bytes:
+        raw: object = ""
+        mime = mime or "application/octet-stream"
+    elif not mime or mime.startswith("text/") or mime.endswith(("json", "xml", "javascript")):
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            binary = True
+            raw = base64.b64encode(raw_bytes).decode("ascii")
+            mime = mime or "application/octet-stream"
+        else:
+            if mime and not mime.endswith("json"):
+                raw = text
+            else:
+                try:
+                    value = json.loads(text, object_pairs_hook=_unique_object, parse_int=_json_number, parse_float=_json_number)
+                    json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+                    raw = value
+                    mime = mime or "application/json"
+                except (ValueError, InvalidOperation, RecursionError):
+                    raw = text
+                    mime = mime or "text/plain"
+    else:
+        binary = True
+        raw = base64.b64encode(raw_bytes).decode("ascii")
+    return _RawReply(raw, http_status=http_status, body=raw_bytes, mime=mime, binary=binary, truncated=False, source=source)
 
 
 def _ledger_indexes(db):
@@ -48,16 +169,34 @@ def _ledger_excerpts(db):
         db.execute(EXCERPT_SCHEMA)
 
 
-class Store(RecordStore):
-    schema_upgrades = (_ledger_indexes, _ledger_excerpts)
+def _async_dispatch_table(db):
+    if hasattr(db, "raw"):
+        from pulla.pg import initialize_work
+        initialize_work(db, only="async_dispatch")
+        db.raw.execute(
+            "CREATE INDEX IF NOT EXISTS pulla_async_dispatch_open "
+            "ON pulla_async_dispatch(work_kind, closed_at, next_poll_at)"
+        )
+    else:
+        db.executescript(ASYNC_DISPATCH_SCHEMA)
 
-    def __init__(self, path, pack: BusinessPack, registry=None, *, locations=None):
+
+class Store(RecordStore):
+    schema_upgrades = (_ledger_indexes, _ledger_excerpts, _async_dispatch_table)
+
+    def __init__(self, path, pack: BusinessPack, registry=None, *, locations=None, public_base_url=None):
         super().__init__(path)
         self.locations = locations
         self.pack = pack
         self.registry = registry
         self.kind = pack.kind
         self.labels = pack.labels()
+        self._public_base_url_fn = public_base_url
+
+    def _public_base_url(self) -> str:
+        if callable(self._public_base_url_fn):
+            return str(self._public_base_url_fn() or "").strip().rstrip("/")
+        return str(os.environ.get("PULLA_PUBLIC_BASE_URL") or "").strip().rstrip("/")
 
     def initialize(self, db):
         from pulla.work.ledger import SCHEMA, EXCERPT_SCHEMA, index_order
@@ -67,6 +206,7 @@ class Store(RecordStore):
                 return
             db.executescript(SCHEMA)
             db.execute(EXCERPT_SCHEMA)
+            db.executescript(ASYNC_DISPATCH_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
             cols = table_columns(db, "work_ledger_index")
             migrated = False
@@ -111,6 +251,7 @@ class Store(RecordStore):
                 receipt["adopted"] = receipt["receipt_id"] in selected
         super().save(db, doc, kind, detail)
         index_order(db, doc, self.pack_for(doc), now())
+        self._sync_async_dispatches(db, doc)
 
     def pack_for(self, doc=None) -> BusinessPack:
         """Use the version sealed into the order, so later template releases do not rewrite it."""
@@ -1351,6 +1492,7 @@ class Store(RecordStore):
         keep_open: bool | None = None,
         auto_step: bool = False,
         step_auto_authorized: bool = False,
+        session_id: str | None = None,
     ):
         """Keep the checked target stable across the transaction and the external call."""
         with ExitStack() as dispatch:
@@ -1365,6 +1507,7 @@ class Store(RecordStore):
                 keep_open=keep_open,
                 auto_step=auto_step,
                 step_auto_authorized=step_auto_authorized,
+                session_id=session_id,
             )
 
     def _dispatch(
@@ -1380,6 +1523,7 @@ class Store(RecordStore):
         keep_open: bool | None = None,
         auto_step: bool = False,
         step_auto_authorized: bool = False,
+        session_id: str | None = None,
     ):
         if authorize_dispatch is None and not user_confirmed and not step_auto_authorized:
             raise Conflict("需要本人在确认卡上提交")
@@ -1470,6 +1614,53 @@ class Store(RecordStore):
                 dispatch_meta["step_auto_enabled"] = True
             if reconcile_target is not None:
                 dispatch_meta["reconcile_target"] = reconcile_target
+            is_async = _is_async_action_handler(handler)
+            dispatch_id = ""
+            raw_callback_token = ""
+            callback_url = ""
+            if is_async:
+                effective_session_id = str(session_id or "").strip()
+                if not effective_session_id:
+                    origin = doc.get("origin") or {}
+                    if origin.get("kind") in {"session", "sub_order"} and origin.get("session_id"):
+                        effective_session_id = str(origin["session_id"]).strip()
+                dispatch_id = "dsp_" + uuid4().hex
+                raw_callback_token = secrets.token_urlsafe(32)
+                callback_token_hash = hashlib.sha256(raw_callback_token.encode("utf-8")).hexdigest()
+                public_base = self._public_base_url()
+                if public_base:
+                    callback_url = f"{public_base}/api/webhooks/work/{dispatch_id}?token={raw_callback_token}"
+                dispatch_meta["dispatch_id"] = dispatch_id
+                dispatch_meta["async_tracking"] = True
+                if effective_session_id:
+                    dispatch_meta["session_id"] = effective_session_id
+                cap_title = pack_obj.capability_title(step, resolved_name or "", handler) if resolved_name else ""
+                created_at = now()
+                db.execute(
+                    """INSERT INTO async_dispatch(
+                        dispatch_id, work_id, request, step, actor, session_id, handler_name, capability_title,
+                        callback_token_hash, last_receipt_sha256, next_poll_at, poll_interval, expires_at,
+                        wake_count, closed_at, created_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        dispatch_id,
+                        doc["order_id"],
+                        request,
+                        step,
+                        actor,
+                        effective_session_id,
+                        resolved_name or "",
+                        cap_title,
+                        callback_token_hash,
+                        "",
+                        _iso_after(ASYNC_INITIAL_POLL_SECONDS),
+                        ASYNC_INITIAL_POLL_SECONDS,
+                        _iso_after(ASYNC_TTL_SECONDS),
+                        0,
+                        "",
+                        created_at,
+                    ),
+                )
             db.execute(
                 "INSERT INTO action_dispatch VALUES(?,?,?)",
                 (doc["order_id"], request, pack(dispatch_meta)),
@@ -1491,8 +1682,13 @@ class Store(RecordStore):
         # Persist the dispatch before making the external call. A timeout or process
         # failure leaves the original request available for read-only reconciliation.
         ctx = handler.blob_context(None, inline_files, output=(step, slot_spec.expected_files)) if hasattr(handler, "blob_context") else nullcontext()
+        cb_ctx = (
+            handler.callback_context(callback_url, raw_callback_token)
+            if is_async and hasattr(handler, "callback_context")
+            else nullcontext()
+        )
         try:
-            with ctx:
+            with ctx, cb_ctx:
                 result = execute(doc, prepared, request)
         except NotDispatched:
             # Undo only this reservation. Unknown post-send failures retain the freeze.
@@ -1503,6 +1699,8 @@ class Store(RecordStore):
                     fresh["history"] = [h for h in fresh["history"] if h.get("dispatched") != request]
                     self._clear_step_auto(fresh, step)
                     db.execute("DELETE FROM action_dispatch WHERE work_id=? AND request=?", (order_id, request))
+                    if is_async:
+                        db.execute("DELETE FROM async_dispatch WHERE work_id=? AND request=?", (order_id, request))
                     self.save(db, fresh, "not_dispatched", {"stage": step, "request": request})
             raise
         except Exception:
@@ -1514,9 +1712,20 @@ class Store(RecordStore):
                 # A concurrent reconciliation may already have ended the wait. Append
                 # this response without touching a newer request or an accepted slot.
                 if result.has_response:
-                    return self._append_response(db, doc, step, dispatched, result, actor)
-                return self.render(doc)
-            return self._apply_action(db, doc, step, request, result, by=actor)
+                    outcome = self._append_response(db, doc, step, dispatched, result, actor)
+                else:
+                    outcome = self.render(doc)
+            else:
+                outcome = self._apply_action(db, doc, step, request, result, by=actor)
+            if is_async and isinstance(outcome, dict) and outcome.get("receipt"):
+                initial_sha = str(outcome["receipt"].get("sha256") or "")
+                if initial_sha:
+                    db.execute(
+                        "UPDATE async_dispatch SET last_receipt_sha256=? "
+                        "WHERE dispatch_id=? AND last_receipt_sha256=''",
+                        (initial_sha, dispatch_id),
+                    )
+            return outcome
 
     def complete_step(self, actor, order_id, step, *, summary: str | None = None, revision=None, authorize_dispatch=None,
                       receipt_ids=None, confirm_stale_receipt=False, stale_receipt_note="", files=None, uploads=None,
@@ -1658,28 +1867,36 @@ class Store(RecordStore):
                 if not result.has_response:
                     raise Conflict("未收到新的只读核对结果，原回执仍然保留")
                 source = {**prior, "request": target_req, "handler_name": req_handler_name}
-                return self._append_response(db, fresh, step, source, result, actor, reconciled_at=now())
-            if mode == "pending":
+                outcome = self._append_response(db, fresh, step, source, result, actor, reconciled_at=now())
+            elif mode == "pending":
                 cur_pending = fresh.get("pending")
                 if not cur_pending or cur_pending.get("step") != step or str(cur_pending.get("request")) != target_req:
                     if result.has_response:
-                        return self._append_response(db, fresh, step, pending, result, actor, reconciled_at=now())
+                        outcome = self._append_response(db, fresh, step, pending, result, actor, reconciled_at=now())
+                    else:
+                        outcome = self.render(fresh)
+                else:
+                    outcome = self._apply_action(db, fresh, step, target_req, result, by=actor, reconciled_at=now())
+            else:
+                unresolved = fresh.setdefault("unresolved_receipts", [])
+                entry = next(
+                    (u for u in unresolved if u.get("step") == step and str(u.get("request")) == target_req),
+                    None,
+                )
+                if entry is None or entry.get("status") != "unresolved" or not result.has_response:
                     return self.render(fresh)
-                return self._apply_action(db, fresh, step, target_req, result, by=actor, reconciled_at=now())
-            unresolved = fresh.setdefault("unresolved_receipts", [])
-            entry = next(
-                (u for u in unresolved if u.get("step") == step and str(u.get("request")) == target_req),
-                None,
-            )
-            if entry is None or entry.get("status") != "unresolved":
-                return self.render(fresh)
-            if not result.has_response:
-                return self.render(fresh)
-            receipt = self._record_receipt(db, fresh, step, result.data, pending=entry, reconciled_at=now())
-            self._resolve_unresolved(entry, receipt)
-            self.save(db, fresh, "reconciled_unresolved", {"stage": step, "request": target_req, "by": actor,
-                      "status": "received", "receipt_id": receipt["receipt_id"]})
-            return self.render(fresh) | {"receipt": policy.receipt_view(fresh, step, receipt)}
+                receipt = self._record_receipt(db, fresh, step, result.data, pending=entry, reconciled_at=now())
+                self._resolve_unresolved(entry, receipt)
+                self.save(db, fresh, "reconciled_unresolved", {"stage": step, "request": target_req, "by": actor,
+                          "status": "received", "receipt_id": receipt["receipt_id"]})
+                outcome = self.render(fresh) | {"receipt": policy.receipt_view(fresh, step, receipt)}
+            rcpt = outcome.get("receipt") if isinstance(outcome, dict) else None
+            if rcpt and rcpt.get("sha256") and policy._is_valid_read_comparison(rcpt):
+                db.execute(
+                    "UPDATE async_dispatch SET last_receipt_sha256=? WHERE work_id=? AND request=? AND closed_at=''",
+                    (rcpt["sha256"], order_id, target_req),
+                )
+            return outcome
 
     def resolve_pending(
         self, actor, order_id, step, *, outcome: str, note: str, request_id: str | None = None, revision=None
@@ -1819,3 +2036,338 @@ class Store(RecordStore):
                   "handler_name": receipt["handler"], "http_status": receipt["http_status"],
                   **policy.evidence_metadata(receipt)})
         return self.render(doc) | {"receipt": policy.receipt_view(doc, step, receipt), "submission_status": "received"}
+
+    # ---- async dispatch tracking & receipt ingestion ------------------------------------
+
+    def _is_async_dispatch_active(self, db, doc: dict, step: str, request_id: str, row, *, at: datetime | None = None) -> bool:
+        if not row or row["closed_at"]:
+            return False
+        if doc.get("deleted_at"):
+            return False
+        if step not in doc.get("line", ()):
+            return False
+        if line.current(doc) != step or line.states(doc).get(step) != line.TODO:
+            return False
+        if int(row["wake_count"] or 0) >= ASYNC_MAX_WAKES:
+            return False
+        expires = row["expires_at"]
+        if expires:
+            try:
+                if _utc_now(at) >= parse_time(expires):
+                    return False
+            except ValueError:
+                pass
+        baseline = int((doc.get("step_baseline_revision") or {}).get(step, 0) or 0)
+        if baseline > 0:
+            drec = self._dispatch_record(db, doc["order_id"], request_id)
+            dispatched_rev = int(drec.get("dispatched_revision") or 0)
+            if dispatched_rev < baseline:
+                return False
+        for u in doc.get("unresolved_receipts") or ():
+            if u.get("step") == step and str(u.get("request")) == request_id and u.get("status") != "unresolved":
+                return False
+        for h in doc.get("history") or ():
+            if h.get("step") == step and h.get("released") == request_id:
+                return False
+        return True
+
+    def _sync_async_dispatches(self, db, doc: dict) -> None:
+        rows = db.execute(
+            "SELECT dispatch_id, request, step, wake_count, expires_at, closed_at "
+            "FROM async_dispatch WHERE work_id=? AND closed_at=''",
+            (doc["order_id"],),
+        ).fetchall()
+        if not rows:
+            return
+        stamp = now()
+        for row in rows:
+            if not self._is_async_dispatch_active(db, doc, row["step"], row["request"], row):
+                db.execute(
+                    "UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=? AND closed_at=''",
+                    (stamp, row["dispatch_id"]),
+                )
+
+    def get_async_dispatch(self, dispatch_id: str) -> dict | None:
+        with self.tx(False) as db:
+            row = db.execute("SELECT * FROM async_dispatch WHERE dispatch_id=?", (str(dispatch_id),)).fetchone()
+        return dict(row) if row else None
+
+    def get_async_dispatch_by_request(self, order_id: str, request_id: str) -> dict | None:
+        with self.tx(False) as db:
+            row = db.execute(
+                "SELECT * FROM async_dispatch WHERE work_id=? AND request=?",
+                (str(order_id), str(request_id)),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_due_async_dispatches(self, *, now_dt: datetime | None = None, limit: int = 50) -> list[dict]:
+        cutoff = _utc_now(now_dt).isoformat()
+        with self.tx(False) as db:
+            rows = db.execute(
+                "SELECT * FROM async_dispatch WHERE closed_at='' AND (next_poll_at='' OR next_poll_at <= ?) "
+                "ORDER BY next_poll_at ASC LIMIT ?",
+                (cutoff, int(limit)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _async_source_meta(self, db, doc: dict, step: str, request_id: str, row) -> dict:
+        pending = doc.get("pending")
+        if isinstance(pending, dict) and pending.get("step") == step and str(pending.get("request")) == request_id:
+            return dict(pending)
+        drec = self._dispatch_record(db, doc["order_id"], request_id)
+        prior = next(
+            (r for r in reversed(doc.get("receipts", {}).get(step, ()))
+             if r.get("kind") == "action" and r.get("request_id") == request_id),
+            {},
+        )
+        return {
+            "request": request_id,
+            "handler_name": row["handler_name"] or prior.get("handler") or drec.get("handler_name") or "",
+            "capability_title": row["capability_title"] or prior.get("capability_title") or "",
+            "dispatched_revision": drec.get("dispatched_revision") or prior.get("dispatched_revision"),
+            "sent_at": prior.get("sent_at") or row["created_at"],
+            "confirmation_mode": drec.get("confirmation_mode") or prior.get("confirmation_mode") or "",
+            "by": drec.get("by") or prior.get("by") or row["actor"] or doc.get("owner", ""),
+        }
+
+    def ingest_async_receipt(
+        self,
+        actor: str,
+        order_id: str,
+        step: str,
+        request_id: str,
+        raw_bytes: bytes,
+        content_type: str = "application/json",
+        *,
+        dispatch_id: str | None = None,
+        http_status: int | None = 200,
+        source: str = "webhook",
+        now_dt: datetime | None = None,
+    ) -> dict:
+        if len(raw_bytes) > WEBHOOK_MAX_BODY_BYTES:
+            raise ValueError("回调内容超过 16 MiB 上限")
+        reply = _decode_webhook_reply(raw_bytes, content_type, http_status=http_status, source=source)
+        new_sha = hashlib.sha256(raw_bytes).hexdigest()
+        stamp = _utc_now(now_dt).isoformat()
+        with self.tx() as db:
+            if dispatch_id:
+                row = db.execute("SELECT * FROM async_dispatch WHERE dispatch_id=?", (str(dispatch_id),)).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT * FROM async_dispatch WHERE work_id=? AND request=?",
+                    (str(order_id), str(request_id)),
+                ).fetchone()
+            if not row or row["closed_at"]:
+                return {"ok": False, "active": False, "recorded": False}
+            try:
+                doc = self.load(db, actor, order_id)
+            except Missing:
+                db.execute(
+                    "UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=? AND closed_at=''",
+                    (stamp, row["dispatch_id"]),
+                )
+                return {"ok": False, "active": False, "recorded": False}
+            if not self._is_async_dispatch_active(db, doc, step, request_id, row, at=now_dt):
+                db.execute(
+                    "UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=? AND closed_at=''",
+                    (stamp, row["dispatch_id"]),
+                )
+                return {"ok": False, "active": False, "recorded": False}
+            if new_sha == row["last_receipt_sha256"]:
+                return {"ok": True, "active": True, "recorded": False, "deduped": True, "sha256": new_sha}
+            meta = self._async_source_meta(db, doc, step, request_id, row)
+            result = ActionResult("received", request_id, reply)
+            cur_pending = doc.get("pending") or {}
+            if cur_pending.get("step") == step and str(cur_pending.get("request")) == request_id:
+                outcome = self._apply_action(db, doc, step, request_id, result, by=actor, reconciled_at=stamp)
+            else:
+                outcome = self._append_response(db, doc, step, meta, result, actor, reconciled_at=stamp)
+            new_wakes = int(row["wake_count"] or 0) + 1
+            closed = stamp if new_wakes >= ASYNC_MAX_WAKES else ""
+            db.execute(
+                "UPDATE async_dispatch SET last_receipt_sha256=?, wake_count=?, poll_interval=?, next_poll_at=?, closed_at=? "
+                "WHERE dispatch_id=?",
+                (
+                    new_sha,
+                    new_wakes,
+                    ASYNC_INITIAL_POLL_SECONDS,
+                    _iso_after(ASYNC_INITIAL_POLL_SECONDS, base=now_dt),
+                    closed,
+                    row["dispatch_id"],
+                ),
+            )
+            receipt = outcome["receipt"]
+            return {
+                "ok": True,
+                "active": True,
+                "recorded": True,
+                "receipt": receipt,
+                "receipt_id": receipt["receipt_id"],
+                "sha256": new_sha,
+                "actor": actor,
+                "session_id": row["session_id"] or "",
+                "kind": self.kind,
+                "order_id": order_id,
+                "step": step,
+                "step_label": self.labels_for(doc).get(step, step),
+                "request_id": request_id,
+            }
+
+    def prepare_async_poll(self, dispatch_id: str, *, now_dt: datetime | None = None) -> dict | None:
+        """Read-only phase of background async reconcile; closes inactive/expired rows."""
+        stamp = _utc_now(now_dt).isoformat()
+        with self.tx(False) as db:
+            row = db.execute("SELECT * FROM async_dispatch WHERE dispatch_id=?", (str(dispatch_id),)).fetchone()
+            if not row or row["closed_at"]:
+                return None
+            row_dict = dict(row)
+            actor, order_id, step, req_id = row_dict["actor"], row_dict["work_id"], row_dict["step"], row_dict["request"]
+            try:
+                doc = self.load(db, actor, order_id)
+            except Missing:
+                doc = None
+            active = doc is not None and self._is_async_dispatch_active(db, doc, step, req_id, row_dict, at=now_dt)
+            if active:
+                pack_obj = self.pack_for(doc)
+                drec = self._dispatch_record(db, order_id, req_id)
+                handler_name = row_dict["handler_name"] or drec.get("handler_name")
+                _, handler = pack_obj.resolve_action(step, handler_name)
+                if handler is None:
+                    active = False
+                else:
+                    return {
+                        "dispatch": row_dict,
+                        "doc": doc,
+                        "handler": handler,
+                        "expected_files": pack_obj.slot(step).expected_files,
+                        "inline_files": self._preload_inline_files(db, doc, handler),
+                        "reconcile_target": drec.get("reconcile_target"),
+                    }
+        with self.tx() as db:
+            db.execute(
+                "UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=? AND closed_at=''",
+                (stamp, str(dispatch_id)),
+            )
+        return None
+
+    @staticmethod
+    def execute_async_poll(prepared: dict) -> dict:
+        """Invoke external read-only reconcile outside any DB lock or transaction."""
+        handler = prepared["handler"]
+        doc = prepared["doc"]
+        req_id = prepared["dispatch"]["request"]
+        step = prepared["dispatch"]["step"]
+        blob_ctx = (
+            handler.blob_context(None, prepared["inline_files"], output=(step, prepared["expected_files"]))
+            if hasattr(handler, "blob_context")
+            else nullcontext()
+        )
+        target_ctx = (
+            handler.reconcile_target_context(prepared["reconcile_target"])
+            if hasattr(handler, "reconcile_target_context")
+            else nullcontext()
+        )
+        try:
+            with blob_ctx, target_ctx:
+                result = handler.reconcile(doc, req_id)
+        except Exception:
+            logging.getLogger("pulla.work.async").warning(
+                "async reconcile poll failed kind=%s order=%s step=%s request=%s",
+                doc.get("kind"),
+                doc.get("order_id"),
+                step,
+                req_id,
+                exc_info=True,
+            )
+            return {"status": "error"}
+        if not result.has_response:
+            return {"status": "pending"}
+        _, new_sha, valid = _reply_bytes_and_valid(result.data)
+        if not valid:
+            logging.getLogger("pulla.work.async").warning(
+                "async reconcile poll returned non-2xx/invalid reply kind=%s order=%s step=%s request=%s",
+                doc.get("kind"),
+                doc.get("order_id"),
+                step,
+                req_id,
+            )
+            return {"status": "invalid"}
+        return {"status": "received", "result": result, "sha256": new_sha}
+
+    def commit_async_poll(self, prepared: dict, polled: dict, *, now_dt: datetime | None = None) -> dict:
+        row_info = prepared["dispatch"]
+        dispatch_id = row_info["dispatch_id"]
+        actor = row_info["actor"]
+        order_id = row_info["work_id"]
+        step = row_info["step"]
+        req_id = row_info["request"]
+        stamp = _utc_now(now_dt).isoformat()
+        with self.tx() as db:
+            row = db.execute("SELECT * FROM async_dispatch WHERE dispatch_id=?", (dispatch_id,)).fetchone()
+            if not row or row["closed_at"]:
+                return {"recorded": False, "closed": True}
+            try:
+                doc = self.load(db, actor, order_id)
+            except Missing:
+                db.execute("UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=?", (stamp, dispatch_id))
+                return {"recorded": False, "closed": True}
+            if not self._is_async_dispatch_active(db, doc, step, req_id, row, at=now_dt):
+                db.execute("UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=?", (stamp, dispatch_id))
+                return {"recorded": False, "closed": True}
+            if polled["status"] != "received":
+                next_iv = _next_poll_interval(row["poll_interval"])
+                db.execute(
+                    "UPDATE async_dispatch SET poll_interval=?, next_poll_at=? WHERE dispatch_id=?",
+                    (next_iv, _iso_after(next_iv, base=now_dt), dispatch_id),
+                )
+                return {"recorded": False, "status": polled["status"]}
+            new_sha = polled["sha256"]
+            if new_sha == row["last_receipt_sha256"]:
+                next_iv = _next_poll_interval(row["poll_interval"])
+                db.execute(
+                    "UPDATE async_dispatch SET poll_interval=?, next_poll_at=? WHERE dispatch_id=?",
+                    (next_iv, _iso_after(next_iv, base=now_dt), dispatch_id),
+                )
+                return {"recorded": False, "deduped": True, "sha256": new_sha}
+            result = polled["result"]
+            meta = self._async_source_meta(db, doc, step, req_id, row)
+            cur_pending = doc.get("pending") or {}
+            if cur_pending.get("step") == step and str(cur_pending.get("request")) == req_id:
+                outcome = self._apply_action(db, doc, step, req_id, result, by=actor, reconciled_at=stamp)
+            else:
+                outcome = self._append_response(db, doc, step, meta, result, actor, reconciled_at=stamp)
+            new_wakes = int(row["wake_count"] or 0) + 1
+            closed = stamp if new_wakes >= ASYNC_MAX_WAKES else ""
+            db.execute(
+                "UPDATE async_dispatch SET last_receipt_sha256=?, wake_count=?, poll_interval=?, next_poll_at=?, closed_at=? "
+                "WHERE dispatch_id=?",
+                (
+                    new_sha,
+                    new_wakes,
+                    ASYNC_INITIAL_POLL_SECONDS,
+                    _iso_after(ASYNC_INITIAL_POLL_SECONDS, base=now_dt),
+                    closed,
+                    dispatch_id,
+                ),
+            )
+            receipt = outcome["receipt"]
+            return {
+                "recorded": True,
+                "receipt": receipt,
+                "receipt_id": receipt["receipt_id"],
+                "sha256": new_sha,
+                "actor": actor,
+                "session_id": row["session_id"] or "",
+                "kind": self.kind,
+                "order_id": order_id,
+                "step": step,
+                "step_label": self.labels_for(doc).get(step, step),
+                "request_id": req_id,
+            }
+
+    def poll_async_dispatch(self, dispatch_id: str, *, now_dt: datetime | None = None) -> dict:
+        prepared = self.prepare_async_poll(dispatch_id, now_dt=now_dt)
+        if prepared is None:
+            return {"recorded": False, "closed": True}
+        polled = self.execute_async_poll(prepared)
+        return self.commit_async_poll(prepared, polled, now_dt=now_dt)

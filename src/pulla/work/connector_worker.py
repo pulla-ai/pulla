@@ -43,6 +43,13 @@ def run():
         return resp["data"]
 
     class Ctx:
+        def __init__(self, callback_url=""):
+            self._callback_url = str(callback_url or "")
+
+        @property
+        def callback_url(self):
+            return self._callback_url
+
         def http(self, method, url, *, headers=None, params=None, json=None, body=None, files=None, data=None, raw=False, use_credentials=True):
             return rpc("http", method=method, url=url, headers=headers, params=params, json=json,
                        body=body, files=files, data=data, raw=raw, use_credentials=use_credentials)
@@ -84,7 +91,7 @@ def run():
             if not source:
                 continue
             exec(compile(source, filename, "exec"), scope)
-        args = [init["payload"], Ctx()] if init["uses_ctx"] else [init["payload"]]
+        args = [init["payload"], Ctx(init.get("callback_url", ""))] if init["uses_ctx"] else [init["payload"]]
         result = namespace[init["phase"]](*args)
         send({"__pulla_result__": result, "debug_logs": logs.text()})
     except Exception as exc:

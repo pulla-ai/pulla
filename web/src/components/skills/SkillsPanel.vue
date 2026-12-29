@@ -4,6 +4,7 @@ import { api, type AccountSkill, type EnterpriseSkill } from "../../api";
 import { skillsApi, submissionLabel, type SkillSubmission } from "../../skillsApi";
 import { t } from "../../i18n";
 import ConfirmButton from "../ConfirmButton.vue";
+import NavIcon from "../NavIcon.vue";
 const SkillEditor = defineAsyncComponent(() => import("./SkillEditor.vue"));
 
 const skills = ref<(AccountSkill & { file_count?: number; unavailable?: boolean; reason?: string })[]>([]);
@@ -169,7 +170,6 @@ onMounted(load);
       <div class="section-head">
         <div>
           <h2 class="section-title">{{ t("skill.mySkillsTitle") }}</h2>
-          <p class="section-sub">{{ t("skill.mySkillsSub") }}</p>
         </div>
         <button class="btn primary" type="button" @click="openAddModal('write')">{{ t("skill.newSkillBtn") }}</button>
       </div>
@@ -178,16 +178,16 @@ onMounted(load);
         <strong>{{ t("skill.emptyMyTitle") }}</strong>
         <p class="hint">{{ t("skill.emptyMyHint") }}</p>
       </div>
-      <div v-else class="lamp-card-grid">
+      <div v-else class="list-surface skills-list">
         <article
           v-for="item in skills"
           :key="item.name"
-          class="entity-card static-card"
+          class="list-surface-row skill-row"
           :class="{ 'skill-editing': editing === item.name, 'is-disabled': !item.enabled }"
         >
-          <header class="entity-head">
-            <div class="entity-title-wrap">
-              <h3 class="entity-title"><button class="resource-title" type="button" @click="editing = item.name">{{ item.title || item.name }}</button></h3>
+          <header class="skill-row-head">
+            <div class="skill-row-ident">
+              <h3 class="skill-row-title"><button class="resource-title" type="button" @click="editing = item.name">{{ item.title || item.name }}</button></h3>
               <div class="entity-meta">
                 <span>{{ sourceLabel(item) }}</span>
                 <template v-if="item.version">
@@ -213,7 +213,7 @@ onMounted(load);
           <p class="card-desc">{{ item.description || item.name }}</p>
           <div v-if="item.unavailable" class="error">{{ item.reason }}</div>
 
-          <footer class="entity-foot">
+          <footer class="skill-row-foot">
             <span class="entity-foot-meta">{{ item.name }}</span>
             <div class="toolbar">
               <button
@@ -271,17 +271,16 @@ onMounted(load);
       <button class="catalog-toggle" type="button" :aria-expanded="catalogOpen" aria-controls="enterprise-skill-catalog" @click="catalogOpen = !catalogOpen">
         <span>
           <strong class="section-title">{{ t("skill.poolTitle") }} <small>{{ catalog.length }}</small></strong>
-          <span class="section-sub">{{ t("skill.catalogSub") }}</span>
         </span>
         <span class="catalog-toggle-label">{{ catalogOpen ? t("admin.collapse") : t("admin.expand") }} <span aria-hidden="true">{{ catalogOpen ? "−" : "+" }}</span></span>
       </button>
       <div v-if="catalogOpen" id="enterprise-skill-catalog" class="catalog-content">
       <div v-if="!catalog.length" class="card-block empty-card">{{ t("skill.emptyCatalog") }}</div>
-      <div v-else class="lamp-card-grid">
-        <article v-for="item in catalog" :key="item.name" class="entity-card static-card">
-          <header class="entity-head">
-            <div class="entity-title-wrap">
-              <h3 class="entity-title"><button class="resource-title" type="button" @click="enterpriseDetail = item.name">{{ item.title || item.name }}</button></h3>
+      <div v-else class="list-surface skills-list">
+        <article v-for="item in catalog" :key="item.name" class="list-surface-row skill-row">
+          <header class="skill-row-head">
+            <div class="skill-row-ident">
+              <h3 class="skill-row-title"><button class="resource-title" type="button" @click="enterpriseDetail = item.name">{{ item.title || item.name }}</button></h3>
               <div class="entity-meta">
                 <span>{{ item.name }}</span>
                 <template v-if="item.usage_count">
@@ -296,7 +295,8 @@ onMounted(load);
             </span>
           </header>
           <p class="card-desc">{{ item.description || t("skill.noSummary") }}</p>
-          <footer class="entity-foot">
+          <footer class="skill-row-foot">
+            <span />
             <div class="toolbar wrap">
               <button class="btn ghost compact" type="button" @click="enterpriseDetail = item.name">{{ t("admin.viewDetail") }}</button>
               <button class="btn soft compact" type="button" @click="install(item.name, true)">{{ t("skill.followLatestBtn") }}</button>
@@ -315,7 +315,7 @@ onMounted(load);
       <div class="modal-panel">
         <header class="modal-head">
           <h3 class="modal-title">{{ t("skill.addModalTitle") }}</h3>
-          <button class="btn ghost icon-btn" type="button" :aria-label="t('admin.close')" @click="showAddModal = false">✕</button>
+          <button class="btn ghost icon-btn" type="button" :aria-label="t('admin.close')" @click="showAddModal = false"><NavIcon name="close" :size="15" /></button>
         </header>
         <div class="modal-body">
           <div class="segmented mode-tabs">
@@ -360,9 +360,12 @@ onMounted(load);
 </template>
 
 <style scoped>
-.static-card { cursor: default; }
-.static-card:hover { transform: none; }
-.skill-editing { border-color: rgba(138, 75, 18, 0.45); background: #fffcf7; }
-.entity-card.is-disabled { opacity: 0.78; }
-.card-desc { margin: 0; font-size: 13px; line-height: 1.55; color: var(--muted); }
+.skill-row { display: grid; gap: 8px; }
+.skill-row.skill-editing { background: #fffcf7; }
+.skill-row.is-disabled { opacity: 0.72; }
+.skill-row-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
+.skill-row-ident { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; min-width: 0; flex: 1 1 auto; }
+.skill-row-title { margin: 0; font-size: 15px; font-weight: 600; line-height: 1.35; }
+.skill-row-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; padding-top: 2px; }
+.card-desc { margin: 0; max-width: 72ch; font-size: 13px; line-height: 1.55; color: var(--muted); }
 </style>

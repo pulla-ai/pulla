@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type RFB from "@novnc/novnc";
 import { api, type BrowserFrame, type BrowserInput, type BrowserStatus } from "../api";
 import { t } from "../i18n";
+import NavIcon from "./NavIcon.vue";
 
 // Live VNC stream (container mode, zero CDP polling) with frame-preview fallback
 // for host-local Chrome. Typed text is never shown or stored here.
@@ -433,13 +434,13 @@ onBeforeUnmount(() => {
     <template v-else>
       <div class="browser-control-status" role="status" aria-live="polite" :class="{ human, agent: agentBusy }">
         <span class="control-indicator" aria-hidden="true"></span>
-        <div><strong>{{ controlLabel }}</strong><p>{{ controlHint }}</p></div>
+        <div><strong>{{ controlLabel }}</strong><p v-if="human || agentBusy">{{ controlHint }}</p></div>
       </div>
       <div v-if="human && handoffReason" class="browser-handoff">{{ t("browser.handoffPrompt", { reason: handoffReason }) }}</div>
       <div class="browser-bar">
-        <button class="btn ghost small" type="button" :disabled="!human" :title="t('browser.back')" @click="send({ kind: 'back' })">←</button>
-        <button class="btn ghost small" type="button" :disabled="!human" :title="t('browser.forward')" @click="send({ kind: 'forward' })">→</button>
-        <button class="btn ghost small" type="button" :disabled="!human" :title="t('browser.reload')" @click="send({ kind: 'reload' })">↻</button>
+        <button class="btn ghost icon-btn small" type="button" :disabled="!human" :title="t('browser.back')" :aria-label="t('browser.back')" @click="send({ kind: 'back' })"><NavIcon name="arrow-left" :size="14" /></button>
+        <button class="btn ghost icon-btn small" type="button" :disabled="!human" :title="t('browser.forward')" :aria-label="t('browser.forward')" @click="send({ kind: 'forward' })"><NavIcon name="arrow-right" :size="14" /></button>
+        <button class="btn ghost icon-btn small" type="button" :disabled="!human" :title="t('browser.reload')" :aria-label="t('browser.reload')" @click="send({ kind: 'reload' })"><NavIcon name="refresh" :size="14" /></button>
         <input
           v-model="address"
           class="browser-address"

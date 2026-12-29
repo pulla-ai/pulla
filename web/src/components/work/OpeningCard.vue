@@ -235,7 +235,6 @@ async function act(action: "open" | "cancel") {
     <header class="opening-head">
       <div>
         <h3>{{ t("work.opening.title") }}</h3>
-        <p class="muted">{{ t("work.opening.subtitle") }}</p>
         <p v-if="parent || parentId" class="continues-pill">
           {{ t("work.opening.continuesFrom", { target: parent?.intent || (parent?.order_id || parentId)?.slice(0, 8) || "" }) }}
         </p>
@@ -398,6 +397,8 @@ async function act(action: "open" | "cancel") {
   font-weight: 500;
 }
 .opening-missing { color: var(--muted); font-weight: normal; font-size: 12px; }
+.opening-missing a { color: var(--brand, #8a4b12); text-decoration: underline; text-underline-offset: 2px; font-weight: 500; }
+.opening-missing a:hover { color: #5a300a; }
 .opening-filled { border-radius: 8px; }
 .opening-filled input,
 .opening-filled select { animation: opening-field-glow 1.6s ease-out; }

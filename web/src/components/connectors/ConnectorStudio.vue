@@ -5,6 +5,7 @@ import { api, request, type ChatSessionDetail } from "../../api";
 import { t } from "../../i18n";
 import BrowserPane from "../BrowserPane.vue";
 import DetailDrawer from "../DetailDrawer.vue";
+import NavIcon from "../NavIcon.vue";
 import SessionPane from "../SessionPane.vue";
 import EnterpriseConnectors from "./EnterpriseConnectors.vue";
 import type { System } from "../../connectors";
@@ -282,7 +283,7 @@ async function openBrowser() {
 <template>
   <main v-if="ready && session" class="connector-studio" :class="{ wide, 'show-workspace': mobileWorkspace }" :style="studioGridStyle">
     <div class="mobile-switch">
-      <RouterLink class="back-link" to="/admin/connectors">← {{ t("connector.author.back") }}</RouterLink>
+      <RouterLink class="back-link" to="/admin/connectors"><NavIcon name="arrow-left" :size="14" /><span>{{ t("connector.author.back") }}</span></RouterLink>
       <strong class="mobile-title">{{ session.title || t("connector.author.studio") }}</strong>
       <button
         class="btn ghost compact"
@@ -315,7 +316,7 @@ async function openBrowser() {
     >
       <template #studio-head>
         <div class="studio-head">
-          <RouterLink class="back-link" to="/admin/connectors">← {{ t("connector.author.back") }}</RouterLink>
+          <RouterLink class="back-link" to="/admin/connectors"><NavIcon name="arrow-left" :size="14" /><span>{{ t("connector.author.back") }}</span></RouterLink>
           <div class="studio-head-actions">
             <button
               class="btn soft compact"
@@ -374,8 +375,8 @@ async function openBrowser() {
 
       <template #quick-prompts="{ busy: running }">
         <div v-if="!session.messages?.some((m) => m.role === 'user')" class="quick-prompts">
-          <button type="button" :disabled="running" @click="importOpen = true; importError = ''">
-            ⚡ {{ t("connector.author.quickImportBtn") }}
+          <button type="button" class="quick-import-btn" :disabled="running" @click="importOpen = true; importError = ''">
+            <NavIcon name="zap" :size="12" />{{ t("connector.author.quickImportBtn") }}
           </button>
           <button
             v-for="[k, p] in quick"
@@ -413,7 +414,7 @@ async function openBrowser() {
       </div>
       <div v-if="browser" class="studio-browser">
         <div class="studio-browser-toolbar">
-          <button class="btn ghost compact" type="button" @click="browser = false">{{ t("connector.author.backToWorkspace") }}</button>
+          <button class="btn ghost compact back-btn" type="button" @click="browser = false"><NavIcon name="arrow-left" :size="14" /><span>{{ t("connector.author.backToWorkspace") }}</span></button>
           <strong>{{ t("studio.shell.browserTitle") }}</strong>
           <button class="btn ghost compact" type="button" @click="wide = !wide; chatWidth = 0">
             {{ wide ? t("studio.shell.standardSize") : t("studio.shell.expandSize") }}
@@ -427,7 +428,7 @@ async function openBrowser() {
   <div v-else class="empty cs-empty-state">
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-else class="muted">{{ t("connector.author.openingStudio") }}</p>
-    <RouterLink v-if="error" class="btn ghost" to="/admin/connectors">← {{ t("connector.author.back") }}</RouterLink>
+    <RouterLink v-if="error" class="btn ghost back-btn" to="/admin/connectors"><NavIcon name="arrow-left" :size="14" /><span>{{ t("connector.author.back") }}</span></RouterLink>
   </div>
 
   <DetailDrawer
@@ -455,7 +456,7 @@ async function openBrowser() {
       </div>
       <p v-if="parsedImport.data.url" class="import-url"><code>{{ parsedImport.data.url }}</code></p>
       <p v-if="parsedImport.data.credentialFields.length" class="import-secret-note">
-        🔒 {{ t("connector.author.importSecretVault", { fields: parsedImport.data.credentialFields.join(", ") }) }}
+        <NavIcon name="lock" :size="13" />{{ t("connector.author.importSecretVault", { fields: parsedImport.data.credentialFields.join(", ") }) }}
       </p>
       <p v-if="parsedImport.data.kind === 'mcp' && parsedImport.data.authSchema.some((a) => a.prefix)" class="muted import-prefix-note">
         {{ t("connector.author.importPrefixDetected") }}
@@ -479,13 +480,13 @@ async function openBrowser() {
 <style scoped>
 .connector-studio {
   display: grid;
-  grid-template-columns: minmax(300px, var(--studio-chat-width, 41%)) 6px minmax(0, 1fr);
+  grid-template-columns: minmax(300px, var(--studio-chat-width, 41%)) 8px minmax(0, 1fr);
   height: 100%;
   min-height: 0;
   overflow: hidden;
 }
 .connector-studio.wide {
-  grid-template-columns: minmax(300px, var(--studio-chat-width, 29%)) 6px minmax(0, 1fr);
+  grid-template-columns: minmax(300px, var(--studio-chat-width, 29%)) 8px minmax(0, 1fr);
 }
 .connector-studio > :deep(.chat-pane) {
   min-width: 0;
@@ -530,6 +531,9 @@ async function openBrowser() {
   flex-wrap: wrap;
 }
 .back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 12.5px;
   color: var(--muted);
   text-decoration: none;
@@ -537,6 +541,11 @@ async function openBrowser() {
   border-radius: 7px;
   margin-left: -6px;
   transition: background 140ms, color 140ms;
+}
+.back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .back-link:hover {
   background: var(--paper, #f6f3ed);
@@ -582,19 +591,28 @@ async function openBrowser() {
   margin: 0 0 10px;
 }
 .quick-prompts button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font: inherit;
   font-size: 12px;
-  border: 1px solid #e4d4be;
-  border-radius: 999px;
-  background: #fbf7f0;
-  color: #75481f;
-  padding: 5px 11px;
+  border: 1px solid var(--line, #e6dfd3);
+  border-radius: 6px;
+  background: var(--surface-soft, #f9f6f0);
+  color: var(--ink-soft, #3a352e);
+  padding: 5px 10px;
   cursor: pointer;
-  transition: all 140ms;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 .quick-prompts button:hover:not(:disabled) {
-  background: #f4e6d3;
-  border-color: rgba(138, 75, 18, 0.45);
+  background: var(--brand-soft, #f4e6d3);
+  border-color: rgba(138, 75, 18, 0.35);
+  color: var(--brand, #8a4b12);
+}
+.import-secret-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .cs-error {
   margin: 10px 16px 0;

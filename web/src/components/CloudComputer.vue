@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import { cloudApi, formatBytes, formatTime, type CloudPythonStatus, type CloudStatus } from "../api";
 import { t } from "../i18n";
 import ConfirmButton from "./ConfirmButton.vue";
+import NavIcon from "./NavIcon.vue";
 
 const data = ref<CloudStatus | null>(null);
 const py = ref<CloudPythonStatus | null>(null);
@@ -338,7 +339,7 @@ onUnmounted(() => window.clearInterval(timer));
       <div class="modal-panel">
         <header class="modal-head">
           <h3 class="modal-title">{{ t("sandbox.pyModalTitle") }}</h3>
-          <button class="btn ghost icon-btn" type="button" :aria-label="t('sandbox.close')" @click="showPyModal = false">✕</button>
+          <button class="btn ghost icon-btn" type="button" :aria-label="t('sandbox.close')" @click="showPyModal = false"><NavIcon name="close" :size="15" /></button>
         </header>
         <div class="modal-body">
           <p v-if="error" class="error">{{ error }}</p>

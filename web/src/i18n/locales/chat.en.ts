@@ -98,13 +98,13 @@ export const chatEn = {
   "chat.studioEmptyTitle": "Design This Template Together",
   "chat.studioEmptyDesc": "Drop reference materials here, or click \"@Ask Assistant\" on any step card to describe what to change.",
   "chat.continuePrompt": "Send a message to continue this chat.",
-  "chat.landingTitle": "Start a chat or open a work order",
+  "chat.landingTitle": "What are we working on?",
   "chat.landingLead": "Key steps stay under your confirmation, and results archive automatically.",
   "chat.commonTemplates": "Common Work Orders",
   "chat.tryFreeChat": "Try a free chat",
   "chat.example1": "Summarize these meeting notes into key points and action items",
   "chat.example2": "List the files in the workspace and briefly explain what each one does",
-  "chat.viewAllTemplates": "View all {count} templates in Work Orders →",
+  "chat.viewAllTemplates": "All {count} templates",
 
   // Session Pane - Messages, Tools, Tasks, Supplements
   "chat.externalAction": "External Action",
@@ -184,7 +184,7 @@ export const chatEn = {
   "chat.moreOrders": "Show {count} more",
   "chat.collapseOrders": "Show fewer",
   "chat.workLinksHeading": "Active orders at search time",
-  "chat.backToOrder": "Back to Order →",
+  "chat.backToOrder": "Back to Order",
   "chat.toolStatusRunning": "{label}…",
   "chat.toolBash": "Running command in workspace",
   "chat.toolRead": "Reading file",
@@ -296,7 +296,7 @@ export const chatEn = {
   "chat.adminDirectTag": "Admin shortcut",
   "chat.templateDesignDesc": "Creates a new template draft and carries over your requirements and uploaded files into the visual template studio.",
   "chat.enteringStudio": "Opening Studio…",
-  "chat.enterStudioBtn": "Open in Template Studio →",
+  "chat.enterStudioBtn": "Open in Template Studio",
   "chat.stayInChat": "Stay in Chat",
 
   // Session Pane - Composer, Context, Skills, Files, Delete Modal
@@ -476,7 +476,7 @@ export const chatEn = {
   "onboarding.step1Title": "Connect a Model",
   "onboarding.verified": "Verified",
   "onboarding.step1Desc": "Start with a lightweight model like DeepSeek Flash. Test connectivity on the model card to enable chat and work orders.",
-  "onboarding.configureModel": "Configure Enterprise Models →",
+  "onboarding.configureModel": "Configure Enterprise Models",
   "onboarding.step2Title": "Start Real Work",
   "onboarding.step2Desc": "Distill the shared facts of recurring team work into reusable templates, or wire up real ERP, Feishu, and GitHub connectors.",
   "onboarding.designTemplates": "Design Templates",

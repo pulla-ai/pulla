@@ -26,6 +26,7 @@ import ParameterInput from "../connectors/ParameterInput.vue";
 import { historyActionLabel, isBusinessHistory } from "../../utils/evidence";
 import MarkdownText from "../MarkdownText.vue";
 import ConfirmButton from "../ConfirmButton.vue";
+import NavIcon from "../NavIcon.vue";
 import ArtifactPreview from "./ArtifactPreview.vue";
 import WorkSubject from "./WorkSubject.vue";
 import PriorExecutionNotice from "./PriorExecutionNotice.vue";
@@ -839,14 +840,14 @@ async function focusParent(kind: string, oid: string) {
         </button>
         <button
           type="button"
-          class="btn ghost compact"
+          class="btn ghost icon-btn compact"
           :aria-label="t('work.track.dismissNotice')"
           @click="
             relightBanner = null;
             if (activeCascade.rev != null) dismissedCascadeRev = activeCascade.rev;
           "
         >
-          ✕
+          <NavIcon name="close" :size="14" />
         </button>
       </div>
     </div>
@@ -910,21 +911,26 @@ async function focusParent(kind: string, oid: string) {
                   {{ t("work.track.provenanceManual") }}
                 </p>
                 <p v-if="s.confirmed_by && !s.is_fallback" class="pod-provenance" :class="{ auto: s.confirmation_mode === 'full_auto' || s.confirmation_mode === 'step_authorized' }">
-                  <span v-if="s.confirmation_mode === 'full_auto' || s.confirmation_mode === 'step_authorized'" aria-hidden="true">⚡ </span>{{ stepConfirmLabel(s) }}
+                  <NavIcon v-if="s.confirmation_mode === 'full_auto' || s.confirmation_mode === 'step_authorized'" name="zap" :size="11" />{{ stepConfirmLabel(s) }}
                 </p>
                 <p v-else-if="displayOrder.frozen?.step === s.id && displayOrder.frozen.confirmation_mode === 'full_auto' && displayOrder.frozen.by" class="pod-provenance auto">
-                  <span aria-hidden="true">⚡ </span>{{ t("ledger.stepBadge.autoSent", { by: displayOrder.frozen.by }) }}
+                  <NavIcon name="zap" :size="11" />{{ t("ledger.stepBadge.autoSent", { by: displayOrder.frozen.by }) }}
                 </p>
-                <div class="pod-badges">
+                <div v-if="s.receipt_modified || s.kind !== 'delivery' || (s.capabilities?.length || 0) > 1 || s.sub_order?.has_fallback || (s.needs_confirm && !['action', 'sub_order'].includes(s.kind))" class="pod-badges">
                   <span v-if="s.receipt_modified" class="badge confirm">{{ t("work.receipts.modified") }}</span>
-                  <span v-if="s.kind !== 'delivery'" class="badge seal">{{ kindLabels[s.kind] }}</span>
+                  <span v-if="s.kind !== 'delivery'" class="badge seal"><NavIcon v-if="['capture', 'action'].includes(s.kind)" name="lock" :size="11" />{{ kindLabels[s.kind] }}</span>
                   <span v-if="(s.capabilities?.length || 0) > 1" class="badge seal">{{ t("work.track.badgeCapabilities", { count: s.capabilities!.length }) }}</span>
                   <span v-if="s.sub_order?.has_fallback" class="badge soft">{{ t('work.sub.fallback') }}</span>
                   <span v-if="s.needs_confirm && !['action', 'sub_order'].includes(s.kind)" class="badge confirm">{{ t("work.track.badgeConfirm") }}</span>
-                  <span v-if="s.optional" class="badge soft">{{ t("work.track.badgeOptional") }}</span>
-                  <span v-if="s.stoppable" class="badge good">{{ t("work.track.badgeStoppable") }}</span>
-                  <span v-if="s.skill" class="badge soft">💡 {{ s.skill }}</span>
-                  <span v-if="s.prompt" class="badge soft">📝 {{ t("work.track.badgePrompt") }}</span>
+                </div>
+                <div
+                  v-if="(s.optional || s.stoppable || s.skill || s.prompt) && (selected === s.id || (!isHistorical && ['waiting', 'pending', 'todo'].includes(lampState(s))))"
+                  class="pod-meta-line"
+                >
+                  <span v-if="s.optional">{{ t("work.track.badgeOptional") }}</span>
+                  <span v-if="s.stoppable" class="meta-good">{{ t("work.track.badgeStoppable") }}</span>
+                  <span v-if="s.skill" class="meta-icon"><NavIcon name="skills" :size="11" />{{ s.skill }}</span>
+                  <span v-if="s.prompt" class="meta-icon"><NavIcon name="file-text" :size="11" />{{ t("work.track.badgePrompt") }}</span>
                 </div>
 
                 <!-- Always show active waiting/pending or selected pod details -->
@@ -1168,7 +1174,7 @@ async function focusParent(kind: string, oid: string) {
                     </div>
 
                     <div v-if="s.step_auto_active && !readOnly && !trial" class="step-auto-bar" role="status">
-                      <span>⚡ {{ t("work.track.stepAutoActiveBar", { by: s.step_auto_by || "" }) }}</span>
+                      <span class="inline-icon-text"><NavIcon name="zap" :size="12" />{{ t("work.track.stepAutoActiveBar", { by: s.step_auto_by || "" }) }}</span>
                       <button
                         class="btn ghost compact"
                         type="button"
@@ -1445,14 +1451,14 @@ async function focusParent(kind: string, oid: string) {
                           relightReason = '';
                         "
                       >
-                        {{ relightOpen[s.id] ? t("work.track.cancelRedo") : t("work.track.redoStep") }}
+                        <NavIcon v-if="!relightOpen[s.id]" name="refresh" :size="12" />{{ relightOpen[s.id] ? t("work.track.cancelRedo") : t("work.track.redoStep") }}
                       </button>
                       <span
                         v-else
                         class="relight-locked"
                         :title="t('work.track.redoLockedByAction', { actions: downstreamExecutedActions(s.id).join(t('work.listSep')) })"
                       >
-                        🔒 {{ t("work.track.redoLockedByAction", { actions: downstreamExecutedActions(s.id).join(t("work.listSep")) }) }}
+                        <NavIcon name="lock" :size="11" />{{ t("work.track.redoLockedByAction", { actions: downstreamExecutedActions(s.id).join(t("work.listSep")) }) }}
                       </span>
                     </template>
                     <button class="link-btn" type="button" @click="loadHistory(s.id)">{{ t("work.track.stepHistory") }}</button>
@@ -1564,7 +1570,7 @@ async function focusParent(kind: string, oid: string) {
             <h3 class="modal-title">{{ t("work.track.history") }}</h3>
             <p class="muted" style="margin: 2px 0 0; font-size: 12px">{{ t("work.track.historyModalHint") }}</p>
           </div>
-          <button class="btn ghost icon-btn" type="button" :aria-label="t('work.close')" @click="history = null">✕</button>
+          <button class="btn ghost icon-btn" type="button" :aria-label="t('work.close')" @click="history = null"><NavIcon name="close" :size="15" /></button>
         </header>
         <div class="modal-body history-list">
           <p v-if="!history.length" class="muted">{{ t("work.track.noHistory") }}</p>
@@ -1593,7 +1599,7 @@ async function focusParent(kind: string, oid: string) {
       <div class="modal-panel">
         <header class="modal-head">
           <h3 class="modal-title">{{ t("work.track.distillModalTitle") }}</h3>
-          <button class="btn ghost icon-btn" type="button" :aria-label="t('work.close')" @click="draft = null">✕</button>
+          <button class="btn ghost icon-btn" type="button" :aria-label="t('work.close')" @click="draft = null"><NavIcon name="close" :size="15" /></button>
         </header>
         <div class="modal-body">
           <p v-if="draft.warning" class="muted" style="margin: 0 0 8px; font-size: 12px">{{ draft.warning }}</p>
@@ -1633,14 +1639,14 @@ async function focusParent(kind: string, oid: string) {
 }
 .stage-answer {
   display: flex; align-items: start; justify-content: space-between; gap: 10px;
-  padding: 10px 16px; border-bottom: 1px solid var(--line); font-size: 13px; line-height: 1.55;
+  padding: 7px 16px; border-bottom: 1px solid var(--line); font-size: 12.8px; line-height: 1.5;
 }
 .stage-text { margin: 0; white-space: pre-wrap; }
 .stage-answer .link-btn { flex: none; }
 .stage-answer strong, .stage-answer small { display: block; }
 .stage-answer small { font-size: 12px; color: var(--muted); }
 .run-subject {
-  padding: 4px 16px 9px;
+  padding: 6px 16px;
   border-bottom: 1px solid var(--line);
   background: var(--card);
 }
@@ -1680,8 +1686,8 @@ async function focusParent(kind: string, oid: string) {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 5px 12px 5px 16px;
-  min-height: 38px;
+  padding: 4px 12px 4px 16px;
+  min-height: 34px;
   background: #fbf3e7;
   border-bottom: 1px solid #e6cfa9;
   font-size: 12.5px;
@@ -1971,14 +1977,39 @@ async function focusParent(kind: string, oid: string) {
   font-size: 12px;
   color: var(--muted);
   line-height: 1.45;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 .pod-provenance.auto {
-  display: inline-block;
-  padding: 2px 8px;
-  border-radius: 5px;
-  background: #fbf1df;
-  color: #8a4b12;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--confirm-soft, #fbf1df);
+  color: var(--brand, #8a4b12);
   font-weight: 500;
+}
+.pod-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: var(--muted-light, #857c70);
+}
+.pod-meta-line .meta-good {
+  color: var(--good, #21663d);
+}
+.pod-meta-line .meta-icon,
+.inline-icon-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.relight-locked {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 .step-auto-bar {
   display: flex;

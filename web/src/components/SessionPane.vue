@@ -21,6 +21,7 @@ import MarkdownText from "./MarkdownText.vue";
 import TurnElapsed from "./TurnElapsed.vue";
 import ModelSwitcher from "./ModelSwitcher.vue";
 import ExecutionModePicker from "./ExecutionModePicker.vue";
+import BrandMark from "./BrandMark.vue";
 import NavIcon from "./NavIcon.vue";
 import { executionApi, type ExecutionMode, type SessionPermission, type FullAutoConsent } from "../api";
 const FileManager = defineAsyncComponent(() => import("./files/FileManager.vue"));
@@ -1673,10 +1674,6 @@ const highlight = ref("");
 const locatedSeq = ref<number | null>(null);
 const compacting = ref(false);
 const renameLock = inject<{ claim: (key: string) => boolean; release: (key: string) => void } | null>("pulla-rename", null);
-const EXAMPLES = computed(() => [
-  t("chat.example1"),
-  t("chat.example2"),
-]);
 const enterpriseTemplates = ref<CatalogueItem[]>([]);
 const templateTotal = ref(0);
 const openingGreeting = computed(() => {
@@ -1879,11 +1876,6 @@ function editMessage(item: ChatTurn) {
 function cancelEdit() {
   editingSeq.value = null;
   text.value = "";
-}
-
-function useExample(example: string) {
-  text.value = example;
-  nextTick(() => composerBox.value?.focus());
 }
 
 function durationLabel(ms?: number | null) {
@@ -2300,6 +2292,16 @@ function fromMore(action: () => void) {
 }
 
 const sessionSkills = computed(() => detail.value?.skills || []);
+const isLanding = computed(
+  () =>
+    !props.sessionId &&
+    !props.studio &&
+    !props.connectorStudio &&
+    !props.openingKind &&
+    !turns.value.length &&
+    !streamText.value &&
+    !openingGreeting.value,
+);
 
 function applyHandoff() {
   if (!props.sessionId) return;
@@ -2390,7 +2392,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="pane chat-pane" :class="{ 'with-files': sessionId && showFiles && !missing, 'is-studio': studio }" @dragover.prevent="dragging = true" @dragleave.self="dragging = false" @drop.prevent="onDrop">
+  <section class="pane chat-pane" :class="{ 'with-files': sessionId && showFiles && !missing, 'is-studio': studio, 'is-landing': isLanding }" @dragover.prevent="dragging = true" @dragleave.self="dragging = false" @drop.prevent="onDrop">
     <div v-if="missing" class="missing-state">
       <h2>{{ t("chat.missingTitle") }}</h2>
       <p class="muted">{{ t("chat.missingDesc") }}</p>
@@ -2417,7 +2419,8 @@ onUnmounted(() => {
           <button class="btn primary" type="button" @click="saveTitle">{{ t("chat.confirm") }}</button>
           <button class="btn ghost" type="button" @click="closeRename">{{ t("chat.cancel") }}</button>
         </div>
-        <h2 v-else-if="!studio" class="title" :title="isDraft ? t('chat.newChat') : (detail?.title || t('chat.sessionFallback'))" @dblclick="startRename">{{ isDraft ? t("chat.newChat") : (detail?.title || t("chat.sessionFallback")) }}</h2>
+        <h2 v-else-if="!studio && !isLanding" class="title" :title="isDraft ? t('chat.newChat') : (detail?.title || t('chat.sessionFallback'))" @dblclick="startRename">{{ isDraft ? t("chat.newChat") : (detail?.title || t("chat.sessionFallback")) }}</h2>
+        <span v-else-if="isLanding" class="landing-head-spacer" aria-hidden="true" />
         <button
           v-if="!sessionId"
           class="btn ghost header-action-btn"
@@ -2484,7 +2487,7 @@ onUnmounted(() => {
       <RouterLink class="model-warn-link" to="/me/settings?tab=model">{{ t("work.opening.configureModelLink") }}</RouterLink>
     </div>
     <div v-if="executionMode?.effective_permission_level === 'full_auto'" class="execution-banner" role="status">
-      <span>{{ t("chat.mode.banner") }}</span>
+      <span class="execution-banner-text" :title="t('chat.mode.banner')"><NavIcon name="zap" :size="13" /><span>{{ t("chat.mode.banner") }}</span></span>
       <button type="button" :disabled="modeSaving" @click="changeMode('default')">{{ t("chat.mode.standardNow") }}</button>
       <span v-if="modeError" role="alert">{{ modeError }}</span>
     </div>
@@ -2524,66 +2527,9 @@ onUnmounted(() => {
         <template v-else-if="studio"><strong>{{ t("chat.studioEmptyTitle") }}</strong><p>{{ t("chat.studioEmptyDesc") }}</p></template>
         <template v-else-if="sessionId">{{ t("chat.continuePrompt") }}</template>
         <template v-else>
-          <div class="landing-hub">
-            <div class="landing-heading">
-              <h2 class="landing-title">{{ t("chat.landingTitle") }}</h2>
-              <p class="landing-subtitle">{{ t("chat.landingLead") }}</p>
-            </div>
-            <input
-              v-if="enterpriseTemplates.length || templateSearch"
-              v-model="templateSearch"
-              class="landing-search"
-              type="search"
-              :aria-label="t('chat.commonTemplates')"
-              :placeholder="t('work.stage.searchTemplate')"
-            />
-            <p v-if="!enterpriseTemplates.length && templateSearch" class="muted landing-empty-msg">{{ t("work.stage.noTemplate") }}</p>
-            <div v-if="enterpriseTemplates.length" class="landing-section">
-              <div class="landing-section-head">
-                <span class="landing-section-label">{{ t("chat.commonTemplates") }}</span>
-                <RouterLink v-if="templateTotal > 3" to="/ledger?tab=templates" class="link-btn landing-all-link">
-                  {{ t("chat.viewAllTemplates", { count: templateTotal }) }} →
-                </RouterLink>
-              </div>
-              <div class="landing-tpl-grid">
-                <button
-                  v-for="tpl in enterpriseTemplates.slice(0, 3)"
-                  :key="tpl.kind"
-                  class="landing-tpl-card"
-                  type="button"
-                  :title="tpl.trigger_hint || tpl.title"
-                  @click="emit('launchTemplate', tpl)"
-                >
-                  <span class="landing-tpl-top">
-                    <strong class="landing-tpl-title">{{ tpl.title }}</strong>
-                    <span class="landing-arrow" aria-hidden="true">→</span>
-                  </span>
-                  <span class="landing-tpl-meta">
-                    <span>{{ domainText(tpl.domain) }}</span>
-                    <template v-if="tpl.lamps?.length">
-                      <span class="dot-sep">·</span>
-                      <span>{{ tpl.lamps.length === 1 ? t("ledger.stepCountSingle") : t("ledger.stepCount", { count: tpl.lamps.length }) }}</span>
-                    </template>
-                  </span>
-                  <span v-if="tpl.trigger_hint" class="landing-tpl-hint">{{ tpl.trigger_hint }}</span>
-                </button>
-              </div>
-            </div>
-            <div class="landing-section">
-              <span class="landing-section-label">{{ t("chat.tryFreeChat") }}</span>
-              <div class="landing-prompt-list">
-                <button
-                  v-for="example in EXAMPLES"
-                  :key="example"
-                  class="landing-prompt-row"
-                  type="button"
-                  @click="useExample(example)"
-                >
-                  <span class="landing-prompt-text">{{ example }}</span>
-                  <span class="landing-arrow" aria-hidden="true">→</span>
-                </button>
-              </div>
-            </div>
+          <div class="landing-hero-head">
+            <BrandMark tone="light" :size="20" />
+            <h2 class="landing-title">{{ t("chat.landingTitle") }}</h2>
           </div>
         </template>
       </div>
@@ -2751,7 +2697,7 @@ onUnmounted(() => {
       </div>
       <div v-if="busy || status" class="turn-progress-card" role="status">
         <div class="tp-row">
-          <span class="tp-dot" aria-hidden="true" />
+          <span class="tp-spinner" aria-hidden="true" />
           <span class="tp-action">{{ permissions.length ? t("chat.waitingConfirmStatus") : (liveProgress?.action || status) }}</span>
           <TurnElapsed :started-at="turnStartedAt" />
           <span v-if="liveProgress?.retry_reason" class="tp-pill retry">{{ liveProgress.retry_reason }}</span>
@@ -2767,7 +2713,7 @@ onUnmounted(() => {
         <div v-if="activeExternalBadge || liveProgress?.produced_files?.length" class="tp-meta">
           <span v-if="activeExternalBadge" class="tp-pill" :class="'ext-' + activeExternalBadge.cls">{{ activeExternalBadge.text }}</span>
           <template v-if="liveProgress?.produced_files?.length">
-            <span class="tp-files-label">{{ t("chat.progress.producedFiles") }}:</span>
+            <span class="tp-files-label">{{ t("chat.progress.producedFiles") }}</span>
             <span
               v-for="fn in (progressExpanded ? liveProgress.produced_files : liveProgress.produced_files.slice(0, 3))"
               :key="fn"
@@ -2790,7 +2736,7 @@ onUnmounted(() => {
               :aria-label="t('chat.closeFormAria')"
               :title="t('chat.preferFreeTextBtn')"
               @click="preferFreeText(card)"
-            >✕</button>
+            ><NavIcon name="close" :size="14" /></button>
           </div>
           <div v-for="q in card.questions" :key="q.question" class="ask-q-block">
             <div class="ask-q-title">
@@ -2834,7 +2780,7 @@ onUnmounted(() => {
               :aria-label="t('chat.closeFormAria')"
               :title="t('chat.preferFreeTextBtn')"
               @click="preferFreeText(card)"
-            >✕</button>
+            ><NavIcon name="close" :size="14" /></button>
           </div>
           <p v-if="card.description" class="muted" style="margin: 0 0 10px">{{ card.description }}</p>
           <div class="interaction-fields">
@@ -2926,7 +2872,7 @@ onUnmounted(() => {
               {{ interruptSummary.status === "stopped" ? t("chat.progress.stoppedTitle") : t("chat.progress.interruptedTitle") }}
             </strong>
             <span v-if="interruptSummary.last_action" class="tp-sub">{{ t("chat.progress.lastAction", { action: interruptSummary.last_action }) }}</span>
-            <button type="button" class="link-btn tp-toggle" :aria-label="t('chat.progress.dismiss')" @click="interruptSummary = null">✕</button>
+            <button type="button" class="btn ghost icon-btn compact tp-toggle" :aria-label="t('chat.progress.dismiss')" @click="interruptSummary = null"><NavIcon name="close" :size="13" /></button>
           </div>
           <div v-if="interruptExternalBadge || interruptSummary.produced_files?.length" class="tp-meta">
             <span v-if="interruptExternalBadge" class="tp-pill" :class="'ext-' + interruptExternalBadge.cls">{{ interruptExternalBadge.text }}</span>
@@ -3085,6 +3031,47 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
+      <div v-if="isLanding && (enterpriseTemplates.length || templateSearch)" class="landing-below">
+        <div class="landing-section-head">
+          <span class="landing-section-label">{{ t("chat.commonTemplates") }}</span>
+          <div class="landing-section-right">
+            <input
+              v-if="templateTotal > 3 || templateSearch"
+              v-model="templateSearch"
+              class="landing-search-inline"
+              type="search"
+              :aria-label="t('chat.commonTemplates')"
+              :placeholder="t('work.stage.searchTemplate')"
+            />
+            <RouterLink v-if="templateTotal > 3" to="/ledger?tab=templates" class="link-btn landing-all-link">
+              {{ t("chat.viewAllTemplates", { count: templateTotal }) }}
+            </RouterLink>
+          </div>
+        </div>
+        <p v-if="!enterpriseTemplates.length && templateSearch" class="muted landing-empty-msg">{{ t("work.stage.noTemplate") }}</p>
+        <div v-else class="landing-tpl-list">
+          <button
+            v-for="tpl in enterpriseTemplates.slice(0, 3)"
+            :key="tpl.kind"
+            class="landing-tpl-row"
+            type="button"
+            :title="tpl.trigger_hint || tpl.title"
+            @click="emit('launchTemplate', tpl)"
+          >
+            <span class="landing-tpl-main">
+              <strong class="landing-tpl-title">{{ tpl.title }}</strong>
+              <span class="landing-tpl-meta">
+                <span>{{ domainText(tpl.domain) }}</span>
+                <template v-if="tpl.lamps?.length">
+                  <span class="dot-sep">·</span>
+                  <span>{{ tpl.lamps.length === 1 ? t("ledger.stepCountSingle") : t("ledger.stepCount", { count: tpl.lamps.length }) }}</span>
+                </template>
+              </span>
+            </span>
+            <NavIcon name="chevron-right" :size="14" class="landing-arrow" />
+          </button>
+        </div>
+      </div>
     </div>
     <div
       v-if="confirmDeleteSession && sessionId && !studio"
@@ -3098,7 +3085,7 @@ onUnmounted(() => {
       <div class="modal-panel" style="max-width: 420px">
         <header class="modal-head">
           <h3 class="modal-title">{{ t("chat.deleteChat") }}</h3>
-          <button class="btn ghost icon-btn" type="button" :aria-label="t('chat.close')" @click="confirmDeleteSession = false">✕</button>
+          <button class="btn ghost icon-btn" type="button" :aria-label="t('chat.close')" @click="confirmDeleteSession = false"><NavIcon name="close" :size="15" /></button>
         </header>
         <div class="modal-body">
           <p style="margin: 0 0 14px; font-size: 13.5px; line-height: 1.55">
@@ -3116,28 +3103,39 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.execution-banner-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.execution-banner-text > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .turn-progress-card {
-  margin: 8px 0;
-  padding: 8px 12px;
-  border-radius: 10px;
-  background: #faf7f2;
-  border: 1px solid #e7e1d6;
+  margin: 12px 0 4px;
+  padding: 10px 0 2px;
+  border-top: 1px solid var(--line, #e6dfd3);
+  background: transparent;
   font-size: 12.5px;
-  color: #3b3630;
+  color: var(--ink-soft, #3a352e);
 }
 .turn-outcome {
-  margin: 8px 0;
+  margin: 10px 0;
   border: 1px solid #e4d4bd;
-  border-radius: 10px;
+  border-radius: 8px;
   background: #fcf8f1;
   overflow-wrap: anywhere;
 }
-.turn-outcome:has(.failure-row:not(.neutral)) { border-color: #efc2bc; background: #fff6f4; }
-.failure-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 12px; font-size: 13px; }
+.turn-outcome:has(.failure-row:not(.neutral)) { border-color: #ebc5bf; background: #fff7f6; }
+.failure-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 11px 14px; font-size: 13px; }
 .failure-row > div:first-child { flex: 1 1 170px; min-width: 0; }
 .failure-row p { margin: 0; }
 .failure-row .failure-actions { margin-left: auto; max-width: 100%; }
-.turn-progress-card.interrupted { border: 0; background: transparent; margin: 0; }
+.turn-progress-card.interrupted { border: 0; background: transparent; margin: 0; padding: 0 14px 10px; }
 .failure-row + .interrupted { padding-top: 0; }
 .tp-row {
   display: flex;
@@ -3145,87 +3143,80 @@ onUnmounted(() => {
   gap: 8px;
   flex-wrap: wrap;
 }
-.tp-dot {
-  width: 7px;
-  height: 7px;
+.tp-spinner {
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
-  background: #8a4b12;
+  border: 1.5px solid var(--line-strong, #d5cbb9);
+  border-top-color: var(--brand, #8a4b12);
   flex-shrink: 0;
-  animation: tp-pulse 1.5s ease-in-out infinite;
+  animation: tp-spin 850ms linear infinite;
 }
-@keyframes tp-pulse {
-  0%, 100% { opacity: 0.35; }
-  50% { opacity: 1; }
+@keyframes tp-spin {
+  to { transform: rotate(360deg); }
 }
 .tp-action {
   font-weight: 500;
-  color: #1e1b18;
+  color: var(--ink, #1c1916);
 }
 .tp-sub {
-  color: #6e685f;
+  color: var(--muted, #645d53);
   font-size: 12px;
 }
 .tp-elapsed {
-  font: 11.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: #6e685f;
-  padding: 2px 6px;
-  border-radius: 6px;
-  background: #efeae0;
+  font: 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--muted-light, #857c70);
+  font-variant-numeric: tabular-nums;
 }
 .tp-toggle {
   margin-left: auto;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .tp-meta {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 6px 10px;
   flex-wrap: wrap;
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px solid #efeae0;
-  font-size: 11.5px;
+  margin-top: 5px;
+  padding-left: 20px;
+  font-size: 12px;
+  color: var(--muted, #645d53);
 }
 .tp-pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
-  border-radius: 5px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
 }
 .tp-pill.retry {
-  background: #fbf1df;
-  color: #8a4b12;
+  color: var(--brand, #8a4b12);
 }
 .tp-pill.ext-safe {
-  background: #e6f3eb;
-  color: #256c42;
+  color: var(--good, #21663d);
 }
 .tp-pill.ext-preview {
-  background: #fbf1df;
-  color: #8a4b12;
+  color: var(--brand, #8a4b12);
 }
 .tp-pill.ext-pending {
-  background: #e8f2f7;
-  color: #2d5f7c;
+  color: var(--pending, #275875);
 }
 .tp-files-label {
-  color: #6e685f;
+  color: var(--muted-light, #857c70);
 }
 .tp-file-chip {
-  padding: 1px 7px;
-  border-radius: 6px;
-  background: #ffffff;
-  border: 1px solid #e7e1d6;
-  color: #3b3630;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--ink-soft, #3a352e);
+  background: var(--seal-soft, #ede7db);
+  padding: 1px 6px;
+  border-radius: 4px;
   max-width: 220px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .tp-more {
-  color: #6e685f;
+  color: var(--muted-light, #857c70);
 }
 </style>
 
@@ -3323,179 +3314,172 @@ onUnmounted(() => {
   border-radius:12px; padding:16px; overflow-wrap:anywhere; font-size:14px; }
 .work-response p { margin:0; }
 .work-response button { justify-self:start; }
-.landing-hub {
-  width: min(100%, 680px);
-  margin: 0 auto;
-  text-align: left;
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-  padding: 12px 0 16px;
+.landing-head-spacer {
+  flex: 1 1 auto;
 }
-.landing-heading {
+.chat-pane.is-landing > .chat-header {
+  background: transparent;
+  border-bottom-color: transparent;
+}
+.chat-pane.is-landing > .chat-body {
+  flex: 0 0 auto;
+  margin-top: auto;
+  overflow: visible;
+}
+.chat-pane.is-landing > .chat-body > .scroll {
+  overflow: visible;
+  padding-top: 0;
+  padding-bottom: 14px;
+}
+.chat-pane.is-landing .empty {
+  padding: 0;
+  text-align: left;
+}
+.chat-pane.is-landing > .composer {
+  margin-bottom: auto;
+  padding-top: 0;
+  padding-bottom: 48px;
+}
+.landing-hero-head {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  align-items: center;
+  gap: 10px;
 }
 .landing-title {
   margin: 0;
-  font-size: 22px;
+  font-size: 21px;
   font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.3;
   color: var(--ink);
   text-wrap: balance;
 }
-.landing-subtitle {
-  margin: 0;
-  font-size: 13.5px;
-  line-height: 1.5;
-  color: var(--muted);
-  text-wrap: pretty;
-}
-.landing-search {
-  display: block;
-  width: 100%;
-  margin: -4px 0 0;
-  padding: 9px 12px;
-  font-size: 13.5px;
-  border-radius: 8px;
-}
-.landing-empty-msg {
-  margin: -12px 0 0;
-  font-size: 13px;
-}
-.landing-section {
+.landing-below {
+  margin-top: 18px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
 }
 .landing-section-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-height: 24px;
+}
+.landing-section-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.missing-state {
+  max-width: 480px;
+  margin: auto;
+  padding: 48px 32px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+.missing-state h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.missing-state p {
+  margin: 0 0 6px;
+  font-size: 13.5px;
+}
+.landing-search-inline {
+  width: 256px;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+  border-radius: var(--r-sm, 6px);
 }
 .landing-section-label {
   font-size: 12px;
   font-weight: 500;
-  color: var(--muted);
-  letter-spacing: 0.02em;
+  color: var(--muted-light, #857c70);
 }
 .landing-all-link {
   font-size: 12px;
-  color: var(--brand, #8a4b12);
+  color: var(--muted, #645d53);
   text-decoration: none;
 }
 .landing-all-link:hover {
-  text-decoration: underline;
+  color: var(--ink);
+  text-decoration: none;
 }
-.landing-tpl-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
-  gap: 12px;
+.landing-empty-msg {
+  margin: 4px 0 0;
+  font-size: 12.5px;
 }
-.landing-tpl-card {
+.landing-tpl-list {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  padding: 12px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--line);
-  background: var(--card, #fff);
-  text-align: left;
-  color: var(--ink);
-  cursor: pointer;
-  box-shadow: 0 1px 2px rgba(24, 21, 17, 0.03);
-  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+  border-top: 1px solid #ece6dc;
 }
-.landing-tpl-card:hover {
-  border-color: #cfc3af;
-  background: #fffdf9;
-  box-shadow: 0 2px 8px rgba(24, 21, 17, 0.06);
-}
-.landing-tpl-top {
-  width: 100%;
+.landing-tpl-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 6px;
+  border: 0;
+  border-bottom: 1px solid #ece6dc;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  color: var(--ink);
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.landing-tpl-row:hover {
+  background: rgba(28, 25, 20, 0.03);
+}
+.landing-tpl-main {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .landing-tpl-title {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 13.5px;
+  font-weight: 500;
   color: var(--ink);
-  line-height: 1.35;
+  line-height: 1.4;
 }
 .landing-tpl-meta {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: var(--muted);
+  color: var(--muted-light, #857c70);
   font-variant-numeric: tabular-nums;
-}
-.landing-tpl-hint {
-  margin-top: 2px;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--muted);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 .landing-arrow {
   flex-shrink: 0;
-  color: var(--muted);
-  font-size: 13px;
-  transition: transform 140ms ease, color 140ms ease;
+  color: var(--muted-light, #857c70);
+  opacity: 0.6;
+  transition: opacity 120ms ease, color 120ms ease;
 }
-.landing-tpl-card:hover .landing-arrow,
-.landing-prompt-row:hover .landing-arrow {
-  color: var(--brand, #8a4b12);
-  transform: translateX(2px);
-}
-.landing-prompt-list {
-  display: grid;
-  gap: 8px;
-}
-.landing-prompt-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  width: 100%;
-  padding: 10px 14px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--surface-soft, #faf7f2);
+.landing-tpl-row:hover .landing-arrow {
   color: var(--ink);
-  font-size: 13px;
-  line-height: 1.45;
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease;
-}
-.landing-prompt-row:hover {
-  border-color: #cfc3af;
-  background: #fff;
-}
-.landing-prompt-text {
-  min-width: 0;
+  opacity: 1;
 }
 @media (max-width: 640px) {
-  .landing-hub {
-    gap: 14px;
-    padding: 0 0 12px;
+  .chat-pane.is-landing > .composer {
+    padding-bottom: 20px;
   }
   .landing-title {
     font-size: 18px;
-    line-height: 1.35;
-  }
-  .landing-tpl-hint {
-    -webkit-line-clamp: 1;
   }
 }
 .suggestion-buttons { display:flex; flex-wrap:wrap; gap:8px; }

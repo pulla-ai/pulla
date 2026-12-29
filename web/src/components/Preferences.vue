@@ -39,7 +39,6 @@ onMounted(() => applyPrefs());
         <h1 class="title">{{ t("settings.prefs.title") }}</h1>
       </div>
     </div>
-    <p class="hint tab-lead">{{ t("settings.prefs.lead") }}</p>
     <div class="settings-grid">
       <section class="card-block">
         <h2 class="card-title">{{ t("settings.prefs.themeTitle") }}</h2>

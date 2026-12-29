@@ -7,6 +7,7 @@ import { designSession } from "../../workApi";
 import BrowserPane from "../BrowserPane.vue";
 import SessionPane from "../SessionPane.vue";
 import DesignBoard from "../work/DesignBoard.vue";
+import NavIcon from "../NavIcon.vue";
 
 const props = defineProps<{ templateId: string; sessionId?: string }>();
 const router = useRouter();
@@ -136,7 +137,7 @@ function onTitleInput(event: Event) {
 <template>
   <main v-if="ready && sessionId" class="lamp-studio" :class="{ wide, 'show-chat': mobileChat }" :style="studioGridStyle">
     <div class="mobile-switch">
-      <RouterLink class="back-link" to="/admin/templates" :aria-label="t('studio.shell.backToTemplatesAria')">{{ t("studio.shell.backShort") }}</RouterLink>
+      <RouterLink class="back-link" to="/admin/templates" :aria-label="t('studio.shell.backToTemplatesAria')"><NavIcon name="arrow-left" :size="14" /><span>{{ t("studio.shell.backShort") }}</span></RouterLink>
       <strong class="mobile-title" :title="!info.title || info.title === '\u672a\u547d\u540d\u6a21\u677f' ? t('studio.common.untitledWorkOrderTemplate') : info.title">{{ !info.title || info.title === "\u672a\u547d\u540d\u6a21\u677f" ? t("studio.common.untitledWorkOrderTemplate") : info.title }}</strong>
       <button class="btn compact" type="button" :aria-pressed="browser && !mobileChat" @click="browser = mobileChat || !browser; mobileChat = false">
         {{ browser && !mobileChat ? t("studio.shell.canvasTab") : t("studio.shell.browserTab") }}
@@ -163,7 +164,7 @@ function onTitleInput(event: Event) {
     >
       <template #studio-head>
         <div class="studio-head">
-          <RouterLink class="back-link" to="/admin/templates">{{ t("studio.shell.backToTemplates") }}</RouterLink>
+          <RouterLink class="back-link" to="/admin/templates"><NavIcon name="arrow-left" :size="14" /><span>{{ t("studio.shell.backToTemplates") }}</span></RouterLink>
           <div class="studio-head-actions">
             <button
               class="btn ghost compact"
@@ -256,7 +257,7 @@ function onTitleInput(event: Event) {
       />
       <div v-if="browser" class="studio-browser">
         <div class="studio-browser-toolbar">
-          <button class="btn ghost compact" type="button" @click="browser = false">{{ t("studio.shell.backToCanvas") }}</button>
+          <button class="btn ghost compact back-inline-btn" type="button" @click="browser = false"><NavIcon name="arrow-left" :size="14" /><span>{{ t("studio.shell.backToCanvas") }}</span></button>
           <strong>{{ t("studio.shell.browserTitle") }}</strong>
           <button class="btn ghost compact" type="button" @click="wide = !wide; chatWidth = 0">{{ wide ? t("studio.shell.standardSize") : t("studio.shell.expandSize") }}</button>
         </div>
@@ -274,13 +275,13 @@ function onTitleInput(event: Event) {
 <style scoped>
 .lamp-studio {
   display: grid;
-  grid-template-columns: minmax(280px, var(--studio-chat-width, 39%)) 6px minmax(0, 1fr);
+  grid-template-columns: minmax(280px, var(--studio-chat-width, 39%)) 8px minmax(0, 1fr);
   height: 100%;
   min-height: 0;
   overflow: hidden;
 }
 .lamp-studio.wide {
-  grid-template-columns: minmax(280px, var(--studio-chat-width, 28%)) 6px minmax(0, 1fr);
+  grid-template-columns: minmax(280px, var(--studio-chat-width, 28%)) 8px minmax(0, 1fr);
 }
 .studio-browser { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .studio-stage {
@@ -305,6 +306,9 @@ function onTitleInput(event: Event) {
   gap: 4px;
 }
 .back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 12.5px;
   color: var(--muted);
   text-decoration: none;
@@ -312,6 +316,11 @@ function onTitleInput(event: Event) {
   border-radius: 7px;
   margin-left: -6px;
   transition: background 140ms, color 140ms;
+}
+.back-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 .back-link:hover {
   background: var(--paper, #f6f3ed);
@@ -352,8 +361,8 @@ function onTitleInput(event: Event) {
   gap: 5px;
   font-size: 11.5px;
   color: var(--muted);
-  padding: 2px 8px;
-  border-radius: 999px;
+  padding: 2px 7px;
+  border-radius: 4px;
   background: var(--paper, #f6f3ed);
   white-space: nowrap;
 }
@@ -393,13 +402,13 @@ function onTitleInput(event: Event) {
 .quick-prompts button {
   font: inherit;
   font-size: 12px;
-  border: 1px solid #e4d4be;
-  border-radius: 999px;
-  background: #fbf7f0;
-  color: #75481f;
-  padding: 5px 11px;
+  border: 1px solid var(--line, #e6dfd3);
+  border-radius: 6px;
+  background: var(--surface-soft, #f9f6f0);
+  color: var(--ink-soft, #3a352e);
+  padding: 5px 10px;
   cursor: pointer;
-  transition: all 140ms;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 .quick-prompts button:hover:not(:disabled) {
   background: #f4e6d3;

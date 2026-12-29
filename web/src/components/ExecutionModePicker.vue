@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, useId } from "vue";
 import { t } from "../i18n";
 import type { ExecutionMode, FullAutoConsent, SessionPermission } from "../api";
 import FullAutoConsentModal from "./FullAutoConsentModal.vue";
+import NavIcon from "./NavIcon.vue";
 
 const props = defineProps<{
   state: SessionPermission | null;
@@ -80,7 +81,7 @@ onUnmounted(() => {
     aria-haspopup="dialog"
     @click="toggle"
   >
-    <span v-if="current === 'full_auto'" class="mode-bolt" aria-hidden="true">⚡</span>
+    <NavIcon v-if="current === 'full_auto'" name="zap" :size="12" class="mode-bolt" />
     <span v-else class="mode-dot" :class="`dot-${current}`" aria-hidden="true" />
     <span class="meta-val">{{ t(`chat.mode.${current}`) }}</span>
     <span class="meta-caret" aria-hidden="true">{{ open ? "▾" : "▴" }}</span>
@@ -113,7 +114,7 @@ onUnmounted(() => {
         >
           <span class="mode-choice-body">
             <span class="mode-choice-title">
-              <span v-if="mode === 'full_auto'" class="mode-bolt" aria-hidden="true">⚡</span>
+              <NavIcon v-if="mode === 'full_auto'" name="zap" :size="12" class="mode-bolt" />
               <span v-else class="mode-dot" :class="`dot-${mode}`" aria-hidden="true" />
               <b>{{ t(`chat.mode.${mode}`) }}</b>
             </span>
@@ -150,26 +151,35 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.mode-trigger {
+.meta-chip.mode-trigger {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   height: 30px;
   margin: 0;
-  padding: 0 9px;
+  padding: 0 8px;
   border-radius: 6px;
   font-size: 12.5px;
   line-height: 1;
   white-space: nowrap;
   flex: 0 0 auto;
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted, #645d53);
 }
-.mode-trigger.automatic {
+.meta-chip.mode-trigger:hover,
+.meta-chip.mode-trigger.on {
+  background: #f3eee5;
+  border-color: transparent;
+  color: var(--ink);
+}
+.meta-chip.mode-trigger.automatic {
   color: #7c440c;
   background: #fbf0da;
-  border-color: #e0b978;
+  border-color: #e4c690;
   font-weight: 550;
 }
-.mode-trigger.automatic:hover {
+.meta-chip.mode-trigger.automatic:hover {
   background: #f6e3be;
   border-color: #cfa055;
 }
@@ -184,8 +194,8 @@ onUnmounted(() => {
 .mode-dot.dot-default { background: #9b6b37; }
 .mode-dot.dot-permissive { background: #2c7a4b; }
 .mode-bolt {
-  font-size: 11px;
-  line-height: 1;
+  color: var(--brand, #8a4b12);
+  flex: 0 0 auto;
 }
 .mode-menu {
   position: fixed;
@@ -194,12 +204,12 @@ onUnmounted(() => {
   max-height: min(76dvh, 480px);
   overflow: auto;
   box-sizing: border-box;
-  padding: 12px;
+  padding: 10px;
   border: 1px solid var(--line);
-  background: var(--card, #fffcf6);
+  background: var(--card, #fff);
   color: var(--ink);
-  border-radius: 14px;
-  box-shadow: 0 10px 36px rgba(32, 26, 18, 0.14);
+  border-radius: var(--r-lg, 12px);
+  box-shadow: var(--shadow-md, 0 8px 24px -6px rgba(28, 25, 20, 0.1));
 }
 .mode-menu-head {
   padding: 2px 6px 8px;

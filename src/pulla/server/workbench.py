@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import re
@@ -18,7 +20,7 @@ from pulla.work.outcome import skill_completion
 from pulla.work.errors import Conflict, Missing
 from pulla.work.ledger import Ledger, markdown, parse_search_tokens
 from pulla.server import work_actions, work_imports
-from pulla.work.store import MAX_ARTIFACT
+from pulla.work.store import MAX_ARTIFACT, WEBHOOK_MAX_BODY_BYTES
 from pulla.skills.distill import draft_from_order
 
 
@@ -989,6 +991,7 @@ def work_routes(board):
             submitted = await run_in_threadpool(
                 work.submit_action, actor, kind, oid, step, token=token, user_confirmed=True,
                 keep_open=body.get("keep_open"), auto_step=bool(body.get("auto_step")),
+                session_id=body.get("session_id"),
             )
             accepted = submitted
             if not submitted.get("receipt"):
@@ -1107,8 +1110,67 @@ def work_routes(board):
             )
         )
 
+    async def webhook_work_receipt(request):
+        dispatch_id = str(request.path_params.get("dispatch_id") or "").strip()
+        auth = str(request.headers.get("authorization") or "").strip()
+        token = ""
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+        if not token:
+            token = str(request.query_params.get("token") or "").strip()
+        if not token:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        found = await run_in_threadpool(work.find_async_dispatch, dispatch_id)
+        provided_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        expected_hash = str(found[1].get("callback_token_hash") or "") if found else ""
+        if not found or not expected_hash or not hmac.compare_digest(provided_hash, expected_hash) or found[1].get("closed_at"):
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        kind, row = found
+        cl = str(request.headers.get("content-length") or "").strip()
+        if cl.isdecimal() and int(cl) > WEBHOOK_MAX_BODY_BYTES:
+            return JSONResponse({"error": "payload too large"}, status_code=413)
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > WEBHOOK_MAX_BODY_BYTES:
+                return JSONResponse({"error": "payload too large"}, status_code=413)
+        content_type = str(request.headers.get("content-type") or "application/json")
+        now_dt = app.clock() if callable(getattr(app, "clock", None)) else None
+        outcome = await run_in_threadpool(
+            lambda: work.ingest_async_webhook(
+                dispatch_id,
+                bytes(raw),
+                content_type,
+                kind=kind,
+                row=row,
+                now_dt=now_dt,
+            )
+        )
+        if not outcome.get("active"):
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        if outcome.get("recorded"):
+            try:
+                await run_in_threadpool(
+                    app.sessions.deliver_async_receipt,
+                    outcome["actor"],
+                    outcome["session_id"],
+                    outcome["kind"],
+                    outcome["order_id"],
+                    outcome["step"],
+                    outcome["step_label"],
+                    outcome["request_id"],
+                    outcome["receipt_id"],
+                )
+            except Exception:
+                logging.getLogger("pulla.work.async").exception(
+                    "async receipt webhook delivery failed dispatch_id=%s", dispatch_id
+                )
+            return JSONResponse({"ok": True, "recorded": True})
+        return JSONResponse({"ok": True, "recorded": False})
+
     root = "/api/work/{kind}/{order_id}"
     routes = [
+        Route("/api/webhooks/work/{dispatch_id}", webhook_work_receipt, methods=["POST"]),
         Route("/api/work/templates", app._catch(catalogue)),
         Route("/api/work/templates/{kind}/preview", app._catch(template_preview)),
         Route("/api/sessions/{session_id}/work-suggestion", app._catch(suggestion), methods=["POST"]),

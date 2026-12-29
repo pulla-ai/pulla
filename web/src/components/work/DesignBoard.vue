@@ -12,6 +12,7 @@ import LampCanvas from "./LampCanvas.vue";
 import VersionChanges from "./VersionChanges.vue";
 import LampTrack from "./LampTrack.vue";
 import SealedToolModal from "./SealedToolModal.vue";
+import NavIcon from "../NavIcon.vue";
 
 type Config = Record<string, any>;
 const props = defineProps<{ tid: string; sid: string; expanded: boolean }>();
@@ -1001,7 +1002,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
       <div :class="drawer === 'lamp' ? 'drawer-panel' : 'modal-panel modal-wide'">
         <header class="modal-head">
           <h3 class="modal-title">{{ drawerTitles[drawer] }}</h3>
-          <button class="btn ghost icon-btn" type="button" :aria-label="t('studio.common.close')" :disabled="bindingBusy" @click="drawer = ''">✕</button>
+          <button class="btn ghost icon-btn" type="button" :aria-label="t('studio.common.close')" :disabled="bindingBusy" @click="drawer = ''"><NavIcon name="close" :size="15" /></button>
         </header>
 
         <SealedToolModal v-if="drawer === 'forge' && lamp" :manage="detail.manage_connectors" :tid="tid" :lamp="lamp" :editing-cap="editingCap"
@@ -1021,7 +1022,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
             <div class="kind-grid" :aria-label="t('studio.board.stepKindAria')">
               <button type="button" class="kind-opt" :class="{active: lamp.kind === 'delivery'}" :aria-pressed="lamp.kind === 'delivery'" @click="changeKind('delivery')">{{ t("studio.board.kindDelivery") }}</button>
               <button type="button" class="kind-opt" :class="{active: ['capture', 'action'].includes(lamp.kind)}" :aria-pressed="['capture', 'action'].includes(lamp.kind)" @click="forge(null)">{{ t("studio.board.kindExternal") }}</button>
-              <button type="button" class="kind-opt" :class="{active: lamp.kind === 'sub_order'}" :aria-pressed="lamp.kind === 'sub_order'" @click="changeKind('sub_order')">▧ {{ t('work.sub.kind') }}</button>
+              <button type="button" class="kind-opt" :class="{active: lamp.kind === 'sub_order'}" :aria-pressed="lamp.kind === 'sub_order'" @click="changeKind('sub_order')">{{ t('work.sub.kind') }}</button>
             </div>
             <section v-if="lamp.kind === 'sub_order'" class="sub-template-fields">
               <p class="muted">{{ t('work.sub.contract') }}</p>
@@ -1360,7 +1361,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
             </div>
             <ul v-else class="material-list">
               <li v-for="m in materials" :key="m.sha256">
-                <span>📄 {{ m.filename }}</span>
+                <span class="material-name"><NavIcon name="file-text" :size="13" />{{ m.filename }}</span>
                 <code class="muted">{{ m.sha256.slice(0, 8) }}</code>
               </li>
             </ul>

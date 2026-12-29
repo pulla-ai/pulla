@@ -6,4 +6,4 @@
 
 Use Python 3.11+, uv, Node 22 and a Docker Engine. Install with `uv sync --extra dev --extra server --extra harness --extra postgres` and `npm --prefix web ci`. Run `uv run --no-sync pytest`, `uv run --no-sync ruff check src tests`, `npm --prefix web test` and `npm --prefix web run build`. To exercise both databases, set `PULLA_TEST_DATABASE_URL` to a disposable PostgreSQL 16 database whose test role can create schemas.
 
-Describe the user-visible change and how you verified it. Include a regression test for changes to permissions, work-order advancement, external writes or recovery. Contributions are distributed under the [Pulla Community License](LICENSE). Follow our [code of conduct](CODE_OF_CONDUCT.md). Report security issues privately via [SECURITY.md](SECURITY.md).
+Describe the user-visible change and how you verified it. Include a regression test for changes to permissions, Resultflow advancement, external writes or recovery. Contributions are distributed under the [Pulla Community License](LICENSE). Follow our [code of conduct](CODE_OF_CONDUCT.md). Report security issues privately via [SECURITY.md](SECURITY.md).

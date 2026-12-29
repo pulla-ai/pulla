@@ -96,13 +96,13 @@ export const chatZh = {
   "chat.studioEmptyTitle": "一起设计这份工单",
   "chat.studioEmptyDesc": "拖入工作材料，或点步骤卡片上的「@交给助手」，说说要怎么改。",
   "chat.continuePrompt": "说一句继续这场对话。",
-  "chat.landingTitle": "直接聊需求，或按工单模板开办",
+  "chat.landingTitle": "今天要处理什么？",
   "chat.landingLead": "关键步骤由你确认，结果自动沉淀到企业台账。",
   "chat.commonTemplates": "常用工单",
   "chat.tryFreeChat": "试试自由对话",
   "chat.example1": "帮我把这段会议记录整理成要点和待办",
   "chat.example2": "看看工作目录里有哪些文件，并简单说明每个是做什么的",
-  "chat.viewAllTemplates": "前往工单中心查看全部 {count} 个模板 →",
+  "chat.viewAllTemplates": "全部 {count} 个模板",
 
   // Session Pane - Messages, Tools, Tasks, Supplements
   "chat.externalAction": "外部执行",
@@ -182,7 +182,7 @@ export const chatZh = {
   "chat.moreOrders": "再看 {count} 张工单",
   "chat.collapseOrders": "收起工单",
   "chat.workLinksHeading": "查询时在办的工单",
-  "chat.backToOrder": "回到原单 →",
+  "chat.backToOrder": "回到原单",
   "chat.toolStatusRunning": "{label}…",
   "chat.toolBash": "在工作目录里运行命令",
   "chat.toolRead": "读取文件",
@@ -294,7 +294,7 @@ export const chatZh = {
   "chat.adminDirectTag": "管理员直达",
   "chat.templateDesignDesc": "点击后将自动新建模板草稿，并把当前口述需求与本对话已上传材料一并带入可视化工单进度设计室。",
   "chat.enteringStudio": "正在进入设计台…",
-  "chat.enterStudioBtn": "带入需求并前往设计台 →",
+  "chat.enterStudioBtn": "前往设计台",
   "chat.stayInChat": "留在本对话",
 
   // Session Pane - Composer, Context, Skills, Files, Delete Modal
@@ -474,7 +474,7 @@ export const chatZh = {
   "onboarding.step1Title": "接入模型",
   "onboarding.verified": "已验证",
   "onboarding.step1Desc": "可从 DeepSeek Flash 等轻量模型开始。在模型卡片上测试连通后，即可用于对话与工单办理。",
-  "onboarding.configureModel": "配置企业模型 →",
+  "onboarding.configureModel": "配置企业模型",
   "onboarding.step2Title": "开始真实业务",
   "onboarding.step2Desc": "将团队高频事项其中的共同事实，沉淀为工单模板，或接入真实 ERP、飞书、GitHub 等企业连接器。",
   "onboarding.designTemplates": "设计企业工单",

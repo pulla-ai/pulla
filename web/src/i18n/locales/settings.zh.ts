@@ -552,7 +552,7 @@ export const settingsZh = {
   "files.noMatchingSessions": "还没有匹配的会话",
   "files.untitledSession": "未命名会话",
   "files.templateBuilderTag": "模板设计",
-  "files.enterFolder": "进入 →",
+  "files.enterFolder": "打开",
   "files.trashEmpty": "回收站是空的",
   "files.restore": "还原",
   "files.expandPreview": "放大预览",

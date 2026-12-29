@@ -83,7 +83,6 @@ async function nextVersion() {
     <div class="page-head">
       <div>
         <h1 class="title">{{ t("studio.versions.pageTitle", { title: detail?.title || t("studio.common.templates") }) }}</h1>
-        <p>{{ t("studio.versions.subtitle") }}</p>
       </div>
       <div v-if="versions.length" class="toolbar">
         <select v-model="version" :aria-label="t('studio.versions.selectVersionAria')" @change="loadFriction">
@@ -106,9 +105,9 @@ async function nextVersion() {
       <template v-else>
         <section class="section-block">
           <div class="section-head">
-            <div>
+            <div class="section-title-inline">
               <h2 class="section-title">{{ t("studio.versions.stepStatsTitle", { version }) }}</h2>
-              <p class="section-sub">{{ t("studio.versions.stepStatsSub", { count: friction?.orders || 0 }) }}</p>
+              <span class="page-head-meta">{{ t("studio.versions.stepStatsSub", { count: friction?.orders || 0 }) }}</span>
             </div>
           </div>
 
@@ -150,7 +149,6 @@ async function nextVersion() {
           <div class="section-head">
             <div>
               <h2 class="section-title">{{ t("studio.versions.historyTitle") }}</h2>
-              <p class="section-sub">{{ t("studio.versions.historySub") }}</p>
             </div>
           </div>
 
@@ -223,17 +221,23 @@ async function nextVersion() {
   text-align: right;
   font-weight: 600;
 }
+.section-title-inline {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
 .metric-bar {
-  height: 6px;
-  border-radius: 999px;
+  height: 5px;
+  border-radius: 3px;
   background: #efeae0;
   overflow: hidden;
 }
 .metric-bar i {
   display: block;
   height: 100%;
-  border-radius: 999px;
-  background: var(--confirm, #c97a16);
+  border-radius: 3px;
+  background: var(--confirm, #b86c0e);
 }
 .metric-bar.soft i {
   background: var(--pending, #2d5f7c);

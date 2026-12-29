@@ -5,6 +5,7 @@ import { t } from "../../i18n";
 import { orderPath, sharePath, type Order, type SubOrderStepState } from "../../workApi";
 import OutcomeNotes from "./OutcomeNotes.vue";
 import ArtifactPreview from "./ArtifactPreview.vue";
+import NavIcon from "../NavIcon.vue";
 
 const props = withDefaults(defineProps<{ child: SubOrderStepState; ancestors?: string[] }>(), { ancestors: () => [] });
 const opened = ref(false), loading = ref(false), error = ref("");
@@ -31,7 +32,7 @@ async function toggle() {
 <template>
   <section class="sub-tree">
     <div class="sub-tree-heading">
-      <strong>▧ {{ child.subject || child.sub_title || child.sub_kind }}</strong>
+      <strong class="sub-tree-title"><NavIcon name="layers" :size="13" />{{ child.subject || child.sub_title || child.sub_kind }}</strong>
       <span v-if="child.order_id" class="tag">
         {{ child.mode === 'attached' ? t('work.sub.attached', { revision: child.revision || 1 }) : t('work.sub.derived') }}
       </span>
@@ -58,7 +59,8 @@ async function toggle() {
 
 <style scoped>
 .sub-tree { min-width: 0; margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; overflow-wrap: anywhere; }
-.sub-tree-heading { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.sub-tree-heading { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.sub-tree-title { display: inline-flex; align-items: center; gap: 5px; }
 .sub-tree-contents { margin-top: 10px; border-left: 2px solid var(--line); padding-left: 12px; }
 article + article { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
 @media(max-width: 600px) { .sub-tree { padding: 8px; } .sub-tree-contents { padding-left: 6px; } }

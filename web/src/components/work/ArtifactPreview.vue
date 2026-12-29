@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref, watch } from "vue";
 import { getToken, request } from "../../api";
 import { t } from "../../i18n";
+import NavIcon from "../NavIcon.vue";
 import { type Artifact, type ArtifactTextPage } from "../../workApi";
 import SheetNavigation from "../SheetNavigation.vue";
 import MarkdownText from "../MarkdownText.vue";
@@ -178,7 +179,7 @@ async function preview() {
 <template>
   <div class="artifact-card">
     <div class="artifact-row">
-      <span class="artifact-icon" aria-hidden="true">📎</span>
+      <NavIcon name="paperclip" :size="14" class="artifact-icon" />
       <button type="button" class="artifact-name resource-title" :title="file.filename" @click.stop="preview">{{ file.filename }}</button>
       <span v-if="file.file_source === 'supplemental'" class="tag">{{ t("work.receipts.supplemental") }}</span>
       <span v-if="file.generated_summary" class="tag">{{ t("work.outcome.summary") }}</span>

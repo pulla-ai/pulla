@@ -37,7 +37,6 @@ async function toggle() {
   <header class="page-head">
     <div>
       <h1 class="page-title">{{ t("admin.settingsTitle") }}</h1>
-      <p class="page-sub">{{ t("admin.settingsSubtitle") }}</p>
     </div>
   </header>
   <div class="settings-layout">
@@ -47,17 +46,12 @@ async function toggle() {
       <section v-else-if="route.query.tab === 'execution'" class="card-block execution-policy">
         <div class="policy-row">
           <div class="policy-copy">
-            <div class="policy-title-line">
-              <h2>{{ t("chat.mode.enterpriseTitle") }}</h2>
-              <span v-if="enabled !== null" class="policy-badge" :class="{ on: enabled }">
-                {{ t(enabled ? "chat.mode.enabled" : "chat.mode.off") }}
-              </span>
-            </div>
+            <h2>{{ t("chat.mode.enterpriseTitle") }}</h2>
             <p class="muted">{{ t("chat.mode.enterpriseHint") }}</p>
           </div>
           <button
-            class="btn"
-            :class="enabled ? 'primary' : 'ghost'"
+            class="policy-switch"
+            :class="{ on: enabled === true }"
             type="button"
             role="switch"
             :aria-checked="enabled === true"
@@ -65,7 +59,8 @@ async function toggle() {
             :disabled="enabled === null || saving"
             @click="toggle"
           >
-            {{ enabled === null ? t("chat.loading") : t(enabled ? "chat.mode.enabled" : "chat.mode.off") }}
+            <span class="policy-switch-track" aria-hidden="true"><span class="policy-switch-thumb" /></span>
+            <span class="policy-switch-text">{{ enabled === null ? t("chat.loading") : t(enabled ? "chat.mode.enabled" : "chat.mode.off") }}</span>
           </button>
         </div>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
@@ -76,11 +71,44 @@ async function toggle() {
 </section></template>
 <style scoped>
 .execution-policy { padding: 20px 22px; }
-.policy-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.policy-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
 .policy-copy { flex: 1 1 260px; min-width: 0; }
-.policy-title-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .execution-policy h2 { margin: 0; font-size: 15px; font-weight: 600; }
-.execution-policy p { margin: 6px 0 0; font-size: 13px; line-height: 1.55; }
-.policy-badge { font-size: 11.5px; font-weight: 500; padding: 2px 7px; border-radius: 5px; background: #ece8e0; color: var(--muted); }
-.policy-badge.on { background: #e6f3eb; color: #246134; }
+.execution-policy p { margin: 5px 0 0; font-size: 13px; line-height: 1.55; }
+.policy-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  padding: 4px 2px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.policy-switch:disabled { opacity: 0.5; cursor: not-allowed; }
+.policy-switch.on { color: var(--ink); }
+.policy-switch-track {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  border-radius: 10px;
+  background: var(--line-strong, #d5cbb9);
+  transition: background-color 150ms ease;
+}
+.policy-switch.on .policy-switch-track { background: var(--good, #21663d); }
+.policy-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(24, 21, 17, 0.22);
+  transition: transform 150ms ease;
+}
+.policy-switch.on .policy-switch-thumb { transform: translateX(14px); }
 </style>

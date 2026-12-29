@@ -78,6 +78,12 @@ _INLINE_SLOT_FILES: ContextVar[dict[str, dict[str, bytes]] | None] = ContextVar(
 )
 _RECONCILE_TARGET: ContextVar[dict[str, Any] | None] = ContextVar("pulla_reconcile_target", default=None)
 _DISPATCH_BASE: ContextVar[tuple[object, str | None] | None] = ContextVar("pulla_dispatch_base", default=None)
+_CALLBACK_CONTEXT: ContextVar[dict[str, str] | None] = ContextVar("pulla_callback_context", default=None)
+
+
+def _active_callback_token() -> str:
+    ctx = _CALLBACK_CONTEXT.get()
+    return str(ctx.get("token") or "") if isinstance(ctx, dict) else ""
 
 
 def host_python_isolated_allowed(environ=None) -> bool:
@@ -252,6 +258,7 @@ class _PythonExecContext:
 
 
 _PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_.-]*)\}")
+_TEMPLATE_TOKEN_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_.-]*)\}|\{\{\s*callback_url\s*\}\}")
 
 
 def _interpolate_template(
@@ -262,12 +269,19 @@ def _interpolate_template(
     *,
     url_encode: bool = False,
     optional=frozenset(),
+    callback_url: str | None = None,
 ) -> tuple[str, set[str]]:
-    """Safely interpolate `${param}`, `${request}`, and `${cred.key}` placeholders."""
+    """Safely interpolate `${param}`, `${request}`, `${cred.key}`, and async `{{callback_url}}` placeholders."""
     used_params: set[str] = set()
 
     def replace(match: re.Match) -> str:
         expr = match.group(1)
+        if expr is None:
+            if callback_url is None:
+                return match.group(0)
+            return quote(callback_url, safe="") if url_encode else callback_url
+        if expr == "callback_url" and callback_url is not None:
+            return quote(callback_url, safe="") if url_encode else callback_url
         if expr.startswith("cred."):
             ckey = expr[5:]
             if ckey not in credentials:
@@ -289,10 +303,10 @@ def _interpolate_template(
             return ""
         raise ValueError(f"封印接口模板缺少参数：{expr}")
 
-    return _PLACEHOLDER_RE.sub(replace, str(template)), used_params
+    return _TEMPLATE_TOKEN_RE.sub(replace, str(template)), used_params
 
 
-def _render_json(value, data, credentials, request_id, optional=frozenset()):
+def _render_json(value, data, credentials, request_id, optional=frozenset(), *, callback_url: str | None = None):
     """An exact placeholder retains its JSON type, including inside nested structures."""
     if isinstance(value, dict):
         result = {}
@@ -300,17 +314,17 @@ def _render_json(value, data, credentials, request_id, optional=frozenset()):
             ref = _PLACEHOLDER_RE.fullmatch(item) if isinstance(item, str) else None
             if ref and ref[1] in optional and ref[1] not in data:
                 continue
-            result[key] = _render_json(item, data, credentials, request_id, optional)
+            result[key] = _render_json(item, data, credentials, request_id, optional, callback_url=callback_url)
         return result
     if isinstance(value, list):
-        return [_render_json(v, data, credentials, request_id, optional) for v in value]
+        return [_render_json(v, data, credentials, request_id, optional, callback_url=callback_url) for v in value]
     if isinstance(value, str):
         match = _PLACEHOLDER_RE.fullmatch(value)
         if match and match[1] in data:
             return data[match[1]]
         if match and match[1] in optional:
             return None
-        return _interpolate_template(value, data, credentials, request_id, optional=optional)[0]
+        return _interpolate_template(value, data, credentials, request_id, optional=optional, callback_url=callback_url)[0]
     return value
 
 
@@ -502,6 +516,9 @@ def _request_credentials(credentials, headers):
 
 def _redact(value, credentials):
     secrets = {str(v) for v in credentials.values() if v}
+    cb_token = _active_callback_token()
+    if cb_token:
+        secrets.add(cb_token)
     if not secrets:
         return value
     for secret in tuple(secrets):
@@ -565,6 +582,21 @@ class SealedHandler:
             _BLOB_READER.reset(t1)
             _INLINE_SLOT_FILES.reset(t2)
             _OUTPUT.reset(t3)
+
+    @staticmethod
+    @contextmanager
+    def callback_context(url: str = "", token: str = ""):
+        tok = _CALLBACK_CONTEXT.set({"url": str(url or ""), "token": str(token or "")})
+        try:
+            yield
+        finally:
+            _CALLBACK_CONTEXT.reset(tok)
+
+    def _async_callback_info(self, phase: str) -> tuple[str | None, str]:
+        if phase != "execute" or self.spec.get("kind") != "action" or self.spec.get("sync_receipt") is not False:
+            return None, ""
+        ctx = _CALLBACK_CONTEXT.get() or {}
+        return str(ctx.get("url") or ""), str(ctx.get("token") or "")
 
     def _output(self):
         expected = self.spec.get("output_files") or ([self.spec["output_file"]] if self.spec.get("output_file") else [])
@@ -973,7 +1005,8 @@ class SealedHandler:
                 self.diagnostics["mapping_input"] = _redact(payload, credentials)
             if phase != "reconcile" and "mcp_arg_map" in spec:
                 optional = {f["name"] for f in spec.get("param_schema", []) if not f["required"]}
-                payload = _render_json(spec["mcp_arg_map"], payload, credentials, payload.get("request"), optional)
+                cb_url, _ = self._async_callback_info(phase)
+                payload = _render_json(spec["mcp_arg_map"], payload, credentials, payload.get("request"), optional, callback_url=cb_url)
             result = self._call_mcp_tool(
                 service_name,
                 spec[phase],
@@ -1059,8 +1092,9 @@ class SealedHandler:
         raw_url = self._http_url(config, phase)
         payload_data = dict(data or {})
         optional = {f["name"] for f in self.spec.get("param_schema", []) if not f["required"]}
+        cb_url, _ = self._async_callback_info(phase)
         url, used_params = _interpolate_template(
-            raw_url, payload_data, credentials, request_id, url_encode=True, optional=optional
+            raw_url, payload_data, credentials, request_id, url_encode=True, optional=optional, callback_url=cb_url
         )
         # Re-validate interpolated URL against allowed_hosts to prevent host confusion / traversal.
         allowed_hosts = list(config.get("allowed_hosts") or self._allowed_hosts())
@@ -1070,7 +1104,7 @@ class SealedHandler:
         explicit_header_names: set[str] = set()
         for k, v in (config.get("headers") or {}).items():
             interpolated_header, header_params = _interpolate_template(
-                str(v), payload_data, credentials, request_id, optional=optional
+                str(v), payload_data, credentials, request_id, optional=optional, callback_url=cb_url
             )
             used_params.update(header_params)
             headers[k] = interpolated_header
@@ -1089,7 +1123,7 @@ class SealedHandler:
             headers["Idempotency-Key"] = str(request_id)
         method = self.http_method(config, phase)
         if "body_template" in config and phase != "reconcile":
-            body = _render_json(config["body_template"], payload_data, credentials, request_id, optional)
+            body = _render_json(config["body_template"], payload_data, credentials, request_id, optional, callback_url=cb_url)
         elif self.spec.get("connector_tool") and phase != "reconcile":
             body = {k: v for k, v in payload_data.items() if k != "request"}
         else:
@@ -1183,9 +1217,13 @@ class SealedHandler:
         cookies = CookieJar()
         hidden = dict(credentials)
         transient = set()
+        cb_url, cb_token = self._async_callback_info(phase)
+        if cb_token:
+            transient.add(cb_token)
         cache_scope = self._cache_scope(doc, credentials)
         init = {"source": self.spec["source"], "common_source": self.spec.get("common_source", ""),
-                "phase": phase, "payload": payload, "uses_ctx": _fn_arg_count(self.spec["source"], phase) >= 2}
+                "phase": phase, "payload": payload, "uses_ctx": _fn_arg_count(self.spec["source"], phase) >= 2,
+                "callback_url": cb_url or ""}
         # JSON framing can expand control characters sixfold; bound the decoded business receipt separately.
         wire_limit = 4 * ((connector_files.MAX_TOTAL_BYTES + 2) // 3) + 6 * MAX_RESPONSE_BYTES + 2 * LOG_LIMIT + 1024
         with proc.stdin as stdin, proc.stdout as stdout:
