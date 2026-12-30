@@ -781,7 +781,8 @@ button.nav.active {
 .md .table-scroll { overflow-x: auto; margin: 0.4em 0 0.8em; }
 .md table { border-collapse: collapse; min-width: 60%; font-size: 0.95em; }
 .md th, .md td { border: 1px solid var(--line, #e3ddd3); padding: 6px 10px; text-align: left; vertical-align: top; }
-.md th { background: #f3eee4; font-weight: 600; }
+.md th { background: #f3eee4; font-weight: 600; white-space: nowrap; }
+.md td:first-child { min-width: 6.5em; }
 .md tbody tr:nth-child(even) td { background: #fbf9f5; }
 .message.user .md th { background: rgba(28, 25, 20, 0.06); }
 .message.user .md td { background: transparent; }

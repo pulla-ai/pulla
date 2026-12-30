@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, onMounted, onUnmounted, ref, watch } from "vue";
-import { api, formatShortTime, formatTime, type ChatSessionSummary } from "../api";
+import { api, formatShortTime, formatTimeWithZone, type ChatSessionSummary } from "../api";
 import { sessionBusiness } from "../utils/sessionLabel";
 import { chatSearchKey } from "../utils/chatHistory";
 import { t } from "../i18n";
@@ -235,8 +235,13 @@ defineExpose({ load });
                 <span class="session-title-text">{{ item.title_locked ? item.title : item.work_brief?.subject || item.title }}</span>
               </strong>
               <span v-if="item.relay_pending" class="session-recovery">{{ t("work.stage.resume") }}</span>
-              <span v-if="item.work_brief" class="session-business" :title="sessionBusiness(item)">{{ sessionBusiness(item, !!item.title_locked) }}</span>
-              <span v-if="item.match || !item.work_brief" class="muted session-meta" :title="formatTime(item.updated_at)">{{ previewOf(item) }}</span>
+              <span v-if="item.work_brief" class="session-business" :title="sessionBusiness(item)">
+                <span class="session-status-pill" :class="item.work_brief.status === 'goal_met' ? 'archived' : item.work_brief.status === 'pending' ? 'pending' : 'active'">
+                  {{ item.work_brief.status === "goal_met" ? t("files.workStatusArchived") : item.work_brief.status === "pending" ? t("ledger.statusFilter.pending") : t("files.workStatusActive") }}
+                </span>
+                <span>{{ (item.title_locked ? (item.work_brief.subject || item.work_brief.intent) : '') || item.work_brief.id.slice(0, 8) }}</span>
+              </span>
+              <span v-if="item.match || !item.work_brief" class="muted session-meta" :title="formatTimeWithZone(item.updated_at)">{{ previewOf(item) }}</span>
             </button>
             <div class="session-menu" @keydown.esc="menuId = ''">
               <button class="session-menu-btn" type="button" :aria-label="t('chat.moreActionsFor', { title: item.title })" :aria-expanded="menuId === item.id" @click.stop="toggleMenu(item.id, $event)"><NavIcon name="more" :size="15" /></button>
@@ -326,7 +331,31 @@ defineExpose({ load });
 }
 .session-item .session-recovery { color: var(--accent); font-weight: 600; font-size: 12px; }
 .session-item .session-business {
-  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
-  white-space: normal; overflow-wrap: anywhere; color: var(--muted); margin-top: 3px; font-size: 12px; line-height: 1.45;
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+  color: var(--muted); margin-top: 3px; font-size: 11.5px; line-height: 1.4;
+}
+.session-item .session-business > span:last-child {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.session-status-pill {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 0 5px;
+  border-radius: 4px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.session-status-pill.active {
+  background: #fbf1df;
+  color: #8a4b12;
+}
+.session-status-pill.pending {
+  background: #e8f2f7;
+  color: #2d5f7c;
+}
+.session-status-pill.archived {
+  background: #e6f3eb;
+  color: #207448;
 }
 </style>

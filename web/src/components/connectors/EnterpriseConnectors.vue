@@ -787,19 +787,22 @@ function credentialText(s: System, env: string) {
               <strong>{{ cap.title }}</strong>
               <span v-if="isHighlighted(cap)" class="linked-badge">✓ {{ t("connector.author.linked") }}</span>
             </div>
-            <small>
-              {{
-                t("connector.capMeta", {
-                  kind: cap.kind === "capture" ? t("connector.kindCapture") : t("connector.kindAction"),
-                  driver: drivers[cap.driver] || cap.driver,
-                  count: cap.param_schema.length,
-                })
-              }}
-            </small>
             <small :class="cap.verified_at ? 'verified' : 'muted'">
-              {{ t(cap.verified_at ? "connector.verified" : cap.http_status != null ? "connector.notReusable" : "connector.unverified") }}
-              <template v-if="cap.http_status != null"> · HTTP {{ cap.http_status }}</template>
+              {{ cap.kind === "capture" ? t("connector.kindCapture") : t("connector.kindAction") }} ·
+              {{ t(cap.verified_at ? "connector.verifiedClean" : cap.http_status != null ? "connector.notReusable" : "connector.unverified") }}
             </small>
+            <details class="cap-protocol-details">
+              <summary>{{ t("connector.protocolDetails") }}</summary>
+              <small class="muted">
+                {{
+                  t("connector.capMeta", {
+                    kind: cap.kind === "capture" ? t("connector.kindCapture") : t("connector.kindAction"),
+                    driver: drivers[cap.driver] || cap.driver,
+                    count: cap.param_schema.length,
+                  })
+                }}<template v-if="cap.http_status != null"> · HTTP {{ cap.http_status }}</template>
+              </small>
+            </details>
           </div>
           <div class="toolbar">
             <button class="btn soft sm" type="button" @click="trial(cap)">{{ t("connector.testBtn") }}</button>
@@ -1207,6 +1210,15 @@ function credentialText(s: System, env: string) {
 }
 .item .verified {
   color: var(--green, #246d49);
+}
+.cap-protocol-details {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.cap-protocol-details > summary {
+  cursor: pointer;
+  color: var(--muted);
 }
 .cap-info {
   min-width: 0;

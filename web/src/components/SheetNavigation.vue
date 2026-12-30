@@ -20,8 +20,10 @@ function move(row = 0, col = 0) { emit("read", row, index.value, col, props.page
     <input v-model="query" type="search" :disabled="busy" :placeholder="t('work.sheet.find')" :aria-label="t('work.sheet.find')"
       @keydown.enter.stop.prevent="search" />
     <button class="btn compact" type="button" :disabled="busy" @click="search">{{ t("work.sheet.search") }}</button>
-    <button v-if="page.offset || page.column || page.find" class="btn ghost compact" type="button" :disabled="busy"
+    <button v-if="page.offset || page.column" class="btn ghost compact" type="button" :disabled="busy"
       @click="emit('read', 0, index, 0, '')">{{ t("work.sheet.reset") }}</button>
+    <button v-else-if="page.find" class="btn ghost compact" type="button" :disabled="busy"
+      @click="emit('read', 0, index, 0, '')">{{ t("work.sheet.clearFilter") }}</button>
     <button v-if="page.next_offset != null" class="btn compact" type="button" :disabled="busy"
       @click="move(page.next_offset)">{{ t("work.sheet.rows") }}</button>
     <button v-if="page.column" class="btn compact" type="button" :disabled="busy"

@@ -15,7 +15,12 @@ const current = computed(() => props.sessionId ? props.detail?.model_preset || "
 const resolved = computed(() => props.detail?.model);
 const tiers = computed(() => choices.value.filter((c) => c.id.startsWith("@")));
 const presets = computed(() => choices.value.filter((c) => !c.id.startsWith("@")));
-const defaultOptionLabel = computed(() => t("chat.modelFollowDefault", { model: defaultModel.value?.model || t("chat.modelNotConfigured") }));
+const defaultOptionLabel = computed(() => t("chat.modelDefaultShort"));
+const switcherTitle = computed(() => {
+  const active = resolved.value || defaultModel.value;
+  if (!active?.model) return t("chat.modelSwitchAria");
+  return t("chat.modelCurrentTitle", { model: active.model }) + (active.fallback ? t("chat.modelFallbackSuffix", { fallback: active.fallback }) : "");
+});
 const groups = computed(() => {
   const groups = new Map<string, { id: string; label: string; models: ModelChoice[] }>();
   for (const model of presets.value) {
@@ -57,7 +62,7 @@ watch(() => props.sessionId, loadChoices);
 </script>
 
 <template>
-  <div v-if="choices.length || defaultModel?.configured" class="model-switcher" :title="resolved ? t('chat.modelCurrentTitle', { model: resolved.model }) + (resolved.fallback ? t('chat.modelFallbackSuffix', { fallback: resolved.fallback }) : '') : ''">
+  <div v-if="choices.length || defaultModel?.configured" class="model-switcher" :title="switcherTitle">
     <select
       class="ms-select"
       :aria-label="t('chat.modelSwitchAria')"
@@ -68,10 +73,10 @@ watch(() => props.sessionId, loadChoices);
     >
       <option value="">{{ defaultOptionLabel }}</option>
       <optgroup v-if="tiers.length" :label="t('chat.modelQuickTiers')">
-        <option v-for="tier in tiers" :key="tier.id" :value="tier.id">{{ tier.label }} · {{ tier.model }}</option>
+        <option v-for="tier in tiers" :key="tier.id" :value="tier.id">{{ tier.label }}</option>
       </optgroup>
       <optgroup v-for="group in groups" :key="group.id" :label="group.label">
-        <option v-for="item in group.models" :key="item.id" :value="item.id">{{ group.label }} / {{ item.label }}{{ item.label !== item.model ? ' · ' + item.model : '' }}</option>
+        <option v-for="item in group.models" :key="item.id" :value="item.id">{{ item.label }}</option>
       </optgroup>
     </select>
     <span v-if="error" class="error">{{ error }}</span>
@@ -84,10 +89,9 @@ watch(() => props.sessionId, loadChoices);
   flex-direction: column;
   align-items: stretch;
   gap: 4px;
-  min-width: 96px;
-  max-width: 300px;
+  min-width: 78px;
+  max-width: 176px;
   flex: 0 1 auto;
-  max-width: 280px;
 }
 .ms-select {
   height: 30px;
@@ -99,7 +103,7 @@ watch(() => props.sessionId, loadChoices);
   background-color: transparent;
   color: var(--muted, #645d53);
   width: auto;
-  max-width: 280px;
+  max-width: 176px;
   min-width: 0;
   text-overflow: ellipsis;
   cursor: pointer;

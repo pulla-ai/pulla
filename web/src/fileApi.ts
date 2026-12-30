@@ -8,7 +8,7 @@ export type FileEntry = {
 export type FileContext = {
   mode: 'local' | 'docker'; root: string; home: string; session_path: string | null; session_title: string | null; max_upload: number;
   shortcuts: { name: string; path: string }[];
-  sessions: { id: string; title: string; path: string; updated_at: string; builder_id?: string }[];
+  sessions: { id: string; title: string; path: string; updated_at: string; builder_id?: string; work_id?: string; work_status?: string; work_subject?: string }[];
 };
 export type FileListing = { path: string; parent: string; files: FileEntry[]; total: number; next_offset: number | null; truncated: boolean; readonly: boolean };
 export type Preview = import("./workApi").SheetWindow & Omit<FileEntry, 'kind'> & { kind: string; text?: string; binary?: boolean; rows?: string[][]; sheets?: string[]; sheet?: string; truncated?: boolean; next_offset?: number | null; editable?: boolean };

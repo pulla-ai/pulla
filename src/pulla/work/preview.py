@@ -3,6 +3,14 @@
 from pulla.work import line
 
 
+_BUILTIN_SYSTEM_NAMES = {
+    "starters.finance.post_month_close": "本地关账系统",
+    "starters.finance.read_period_snapshot": "本地关账系统",
+    "starters.contract.issue_procurement_approval": "采购审批台",
+    "starters.contract.read_vendor_profile": "采购审批台",
+}
+
+
 def _source(pack, slot, handler_name=None):
     handler = None
     if handler_name:
@@ -14,8 +22,15 @@ def _source(pack, slot, handler_name=None):
     reference = spec.get("connector_tool") or (cap.connector_tool if cap else "") or slot.connector_tool
     eff_handler = handler_name or slot.handler
     namespace, separator, _ = eff_handler.partition(".")
+    explicit_name = str(getattr(handler, "system_name", "") or "").strip()
+    mapped = explicit_name or _BUILTIN_SYSTEM_NAMES.get(eff_handler, "")
     # Generated handler names (e.g. connector.step) describe local bindings, not systems.
-    builtin = namespace if separator and not spec and namespace != "connector" else ""
+    if mapped:
+        builtin = mapped
+    elif namespace == "starters":
+        builtin = "内置业务系统"
+    else:
+        builtin = namespace if separator and not spec and namespace != "connector" else ""
     return reference, spec.get("credential_slot") or (cap.credential_slot if cap else "") or slot.credential_slot, builtin
 
 

@@ -51,9 +51,9 @@ CONNECTOR_NOTICE = "尚未配置对话模型，暂不能使用助手协助接入
 TEMPLATE_USER_LANGUAGE = """
 
 ## 对管理员说话的用语
-管理员不是开发者。回复里不要出现 kind、槽位、slot、delivery、capture、action、封印、处理器、handler、终点 id 这类内部词，改用业务说法：
+管理员不是开发者。回复里不要出现 kind、槽位、slot、delivery、capture、action、封印、处理器、handler、终点 id、`routes.full.label` 这类内部词或字段路径，改用业务说法：
 - kind 说成「模板标识」；槽位说成「要交齐的项」；
-- delivery 说成「由人提交」；capture / action 说成「由工单自动读取 / 自动执行的系统操作」；
+- delivery 说成「由人提交」；capture / action 说成「由成果流自动读取 / 自动执行的系统操作」；
 - 处理器说成「系统对接」；路线说成「结局」。
 工具参数里仍按原字段名填写。回复简短，一次只问一件事。
 始终用管理员使用的语言（通常是中文）直接回答。不要叙述你接下来要做什么或要调用哪个工具（例如「我先看看已有材料」「I'll start by checking……」），需要读材料或草稿就直接调用工具，最后只给出业务上的回复。"""
@@ -948,7 +948,7 @@ def _work_tools(
             "keep_open": {"type": "boolean", "description": "采纳后继续办理本步骤"},
             "confirm_modified_receipt": {"type": "boolean", "description": "收到修改提醒后，确认交付修改版"},
             "modification_note": {"type": "string", "description": "修改或补充原始回执的原因"},
-            "data": {"type": "object", "properties": {"summary": {"type": "string", "description": "可选的一句简短摘要"}}, "additionalProperties": False, "description": "仅可填写一句 summary；交付正文、明细和结构化数据必须写入文件"},
+            "data": {"type": "object", "properties": {"summary": {"type": "string", "description": "写给业务同事一眼看懂的 1 句业务结论（建议 ≤ 60–80 字），只写业务结论、关键业务号/金额与明确缺口；严禁堆入 UUID、rcpt_*、SHA-256、has_duplicate、goal_met 或内部工具名"}}, "additionalProperties": False, "description": "仅可填写一句业务结论 summary；交付正文、明细和结构化数据必须写入文件"},
             "files": {
                 "type": "array",
                 "items": {
@@ -1004,7 +1004,7 @@ def _work_tools(
         "CompleteWorkStep": {
             "receipt_ids": {"type": "array", "items": {"type": "string"}, "description": "核实有效后，一次采纳这些本步原始回执"},
             "step": {"type": "string", "description": "已完成一次或多次外部能力调用的当前步骤 ID"},
-            "summary": {"type": "string", "description": "可选：本步骤多次执行结果的简短汇总说明"},
+            "summary": {"type": "string", "description": "写给业务同事一眼看懂的 1 句业务结论（建议 ≤ 60–80 字），只写业务结论、关键业务回执号/金额与明确缺口；严禁堆入 UUID、rcpt_*、SHA-256、has_duplicate、goal_met 或内部工具名"},
         },
         "ConfirmWorkEvidence": {"stage": {"type": "string"}, "revision": {"type": "integer"}},
         "RedoWorkStep": {"step": {"type": "string"}, "reason": {"type": "string"}},

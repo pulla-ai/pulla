@@ -283,10 +283,78 @@ def newer_read(doc, step, receipt):
     return None
 
 
+_BUSINESS_REF_KEYS = (
+    "receipt_no",
+    "close_id",
+    "close_no",
+    "approval_id",
+    "approval_no",
+    "external_ref",
+    "external_id",
+    "voucher_no",
+    "posting_id",
+    "po_no",
+    "order_no",
+    "application_no",
+    "doc_no",
+    "bill_no",
+    "ticket_no",
+    "case_no",
+    "ref_no",
+    "reference",
+    "supplier_code",
+    "vendor_code",
+    "key",
+)
+_GENERIC_REF_VALUES = frozenset({"ok", "true", "false", "closed", "approved", "success", "done", "none", "null", "0", "200", "201", "202"})
+
+
+def _extract_external_ref(raw_body) -> str:
+    """Best-effort display-only business reference extraction from raw receipt payload.
+
+    Strictly for human-readable labeling in UI; never used for business success/failure decisions.
+    """
+    if not isinstance(raw_body, dict):
+        return ""
+
+    def _pick(obj: dict) -> str:
+        for key in _BUSINESS_REF_KEYS:
+            val = obj.get(key)
+            if isinstance(val, (str, int)) and not isinstance(val, bool):
+                text = str(val).strip()
+                if text and len(text) <= 64 and text.lower() not in _GENERIC_REF_VALUES:
+                    return text
+        for key in ("code", "no", "number"):
+            val = obj.get(key)
+            if isinstance(val, str):
+                text = val.strip()
+                if (
+                    text
+                    and 3 <= len(text) <= 48
+                    and text.lower() not in _GENERIC_REF_VALUES
+                    and any(ch.isalpha() for ch in text)
+                    and any(ch.isdigit() for ch in text)
+                ):
+                    return text
+        return ""
+
+    found = _pick(raw_body)
+    if found:
+        return found
+    for nested_key in ("data", "record", "result", "ticket", "received", "voucher", "order"):
+        nested = raw_body.get(nested_key)
+        if isinstance(nested, dict):
+            found = _pick(nested)
+            if found:
+                return found
+    return ""
+
+
 def receipt_view(doc, step, receipt, *, adopted=False):
     stale = line.stale_receipt(doc, step, receipt)
     newer = newer_read(doc, step, receipt)
-    return {**receipt, "adopted": adopted, "stale_upstream": stale,
+    business_ref = _extract_external_ref(receipt.get("raw_body"))
+    return {**receipt, "adopted": adopted, "stale_upstream": stale, "business_ref": business_ref,
             **({"newer_receipt_id": newer["receipt_id"], "newer_at": newer["recorded_at"],
                 "body_changed": newer["sha256"] != receipt["sha256"]} if newer else {}),
             **({"baseline_revision": doc["step_baseline_revision"][step]} if stale else {})}
@@ -632,15 +700,25 @@ def view(doc, pack: BusinessPack):
                 last_cascade["previous_files"] = [f["filename"] for f in prior.get("files", []) if f.get("filename")]
     ended = not pending and current is None
     receipts = [_enrich_unresolved_receipt(u) for u in (doc.get("unresolved_receipts") or []) if isinstance(u, dict)]
-    from pulla.work.ledger import result_summary
+    from pulla.work.ledger import result_summary_with_step
     outcome = summarize(rows, closed, receipts, ended=ended)
+    summary_text, summary_step = result_summary_with_step(rows)
     # Only the selected originals support the operator's conclusion.
     sources = [{"step": row["id"], **{key: r[key] for key in (
         "receipt_id", "handler", "connector_tool", "capability_title", "request_id", "recorded_at",
-        "recorded_revision", "sha256", "protocol_error", "http_status", "newer_receipt_id", "stale_upstream"
+        "recorded_revision", "sha256", "protocol_error", "http_status", "newer_receipt_id", "stale_upstream",
+        "business_ref",
     ) if key in r}} for row in rows for r in row["receipts"] if r["adopted"]]
     if ended and (endpoint := actual_endpoint(rows, closed, receipts, doc["history"])):
         outcome["endpoint"] = endpoint
+    raw_last_title = str(latest.get("capability_title") or "").strip()
+    last_step_label = labels.get(latest.get("step"), "")
+    if not raw_last_title or raw_last_title.startswith("starters.") or (
+        "." in raw_last_title and raw_last_title == latest.get("handler")
+    ):
+        last_external_label = last_step_label or raw_last_title
+    else:
+        last_external_label = raw_last_title
     return {
         k: doc[k] for k in ("order_id", "intent", "revision", "goal", "kind", "scope")
     } | {
@@ -659,7 +737,8 @@ def view(doc, pack: BusinessPack):
         "frozen": frozen,
         "last_cascade": last_cascade,
         "unresolved_receipts": receipts,
-        "result_summary": result_summary(rows),
+        "result_summary": summary_text,
+        "result_summary_step": summary_step,
         "result_sources": sources,
         "external_receipt_count": len(received),
         "external_unadopted_count": len(received - {h["completed"] for h in writes}),
@@ -668,7 +747,7 @@ def view(doc, pack: BusinessPack):
         "external_attempt_count": len(requests),
         "external_requests": requests,
         "last_external_write_at": latest.get("at"),
-        "last_external_write": latest.get("capability_title") or labels.get(latest.get("step"), ""),
+        "last_external_write": last_external_label,
         "external_attempted": bool(received or writes or pending or receipts or any(
             h.get("dispatched") or h.get("failed") or h.get("absent") for h in doc["history"])),
         "history_count": len(doc["history"]),

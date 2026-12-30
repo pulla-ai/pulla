@@ -4,7 +4,7 @@ import TemplateAccess from "../TemplateAccess.vue";
 import MiniLampStrip from "../work/MiniLampStrip.vue";
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useRouter } from "vue-router";
-import { api, formatShortTime, formatTime, type TemplateSummary } from "../../api";
+import { api, formatShortTime, formatTimeWithZone, type TemplateSummary } from "../../api";
 import { t } from "../../i18n";
 import { designSession } from "../../workApi";
 import NavIcon from "../NavIcon.vue";
@@ -295,7 +295,13 @@ onUnmounted(() => {
       </p>
     </div>
 
-    <div v-else class="lamp-card-grid">
+    <div v-else>
+      <div class="bead-legend" aria-hidden="true">
+        <span><i class="legend-dot external" />{{ t("work.legend.external") }}</span>
+        <span><i class="legend-dot confirm" />{{ t("work.legend.confirm") }}</span>
+        <span><i class="legend-dot delivery" />{{ t("work.legend.delivery") }}</span>
+      </div>
+      <div class="lamp-card-grid">
       <article
         v-for="item in filtered"
         :key="item.id"
@@ -390,7 +396,7 @@ onUnmounted(() => {
         <MiniLampStrip :lamps="item.lamps" />
         <div class="template-structure">{{ structureSummary(item) }}</div>
         <footer class="entity-foot" @click.stop>
-          <span class="entity-foot-meta" :title="formatTime(item.updated_at)">{{ formatShortTime(item.updated_at) }}</span>
+          <span class="entity-foot-meta" :title="formatTimeWithZone(item.updated_at)">{{ formatShortTime(item.updated_at) }}</span>
           <div class="card-foot-btns">
             <button v-if="item.current_version" type="button" class="btn compact" @click="openDesign(item.id, item.current_version, true)">{{ t("studio.list.draftNext") }}</button>
             <button type="button" class="btn soft compact" @click="openDesign(item.id)">
@@ -399,6 +405,7 @@ onUnmounted(() => {
           </div>
         </footer>
       </article>
+      </div>
     </div>
   </section>
 </template>
@@ -515,6 +522,30 @@ onUnmounted(() => {
 .template-filters { flex-wrap: wrap; }
 .template-filters input { flex: 0 1 260px; }
 .template-structure { font-size: 12.5px; color: var(--muted); margin: 4px 0 8px; font-variant-numeric: tabular-nums; }
+.bead-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin: 0 0 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.bead-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.legend-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+  box-sizing: border-box;
+}
+.legend-dot.external { background: #2b2621; border: 1.5px solid #2b2621; }
+.legend-dot.confirm { background: #fff; border: 1.5px solid #b86c0e; }
+.legend-dot.delivery { background: #faf7f2; border: 1.5px solid #d5ba94; }
 .lamp-rail-shell { margin-top: auto; }
 .entity-foot { margin-top: 0; }
 .card-foot-btns { margin-left: auto; justify-content: flex-end; }

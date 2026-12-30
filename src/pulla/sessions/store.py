@@ -81,8 +81,14 @@ def add_work_inbox(db):
     db.execute("""CREATE TABLE IF NOT EXISTS work_relay (
         session_id TEXT NOT NULL, actor TEXT NOT NULL, relay_id TEXT NOT NULL,
         kind TEXT NOT NULL, order_id TEXT NOT NULL, revision INTEGER NOT NULL,
-        instruction TEXT NOT NULL, turn_id TEXT, created_at TEXT NOT NULL,
+        instruction TEXT NOT NULL, model_note TEXT NOT NULL DEFAULT '',
+        turn_id TEXT, created_at TEXT NOT NULL,
         PRIMARY KEY(session_id, actor, relay_id))""")
+
+
+def add_work_relay_model_note(db):
+    if "model_note" not in table_columns(db, "work_relay"):
+        db.execute("ALTER TABLE work_relay ADD COLUMN model_note TEXT NOT NULL DEFAULT ''")
 
 
 def add_turn_timings(db):
@@ -122,6 +128,7 @@ class SessionStore(SqliteStore):
         add_execution_settings,
         add_intended_template,
         add_work_inbox,
+        add_work_relay_model_note,
         add_turn_timings,
         add_step_guidance_seen,
         add_async_receipt_notifications,
@@ -704,26 +711,28 @@ class SessionStore(SqliteStore):
             self.notify_events(row["id"])
         return rows
 
-    def prepare_relay(self, actor, sid, view, op, instruction, *, relay_id=None):
+    def prepare_relay(self, actor, sid, view, op, instruction, *, relay_id=None, model_note=""):
         if not (sid and instruction and isinstance(instruction, str) and instruction.strip()):
             return None
         oid, kind, rev = view["order_id"], view["kind"], view["revision"]
         key = relay_id or f"{oid}:{rev}:{op}"
+        note = str(model_note or "").strip()
         with self.tx() as db:
-            db.execute("""INSERT INTO work_relay(session_id,actor,relay_id,kind,order_id,revision,instruction,created_at)
-                          VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
-                       (sid, actor, key, kind, oid, rev, instruction.strip(), now()))
+            db.execute("""INSERT INTO work_relay(session_id,actor,relay_id,kind,order_id,revision,instruction,model_note,created_at)
+                          VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                       (sid, actor, key, kind, oid, rev, instruction.strip(), note, now()))
         return key
 
-    def record_delivered_relay(self, actor, sid, view, relay_id, instruction, turn_id):
+    def record_delivered_relay(self, actor, sid, view, relay_id, instruction, turn_id, *, model_note=""):
         if not (sid and relay_id and turn_id):
             return
+        note = str(model_note or "").strip()
         with self.tx() as db:
             db.execute(
-                """INSERT INTO work_relay(session_id,actor,relay_id,kind,order_id,revision,instruction,turn_id,created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                """INSERT INTO work_relay(session_id,actor,relay_id,kind,order_id,revision,instruction,model_note,turn_id,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
                 (sid, actor, relay_id, view["kind"], view["order_id"], view["revision"],
-                 str(instruction or "").strip(), turn_id, now()),
+                 str(instruction or "").strip(), note, turn_id, now()),
             )
 
     def recent_work_kinds(self, actor):
@@ -786,10 +795,10 @@ class SessionStore(SqliteStore):
                     db.execute("SELECT id FROM chat_session WHERE actor=? AND id=? FOR UPDATE",
                                (actor, session_id)).fetchone()
                 if relay.get("new_continuation"):
-                    db.execute("""INSERT INTO work_relay(session_id,actor,relay_id,kind,order_id,revision,instruction,created_at)
-                                  VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                    db.execute("""INSERT INTO work_relay(session_id,actor,relay_id,kind,order_id,revision,instruction,model_note,created_at)
+                                  VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
                                (session_id, actor, relay["relay_id"], relay["kind"], relay["order_id"],
-                                relay["revision"], user_text, stamp))
+                                relay["revision"], user_text, str(relay.get("model_note") or "").strip(), stamp))
                 if relay.get("manual_retry"):
                     db.execute("""INSERT INTO turn_timing(turn_id,session_id,at,manual_relay_retry)
                                   VALUES (?,?,?,1)""", (turn_id, session_id, stamp))
@@ -814,6 +823,7 @@ class SessionStore(SqliteStore):
                 body = {"text": user_text}
                 if relay:
                     body["work_relay_id"] = relay["relay_id"]
+                    body["source"] = "work_relay"
                 self._append_message(db, actor, session_id, "user", body, stamp)
         return {"id": turn_id, "session_id": session_id, "status": status, "created_at": stamp}
 

@@ -122,9 +122,11 @@ test("continue and related opening send the visible order selection explicitly",
   assert.equal(calls[1].continues, "order-a");
 });
 
-test("work timestamps display both local time and its UTC offset", async () => {
-  const { formatTime } = await client();
-  const display = formatTime("2026-12-25T11:29:06+00:00", "Asia/Shanghai", true);
-  assert.match(display, /19:29:06/);
-  assert.match(display, /GMT\+8/);
+test("work timestamps use unified local YYYY-MM-DD HH:mm display with timezone offset in tooltip helper", async () => {
+  const { formatTime, formatTimeWithZone } = await client();
+  assert.equal(formatTime("2026-12-25T11:29:06+00:00", "Asia/Shanghai", false), "2026-12-25 19:29");
+  assert.equal(formatTime("2026-12-25T11:29:06+00:00", "Asia/Shanghai", true), "2026-12-25 19:29:06");
+  const tooltip = formatTimeWithZone("2026-12-25T11:29:06+00:00", "Asia/Shanghai", true);
+  assert.match(tooltip, /2026-12-25 19:29:06/);
+  assert.match(tooltip, /GMT\+8/);
 });

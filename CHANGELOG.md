@@ -2,6 +2,15 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.4.3] - 2026-12-31
+
+### Highlights
+
+- **De-Debugging, Human-Readable Receipts & Relay Separation**: Added `_clip_sentence` / `result_summary_with_step` (`src/pulla/work/ledger.py`), `_extract_external_ref` (`src/pulla/work/view.py`), starter human previews (`src/pulla/packs/starters/handlers.py`), `_BUILTIN_SYSTEM_NAMES` (`src/pulla/work/preview.py`), `sanitize_display_path` and `_history_without_current` (`src/pulla/sessions/service.py`), and refreshed receipt, action comparison, version diff, and lamp track UI (`ReceiptPanel.vue`, `ActionComparison.vue`, `VersionChanges.vue`, `LampTrack.vue`, `LedgerPage.vue`, `ArtifactPreview.vue`, `EvidenceTime.vue`, `web/src/utils/evidence.ts`).
+- **Spreadsheet Table Headers & Search Highlighting**: Added `web/src/utils/sheetTable.ts` (`prepareSheetTable`, `splitHighlight`) and updated `src/pulla/tabular.py`, `src/pulla/accounts/files_api.py`, `SheetNavigation.vue`, `FileManager.vue`, and `FilePreview.vue`.
+- **Unified Resultflow Terminology & MCP App Refresh**: Updated starter/issue-triage packs, locale dictionaries (`admin`, `chat`, `core`, `settings`, `studio`, `work`), and MCP App cards (`web/mcp-apps/card.ts`, `order-card.html`, `template-card.html`, rebuilt assets under `src/pulla/mcp_server/assets/`).
+- **Tests**: Added `tests/test_2026_12_30v1.py` and expanded `web/tests/api.test.mjs`, `web/tests/i18n.test.mjs`, and `web/tests/work-components.test.mjs`.
+
 ## [0.4.2] - 2026-12-29
 
 ### Highlights

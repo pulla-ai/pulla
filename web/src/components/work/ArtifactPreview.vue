@@ -4,10 +4,11 @@ import { getToken, request } from "../../api";
 import { t } from "../../i18n";
 import NavIcon from "../NavIcon.vue";
 import { type Artifact, type ArtifactTextPage } from "../../workApi";
+import { prepareSheetTable, splitHighlight } from "../../utils/sheetTable";
 import SheetNavigation from "../SheetNavigation.vue";
 import MarkdownText from "../MarkdownText.vue";
 
-const props = defineProps<{ root: string; file: Artifact; revision?: number; initiallyOpen?: boolean }>();
+const props = defineProps<{ root: string; file: Artifact; revision?: number; initiallyOpen?: boolean; subBadge?: string }>();
 const text = ref("");
 const kind = ref("");
 const image = ref("");
@@ -31,6 +32,7 @@ const isPdf = computed(() => ext.value === "pdf" || kind.value === "pdf");
 const isHtml = computed(() => ["html", "htm"].includes(ext.value) || kind.value === "html");
 const isMarkdown = computed(() => ["md", "markdown"].includes(ext.value) || kind.value === "markdown");
 const isCsvLike = computed(() => ["csv", "tsv"].includes(ext.value) || kind.value === "csv");
+const sheetTable = computed(() => prepareSheetTable(rows.value, tablePage.value?.row_numbers, tablePage.value?.header_row));
 
 const downloadHref = computed(() => {
   const base = props.root + "/artifacts/" + props.file.sha256;
@@ -181,6 +183,7 @@ async function preview() {
     <div class="artifact-row">
       <NavIcon name="paperclip" :size="14" class="artifact-icon" />
       <button type="button" class="artifact-name resource-title" :title="file.filename" @click.stop="preview">{{ file.filename }}</button>
+      <span v-if="subBadge" class="tag">{{ subBadge }}</span>
       <span v-if="file.file_source === 'supplemental'" class="tag">{{ t("work.receipts.supplemental") }}</span>
       <span v-if="file.generated_summary" class="tag">{{ t("work.outcome.summary") }}</span>
       <button type="button" class="btn ghost compact" @click.stop="preview">
@@ -202,10 +205,26 @@ async function preview() {
         </div>
         <div class="artifact-table-wrap">
           <table class="artifact-table">
+            <thead v-if="sheetTable.headers">
+              <tr>
+                <th class="row-num-head">{{ t("work.sheet.rowNumHeader") }}</th>
+                <th v-for="(h, hIdx) in sheetTable.headers" :key="hIdx" class="col-head">
+                  <template v-for="(seg, sIdx) in splitHighlight(h, tablePage?.find)" :key="sIdx">
+                    <mark v-if="seg.hit" class="sheet-hit">{{ seg.text }}</mark>
+                    <template v-else>{{ seg.text }}</template>
+                  </template>
+                </th>
+              </tr>
+            </thead>
             <tbody>
-              <tr v-for="(r, rIdx) in rows" :key="rIdx">
-                <th>{{ tablePage?.row_numbers?.[rIdx] ?? rIdx + 1 }}</th>
-                <td v-for="(cell, cIdx) in r" :key="cIdx">{{ cell }}</td>
+              <tr v-for="(r, rIdx) in sheetTable.bodyRows" :key="rIdx">
+                <th class="row-num-cell">{{ sheetTable.bodyRowNumbers[rIdx] }}</th>
+                <td v-for="(cell, cIdx) in r" :key="cIdx">
+                  <template v-for="(seg, sIdx) in splitHighlight(cell, tablePage?.find)" :key="sIdx">
+                    <mark v-if="seg.hit" class="sheet-hit">{{ seg.text }}</mark>
+                    <template v-else>{{ seg.text }}</template>
+                  </template>
+                </td>
               </tr>
             </tbody>
           </table>
@@ -377,6 +396,28 @@ async function preview() {
   color: var(--muted);
   font-weight: 400;
   background: var(--paper, #f6f3ed);
+}
+.artifact-table thead th {
+  position: sticky;
+  top: 0;
+  color: var(--ink);
+  font-weight: 600;
+  z-index: 1;
+}
+.artifact-table .row-num-head {
+  min-width: 60px;
+  white-space: nowrap;
+  color: var(--muted);
+  font-weight: 500;
+}
+.artifact-table .row-num-cell {
+  font-variant-numeric: tabular-nums;
+}
+.sheet-hit {
+  background: #fde68a;
+  color: inherit;
+  padding: 0 2px;
+  border-radius: 2px;
 }
 .table-note {
   display: block;

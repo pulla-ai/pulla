@@ -45,32 +45,112 @@ def _adopted_http_statuses(steps):
     ))
 
 
-def result_summary(steps):
-    """Keep the submitted conclusion separate from the transport facts."""
+_OPEN_CLOSE_PAIRS = (
+    ("「", "」"),
+    ("『", "』"),
+    ("（", "）"),
+    ("(", ")"),
+    ("【", "】"),
+    ("[", "]"),
+    ("“", "”"),
+)
+_TRAILING_SEP = " \t,，、；;：:·-"
+
+
+def _clip_sentence(text: str, limit: int = 110) -> str:
+    """Clip summary gracefully at natural boundaries without leaving dangling brackets or torn tokens."""
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= limit:
+        return clean
+    head = clean[:limit]
+    # Avoid tearing an ASCII identifier/word (e.g. ReconcileWorkEffect -> ReconcileWorkEff).
+    if limit < len(clean) and clean[limit - 1].isascii() and clean[limit - 1].isalnum() and clean[limit].isascii() and (clean[limit].isalnum() or clean[limit] in "_-."):
+        trimmed = re.sub(r"[A-Za-z0-9_.-]+$", "", head)
+        if len(trimmed) >= limit // 3:
+            head = trimmed
+
+    def _balance_brackets(s: str) -> str:
+        cur = s
+        while True:
+            cut_at = None
+            for op, cl in _OPEN_CLOSE_PAIRS:
+                if cur.count(op) > cur.count(cl):
+                    idx = cur.rfind(op)
+                    if idx >= 0 and (cut_at is None or idx < cut_at):
+                        cut_at = idx
+            if cut_at is None:
+                return cur
+            if cut_at == 0:
+                return cur.lstrip("「『（(【[“")
+            cur = cur[:cut_at].rstrip(_TRAILING_SEP)
+
+    # Prefer natural sentence stops in the back two-thirds of the window.
+    min_stop = max(12, limit // 3)
+    for stop in ("。", "！", "？"):
+        pos = head.rfind(stop)
+        if pos >= min_stop:
+            cand = head[: pos + 1]
+            if all(cand.count(op) <= cand.count(cl) for op, cl in _OPEN_CLOSE_PAIRS):
+                return cand
+
+    # Otherwise prefer a clause/separator boundary in the back half of the window.
+    min_clause = max(16, limit // 2)
+    best_clause = -1
+    for sep in ("；", ";", "，", ",", "、", " · ", " "):
+        pos = head.rfind(sep)
+        if pos >= min_clause and pos > best_clause:
+            best_clause = pos
+    cut = head[:best_clause] if best_clause >= min_clause else head
+    cut = _balance_brackets(cut.rstrip(_TRAILING_SEP))
+    cut = cut.rstrip(_TRAILING_SEP)
+    if not cut:
+        cut = _balance_brackets(head).rstrip(_TRAILING_SEP) or head.rstrip(_TRAILING_SEP)
+    if cut.endswith(("。", "！", "？")):
+        return cut
+    return cut + "…"
+
+
+def result_summary_with_step(steps) -> tuple[str, str | None]:
+    """Return (summary, source_step_id) keeping conclusion separate from transport facts."""
     done = [s for s in steps if s["state"] == "done" or s.get("step_open")]
     mcp_error = any(r.get("adopted") and r.get("protocol_error") for s in done for r in s.get("receipts", ()))
-    return " · ".join(filter(None, (_conclusion(done), _adopted_http_statuses(done),
-                                   "含 MCP 工具错误回执" if mcp_error else "")))
+    conclusion, step_id = _conclusion_with_step(done)
+    summary = " · ".join(
+        filter(None, (conclusion, _adopted_http_statuses(done), "含 MCP 工具错误回执" if mcp_error else ""))
+    )
+    return summary, step_id
 
 
-def _conclusion(done):
+def result_summary(steps):
+    """Keep the submitted conclusion separate from the transport facts."""
+    return result_summary_with_step(steps)[0]
+
+
+def _conclusion_with_step(done) -> tuple[str, str | None]:
     for step in reversed(done):
         summary = step.get("summary")
         if step.get("receipt_modified"):
-            return f"「{step['label']}」回执被修改过 " + str(step.get("modification_note") or summary or "")[:150]
+            note = _clip_sentence(str(step.get("modification_note") or summary or ""), limit=90)
+            return f"「{step['label']}」回执被修改过" + (" " + note if note else ""), step.get("id")
         if step.get("is_fallback"):
-            return f"「{step['label']}」已提交自述替代说明" + (" · " + str(summary)[:150] if summary else "")
+            note = _clip_sentence(str(summary), limit=90) if summary else ""
+            return f"「{step['label']}」已提交自述替代说明" + (" · " + note if note else ""), step.get("id")
         if step.get("provenance") == "manual_verified":
-            note = (step.get("verification") or {}).get("note") or summary
-            return f"人工核实「{step['label']}」已落地" + (" · " + str(note)[:150] if note else "")
+            note_raw = (step.get("verification") or {}).get("note") or summary
+            note = _clip_sentence(str(note_raw), limit=90) if note_raw else ""
+            return f"人工核实「{step['label']}」已落地" + (" · " + note if note else ""), step.get("id")
         if summary:
-            return " ".join(str(summary).split())[:200]
+            return _clip_sentence(str(summary), limit=110), step.get("id")
     for step in reversed(done):
         if step.get("receipt_ids") or (step.get("kind") == "action" and step.get("provenance") == "system_issued"):
-            return f"已采纳「{step['label']}」回执"
+            return f"已采纳「{step['label']}」回执", step.get("id")
         if step.get("kind") == "action" and not step.get("provenance"):
-            return f"「{step['label']}」已留档，外部执行来源不明"
-    return ""
+            return f"「{step['label']}」已留档，外部执行来源不明", step.get("id")
+    return "", None
+
+
+def _conclusion(done):
+    return _conclusion_with_step(done)[0]
 
 
 def parse_search_tokens(query: str) -> tuple[list[str], list[str]]:
@@ -552,7 +632,9 @@ class Ledger:
                 s["kind"] in {"capture", "action"} and s["provenance"] == "system_issued"
                 for s in view["steps"] if s["state"] == "done"
             ),
-            "result_summary": view["result_summary"], "confirmed_by": confirmation[0] if confirmation else None,
+            "result_summary": view["result_summary"],
+            "result_summary_step": view.get("result_summary_step"),
+            "confirmed_by": confirmation[0] if confirmation else None,
             "last_source_at": max((s["recorded_at"] for s in view["result_sources"] if s.get("recorded_at")), default=None),
             **{k: view[k] for k in ("external_attempt_count", "external_adopted_count",
                                     "external_receipt_count", "external_unadopted_count")},
@@ -652,6 +734,7 @@ class Ledger:
                 "can_approve": writable,
                 "current_revision": current_rev,
                 "result_summary": view["result_summary"],
+                "result_summary_step": view.get("result_summary_step"),
                 "last_confirmed_at": last_confirmation[0] if last_confirmation else None,
                 "historical": historical,
                 "has_dialogue": has_dialogue,

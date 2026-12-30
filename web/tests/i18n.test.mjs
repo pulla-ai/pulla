@@ -133,6 +133,18 @@ test("locale dictionaries contain zero obsolete product jargon", async () => {
   assert.deepEqual(hits, [], `Obsolete jargon found in: ${hits.join(", ")}`);
 });
 
+test("locale dictionaries use unified Resultflow terminology", async () => {
+  const { zh, en } = await loadAllDictionaries();
+  const zhHits = Object.entries(zh)
+    .filter(([, v]) => /工单/.test(v))
+    .map(([k]) => `zh[${k}]`);
+  const enHits = Object.entries(en)
+    .filter(([, v]) => /\bwork[- ]orders?\b/i.test(v))
+    .map(([k]) => `en[${k}]`);
+  assert.deepEqual(zhHits, [], `Unmigrated ZH term found in: ${zhHits.join(", ")}`);
+  assert.deepEqual(enHits, [], `Unmigrated EN term found in: ${enHits.join(", ")}`);
+});
+
 test("i18n runtime switches reactively, interpolates params, and persists to localStorage", async (t) => {
   const prev = {
     localStorage: globalThis.localStorage,
@@ -158,7 +170,7 @@ test("i18n runtime switches reactively, interpolates params, and persists to loc
 
   assert.equal(i18n.locale.value, "zh");
   assert.equal(i18n.isEn.value, false);
-  assert.equal(i18n.t("nav.workOrders"), "工单");
+  assert.equal(i18n.t("nav.workOrders"), "成果流");
   assert.equal(i18n.t("notice.unread", { count: 3 }), "3 条未读");
 
   i18n.setLocale("en");
@@ -166,7 +178,7 @@ test("i18n runtime switches reactively, interpolates params, and persists to loc
   assert.equal(i18n.isEn.value, true);
   assert.equal(store.getItem("pulla_locale"), "en");
   assert.equal(globalThis.document.documentElement.lang, "en");
-  assert.equal(i18n.t("nav.workOrders"), "Work Orders");
+  assert.equal(i18n.t("nav.workOrders"), "Resultflows");
   assert.equal(i18n.t("notice.unread", { count: 3 }), "3 unread");
 
   i18n.toggleLocale();

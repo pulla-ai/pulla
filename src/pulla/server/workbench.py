@@ -323,7 +323,7 @@ class Workbench:
                 "note": "card_id 用于确认开单草稿，并非正式工单号。本人确认后才会生成 order_id。",
                 **({"continues": parent} if parent else {})}
 
-    def open(self, actor, sid, card_id, *, relay=None, skip_idle_check=False):
+    def open(self, actor, sid, card_id, *, relay=None, model_note="", skip_idle_check=False):
         self.sessions.store.require_session(actor, sid)
         if not card_id:
             raise ValueError("缺少开单卡标识")
@@ -385,7 +385,9 @@ class Workbench:
                 )
         result = self.refresh(actor, kind, oid)
         if created and not result.get("goal_met") and relay:
-            result["relay_id"] = self.sessions.store.prepare_relay(actor, sid, result, "open", relay)
+            result["relay_id"] = self.sessions.store.prepare_relay(
+                actor, sid, result, "open", relay, model_note=model_note
+            )
         return result
 
     def delete_order(self, actor, kind, oid):
@@ -838,7 +840,10 @@ def work_routes(board):
                     raise Conflict("跳过提议已过期")
             app.sessions.store.set_work_card(actor, sid, None, cancel_opening=True)
             return JSONResponse({"ok": True})
-        result = await run_in_threadpool(board.open, actor, sid, body.get("card_id"), relay=body.get("relay"))
+        result = await run_in_threadpool(
+            board.open, actor, sid, body.get("card_id"),
+            relay=body.get("relay"), model_note=body.get("model_note", ""),
+        )
         return await relay_response(actor, sid, result)
 
     async def order(request):
@@ -958,7 +963,10 @@ def work_routes(board):
             redone = await run_in_threadpool(work.redo, actor, kind, oid, step, body.get("reason"), revision=body.get("revision"))
             await run_in_threadpool(board.app.skills.store.set_order_completed, kind, oid, skill_completion(redone))
             if body.get("relay"):
-                redone["relay_id"] = app.sessions.store.prepare_relay(actor, body.get("session_id"), redone, op, body["relay"])
+                redone["relay_id"] = app.sessions.store.prepare_relay(
+                    actor, body.get("session_id"), redone, op, body["relay"],
+                    model_note=body.get("model_note", ""),
+                )
             return await relay_response(actor, body.get("session_id"), redone)
         elif op in {"close", "restore"}:
             method = {"close": work.close_step, "restore": work.restore_step}[op]
@@ -1031,13 +1039,19 @@ def work_routes(board):
         else:
             result = await run_in_threadpool(board.refresh, actor, kind, oid, session_id=body.get("session_id"))
         result.update({k: accepted[k] for k in ("receipt", "read_results", "submission_status", "submitted_receipt") if k in accepted})
+        model_notes = []
+        if body.get("model_note"):
+            model_notes.append(str(body["model_note"]).strip())
         if result.get("receipt") and body.get("relay"):
-            body["relay"] += " receipt_id=" + result["receipt"]["receipt_id"]
+            model_notes.append("receipt_id=" + result["receipt"]["receipt_id"])
         if result.get("read_results") and body.get("relay"):
             refs = [r["handler"] + " → " + r.get("receipt_id", "未取得回执") for r in result["read_results"]]
-            body["relay"] += "\n本次查询 " + "、".join(refs)
+            model_notes.append("本次查询 " + "、".join(refs))
         if not result.get("goal_met") and body.get("relay"):
-            result["relay_id"] = app.sessions.store.prepare_relay(actor, body.get("session_id"), result, op, body["relay"])
+            result["relay_id"] = app.sessions.store.prepare_relay(
+                actor, body.get("session_id"), result, op, body["relay"],
+                model_note="\n".join(n for n in model_notes if n),
+            )
         return await relay_response(actor, body.get("session_id"), result)
 
     async def focus_work(request):

@@ -110,17 +110,17 @@ def issue_triage_handlers(backend: TicketBackend | None = None) -> HandlerRegist
     registry.register_capture(
         "issue_triage.read_ticket",
         TicketCapture(backend, "snapshot"),
-        description="从原单读回标题、描述、评论、状态和负责人。由工单引擎执行。",
+        description="从原单读回标题、描述、评论、状态和负责人。由系统自动执行。",
     )
     registry.register_capture(
         "issue_triage.verify_writeback",
         TicketCapture(backend, "verified"),
-        description="写回后从原单读回，确认已经生效。由工单引擎执行。",
+        description="写回后从原单读回，确认已经生效。由系统自动执行。",
     )
     registry.register_action(
         "issue_triage.write_ticket",
         TicketWrite(backend),
-        description="把评论、字段和状态写到原单。由工单在本人确认后执行。",
+        description="把评论、字段和状态写到原单。在本人确认后由系统执行。",
     )
     registry.register_hook("issue_triage.normalize", normalize)
     return registry

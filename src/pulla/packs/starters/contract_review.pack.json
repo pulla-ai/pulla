@@ -9,7 +9,7 @@
     "合同"
   ],
   "visibility": "enterprise_archive",
-  "trigger_hint": "需要对供应商、外包、SaaS 或合作协议做商务与法务风控审查并正式立项时开单；自动调取历史合作档案，支持仅风控评估或审查后签发立项编号两条路线。",
+  "trigger_hint": "需要对供应商、外包、SaaS 或合作协议做商务与法务风控审查并正式立项时发起；自动调取历史合作档案，支持仅风控评估或审查后签发立项编号两条路线。",
   "opening_fields": [
     {
       "name": "counterparty",
@@ -80,7 +80,7 @@
     {
       "id": "issue_approval",
       "label": "立项签发",
-      "description": "核对合作方、金额与风险闭环摘要，经本人确认后签发正式采购立项编号与归档回执（后续可替换为飞书/钉钉/OA 审批连接器）。",
+      "description": "核对合作方、金额与风险闭环摘要，经本人确认后签发正式采购立项编号与归档回执。",
       "kind": "action",
       "handler": "starters.contract.issue_procurement_approval",
       "tool": "PrepareWorkAction",

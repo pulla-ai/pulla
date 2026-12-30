@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -27,7 +28,7 @@ USER_ERROR = "这一轮没能完成，模型没有给出回复。可以点「重
 
 class StaleContinuation(Conflict):
     def __init__(self):
-        super().__init__("工单或当前步骤已变化，助手未启动。请核对最新工单后再继续。")
+        super().__init__("成果流或当前步骤已变化，助手未启动。请核对最新成果流后再继续。")
 
 
 class SessionInputClosed(Conflict):
@@ -90,17 +91,39 @@ _PHASE_ACTIONS = {
     "compacting": "正在整理上下文",
 }
 
+_SESSION_HOST_PATH_RE = re.compile(
+    r"(?:(?:/private)?/(?:tmp|var|Users|home)/[^\s\"'<>]*?/sessions/[0-9a-fA-F-]{8,64}/|/pulla/sessions/[0-9a-fA-F-]{8,64}/)"
+)
+
+
+_SHARED_HOST_PATH_RE = re.compile(
+    r"(?:(?:/private)?/(?:tmp|var|Users|home)/[^\s\"'<>]*?/shared/|/pulla/files/)"
+)
+
+
+def sanitize_display_path(raw: object) -> str:
+    """Strip host/container session path prefixes so UI only shows relative filenames."""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip().replace("\\", "/")
+    if not text:
+        return ""
+    text = _SESSION_HOST_PATH_RE.sub("", text)
+    return _SHARED_HOST_PATH_RE.sub("共享资料库/", text)
+
+
 _TOOL_ACTIONS = {
     "Read": "读取文件",
     "ReadWorkspaceFile": "读取文件",
-    "ReadWorkFile": "读取工单原件",
+    "ReadWorkFile": "读取成果流原件",
     "ReadBoardMaterial": "读取导入材料",
+    "ReadSpreadsheet": "查看表格数据",
     "Write": "写入文件",
     "WriteWorkspaceFile": "写入文件",
     "Edit": "修改文件",
     "MultiEdit": "修改文件",
     "NotebookEdit": "修改文件",
-    "Bash": "运行脚本",
+    "Bash": "运行处理脚本",
     "Glob": "查找工作区文件",
     "Grep": "搜索文件内容",
     "LS": "查看目录",
@@ -111,18 +134,36 @@ _TOOL_ACTIONS = {
     "WebFetch": "读取网页资料",
     "Browser": "操作浏览器",
     "BrowserExecute": "操作浏览器",
-    "CaptureWorkSlot": "调用连接器读取数据",
-    "RefreshWorkSnapshot": "只读复查外部快照",
+    "CaptureWorkSlot": "正在读取业务数据",
+    "RefreshWorkSnapshot": "正在复查外部快照",
     "PrepareWorkAction": "生成外部变更预览",
-    "ReconcileWorkEffect": "调用连接器对账",
-    "PutWorkSlot": "归档工单原件",
-    "PutWorkArtifact": "归档工单原件",
-    "ReadWork": "查看工单状态",
-    "ReadWorkHistory": "查阅工单历史",
-    "SearchWorkLedger": "查找工单",
+    "ReconcileWorkEffect": "正在核对外部回执",
+    "PutWorkSlot": "归档成果流原件",
+    "PutWorkArtifact": "归档成果流原件",
+    "CompleteWorkStep": "完成步骤并归档",
+    "ConfirmWorkEvidence": "提交步骤确认",
+    "SkipWorkStep": "提议跳过步骤",
+    "RedoWorkStep": "重做步骤",
+    "CloseWorkStep": "调整成果流范围",
+    "RestoreWorkStep": "恢复步骤",
+    "ReadWork": "查看当前成果流",
+    "ReadWorkHistory": "查阅成果流历史",
+    "SearchWorkLedger": "查找成果流",
     "ImportArchivedFiles": "批量导入归档原件",
     "ReadArchivedWork": "查阅归档原件",
-    "OpenWork": "发起开单确认",
+    "RestoreWorkFile": "还原留档原件",
+    "OpenWork": "发起成果流确认",
+    "OpenSubOrder": "发起子成果流",
+    "SwitchWorkOrder": "切换成果流",
+    "ListWorkTemplates": "查看成果流模板",
+    "ListSkills": "查看可用技能",
+    "ReadSkill": "阅读技能说明",
+    "ListAvailableActions": "查看可用操作",
+    "ProposeWorkAction": "发起确认卡片",
+    "AskUserQuestion": "等待你的确认",
+    "RequestUserInteraction": "等待填写表单",
+    "ManageMyWorkspace": "管理个人空间",
+    "ManageEnterprise": "管理企业配置",
 }
 
 _WORK_REFRESH_TOOLS = frozenset({
@@ -148,13 +189,14 @@ def _readable_action_for_phase(phase: str) -> str:
 
 def _readable_action_for_tool(name: str, arguments: dict | None = None) -> str:
     short = str(name or "").split("__")[-1]
-    return _TOOL_ACTIONS.get(short, f"调用工具 {short}" if short else "运行工具")
+    action = _TOOL_ACTIONS.get(short, "正在处理")
+    return sanitize_display_path(action)
 
 
 def _clean_filename(raw: object) -> str:
     if not isinstance(raw, str):
         return ""
-    cleaned = raw.strip().replace("\\", "/")
+    cleaned = sanitize_display_path(raw)
     if not cleaned:
         return ""
     base = cleaned.rsplit("/", 1)[-1].strip()
@@ -611,7 +653,7 @@ class SessionService:
                 return None
             view = store.read_view(actor, link["order_id"])
         except Missing:
-            return WorkQuestionClosed("关联工单已不可用。", link["revision"], link["step"])
+            return WorkQuestionClosed("关联成果流已不可用。", link["revision"], link["step"])
         if view["revision"] <= link["revision"]:
             return None
         rows = [*view["steps"], *view.get("closed_steps", [])]
@@ -620,7 +662,7 @@ class SessionService:
         if (view.get("frozen") or {}).get("step") == link["step"]:
             result = "已尝试发送，未收到外部回执"
         text = "已处理 · " + result if result else "旧提问已失效，请核对最新步骤"
-        return WorkQuestionClosed(f"「{link['label']}」{text}（工单修订 #{view['revision']}）。",
+        return WorkQuestionClosed(f"「{link['label']}」{text}（成果流修订 #{view['revision']}）。",
                                   view["revision"], link["step"])
 
     def _build_interrupt_summary(
@@ -701,7 +743,7 @@ class SessionService:
                 self.work.save_dialogue_snapshot(kind, oid, title, lines)
         except Exception:
             LOGGER.exception("could not preserve source dialogue for session %s", session_id)
-            raise Conflict("无法完成工单来源对话留存，会话未删除，请稍后重试") from None
+            raise Conflict("无法完成成果流来源对话留存，会话未删除，请稍后重试") from None
 
     def delete(self, actor: str, session_id: str, *, if_empty=False) -> dict:
         if if_empty:
@@ -767,7 +809,7 @@ class SessionService:
 
     def bind_work(self, actor: str, session_id: str, kind: str, order_id: str) -> dict:
         if self.work is None:
-            raise ValueError("工单服务尚未接入")
+            raise ValueError("成果流服务尚未接入")
         view = self.work.read(actor, kind, order_id)
         self.store.set_work(actor, session_id, order_id, kind, require_idle=True)
         return self.get(actor, session_id) | {"work": view}
@@ -802,7 +844,7 @@ class SessionService:
         if (not isinstance(target, dict) or type(target.get("revision")) is not int
                 or not all(isinstance(target.get(k), str) and target[k] for k in ("kind", "order_id", "step", "request_id"))
                 or not re.fullmatch(r"[a-zA-Z0-9_-]{8,64}", target["request_id"])):
-            raise ValueError("缺少继续办理的工单、步骤或请求标识，请刷新后重试")
+            raise ValueError("缺少继续办理的成果流、步骤或请求标识，请刷新后重试")
         key = f"continue:{target['request_id']}:{target['step']}"
         existing = self.store.work_relay(actor, sid, key=key)
         if existing:
@@ -889,7 +931,7 @@ class SessionService:
                 return
             events = self._turn_events[turn_id]
             snapshot = dict(self._turn_progress.get(turn_id) or {})
-            snapshot["action"] = f"已核对 {processed}/{total} 张归档工单，已取得 {files} 份原件"
+            snapshot["action"] = f"已核对 {processed}/{total} 张归档成果流，已取得 {files} 份原件"
             if skipped:
                 snapshot["action"] += f"，{skipped} 张未完整导入"
             self._turn_progress[turn_id] = snapshot
@@ -953,12 +995,20 @@ class SessionService:
         return {**result, "turn_id": turn_id, **({"session": self.get(actor, session_id)} if include_session else {})}
 
     @staticmethod
-    def _async_receipt_prompt(step_label: str, request_id: str, receipt_id: str) -> str:
+    def _async_receipt_display(step_label: str) -> str:
+        return f"步骤「{step_label}」收到新的外部回执"
+
+    @staticmethod
+    def _async_receipt_model_note(step_label: str, request_id: str, receipt_id: str) -> str:
         return (
-            f"工单步骤「{step_label}」的外部请求 {request_id} 收到新回执（{receipt_id}）。"
-            "请先读取最新回执原文，结合当前工单目标判断进展并决定后续处理"
+            f"成果流步骤「{step_label}」的外部请求 {request_id} 收到新回执（{receipt_id}）。"
+            "请先读取最新回执原文，结合当前成果流目标判断进展并决定后续处理"
             "（如已满足条件可采纳结步，如仍在流转中可汇报进展并继续等待，如已拒绝请说明原因）。"
         )
+
+    @staticmethod
+    def _async_receipt_prompt(step_label: str, request_id: str, receipt_id: str) -> str:
+        return SessionService._async_receipt_model_note(step_label, request_id, receipt_id)
 
     def _async_delivery_target(self, actor: str, session_id: str, kind: str, order_id: str, step: str) -> tuple[dict | None, str]:
         if not session_id or self.work is None:
@@ -1008,6 +1058,7 @@ class SessionService:
                     entry["request_id"],
                     entry["receipt_id"],
                     entry["prompt"],
+                    model_note=entry.get("model_note", ""),
                 )
             except Exception:
                 LOGGER.warning(
@@ -1027,6 +1078,8 @@ class SessionService:
         request_id: str,
         receipt_id: str,
         prompt: str,
+        *,
+        model_note: str = "",
     ) -> dict:
         relay_id = f"async:{request_id}:{receipt_id}"
         view, reason = self._async_delivery_target(actor, session_id, kind, order_id, step)
@@ -1035,7 +1088,9 @@ class SessionService:
         existing = self.store.work_relay(actor, session_id, key=relay_id)
         if existing and existing.get("turn_id"):
             return {"notified": True, "delivered": False, "mode": "duplicate", "relay_id": relay_id, "turn_id": existing["turn_id"]}
-        self.store.prepare_relay(actor, session_id, view, "async_receipt", prompt, relay_id=relay_id)
+        self.store.prepare_relay(
+            actor, session_id, view, "async_receipt", prompt, relay_id=relay_id, model_note=model_note
+        )
         try:
             started = self.start_relay(actor, session_id, relay_id)
             return {
@@ -1054,8 +1109,18 @@ class SessionService:
             if new_running:
                 if not new_running.startswith("compact-"):
                     try:
-                        sup = self.supplement(actor, session_id, new_running, prompt)
-                        self.store.record_delivered_relay(actor, session_id, view, relay_id, prompt, new_running)
+                        sup_text = f"{prompt}\n\n{model_note}".strip() if model_note else prompt
+                        sup = self.supplement(
+                            actor,
+                            session_id,
+                            new_running,
+                            sup_text,
+                            display_text=prompt,
+                            source="work_relay",
+                        )
+                        self.store.record_delivered_relay(
+                            actor, session_id, view, relay_id, prompt, new_running, model_note=model_note
+                        )
                         return {
                             "notified": True,
                             "delivered": True,
@@ -1076,6 +1141,7 @@ class SessionService:
                     "receipt_id": receipt_id,
                     "relay_id": relay_id,
                     "prompt": prompt,
+                    "model_note": model_note,
                 }
                 if self._queue_deferred_relay(new_running, entry):
                     return {"notified": True, "delivered": True, "mode": "deferred_relay", "relay_id": relay_id}
@@ -1105,14 +1171,24 @@ class SessionService:
         existing = self.store.work_relay(actor, clean_sid, key=relay_id)
         if existing and existing.get("turn_id"):
             return {"notified": True, "delivered": False, "mode": "duplicate", "relay_id": relay_id, "turn_id": existing["turn_id"]}
-        prompt = self._async_receipt_prompt(label, request_id, receipt_id)
+        display_prompt = self._async_receipt_display(label)
+        model_note = self._async_receipt_model_note(label, request_id, receipt_id)
         with self._lock:
             running_turn_id = self._running.get(clean_sid)
         if running_turn_id:
             if not running_turn_id.startswith("compact-"):
                 try:
-                    sup = self.supplement(actor, clean_sid, running_turn_id, prompt)
-                    self.store.record_delivered_relay(actor, clean_sid, view, relay_id, prompt, running_turn_id)
+                    sup = self.supplement(
+                        actor,
+                        clean_sid,
+                        running_turn_id,
+                        model_note,
+                        display_text=display_prompt,
+                        source="work_relay",
+                    )
+                    self.store.record_delivered_relay(
+                        actor, clean_sid, view, relay_id, display_prompt, running_turn_id, model_note=model_note
+                    )
                     return {
                         "notified": True,
                         "delivered": True,
@@ -1132,11 +1208,14 @@ class SessionService:
                 "request_id": request_id,
                 "receipt_id": receipt_id,
                 "relay_id": relay_id,
-                "prompt": prompt,
+                "prompt": display_prompt,
+                "model_note": model_note,
             }
             if self._queue_deferred_relay(running_turn_id, entry):
                 return {"notified": True, "delivered": True, "mode": "deferred_relay", "relay_id": relay_id}
-        return self._deliver_async_idle(actor, clean_sid, kind, order_id, step, request_id, receipt_id, prompt)
+        return self._deliver_async_idle(
+            actor, clean_sid, kind, order_id, step, request_id, receipt_id, display_prompt, model_note=model_note
+        )
 
     def _run_worker(
         self,
@@ -1264,10 +1343,12 @@ class SessionService:
             work = None
             if not drafting and item.get("work_id") and item.get("work_kind"):
                 work = {"order_id": item["work_id"], "kind": item["work_kind"]}
+            relay_note = str((relay or {}).get("model_note") or "").strip()
+            model_text = f"{text}\n\n{relay_note}" if relay_note else text
             request = chat_request(
                 session_id=session_id,
                 actor=actor,
-                text=text,
+                text=model_text,
                 workspace=workspace,
                 skills=self.skills,
                 frozen_mcp=frozen,
@@ -1717,11 +1798,21 @@ class SessionService:
                 self._execution_scopes.pop(session_id, None)
         return {"ok": True, "session_id": session_id, "turn_id": running, "running": compacting}
 
-    def supplement(self, actor: str, session_id: str, turn_id: str, text: str) -> dict:
+    def supplement(
+        self,
+        actor: str,
+        session_id: str,
+        turn_id: str,
+        text: str,
+        *,
+        display_text: str | None = None,
+        source: str = "",
+    ) -> dict:
         """Send a mid-turn follow-up message to the running session without 500s during startup."""
         text = (text or "").strip()
         if not text:
             raise ValueError("补充内容不能为空")
+        shown = (display_text if display_text is not None else text).strip() or text
         self.store.get(actor, session_id)
         with self._lock:
             running = self._running.get(session_id)
@@ -1751,8 +1842,13 @@ class SessionService:
                     raise SessionInputClosed("本轮正在结束，请直接作为新消息发送")
                 self._pending_supplements[running].append((input_id, text))
                 state = "queued"
-        self.store.append(actor, session_id, "user", {"text": text, "supplement": True, "input_id": input_id})
-        self.store.append_event(running, "supplement_user", {"input_id": input_id, "text": text, "state": state})
+        msg_body: dict = {"text": shown, "supplement": True, "input_id": input_id}
+        event_data: dict = {"input_id": input_id, "text": shown, "state": state}
+        if source:
+            msg_body["source"] = source
+            event_data["source"] = source
+        self.store.append(actor, session_id, "user", msg_body)
+        self.store.append_event(running, "supplement_user", event_data)
         return {"ok": True, "input_id": input_id, "state": state, "session": self.get(actor, session_id)}
 
     def cancel_supplement(self, actor, session_id, turn_id, input_id):
@@ -1987,7 +2083,7 @@ class SessionService:
                 "request_id": row["request_id"],
                 "receipt_id": row["receipt_id"],
                 "title": f"外部新回执 · {step_lbl}",
-                "body": f"外部请求 {row['request_id']} 收到新回执（{row['receipt_id']}），点击查看最新进展",
+                "body": f"步骤「{step_lbl}」收到新的外部回执，点击查看最新进展",
                 "created_at": row["created_at"],
                 "read": nid in read_ids,
                 "urgent": False,

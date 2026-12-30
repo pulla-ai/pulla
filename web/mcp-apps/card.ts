@@ -96,8 +96,8 @@ function lazyRawDetails(parent: Element, title: string, raw: unknown) {
         "p",
         d,
         L(
-          `原始内容较长，已截断展示前 ${excerpt.shownChars} 字符；完整原件可在工单原件区查看或下载。`,
-          `Content truncated to the first ${excerpt.shownChars} characters; inspect or download the full original in the work order.`,
+          `原始内容较长，已截断展示前 ${excerpt.shownChars} 字符；完整原件可在成果流原件区查看或下载。`,
+          `Content truncated to the first ${excerpt.shownChars} characters; inspect or download the full original in the resultflow.`,
         ),
       );
       note.className = "sp-meta";
@@ -527,11 +527,11 @@ function confirmCard() {
     const rows = buildActionPreviewRows(prepared, preview.parameter_sources, {
           summary: L("摘要", "Summary"),
           sourceProposal: L("本次提案填入", "Proposed"),
-          sourceProposalOverrodeScope: (old) => L("开单值 " + old + " → 本次提案", "Opening value " + old + " → Proposed"),
+          sourceProposalOverrodeScope: (old) => L("发起值 " + old + " → 本次提案", "Launch value " + old + " → Proposed"),
           sourceSlotFile: (fn) => L(`绑定自文件 ${fn}`, `Bound from file ${fn}`),
           sourceSlotFileGeneric: L("绑定自前置文件", "Bound from prior file"),
           sourceSlotData: (stepLabel) => L(`绑定自「${stepLabel}」`, `Bound from "${stepLabel}"`),
-          sourceScope: L("来自开单字段", "From opening field"),
+          sourceScope: L("来自发起字段", "From launch field"),
           sourceConst: L("模板固定值", "Template constant"),
           sourceDefault: L("参数默认值", "Default value"),
           sourceUnknown: L("来源未记录", "Source unknown"),
@@ -713,7 +713,7 @@ function receiptSelection(row: Element, step: Data) {
 function filePreview(file: Data) {
   const sec = section(file.filename);
   if (file.binary || file.content_base64 != null) {
-    el("p", sec, L("二进制原件可在工单网页下载。", "Download binary artifacts from the Pulla web UI."));
+    el("p", sec, L("二进制原件可在成果流网页下载。", "Download binary artifacts from the Pulla web UI."));
     return;
   }
   if (file.sheets?.length) {
@@ -746,7 +746,7 @@ function filePreview(file: Data) {
 function order() {
   const sep = L("、", ", ");
   if (data.items) {
-    if (!data.items.length) el("p", main, L("没有找到符合条件的工单。", "No matching work orders."));
+    if (!data.items.length) el("p", main, L("没有找到符合条件的成果流。", "No matching resultflows."));
     for (const row of data.items) {
       const item = el("article", main), title = row.subject || row.intent || row.order_id;
       if (row.can_open === false) el("h3", item, title);
@@ -765,7 +765,7 @@ function order() {
     }
     return;
   }
-  el("h1", main, data.subject || data.intent || L("工单进度", "Work Order Progress"));
+  el("h1", main, data.subject || data.intent || L("成果流进度", "Resultflow Progress"));
   if (data.result_summary) el("strong", main, data.result_summary);
   if (data.external_unadopted_count)
     el("p", main, L("回执待核对，请勿重复执行。", "Review the saved receipt. Do not resend."));
@@ -780,7 +780,7 @@ function order() {
   for (const parent of data.parent_chain || [])
     action(main, L("返回：", "Return to: ") + parent.subject, "get_order", () => ({ kind: parent.kind, order_id: parent.order_id }), false, false);
   if (data.parent_lit)
-    action(main, L("子单已归档，继续父单：", "Sub-order archived. Continue: ") + data.parent_lit.subject,
+    action(main, L("子成果流已归档，继续主成果流：", "Child resultflow archived. Continue: ") + data.parent_lit.subject,
       "get_order", () => ({ kind: data.parent_lit.kind, order_id: data.parent_lit.order_id }), false, false);
   el("p", main, data.goal_met ? L("已归档", "Archived")
     : data.frozen ? L("等待核对外部回执", "Awaiting receipt reconciliation") : data.next || L("正在办理", "In Progress"));
@@ -840,20 +840,20 @@ function order() {
     if (s.confirmation_mode === "step_authorized") el("p", row, L("按本步授权执行", "Executed under step authorization"));
     if (s.sub_order) {
       const child = s.sub_order;
-      el("p", row, L("子工单 · ", "Sub-order · ") + (child.subject || child.sub_title || child.sub_kind));
+      el("p", row, L("子成果流 · ", "Child Resultflow · ") + (child.subject || child.sub_title || child.sub_kind));
       if (child.mode) el("small", row, child.mode === "attached"
-        ? L("归档快照 r", "Archive snapshot r") + child.revision : L("自动派生", "Derived order"));
+        ? L("归档快照 r", "Archive snapshot r") + child.revision : L("自动派生", "Derived resultflow"));
       if (child.outcome) showOutcome(row, child.outcome);
       else {
         if (child.truncated) el("p", row, L("提前结束", "Closed early"));
         if (child.has_fallback) el("p", row, L("含自述替代", "Includes self-reported evidence"));
       }
-      if (child.frozen) el("p", row, L("子单等待外部回执，请先核对。", "Sub-order awaits an external receipt. Reconcile it first."));
+      if (child.frozen) el("p", row, L("子成果流等待外部回执，请先核对。", "Child resultflow awaits an external receipt. Reconcile it first."));
       if (child.order_id && child.can_access !== false)
-        action(row, L("查看子单", "View sub-order"), "get_order", () => ({ kind: child.sub_kind, order_id: child.order_id,
+        action(row, L("查看子成果流", "View child resultflow"), "get_order", () => ({ kind: child.sub_kind, order_id: child.order_id,
           ...((child.mode === "attached" || data.historical) && child.revision ? { revision: child.revision } : {}) }), false, false);
       else if (child.can_access === false)
-        el("p", row, L("无权查阅子单详情。", "Sub-order details are not accessible."));
+        el("p", row, L("无权查阅子成果流详情。", "Child resultflow details are not accessible."));
     }
     if (s.expected_files?.length)
       el(
@@ -904,12 +904,12 @@ function order() {
     }));
   }
   if (data.goal_met) {
-    const sec = section(L("承接新工单", "Continue with New Order"));
-    const intent = field(sec, L("新单意图", "New Order Intent"));
-    const kind = field(sec, L("新单模板标识", "Target Template ID"), data.kind),
-      scope = field(sec, L("开单字段", "Opening Fields"), "{}", true);
+    const sec = section(L("承接新成果流", "Continue with New Resultflow"));
+    const intent = field(sec, L("新成果流意图", "New Resultflow Intent"));
+    const kind = field(sec, L("目标模板标识", "Target Template ID"), data.kind),
+      scope = field(sec, L("发起字段", "Launch Fields"), "{}", true);
     const id = randomId();
-    orderControl(sec, L("基于此单开单", "Create Follow-up Order"), "continue", undefined, () => ({
+    orderControl(sec, L("基于此成果流发起", "Start Follow-up Resultflow"), "continue", undefined, () => ({
       target_kind: kind.value,
       intent: intent.value,
       scope: jsonInput(scope),
@@ -921,12 +921,12 @@ function showVisibility(visibility: string) {
   const who = visibility === 'private'
     ? L('私密归档：仅办理人和有权查看的总管理员', 'Private archive: only the owner and authorized super admins')
     : L('企业归档：有模板使用权的成员', 'Enterprise archive: members with template access');
-  el('p', main, who + L('可查阅原件，以及来源会话（如有）的全部用户与助手正文，包括开单前和归档后的内容。',
-    ' can read originals and all user and assistant messages in the source chat, if any, including messages before opening and after archiving.'));
+  el('p', main, who + L('可查阅原件，以及来源会话（如有）的全部用户与助手正文，包括发起前和归档后的内容。',
+    ' can read originals and all user and assistant messages in the source chat, if any, including messages before launch and after archiving.'));
 }
 function template() {
   const sep = L("、", ", ");
-  el("h1", main, data.title || data.draft?.title || L("工单模板草稿", "Work Order Template Draft"));
+  el("h1", main, data.title || data.draft?.title || L("成果流模板草稿", "Resultflow Template Draft"));
   el("p", main, L("草稿修订 ", "Draft Rev ") + data.draft_no);
   if (data.draft?.visibility) showVisibility(data.draft.visibility);
   if (data.draft_diff) {
@@ -1108,7 +1108,7 @@ function admin() {
 function render() {
   main.replaceChildren();
   if (data.templates) {
-    el("h1", main, L("工单模板", "Work order templates"));
+    el("h1", main, L("成果流模板", "Resultflow templates"));
     if (!data.templates.length) el("p", main, L("暂无可见模板。", "No templates available."));
     for (const t of data.templates)
       action(main, t.title || t.kind, "template_insights", () => ({ template_id: t.id }), false, false);

@@ -32,9 +32,19 @@ def filesystem_routes(app):
         current = app.sessions.store.get(actor, sid) if sid else None
         with app.sessions.store.tx(write=False) as db:
             sessions = [dict(row) for row in db.execute(
-                'SELECT id,title,workspace,updated_at,builder_id FROM chat_session WHERE actor=? ORDER BY updated_at DESC', (actor,))]
+                'SELECT id,title,workspace,updated_at,builder_id,work_kind,work_id FROM chat_session WHERE actor=? ORDER BY updated_at DESC', (actor,))]
+        work_svc = getattr(app.sessions, 'work', None)
+        bindings = {(s.get('work_kind'), s['work_id']) for s in sessions if s.get('work_id')}
+        briefs = work_svc.session_briefs(actor, bindings) if (work_svc is not None and bindings) else {}
         for s in sessions:
             s['path'] = container_path(app.data_dir, actor, s.pop('workspace')) or workspace_path(s['id'])
+            wk = s.pop('work_kind', None)
+            wid = s.pop('work_id', None)
+            brief = briefs.get((wk, wid)) if wid else None
+            if brief:
+                s['work_id'] = brief.get('id') or wid
+                s['work_status'] = brief.get('status') or ''
+                s['work_subject'] = brief.get('subject') or brief.get('intent') or ''
         session_path = (container_path(app.data_dir, actor, current['workspace']) or workspace_path(sid)) if current else None
         return JSONResponse({'mode': runtime_mode(getattr(app, '_environ', None)), 'root': ROOT, 'home': '/pulla/home', 'session_path': session_path,
                              'session_title': current.get('title') if current else None,

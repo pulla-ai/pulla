@@ -13,6 +13,7 @@ export interface ActionPreviewRow {
   name?: string;
   label: string;
   value: string;
+  rawValue?: string;
   unit?: string;
   content?: string;
   sourceOrigin?: string;
@@ -30,6 +31,8 @@ export interface ActionPreviewLabels {
   sourceConst: string;
   sourceDefault?: string;
   sourceUnknown?: string;
+  fieldLabels?: Record<string, string>;
+  optionLabels?: Record<string, string>;
 }
 
 export function formatSourceLabel(
@@ -96,11 +99,21 @@ export function buildActionPreviewRows(
     for (const [key, field] of fields) {
       const value = payload[key];
       const src = resolvedSources?.[key];
+      const rawText = typeof value === "string" ? value : JSON.stringify(value);
+      const fieldOptionLabels =
+        field.option_labels && typeof field.option_labels === "object"
+          ? (field.option_labels as Record<string, string>)
+          : undefined;
+      const mappedValue =
+        typeof value === "string"
+          ? (fieldOptionLabels?.[value] ?? labels.optionLabels?.[value] ?? value)
+          : rawText;
       const row: ActionPreviewRow = {
         name: key,
-        label: field.label || key,
-        value: typeof value === "string" ? value : JSON.stringify(value),
+        label: field.label || labels.fieldLabels?.[key] || key,
+        value: mappedValue,
       };
+      if (mappedValue !== rawText) row.rawValue = rawText;
       if (field.type === "file" && typeof value?.filename === "string") {
         row.value = value.filename;
         row.content = value.content;

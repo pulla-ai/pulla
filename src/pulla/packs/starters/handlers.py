@@ -109,6 +109,8 @@ class StarterLedger:
 
 
 class _FinanceSnapshotCapture:
+    system_name = "本地关账系统"
+
     def __init__(self, ledger: StarterLedger):
         self.ledger = ledger
 
@@ -134,6 +136,8 @@ class _FinanceSnapshotCapture:
 
 
 class _FinanceCloseAction:
+    system_name = "本地关账系统"
+
     def __init__(self, ledger: StarterLedger):
         self.ledger = ledger
 
@@ -152,11 +156,23 @@ class _FinanceCloseAction:
             "period": period,
             "entity": entity,
             "change": {
-                "period": period,
                 "entity": entity,
+                "period": period,
                 "period_status": "closed",
                 "summary": summary,
             },
+            "parameters": [
+                {"name": "entity", "label": "核算主体", "type": "string", "required": True},
+                {"name": "period", "label": "会计期间", "type": "string", "required": True},
+                {
+                    "name": "period_status",
+                    "label": "账期状态",
+                    "type": "string",
+                    "options": ["closed"],
+                    "option_labels": {"closed": "已关账"},
+                },
+                {"name": "summary", "label": "关账摘要", "type": "string", "required": False},
+            ],
             "target_identifier": f"{entity} {period}",
             "summary": f"正式关账：{entity} {period}" + (f"（{summary[:80]}）" if summary else ""),
         }
@@ -190,6 +206,8 @@ class _FinanceCloseAction:
 
 
 class _VendorProfileCapture:
+    system_name = "采购审批台"
+
     def __init__(self, ledger: StarterLedger):
         self.ledger = ledger
 
@@ -215,6 +233,8 @@ class _VendorProfileCapture:
 
 
 class _ProcurementApprovalAction:
+    system_name = "采购审批台"
+
     def __init__(self, ledger: StarterLedger):
         self.ledger = ledger
 
@@ -238,6 +258,18 @@ class _ProcurementApprovalAction:
                 "approval_status": "approved",
                 "summary": summary,
             },
+            "parameters": [
+                {"name": "counterparty", "label": "合作方", "type": "string", "required": True},
+                {"name": "amount", "label": "合同金额", "type": "string", "required": False},
+                {
+                    "name": "approval_status",
+                    "label": "立项状态",
+                    "type": "string",
+                    "options": ["approved"],
+                    "option_labels": {"approved": "已签发"},
+                },
+                {"name": "summary", "label": "立项摘要", "type": "string", "required": False},
+            ],
             "target_identifier": counterparty,
             "summary": f"正式立项签发：{counterparty}" + (f"（{amount}）" if amount is not None else ""),
         }
@@ -279,7 +311,7 @@ def starter_handlers(db_path: Path | str | None = None, *, registry: HandlerRegi
     reg.register_action(
         "starters.finance.post_month_close",
         _FinanceCloseAction(ledger),
-        description="经财务负责人核对确认后正式登记月结封账回执（后续可替换为金蝶/用友/ERP 关账连接器）。",
+        description="经财务负责人核对确认后正式登记月结封账回执。",
     )
     reg.register_capture(
         "starters.contract.read_vendor_profile",
@@ -289,6 +321,6 @@ def starter_handlers(db_path: Path | str | None = None, *, registry: HandlerRegi
     reg.register_action(
         "starters.contract.issue_procurement_approval",
         _ProcurementApprovalAction(ledger),
-        description="经本人核对确认后签发正式采购立项编号与用印回执（后续可替换为飞书/钉钉/OA 审批连接器）。",
+        description="经本人核对确认后签发正式采购立项编号与用印回执。",
     )
     return reg

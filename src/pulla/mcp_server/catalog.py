@@ -154,7 +154,7 @@ TOOLS = {
                     "revision": desc(I, "当前核对的工单修订号；修改已交原件必填。"),
                     "compact": desc(B, "长单默认只返回本次收件、进度与当前待办；false 展开全部步骤。"),
                     "files": desc({"type": "array", "items": FILE}, "交付文件列表（每项 content_text 与 content_base64 二选一）。"),
-                    "summary": desc(S, "可选：一句简短摘要；正文与明细必须写在文件里。"),
+                    "summary": desc(S, "可选：写给业务同事一眼看懂的 1 句业务结论（建议 ≤ 60–80 字），严禁堆入 UUID/rcpt_*/SHA-256/调试字段；正文与明细必须写在文件里。"),
                     "proposal": desc(O, "调用本步读取能力时传入参数，无参数传 {}。"),
                     "reads": READS_FIELD,
                     "handler": desc(S, "本步的读取能力名。"),

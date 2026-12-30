@@ -21,8 +21,42 @@ const HISTORY_ACTION_KEYS: Record<string, MessageKey> = {
   deleted: "evidence.action.deleted",
 };
 
+const ARCHIVED_COMPLETED_ACTIONS = new Set([
+  "slot_changed",
+  "user_confirmed",
+  "executed",
+  "pending_resolved",
+]);
+
+const ARCHIVED_WITH_STAGE_ACTIONS = new Set([
+  ...ARCHIVED_COMPLETED_ACTIONS,
+  "skipped",
+  "step_closed",
+]);
+
+export function historyIncludesStage(event: Record<string, unknown>): boolean {
+  const action = String(event.action || "");
+  const stageId = String(event.stage || "");
+  return event.goal_met === true && Boolean(stageId) && ARCHIVED_WITH_STAGE_ACTIONS.has(action);
+}
+
 export function historyActionLabel(event: Record<string, unknown>, stepLabels: Record<string, string> = {}): string {
   const action = String(event.action || "");
+  const stageId = String(event.stage || "");
+  const stepLabel = stageId ? (stepLabels[stageId] || stageId) : "";
+  if (event.goal_met === true && stepLabel) {
+    if (ARCHIVED_COMPLETED_ACTIONS.has(action)) {
+      return t("work.track.historyCompletedArchived", { label: stepLabel });
+    }
+    if (action === "skipped") {
+      const base = t("work.track.historySkippedArchived", { label: stepLabel });
+      return event.reason ? `${base} · ${String(event.reason)}` : base;
+    }
+    if (action === "step_closed") {
+      const base = t("work.track.historyClosedArchived", { label: stepLabel });
+      return event.reason ? `${base} · ${String(event.reason)}` : base;
+    }
+  }
   const key = HISTORY_ACTION_KEYS[action];
   const base = key ? t(key) : action;
   const parts = [base];

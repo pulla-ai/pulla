@@ -132,10 +132,10 @@ watch(count, async () => {
   background: transparent;
 }
 .mini-node {
-  width: 72px;
+  width: 84px;
 }
 .mini-label {
-  max-width: 70px;
+  max-width: 82px;
 }
 .mini-bead {
   width: 24px;
@@ -143,7 +143,7 @@ watch(count, async () => {
   font-size: 11px;
 }
 .mini-wire {
-  width: 16px;
+  width: 14px;
   margin-top: 11px;
 }
 .mini-rail.fit-compact {
@@ -153,7 +153,7 @@ watch(count, async () => {
 }
 .mini-rail.fit-compact .mini-node {
   width: auto;
-  flex: 0 1 72px;
+  flex: 0 1 86px;
   min-width: 0;
 }
 .mini-rail.fit-compact .mini-label {

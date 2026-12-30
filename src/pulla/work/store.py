@@ -249,6 +249,12 @@ class Store(RecordStore):
             selected = set(doc["slots"].get(step, {}).get("receipt_ids", ()))
             for receipt in receipts:
                 receipt["adopted"] = receipt["receipt_id"] in selected
+        if (
+            not doc.get("pending")
+            and line.current(doc) is None
+            and kind in {"step_completed", "executed", "slot_changed", "user_confirmed", "step_closed", "skipped", "pending_resolved"}
+        ):
+            detail = {**detail, "goal_met": True}
         super().save(db, doc, kind, detail)
         index_order(db, doc, self.pack_for(doc), now())
         self._sync_async_dispatches(db, doc)

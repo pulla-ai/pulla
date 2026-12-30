@@ -4,7 +4,7 @@ import type { ParentChainNode, SubOrderStepState, OrderOutcome } from "./types/w
 import type { StepActionParams } from "./utils/manualProposal";
 export type { ParentChainNode, SubOrderStepState } from "./types/work";
 export type { BoundPreviewItem, StepActionParams } from "./utils/manualProposal";
-import { t, type MessageKey } from "./i18n";
+import { locale, t, type MessageKey } from "./i18n";
 import {
   buildActionPreviewRows,
   type ActionPreviewRow,
@@ -220,6 +220,7 @@ export interface OriginalReceipt extends EvidenceTimeFields {
   dispatched_revision?: number;
   related_request_id?: string;
   receipt_id: string;
+  business_ref?: string;
   request_id: string;
   kind: "action" | "capture";
   handler: string;
@@ -303,6 +304,7 @@ export interface Order {
   parent_chain?: ParentChainNode[];
   popped_from_sub_order?: { subject: string; parent_subject: string; step_label: string };
   result_summary?: string;
+  result_summary_step?: string | null;
   last_source_at?: string;
   external_attempt_count?: number;
   external_adopted_count?: number;
@@ -405,6 +407,7 @@ export interface LedgerRow {
   intent: string;
   subject?: string;
   result_summary?: string;
+  result_summary_step?: string | null;
   last_source_at?: string;
   external_receipt_count?: number;
   external_attempt_count?: number;
@@ -457,6 +460,7 @@ export interface SheetWindow {
   offset?: number;
   column?: number;
   find?: string;
+  header_row?: string[] | null;
   row_numbers?: number[];
   next_offset?: number | null;
   next_column?: number | null;
@@ -527,10 +531,71 @@ export async function designSession(
   return "/admin/templates/" + s.template_id + "/studio/" + s.session_id;
 }
 
+const FALLBACK_FIELD_LABELS_ZH: Record<string, string> = {
+  entity: "核算主体",
+  period: "会计期间",
+  period_status: "账期状态",
+  summary: "摘要说明",
+  status: "状态",
+  comment: "说明",
+  amount: "金额",
+  counterparty: "合作方",
+  approval_status: "审批状态",
+  currency: "币种",
+  note: "备注",
+  reason: "原因",
+  subject: "主题",
+  title: "标题",
+  description: "描述",
+  date: "日期",
+};
+
+const FALLBACK_FIELD_LABELS_EN: Record<string, string> = {
+  entity: "Entity",
+  period: "Period",
+  period_status: "Period Status",
+  summary: "Summary",
+  status: "Status",
+  comment: "Comment",
+  amount: "Amount",
+  counterparty: "Counterparty",
+  approval_status: "Approval Status",
+  currency: "Currency",
+  note: "Note",
+  reason: "Reason",
+  subject: "Subject",
+  title: "Title",
+  description: "Description",
+  date: "Date",
+};
+
+const FALLBACK_OPTION_LABELS_ZH: Record<string, string> = {
+  closed: "已关账",
+  open: "未关账",
+  approved: "已签发",
+  rejected: "已驳回",
+  pending: "待处理",
+  draft: "草稿",
+  completed: "已完成",
+  cancelled: "已取消",
+};
+
+const FALLBACK_OPTION_LABELS_EN: Record<string, string> = {
+  closed: "Closed",
+  open: "Open",
+  approved: "Approved",
+  rejected: "Rejected",
+  pending: "Pending",
+  draft: "Draft",
+  completed: "Completed",
+  cancelled: "Cancelled",
+};
+
 export function actionPreviewRows(
   prepared?: Record<string, any>,
   sources?: Record<string, ParameterSource>,
 ): ActionPreviewRow[] {
+  const isEn = locale.value === "en";
   return buildActionPreviewRows(prepared, sources, {
     summary: t("work.preview.summary"),
     sourceProposal: t("work.compare.sourceProposal"),
@@ -542,5 +607,7 @@ export function actionPreviewRows(
     sourceConst: t("work.compare.sourceConst"),
     sourceDefault: t("work.compare.sourceDefault"),
     sourceUnknown: t("work.compare.sourceUnknown"),
+    fieldLabels: isEn ? FALLBACK_FIELD_LABELS_EN : FALLBACK_FIELD_LABELS_ZH,
+    optionLabels: isEn ? FALLBACK_OPTION_LABELS_EN : FALLBACK_OPTION_LABELS_ZH,
   });
 }

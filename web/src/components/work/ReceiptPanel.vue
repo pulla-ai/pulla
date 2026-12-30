@@ -2,7 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { missingFiles, describeFiles } from "../../utils/fileContract";
 import type { Lamp, OriginalReceipt, ReceiptSelection } from "../../workApi";
-import { formatTime } from "../../api";
+import { formatTime, formatTimeWithZone } from "../../api";
 import { t } from "../../i18n";
 import ArtifactPreview from "./ArtifactPreview.vue";
 
@@ -26,6 +26,32 @@ function isHttpError(r: OriginalReceipt): r is OriginalReceipt & { http_status: 
 function isProtocolError(r: OriginalReceipt) {
   return isHttpError(r) || r.protocol_error;
 }
+function isHistoricalReceipt(r: OriginalReceipt) {
+  return !r.adopted && Boolean(r.stale_upstream || r.newer_receipt_id);
+}
+function humanCapTitle(r: OriginalReceipt): string {
+  const cap = (r.capability_title || "").trim();
+  if (cap && cap !== r.handler && !cap.startsWith("starters.")) return cap;
+  return props.step.label || cap || r.handler;
+}
+function receiptMainTitle(r: OriginalReceipt): string {
+  const refCode = (r.business_ref || "").trim();
+  const base = props.step.label || humanCapTitle(r);
+  if (refCode) {
+    return base && base !== refCode ? `${base} · ${refCode}` : refCode;
+  }
+  return humanCapTitle(r);
+}
+const sortedReceipts = computed(() => {
+  const list = [...(props.step.receipts || [])];
+  list.sort((a, b) => {
+    const rank = (r: OriginalReceipt) => (r.adopted ? 0 : isHistoricalReceipt(r) ? 2 : 1);
+    return rank(a) - rank(b);
+  });
+  return list;
+});
+const primaryReceipts = computed(() => sortedReceipts.value.filter(r => r.adopted || !isHistoricalReceipt(r)));
+const olderReceipts = computed(() => sortedReceipts.value.filter(r => isHistoricalReceipt(r)));
 const pending = computed(() => (props.step.receipts || []).filter(r => !r.adopted));
 const adoptedStatuses = computed(() => [...new Set((props.step.receipts || []).flatMap(r =>
   r.adopted && r.kind === "action" && isHttpError(r)
@@ -69,25 +95,39 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
       <summary>{{ t(editable ? "work.receipts.title" : "work.receipts.originals") }} · {{ step.receipts.length }}
         <span v-for="status in adoptedStatuses" :key="status" class="http-warning"> · HTTP {{ status }}</span>
       </summary>
-      <div v-for="r in step.receipts" :key="r.receipt_id" class="entry">
+      <div
+        v-for="r in (primaryReceipts.length ? primaryReceipts : olderReceipts)"
+        :key="r.receipt_id"
+        class="entry"
+        :class="{ 'entry-adopted': r.adopted, 'entry-selectable': editable && !r.adopted }"
+      >
         <label>
           <input v-if="editable && !r.adopted" v-model="checked"
             type="checkbox" :value="r.receipt_id" :disabled="busy" />
-          <strong class="receipt-title" :title="r.capability_title || r.handler">{{ r.capability_title || r.handler }}</strong>
-          <span v-if="r.connector_tool">{{ r.connector_tool }}</span>
-          <span v-if="r.http_status != null" :class="{ 'http-warning': isHttpError(r) }">HTTP {{ r.http_status }}</span>
+          <strong class="receipt-title" :title="receiptMainTitle(r)">{{ receiptMainTitle(r) }}</strong>
+          <span v-if="isHttpError(r)" class="http-warning">HTTP {{ r.http_status }}</span>
           <span v-if="r.protocol_error" class="http-warning">{{ t("work.receipts.mcpError") }}</span>
-          <span v-if="r.adopted" class="accepted">{{ t("work.receipts.accepted") }}</span>
-          <span v-if="r.provenance === 'manual_verified'">{{ t("work.track.provenanceManual") }}</span>
+          <span v-if="r.adopted" class="status-pill accepted">{{ t("work.receipts.accepted") }}</span>
+          <span v-else-if="isHistoricalReceipt(r)" class="status-pill old">{{ t("work.receipts.statusHistorical") }}</span>
+          <span v-else class="status-pill pending">{{ t("work.receipts.statusPending") }}</span>
+          <span v-if="r.provenance === 'manual_verified'" class="muted">{{ t("work.track.provenanceManual") }}</span>
         </label>
         <div v-if="r.newer_receipt_id" class="historical">
           {{ t(r.body_changed ? "work.receipts.newValue" : "work.receipts.newRead", { id: r.newer_receipt_id }) }}
         </div>
         <div v-if="r.stale_upstream" class="historical">{{ t("work.receipts.stale", { revision: r.baseline_revision ?? '' }) }}</div>
         <details :open="isProtocolError(r)">
-          <summary>{{ r.recorded_at && formatTime(r.recorded_at, undefined, true) }} · {{ r.receipt_id }}</summary>
-          <div v-if="r.request_id">request_id · {{ r.request_id }}</div>
-          <div v-if="r.related_request_id">related_request_id · {{ r.related_request_id }}</div>
+          <summary :title="r.recorded_at ? formatTimeWithZone(r.recorded_at) : undefined">
+            <template v-if="r.recorded_at">{{ formatTime(r.recorded_at, undefined, true) }} · </template>{{ t("work.receipts.techDetails") }}
+          </summary>
+          <div class="tech-meta">
+            <div>receipt_id · {{ r.receipt_id }}</div>
+            <div v-if="r.handler">handler · {{ r.handler }}</div>
+            <div v-if="r.connector_tool">tool · {{ r.connector_tool }}</div>
+            <div v-if="r.http_status != null && !isHttpError(r)">HTTP {{ r.http_status }}</div>
+            <div v-if="r.request_id">request_id · {{ r.request_id }}</div>
+            <div v-if="r.related_request_id">related_request_id · {{ r.related_request_id }}</div>
+          </div>
           <strong v-if="r.truncated">{{ t("work.receipts.partial", { bytes: r.stored_bytes ?? 0 }) }}</strong>
           <small v-if="r.raw_encoding">{{ r.raw_encoding }}</small>
           <pre>{{ typeof r.raw_body === "string" ? r.raw_body || t("work.receipts.empty") : JSON.stringify(r.raw_body, null, 2) }}</pre>
@@ -96,8 +136,52 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
           </template>
         </details>
       </div>
+      <details v-if="primaryReceipts.length && olderReceipts.length" class="older-group">
+        <summary>{{ t("work.receipts.olderGroup", { count: olderReceipts.length }) }}</summary>
+        <div
+          v-for="r in olderReceipts"
+          :key="r.receipt_id"
+          class="entry entry-old"
+          :class="{ 'entry-selectable': editable && !r.adopted }"
+        >
+          <label>
+            <input v-if="editable && !r.adopted" v-model="checked"
+              type="checkbox" :value="r.receipt_id" :disabled="busy" />
+            <strong class="receipt-title" :title="receiptMainTitle(r)">{{ receiptMainTitle(r) }}</strong>
+            <span v-if="isHttpError(r)" class="http-warning">HTTP {{ r.http_status }}</span>
+            <span v-if="r.protocol_error" class="http-warning">{{ t("work.receipts.mcpError") }}</span>
+            <span class="status-pill old">{{ t("work.receipts.statusHistorical") }}</span>
+          </label>
+          <div v-if="r.newer_receipt_id" class="historical">
+            {{ t(r.body_changed ? "work.receipts.newValue" : "work.receipts.newRead", { id: r.newer_receipt_id }) }}
+          </div>
+          <div v-if="r.stale_upstream" class="historical">{{ t("work.receipts.stale", { revision: r.baseline_revision ?? '' }) }}</div>
+          <details :open="isProtocolError(r)">
+            <summary :title="r.recorded_at ? formatTimeWithZone(r.recorded_at) : undefined">
+              <template v-if="r.recorded_at">{{ formatTime(r.recorded_at, undefined, true) }} · </template>{{ t("work.receipts.techDetails") }}
+            </summary>
+            <div class="tech-meta">
+              <div>receipt_id · {{ r.receipt_id }}</div>
+              <div v-if="r.handler">handler · {{ r.handler }}</div>
+              <div v-if="r.connector_tool">tool · {{ r.connector_tool }}</div>
+              <div v-if="r.http_status != null && !isHttpError(r)">HTTP {{ r.http_status }}</div>
+              <div v-if="r.request_id">request_id · {{ r.request_id }}</div>
+              <div v-if="r.related_request_id">related_request_id · {{ r.related_request_id }}</div>
+            </div>
+            <strong v-if="r.truncated">{{ t("work.receipts.partial", { bytes: r.stored_bytes ?? 0 }) }}</strong>
+            <small v-if="r.raw_encoding">{{ r.raw_encoding }}</small>
+            <pre>{{ typeof r.raw_body === "string" ? r.raw_body || t("work.receipts.empty") : JSON.stringify(r.raw_body, null, 2) }}</pre>
+            <template v-if="root">
+              <ArtifactPreview v-for="f in r.files" :key="f.sha256 + f.filename" :root="root" :file="f" :revision="revision" />
+            </template>
+          </details>
+        </div>
+      </details>
       <template v-if="editable && (pending.length || step.step_open)">
-        <small v-if="(attachments || rehearsal) && missing.length" class="need">{{ t("work.track.needFiles", {
+        <small v-if="pending.length && !chosen.length && !attachments?.length" class="select-hint">
+          {{ t("work.receipts.selectToAdoptHint") }}
+        </small>
+        <small v-else-if="(chosen.length || attachments?.length || rehearsal) && missing.length" class="need">{{ t("work.track.needFiles", {
           files: describeFiles(missing, t("work.filesOr"), t("work.listSep"), t("work.anyFileLabel")),
         }) }}</small>
         <slot />
@@ -116,15 +200,27 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
 </template>
 
 <style scoped>
-.http-warning { color: var(--danger, #b42318); font-weight: 700; }
+.http-warning { color: var(--danger, #b42318); font-weight: 700; flex-shrink: 0; }
 .receipts { width: 100%; min-width: 0; text-align: left; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .receipts > details { background: var(--surface-soft, #faf7f2); border: 1px solid #ece5d8; border-radius: 8px; padding: 8px 12px; }
 summary { cursor: pointer; font-weight: 600; }
 .entry { border-block-start: 1px solid var(--line, #dfd8ca); margin-top: 8px; padding-block: 8px 3px; }
+.entry-adopted { background: rgba(32, 116, 72, 0.04); border-radius: 6px; padding: 8px 8px 4px; border-block-start: 1px solid rgba(32, 116, 72, 0.2); }
+.entry-old { opacity: 0.82; }
 .entry label { display: flex; gap: 6px; align-items: center; flex-wrap: nowrap; min-width: 0; }
-.entry .receipt-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.entry-selectable label { cursor: pointer; }
+.entry .receipt-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; flex: 1 1 auto; }
+.status-pill { flex-shrink: 0; font-size: 11px; line-height: 1.3; padding: 1px 6px; border-radius: 4px; font-weight: 500; white-space: nowrap; }
+.status-pill.accepted { color: var(--ok, #207448); background: rgba(32, 116, 72, 0.1); }
+.status-pill.pending { color: #8a4b12; background: rgba(182, 124, 52, 0.14); }
+.status-pill.old { color: var(--muted, #645d53); background: rgba(120, 113, 108, 0.12); }
+.older-group { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line, #dfd8ca); }
+.older-group > summary { font-size: 11.5px; color: var(--muted); font-weight: 500; }
+.tech-meta { margin: 4px 0 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); }
 .historical { background: #c7881512; border-inline-start: 3px solid #c78815; padding: 6px 9px; margin: 6px 0; }
-.historical label, .need { display: block; margin-block: 6px; }
+.historical label, .need, .select-hint { display: block; margin-block: 6px; }
+.select-hint { color: #8a4b12; font-weight: 500; }
+.need { color: #82430e; }
 .historical input:not([type=checkbox]) { width: 100%; }
 .entry input, .historical input[type=checkbox] { width: auto; accent-color: currentColor; }
 .entry summary { color: var(--muted); font-weight: normal; }

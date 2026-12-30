@@ -11,7 +11,7 @@ import StepVerificationCard from "./StepVerificationCard.vue";
 import { delivered } from "../../utils/orderOutcome";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
-import { api, formatShortTime, formatTime, getActor, request } from "../../api";
+import { api, formatShortTime, formatTime, formatTimeWithZone, getActor, request } from "../../api";
 import {
   del,
   exportPath,
@@ -29,7 +29,7 @@ import {
   type Order,
   type WorkDialogue,
 } from "../../workApi";
-import { historyActionLabel, isBusinessHistory } from "../../utils/evidence";
+import { historyActionLabel, historyIncludesStage, isBusinessHistory } from "../../utils/evidence";
 import ConfirmButton from "../ConfirmButton.vue";
 import MarkdownText from "../MarkdownText.vue";
 import NavIcon from "../NavIcon.vue";
@@ -187,6 +187,12 @@ const statusFilterLabels = computed<Record<string, string>>(() => ({
 }));
 
 
+
+function actorLabel(by?: string): string {
+  if (!by) return t("work.system");
+  if (by === "admin") return t("work.track.actorAdmin");
+  return by;
+}
 
 function lampState(lamp: LedgerLamp): string {
   if (lamp.state === "pending") return "pending";
@@ -777,7 +783,13 @@ function closeDetail() {
         </p>
       </div>
 
-      <div v-else class="lamp-card-grid">
+      <div v-else>
+        <div class="bead-legend" aria-hidden="true">
+          <span><i class="legend-dot external" />{{ t("work.legend.external") }}</span>
+          <span><i class="legend-dot confirm" />{{ t("work.legend.confirm") }}</span>
+          <span><i class="legend-dot delivery" />{{ t("work.legend.delivery") }}</span>
+        </div>
+        <div class="lamp-card-grid">
         <article
           v-for="tpl in filteredCatalog"
           :key="tpl.kind"
@@ -818,6 +830,7 @@ function closeDetail() {
             </div>
           </footer>
         </article>
+        </div>
       </div>
       <TemplatePreview v-if="previewItem" :item="previewItem" :busy="!!launchingKind"
         @close="previewItem = null" @start="startFromTemplate(previewItem)" />
@@ -1316,11 +1329,14 @@ function closeDetail() {
           <template v-else-if="detailTab === 'history'">
             <p v-if="historyLoading" class="muted">{{ t("ledger.loadingHistory") }}</p>
             <p v-else-if="!detailHistory.length" class="muted">{{ t("ledger.noHistory") }}</p>
-            <article v-for="h in detailHistory.filter(isBusinessHistory)" :key="h.revision + ':' + h.at" class="business-history-row">
-              <time class="muted">{{ formatTime(h.at) }}</time>
-              <span class="history-description">{{ h.by || h.to || t("work.system") }} · {{ historyActionLabel(h, detailStepLabels) }}<template v-if="h.stage"> · {{ detailStepLabels[h.stage] || h.stage }}</template></span>
-              <button type="button" class="btn ghost compact" @click="jumpToRevision(h.revision)">{{ t("work.track.viewRevision", { rev: h.revision }) }}</button>
-            </article>
+            <template v-else>
+              <p class="muted history-folded-note">{{ t("work.track.historyInternalFolded") }}</p>
+              <article v-for="h in detailHistory.filter(isBusinessHistory)" :key="h.revision + ':' + h.at" class="business-history-row">
+                <time class="muted" :title="formatTimeWithZone(h.at)">{{ formatTime(h.at) }}</time>
+                <span class="history-description">{{ actorLabel(h.by || h.to) }} · {{ historyActionLabel(h, detailStepLabels) }}<template v-if="h.stage && !historyIncludesStage(h)"> · {{ detailStepLabels[h.stage] || h.stage }}</template></span>
+                <button type="button" class="btn ghost compact" @click="jumpToRevision(h.revision)">{{ t("work.track.viewRevision", { rev: h.revision }) }}</button>
+              </article>
+            </template>
           </template>
 
           <!-- Tab 3: Sanitized Source Dialogue -->
@@ -1362,6 +1378,31 @@ function closeDetail() {
 
 <style scoped>
 .stage-source { display:flex; flex-wrap:wrap; gap:6px 14px; margin:0; font-size:12px; }
+.bead-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin: 0 0 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.bead-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.legend-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+  box-sizing: border-box;
+}
+.legend-dot.external { background: #2b2621; border: 1.5px solid #2b2621; }
+.legend-dot.confirm { background: #fff; border: 1.5px solid #b86c0e; }
+.legend-dot.delivery { background: #faf7f2; border: 1.5px solid #d5ba94; }
+.history-folded-note { margin: 0 0 8px; font-size: 12px; }
 .handoff { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--line); font-size: 13px; }
 .handoff p { flex-basis: 100%; margin: 0; }
 .handoff input { width: min(100%, 240px); }

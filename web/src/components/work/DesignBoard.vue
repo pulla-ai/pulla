@@ -60,6 +60,9 @@ const lamps = computed<Config[]>(() =>
     .filter(Boolean),
 );
 const lamp = computed(() => draft.value.slots.find((s: Config) => s.id === selected.value));
+const routeLabelMap = computed<Record<string, string>>(() =>
+  Object.fromEntries((draft.value.routes || []).map((r: Config) => [String(r.id || ""), String(r.label || "")])),
+);
 const priorSlots = computed<Config[]>(() => {
   if (!lamp.value) return [];
   const id = lamp.value.id;
@@ -914,7 +917,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
       </div>
     </header>
 
-    <VersionChanges v-if="detail.draft_diff && !trial && !dirty" :diff="detail.draft_diff" :version="detail.current_version" />
+    <VersionChanges v-if="detail.draft_diff && !trial && !dirty" :diff="detail.draft_diff" :version="detail.current_version" :route-labels="routeLabelMap" />
     <p v-if="detail.pending_publication" class="notice" role="status">{{ t("studio.board.pendingPubNotice", { next: detail.current_version + 1, current: detail.current_version }) }}</p>
     <div v-if="saveToast" class="draft-toast" role="status">{{ t("studio.board.savedToast") }}</div>
     <div
@@ -1380,7 +1383,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
             </div>
 
             <p>{{ detail.access_mode === "scoped" ? t("studio.board.accessScoped", { groups: detail.access_groups, users: detail.access_members }) : t("studio.board.accessAll") }}</p>
-            <VersionChanges v-if="detail.draft_diff" open :diff="detail.draft_diff" :version="detail.current_version" />
+            <VersionChanges v-if="detail.draft_diff" open :diff="detail.draft_diff" :version="detail.current_version" :route-labels="routeLabelMap" />
             <ul v-if="!detail.ready || !audit?.ok" class="issue-list">
               <li
                 v-for="(issue, idx) in [...(detail.issues || []), ...(audit?.issues || [])].filter(

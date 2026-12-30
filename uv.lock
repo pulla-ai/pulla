@@ -568,7 +568,7 @@ wheels = [
 
 [[package]]
 name = "pulla"
-version = "0.4.2"
+version = "0.4.3"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -585,7 +585,7 @@ dev = [
     { name = "uvicorn" },
 ]
 harness = [
-    { name = "bubblewrap-bin", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "bubblewrap-bin", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
     { name = "certifi", marker = "sys_platform != 'win32'" },
     { name = "claude-agent-sdk" },
 ]
@@ -605,7 +605,7 @@ server = [
 
 [package.metadata]
 requires-dist = [
-    { name = "bubblewrap-bin", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'harness') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'harness')", specifier = "==0.11.0" },
+    { name = "bubblewrap-bin", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'harness'", specifier = "==0.11.0" },
     { name = "certifi", marker = "sys_platform != 'win32' and extra == 'harness'" },
     { name = "claude-agent-sdk", marker = "extra == 'harness'", specifier = "==0.2.189" },
     { name = "cryptography", marker = "extra == 'dev'", specifier = ">=43" },

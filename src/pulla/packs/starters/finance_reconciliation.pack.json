@@ -9,7 +9,7 @@
     "对账"
   ],
   "visibility": "enterprise_archive",
-  "trigger_hint": "需要核对银行流水、业务明细、往来或发票台账并沉淀月结底稿与关账回执时开单；自动读取上期结转基线，支持仅对账简报或正式关账过账两条路线，修改上游底稿自动重置下游重算。",
+  "trigger_hint": "需要核对银行流水、业务明细、往来或发票台账并沉淀月结底稿与关账回执时发起；自动读取上期结转基线，支持仅对账简报或正式关账过账两条路线，修改上游底稿自动重置下游重算。",
   "opening_fields": [
     {
       "name": "period",
@@ -81,7 +81,7 @@
     {
       "id": "post_close",
       "label": "关账过账",
-      "description": "核对关账前后的账期与主体变更摘要，经财务负责人确认后正式写入月结封账回执（后续可替换为 ERP 关账连接器）。",
+      "description": "核对关账前后的账期与主体变更摘要，经财务负责人确认后正式写入月结封账回执。",
       "kind": "action",
       "handler": "starters.finance.post_month_close",
       "tool": "PrepareWorkAction",

@@ -33,8 +33,13 @@ def workbook_page(source, options):
         query = str(options.get("find") or "")
         needle = query.casefold()
         rows, numbers = [], []
+        header_row = None
         next_offset = next_column = None
         for number, values in enumerate(sheet.iter_rows(values_only=True), 1):
+            if number == 1:
+                header_row = ["" if v is None else str(v) for v in values[col:end]]
+                if len(values) > end:
+                    next_column = end
             if number <= start or (needle and not any(needle in str(v).casefold() for v in values if v is not None)):
                 continue
             if len(rows) == count:
@@ -44,10 +49,13 @@ def workbook_page(source, options):
                 next_column = end
             rows.append(["" if v is None else str(v) for v in values[col:end]])
             numbers.append(number)
-        width = max(map(len, rows), default=0)
+        width = max([len(header_row) if header_row is not None else 0, *map(len, rows)], default=0)
         for row in rows:
             row.extend([""] * (width - len(row)))
+        if header_row is not None:
+            header_row.extend([""] * (width - len(header_row)))
         return dict(kind="table", binary=False, text="", sheets=names, sheet=sheet.title,
+                    header_row=header_row,
                     rows=rows, row_numbers=numbers, column=col, offset=start, find=query,
                     next_offset=next_offset, next_column=next_column, formula_cached_values=True,
                     truncated=bool(start or col or next_offset or next_column or needle))

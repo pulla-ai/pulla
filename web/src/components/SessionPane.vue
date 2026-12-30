@@ -13,8 +13,8 @@ import {
   isInteractiveQuestionCard,
   resolveComposerSendMode,
 } from "../utils/interactiveSend";
-import { api, getActor, modelApi, request, type AskQuestion, type ChatSessionDetail, type ChatTurn, type InteractionField, type PendingExternalState, type TurnInterruptSummary, type TurnProgress, type WorkLinkItem, type WorkSummary, type WorkspaceFile, summarizeArgs, toolTitle, type ToolStep } from "../api";
-import { designSession, domainText, post, type CatalogueItem } from "../workApi";
+import { api, cleanDisplayPath, getActor, modelApi, request, type AskQuestion, type ChatSessionDetail, type ChatTurn, type InteractionField, type PendingExternalState, type TurnInterruptSummary, type TurnProgress, type WorkLinkItem, type WorkSummary, type WorkspaceFile, summarizeArgs, toolTitle, type ToolStep } from "../api";
+import { designSession, domainText, orderPath, post, type CatalogueItem } from "../workApi";
 import OpeningCard from "./work/OpeningCard.vue";
 import CredentialSlotCard from "./work/CredentialSlotCard.vue";
 import MarkdownText from "./MarkdownText.vue";
@@ -42,7 +42,7 @@ import { zh, type MessageKey } from "../i18n/zh";
 const router = useRouter();
 const enteringStudio = ref(false);
 
-const props = defineProps<{ sessionId: string; studio?: boolean; connectorStudio?: boolean; openingInPanel?: boolean; switchingWork?: boolean;
+const props = defineProps<{ sessionId: string; studio?: boolean; connectorStudio?: boolean; openingInPanel?: boolean; workPanelOpen?: boolean; switchingWork?: boolean;
   openingLaunchKey?: string; openingKind?: string; openingTemplate?: Pick<CatalogueItem, "kind" | "title" | "opening_fields">;
   createOpeningSession?: () => Promise<string>; saveOpeningEdits?: () => Promise<void> }>();
 const emit = defineEmits<{
@@ -617,7 +617,7 @@ async function cancelSupplement(id: string) {
     await syncWork();
   } catch (err) { error.value = err instanceof Error ? err.message : t("chat.cancelSupplementFailed"); }
 }
-const queuedSupplements = ref<{ input_id: string; text: string; state: string }[]>([]);
+const queuedSupplements = ref<{ input_id: string; text: string; state: string; source?: string }[]>([]);
 const liveTurnUserMessages = ref<{ id: string; text: string }[]>([]);
 const activeInteractiveCard = computed(() => findActiveInteractiveCard(permissions.value));
 
@@ -648,50 +648,130 @@ async function stopBgTask(taskId: string) {
 }
 
 function toolLabel(name: string) {
-  const short = String(name || "").split("__").pop() || "";
-  const labels: Record<string, string> = {
-    Bash: t("chat.toolBash"),
-    Read: t("chat.toolRead"),
-    Write: t("chat.toolWrite"),
-    Edit: t("chat.toolEdit"),
-    Glob: t("chat.toolGlob"),
-    Grep: t("chat.toolGrep"),
-    Agent: t("chat.toolAgent"),
-    Task: t("chat.toolTask"),
-    CheckoutPersonalSkill: t("chat.toolCheckoutPersonalSkill"),
-    SavePersonalSkill: t("chat.toolSavePersonalSkill"),
-    RequestFileAccess: t("chat.toolRequestFileAccess"),
-    InspectGrantedFiles: t("chat.toolInspectGrantedFiles"),
-    CopyGrantedFile: t("chat.toolCopyGrantedFile"),
-    RequestUserInteraction: t("chat.toolRequestUserInteraction"),
-    ReadLampBoard: t("chat.toolReadLampBoard"),
-    ReadBoardMaterial: t("chat.toolReadBoardMaterial"),
-    UpsertLamp: t("chat.toolUpsertLamp"),
-    ReorderLamps: t("chat.toolReorderLamps"),
-    RemoveLamp: t("chat.toolRemoveLamp"),
-    UpdateBoardMeta: t("chat.toolUpdateBoardMeta"),
-    ForgeSealedHandler: t("chat.toolForgeSealedHandler"),
-    TestSealedHandler: t("chat.toolTestSealedHandler"),
-    RunTemplateContractCheck: t("chat.toolRunTemplateContractCheck"),
-    DraftStarterSkill: t("chat.toolDraftStarterSkill"),
-    ListSealedLibrary: t("chat.toolListSealedLibrary"),
-    SaveToSealedLibrary: t("chat.toolSaveToSealedLibrary"),
-    AdoptSealedLibraryTool: t("chat.toolAdoptSealedLibraryTool"),
-    CheckCredentialSlot: t("chat.toolCheckCredentialSlot"),
-    RequestCredentialSlot: t("chat.toolRequestCredentialSlot"),
-    ListEnterpriseConnectors: t("chat.toolListEnterpriseConnectors"),
-    ListConnectorDirectory: t("chat.toolListConnectorDirectory"),
-    ListEnterpriseMcpCatalog: t("chat.toolListEnterpriseMcpCatalog"),
-    UpsertEnterpriseConnector: t("chat.toolUpsertEnterpriseConnector"),
-    RegisterConnectorMcpSource: t("chat.toolRegisterConnectorMcpSource"),
-    InspectConnectorMcpSource: t("chat.toolInspectConnectorMcpSource"),
-    ProbeConnector: t("chat.toolProbeConnector"),
-    SaveConnectorCapability: t("chat.toolSaveConnectorCapability"),
-    BatchSaveConnectorCapabilities: t("chat.toolBatchSaveConnectorCapabilities"),
-    TestConnectorCapability: t("chat.toolTestConnectorCapability"),
-    BindConnectorCapability: t("chat.toolBindConnectorCapability"),
-  };
-  return labels[short] || t("chat.toolDefault");
+  return toolTitle(name);
+}
+
+const LEGACY_RELAY_RE =
+  /^(?:(?:我)?已确认(?:执行|完成|发起|开单)|(?:我)?已跳过「|(?:我)?已授权本步|(?:我)?已完成「.+」数据读取|步骤「.+」收到新的外部回执|(?:成果流)?步骤「.+」的外部请求 .+ 收到新回执|I (?:have )?confirmed (?:execution|completion|opening)|Completed reading data for |Skipped |Authorized automatic actions for )/;
+
+function isWorkRelayMessage(item: ChatTurn): boolean {
+  if (item.role !== "user") return false;
+  if (item.body?.source === "work_relay" || item.body?.work_relay_id) return true;
+  const txt = (item.body?.text || "").trim();
+  return Boolean(
+    txt &&
+      (LEGACY_RELAY_RE.test(txt) ||
+        /receipt_id=rcpt_|请阅读原始返回，判断是否采纳|的外部请求 .+ 收到新回执|请先读取最新回执原文/.test(txt)),
+  );
+}
+
+function cleanRelayDisplayText(raw: string): string {
+  let s = (raw || "").trim();
+  const legacyAsync = /^(?:成果流)?步骤「([^」]+)」的外部请求 .+ 收到新回执/.exec(s);
+  if (legacyAsync) return `步骤「${legacyAsync[1]}」收到新的外部回执`;
+  // Strip legacy model-facing instructions accidentally persisted in older turns.
+  s = s.replace(/\s*receipt_id=rcpt_[A-Za-z0-9_-]+\.?/g, "");
+  s = s.replace(/\s*请阅读原始返回，判断是否采纳。[^\n]*/g, "");
+  s = s.replace(/\s*请核对回执，按本单目标继续办理[^\n]*/g, "");
+  s = s.replace(/\s*请根据目标和已有回执继续办理[^\n]*/g, "");
+  s = s.replace(/\s*本次查询[^\n]*/g, "");
+  s = s.replace(/\s*Please read the raw response[^\n]*/gi, "");
+  s = s.replace(/\s*Review the receipt[^\n]*/gi, "");
+  s = s.replace(/\s*Continue based on the goal and receipts[^\n]*/gi, "");
+  s = s.replace(/^我(已确认|已跳过|已完成|已授权)/, "$1");
+  s = s.replace(/[。.]+\s*$/, "").trim();
+  return s || raw.trim();
+}
+
+const workStepLabelMap = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {};
+  const w = detail.value?.work as import("../workApi").Order | undefined;
+  for (const s of [...(w?.steps || []), ...(w?.closed_steps || []), ...(w?.not_reached_steps || [])]) {
+    if (s?.id && s?.label) map[s.id] = s.label;
+  }
+  return map;
+});
+
+function friendlyToolArgs(args?: Record<string, unknown> | null, includeTech = false): string {
+  if (!args) return "";
+  if (includeTech) return cleanDisplayPath(summarizeArgs(args));
+  const rawStep = typeof args.step === "string" ? args.step.trim() : "";
+  if (rawStep && !args.intent && !args.title && !args.label && !args.filename) {
+    const mapped = workStepLabelMap.value[rawStep];
+    if (mapped) return mapped;
+    if (/^[a-z][a-z0-9_.-]+$/i.test(rawStep)) return "";
+  }
+  let s = cleanDisplayPath(summarizeArgs(args));
+  if (!s) return "";
+  // Strip raw receipt/request IDs in default business mode.
+  s = s.replace(/\brcpt_[A-Za-z0-9_-]+\b/g, "").replace(/\s{2,}/g, " ").trim();
+  return s;
+}
+
+const showToolTech = ref<Record<number, boolean>>({});
+const showLiveToolTech = ref(false);
+
+const skipCard = computed(() => {
+  const card = detail.value?.work_card;
+  const order = detail.value?.work as import("../workApi").Order | undefined;
+  if (!card || card.type !== "skip" || !card.step || !order || order.goal_met || order.frozen) return null;
+  if (card.revision !== order.revision) return null;
+  if (card.order_id && card.order_id !== order.order_id) return null;
+  if (card.kind && card.kind !== order.kind) return null;
+  if (!order.steps?.some((s) => s.id === card.step && s.state === "todo" && !s.waiting_confirm)) return null;
+  return card;
+});
+
+const skipCardStepLabel = computed(() => {
+  const card = skipCard.value;
+  if (!card?.step) return "";
+  return workStepLabelMap.value[card.step] || card.labels?.[card.step] || card.step;
+});
+
+async function approveSkipCard() {
+  const card = skipCard.value;
+  const order = detail.value?.work as import("../workApi").Order | undefined;
+  if (!card?.step || !order || !props.sessionId || actionBusy.value) return;
+  actionBusy.value = true;
+  error.value = "";
+  try {
+    const label = skipCardStepLabel.value;
+    const payload: Record<string, unknown> = {
+      session_id: props.sessionId,
+      step: card.step,
+      revision: card.revision ?? order.revision,
+      reason: card.reason || "",
+    };
+    if (detail.value?.model_configured !== false) {
+      payload.relay = t("work.track.relaySkip", { label });
+    }
+    await post(`${orderPath(order.kind, order.order_id)}/steps/${encodeURIComponent(card.step)}/skip`, payload);
+    await syncWork();
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : t("work.operationFailed");
+  } finally {
+    actionBusy.value = false;
+  }
+}
+
+async function cancelSkipCard() {
+  const card = skipCard.value;
+  if (!card || !props.sessionId || actionBusy.value) return;
+  actionBusy.value = true;
+  error.value = "";
+  try {
+    await post("/api/work/open/cancel", { session_id: props.sessionId, revision: card.revision });
+    actionBusy.value = false;
+    if (detail.value?.model_configured !== false) {
+      await relayWork(t("work.track.relayContinueStep"));
+    } else {
+      await syncWork();
+    }
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : t("work.operationFailed");
+  } finally {
+    actionBusy.value = false;
+  }
 }
 
 async function pump(sessionId: string, id: string, pending: PermissionCard[] = []) {
@@ -964,9 +1044,14 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
         if ((event.type === "supplement" || event.type === "supplement_user") && data.input_id) {
           const sidInput = String(data.input_id);
           const st = String(data.state || "queued");
+          const src = typeof data.source === "string" ? data.source : undefined;
           const item = queuedSupplements.value.find(q => q.input_id === sidInput);
-          if (item && item.state !== "cancelled" && !(item.state === "delivered" && st === "queued")) item.state = st;
-          else if (!item && data.text) queuedSupplements.value.push({ input_id: sidInput, text: String(data.text), state: st });
+          if (item && item.state !== "cancelled" && !(item.state === "delivered" && st === "queued")) {
+            item.state = st;
+            if (src && !item.source) item.source = src;
+          } else if (!item && data.text) {
+            queuedSupplements.value.push({ input_id: sidInput, text: String(data.text), state: st, source: src });
+          }
         }
       }
       finalStatus = page.turn.status;
@@ -2357,6 +2442,8 @@ watch(
     contextOpen.value = false;
     sawBrowser.value = false;
     expandedTraces.value.clear();
+    showToolTech.value = {};
+    showLiveToolTech.value = false;
     highlight.value = "";
     locatedSeq.value = null;
     showJump.value = false;
@@ -2465,6 +2552,7 @@ onUnmounted(() => {
               <MakeSkillButton v-if="!connectorStudio" :session-id="sessionId" />
               <button v-if="!connectorStudio" type="button" role="menuitem" @click="fromMore(() => emit('workbench'))">{{ t("chat.workbench") }}</button>
               <button type="button" role="menuitem" :disabled="!detail?.browser?.available" :title="detail?.browser?.available ? t('chat.browserOpenTitle') : t('chat.browserUnavailableTitle')" @click="fromMore(() => emit('browser'))">{{ t("chat.viewBrowser") }}</button>
+              <button type="button" role="menuitem" :disabled="busy || compacting" @click="fromMore(compactNow)">{{ t("chat.compactContext") }}</button>
               <button type="button" role="menuitem" :disabled="busy || clearing" @click="fromMore(clearContextNow)">{{ t("chat.clearContext") }}</button>
               <button type="button" role="menuitem" :disabled="!turns.length" @click="fromMore(exportMarkdown)">{{ t("chat.exportMarkdown") }}</button>
               <button v-if="!studio" type="button" role="menuitem" @click="fromMore(startRename)">{{ t("chat.rename") }}</button>
@@ -2538,32 +2626,53 @@ onUnmounted(() => {
         :id="`msg-${item.seq}`"
         :key="item.seq"
         class="message"
-        :class="[item.role, { located: locatedSeq === item.seq, editing: editingSeq === item.seq }]"
+        :class="[isWorkRelayMessage(item) ? 'relay-event' : item.role, { located: locatedSeq === item.seq, editing: editingSeq === item.seq }]"
       >
-        <details v-if="item.role === 'assistant' && item.body.tool_trace?.length" class="tool-timeline" @toggle="toggleTrace(item.seq, $event)">
-          <summary>{{ summarizeToolTrace(item.body.tool_trace) }}</summary>
-          <ol v-if="expandedTraces.has(item.seq)">
-            <li v-for="(step, index) in item.body.tool_trace" :key="index" :class="{ failed: step.ok === false }">
-              <details>
-                <summary>
-                  <strong>{{ toolTitle(step.name) }}</strong>
-                  <span v-if="summarizeArgs(step.arguments || null)" class="muted"> · {{ summarizeArgs(step.arguments || null) }}</span>
-                  <span class="step-state"> · {{ stepState(step) }}<template v-if="step.duration_ms != null"> · {{ durationLabel(step.duration_ms) }}</template></span>
-                </summary>
-                <pre v-if="outputSummary(step)" class="step-output">{{ outputSummary(step) }}</pre>
-                <p v-else class="muted">{{ t("chat.noOutput") }}</p>
-              </details>
-            </li>
-          </ol>
-        </details>
-        <p v-if="item.role === 'system'" class="muted system-note">{{ item.body.text || t("chat.contextCompactedShort") }}</p>
-        <MarkdownText v-else-if="displayMessageText(item)" :source="displayMessageText(item)" :highlight="highlight" />
-        <WorkLinks v-if="item.role === 'assistant' && item.body.work_links?.length" :links="item.body.work_links" />
-        <div v-if="item.role !== 'system' && displayMessageText(item)" class="message-actions">
-          <button type="button" class="link-btn" @click="copyMessage(item)">{{ copiedSeq === item.seq ? t("chat.copied") : t("chat.copy") }}</button>
-          <button v-if="item.role === 'user' && !item.body.work_relay_id && !busy" type="button" class="link-btn" :title="t('chat.editMessageTitle')" @click="editMessage(item)">{{ t("chat.edit") }}</button>
-          <button v-if="item.role === 'assistant' && item.seq === lastAssistantSeq && !lastUserRelay && !busy" type="button" class="link-btn" @click="retry">{{ t("chat.regenerate") }}</button>
+        <div v-if="isWorkRelayMessage(item)" class="relay-event-bar" role="status">
+          <span class="relay-event-check" aria-hidden="true">✓</span>
+          <span>{{ cleanRelayDisplayText(displayMessageText(item)) }}</span>
         </div>
+        <template v-else>
+          <details v-if="item.role === 'assistant' && item.body.tool_trace?.length" class="tool-timeline" @toggle="toggleTrace(item.seq, $event)">
+            <summary>{{ summarizeToolTrace(item.body.tool_trace) }}</summary>
+            <template v-if="expandedTraces.has(item.seq)">
+              <div class="tool-tech-bar">
+                <button type="button" class="link-btn" @click="showToolTech[item.seq] = !showToolTech[item.seq]">
+                  {{ showToolTech[item.seq] ? t("chat.toolHideTechDetails") : t("chat.toolTechDetails") }}
+                </button>
+              </div>
+              <ol v-if="!showToolTech[item.seq]" class="tool-simple-list">
+                <li v-for="(step, index) in item.body.tool_trace" :key="index" :class="{ failed: step.ok === false }">
+                  <strong>{{ toolTitle(step.name) }}</strong>
+                  <span v-if="friendlyToolArgs(step.arguments || null, false)" class="muted"> · {{ friendlyToolArgs(step.arguments || null, false) }}</span>
+                  <span v-if="step.ok === false" class="step-state"> · {{ stepState(step) }}</span>
+                </li>
+              </ol>
+              <ol v-else>
+                <li v-for="(step, index) in item.body.tool_trace" :key="index" :class="{ failed: step.ok === false }">
+                  <details>
+                    <summary>
+                      <strong>{{ toolTitle(step.name) }}</strong>
+                      <code class="tool-raw-name">{{ String(step.name || "").split("__").pop() }}</code>
+                      <span v-if="friendlyToolArgs(step.arguments || null, true)" class="muted"> · {{ friendlyToolArgs(step.arguments || null, true) }}</span>
+                      <span class="step-state"> · {{ stepState(step) }}<template v-if="step.duration_ms != null"> · {{ durationLabel(step.duration_ms) }}</template></span>
+                    </summary>
+                    <pre v-if="outputSummary(step)" class="step-output">{{ outputSummary(step) }}</pre>
+                    <p v-else class="muted">{{ t("chat.noOutput") }}</p>
+                  </details>
+                </li>
+              </ol>
+            </template>
+          </details>
+          <p v-if="item.role === 'system'" class="muted system-note">{{ item.body.text || t("chat.contextCompactedShort") }}</p>
+          <MarkdownText v-else-if="displayMessageText(item)" :source="displayMessageText(item)" :highlight="highlight" />
+          <WorkLinks v-if="item.role === 'assistant' && item.body.work_links?.length" :links="item.body.work_links" />
+          <div v-if="item.role !== 'system' && displayMessageText(item)" class="message-actions">
+            <button type="button" class="link-btn" @click="copyMessage(item)">{{ copiedSeq === item.seq ? t("chat.copied") : t("chat.copy") }}</button>
+            <button v-if="item.role === 'user' && !item.body.work_relay_id && !busy" type="button" class="link-btn" :title="t('chat.editMessageTitle')" @click="editMessage(item)">{{ t("chat.edit") }}</button>
+            <button v-if="item.role === 'assistant' && item.seq === lastAssistantSeq && !lastUserRelay && !busy" type="button" class="link-btn" @click="retry">{{ t("chat.regenerate") }}</button>
+          </div>
+        </template>
       </div>
       <button v-if="searchEnd != null" class="btn ghost compact" type="button" @click="scrollToBottom">
         {{ t('chat.jumpToBottom') }}
@@ -2609,6 +2718,37 @@ onUnmounted(() => {
       <p v-for="(message, key) in credentialFeedback" :key="key" class="muted" role="status">{{ message }}</p>
       <CredentialSlotCard v-for="card in credentialCards" :key="card.id" :session-id="sessionId" :card="card"
         @saved="credentialDone(card, $event)" @dismiss="credentialDone(card)" />
+      <section
+        v-if="skipCard"
+        class="permission-card"
+        role="region"
+        :aria-label="t('chat.skipCardTitle', { label: skipCardStepLabel })"
+      >
+        <div class="permission-head">
+          <strong>{{ t("chat.skipCardTitle", { label: skipCardStepLabel }) }}</strong>
+        </div>
+        <p v-if="skipCard.reason" style="margin: 6px 0 10px; font-size: 13px; line-height: 1.55; white-space: pre-wrap">
+          {{ skipCard.reason }}
+        </p>
+        <div class="permission-actions">
+          <button
+            type="button"
+            class="btn primary compact"
+            :disabled="actionBusy || busy"
+            @click="approveSkipCard"
+          >
+            {{ t("chat.skipCardConfirm", { label: skipCardStepLabel }) }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost compact"
+            :disabled="actionBusy || busy"
+            @click="cancelSkipCard"
+          >
+            {{ t("chat.skipCardCancel") }}
+          </button>
+        </div>
+      </section>
       <section
         v-if="detail?.work_card?.type === 'template_design'"
         class="permission-card"
@@ -2661,11 +2801,17 @@ onUnmounted(() => {
               {{ t("chat.collapseEarlierTools") }}
             </button>
           </div>
+          <div class="tool-tech-bar">
+            <button type="button" class="link-btn" @click="showLiveToolTech = !showLiveToolTech">
+              {{ showLiveToolTech ? t("chat.toolHideTechDetails") : t("chat.toolTechDetails") }}
+            </button>
+          </div>
           <ol>
             <li v-for="step in liveToolWindow.visible" :key="step.stepNumber" :value="step.stepNumber" :class="{ failed: step.ok === false }">
               <strong>{{ step.title }}</strong>
-              <span v-if="step.argsSummary" class="muted"> · {{ step.argsSummary }}</span>
-              <span class="step-state"> · {{ stepState(step) }}<template v-if="step.duration_ms != null"> · {{ durationLabel(step.duration_ms) }}</template></span>
+              <code v-if="showLiveToolTech" class="tool-raw-name">{{ String(step.name || "").split("__").pop() }}</code>
+              <span v-if="friendlyToolArgs(step.arguments || null, showLiveToolTech)" class="muted"> · {{ friendlyToolArgs(step.arguments || null, showLiveToolTech) }}</span>
+              <span v-if="showLiveToolTech || step.running || step.ok === false" class="step-state"> · {{ stepState(step) }}<template v-if="showLiveToolTech && step.duration_ms != null"> · {{ durationLabel(step.duration_ms) }}</template></span>
             </li>
           </ol>
         </details>
@@ -2685,11 +2831,12 @@ onUnmounted(() => {
       </div>
       <div v-if="queuedSupplements.length" class="muted" style="font-size: 12px; margin: 4px 0; display: flex; flex-wrap: wrap; gap: 8px">
         <span v-for="sup in queuedSupplements" :key="sup.input_id" class="tag">
-          {{ t("chat.supplementChip", { text: sup.text.slice(0, 18) + (sup.text.length > 18 ? "…" : "") }) }}
+          <template v-if="sup.source === 'work_relay'">{{ cleanRelayDisplayText(sup.text) }}</template>
+          <template v-else>{{ t("chat.supplementChip", { text: sup.text.slice(0, 18) + (sup.text.length > 18 ? "…" : "") }) }}</template>
           {{ sup.state === "delivered" ? t("chat.supplementDelivered") : sup.state === "rejected" ? t("chat.supplementRejected") : sup.state === "cancelled" ? t("chat.supplementCancelled") : t("chat.supplementQueued") }}
-          <button v-if="sup.state === 'queued' && !text && !pendingFiles.length && !uploadedDraftPaths.length" class="link-btn" type="button"
+          <button v-if="sup.source !== 'work_relay' && sup.state === 'queued' && !text && !pendingFiles.length && !uploadedDraftPaths.length" class="link-btn" type="button"
             :disabled="stopping || supplementing" @click="applyCorrection(sup)">{{ t("chat.stopAndRedirect") }}</button>
-          <button v-if="sup.state === 'queued'" class="link-btn" @click="cancelSupplement(sup.input_id)">{{ t("chat.cancelChip") }}</button>
+          <button v-if="sup.source !== 'work_relay' && sup.state === 'queued'" class="link-btn" @click="cancelSupplement(sup.input_id)">{{ t("chat.cancelChip") }}</button>
         </span>
       </div>
       <div v-for="um in liveTurnUserMessages" :key="um.id" class="message user">
@@ -2718,7 +2865,7 @@ onUnmounted(() => {
               v-for="fn in (progressExpanded ? liveProgress.produced_files : liveProgress.produced_files.slice(0, 3))"
               :key="fn"
               class="tp-file-chip"
-            >{{ fn }}</span>
+            >{{ cleanDisplayPath(fn) }}</span>
             <span v-if="!progressExpanded && liveProgress.produced_files.length > 3" class="tp-more">
               +{{ liveProgress.produced_files.length - 3 }}
             </span>
@@ -2878,7 +3025,7 @@ onUnmounted(() => {
             <span v-if="interruptExternalBadge" class="tp-pill" :class="'ext-' + interruptExternalBadge.cls">{{ interruptExternalBadge.text }}</span>
             <template v-if="interruptSummary.produced_files?.length">
               <span class="tp-files-label">{{ t("chat.progress.producedFiles") }}:</span>
-              <span v-for="fn in interruptSummary.produced_files" :key="fn" class="tp-file-chip">{{ fn }}</span>
+              <span v-for="fn in interruptSummary.produced_files" :key="fn" class="tp-file-chip">{{ cleanDisplayPath(fn) }}</span>
             </template>
           </div>
         </div>
@@ -2897,8 +3044,8 @@ onUnmounted(() => {
     <button v-if="showJump" class="jump-bottom" type="button" @click="scrollToBottom">{{ t("chat.jumpToBottom") }}</button>
     </div>
     <div class="composer" :class="{ dragging }">
-      <button v-if="pendingWorkStep" class="btn soft" @click="emit('workbench')">{{ t("chat.pendingWorkConfirm", { label: pendingWorkStep.label }) }}</button>
-      <button v-else-if="!busy && !detail?.work?.goal_met && detail?.work?.external_unadopted_count" class="btn soft" @click="emit('workbench')">
+      <button v-if="pendingWorkStep && !workPanelOpen" class="btn soft" @click="emit('workbench')">{{ t("chat.pendingWorkConfirm", { label: pendingWorkStep.label }) }}</button>
+      <button v-else-if="!workPanelOpen && !busy && !detail?.work?.goal_met && detail?.work?.external_unadopted_count" class="btn soft" @click="emit('workbench')">
         {{ t("chat.progress.extReceived", { count: detail.work.external_unadopted_count }) }}
       </button>
       <slot name="quick-prompts" :busy="busy" />
@@ -2951,7 +3098,7 @@ onUnmounted(() => {
               <span class="btn-label">{{ t("chat.filesBtn") }}</span>
             </button>
             <button v-if="sawBrowser && detail?.browser?.available" class="composer-tool-btn" type="button" @click="emit('browser')">{{ t("browser.eyebrow") }}</button>
-            <span v-if="sessionId && detail && usage" class="context-trigger-wrap">
+            <span v-if="sessionId && detail && usage && usageKnown && usagePercent >= 70" class="context-trigger-wrap">
               <button
                 type="button"
                 class="meta-chip meta-chip-btn context-pill"
@@ -3485,4 +3632,50 @@ onUnmounted(() => {
 .suggestion-buttons { display:flex; flex-wrap:wrap; gap:8px; }
 .card-close-btn { margin-left: auto; padding: 2px 7px; font-size: 13px; line-height: 1.2; }
 .tool-window-toggle { margin: 6px 0 4px; font-size: 12px; }
+.message.relay-event {
+  align-self: stretch;
+  max-width: 100%;
+  background: transparent;
+  border: 0;
+  padding: 2px 0;
+  margin: 4px 0;
+  box-shadow: none;
+  display: flex;
+  justify-content: center;
+}
+.relay-event-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: var(--surface-soft, #f6f2ea);
+  border: 1px solid var(--line, #e6dfd3);
+  color: var(--muted, #645d53);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.relay-event-check {
+  color: var(--good, #256c42);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.tool-tech-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin: 4px 0 2px;
+  font-size: 11.5px;
+}
+.tool-simple-list {
+  margin: 4px 0 0;
+}
+.tool-raw-name {
+  margin-left: 5px;
+  font-size: 11px;
+  color: var(--muted);
+  background: rgba(120, 113, 108, 0.1);
+  padding: 0 5px;
+  border-radius: 4px;
+}
 </style>

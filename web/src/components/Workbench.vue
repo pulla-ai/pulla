@@ -457,6 +457,7 @@ onUnmounted(() => {
   <main class="shell chat-shell">
     <SessionPane
       :opening-in-panel="active === 'work'"
+      :work-panel-open="active === 'work'"
       :switching-work="resumingTarget || selecting"
       :opening-launch-key="launchKey" :opening-template="launchMeta" :opening-kind="launchKind"
       :create-opening-session="launchKind ? createOpeningSession : undefined" :save-opening-edits="saveOpeningEdits"

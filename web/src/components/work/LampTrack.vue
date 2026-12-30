@@ -6,7 +6,7 @@ import EvidenceTime from "./EvidenceTime.vue";
 import { downloadFile } from "../../api";
 import { computed, nextTick, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
-import { api, formatTime, request } from "../../api";
+import { api, formatTime, formatTimeWithZone, request } from "../../api";
 import { t } from "../../i18n";
 import {
   del,
@@ -23,7 +23,7 @@ import {
 } from "../../workApi";
 import ActionComparison from "./ActionComparison.vue";
 import ParameterInput from "../connectors/ParameterInput.vue";
-import { historyActionLabel, isBusinessHistory } from "../../utils/evidence";
+import { historyActionLabel, historyIncludesStage, isBusinessHistory } from "../../utils/evidence";
 import MarkdownText from "../MarkdownText.vue";
 import ConfirmButton from "../ConfirmButton.vue";
 import NavIcon from "../NavIcon.vue";
@@ -127,6 +127,72 @@ const dismissedCascadeRev = ref<number | null>(null);
 const lastSeenStates = ref<Record<string, string>>({});
 
 const displayOrder = computed(() => snapshot.value || props.order);
+const stageExpanded = ref(false);
+const expandedNotes = ref<Record<string, boolean>>({});
+const stageIsLong = computed(() => {
+  const s = (displayOrder.value.result_summary || "").trim();
+  return s.length > 44 || s.includes("\n");
+});
+watch(() => [displayOrder.value.order_id, displayOrder.value.result_summary], () => {
+  stageExpanded.value = false;
+});
+watch(() => displayOrder.value.order_id, () => {
+  expandedNotes.value = {};
+});
+function stepSummaryText(s: Lamp): string {
+  return String(s.summary || s.receipt_summary || "").trim();
+}
+function isDuplicateStickySummary(s: Lamp): boolean {
+  const stepTxt = stepSummaryText(s);
+  const sticky = (displayOrder.value.result_summary || "").trim();
+  if (!stepTxt || !sticky) return false;
+  if (stepTxt === sticky) return true;
+  if (displayOrder.value.result_summary_step === s.id && !sticky.endsWith("…") && stepTxt.length <= sticky.length + 2) {
+    return true;
+  }
+  return false;
+}
+function isLongStepNote(text: string): boolean {
+  return text.length > 120 || text.split("\n").length > 3;
+}
+function hasPendingActionReceipt(s: Lamp): boolean {
+  return (
+    s.kind === "action" &&
+    s.state === "todo" &&
+    !displayOrder.value.frozen &&
+    (s.receipts || []).some((r) => !r.adopted)
+  );
+}
+function stepStateLabel(s: Lamp): string {
+  if (hasPendingActionReceipt(s)) return t("work.track.state.pendingReview");
+  return stateLabels.value[lampState(s)] || "";
+}
+const showGoalAdjustBtn = computed(() => {
+  if (props.trial || isHistorical.value || displayOrder.value.frozen || displayOrder.value.can_write === false) return false;
+  const hasRecoverable = Boolean(displayOrder.value.closed_steps?.length || displayOrder.value.not_reached_steps?.length);
+  if (displayOrder.value.goal_met && !hasRecoverable) return false;
+  return displayOrder.value.steps.length > 1 || hasRecoverable;
+});
+function baseArtifactName(f: Artifact): string {
+  const raw = (f.original_filename || f.filename || "").trim();
+  return raw.replace(/-\d+(?=\.[^.]+$|$)/, "");
+}
+function artifactSubBadge(s: Lamp, f: Artifact): string | undefined {
+  const list = s.files || [];
+  if (list.length < 2) return undefined;
+  const key = baseArtifactName(f);
+  const matches = list.filter((item) => baseArtifactName(item) === key);
+  if (matches.length < 2) return undefined;
+  const pos = matches.indexOf(f);
+  if (pos === 0) return t("work.track.receiptFirst");
+  if (pos > 0) return t("work.track.receiptFollowup");
+  return undefined;
+}
+function actorLabel(by?: string): string {
+  if (!by) return t("work.system");
+  if (by === "admin") return t("work.track.actorAdmin");
+  return by;
+}
 const copied = ref("");
 const handoff = computed(() => {
   const order = displayOrder.value;
@@ -323,6 +389,19 @@ function relayTextFor(op: string, s: Lamp, body: Record<string, unknown>): strin
   return undefined;
 }
 
+function relayModelNoteFor(op: string, s: Lamp, body: Record<string, unknown>): string | undefined {
+  if (op === "submit") {
+    if (body.auto_step) return t("work.track.relayAutoStepModelNote");
+    return body.keep_open
+      ? t("work.track.relaySubmitKeepOpenModelNote")
+      : t("work.track.relaySubmitModelNote");
+  }
+  if (op === "capture") {
+    return t("work.track.relayCaptureModelNote", { label: s.label });
+  }
+  return undefined;
+}
+
 const stateLabels = computed<Record<string, string>>(() => ({
   grey: t("work.track.state.grey"),
   todo: t("work.track.state.todo"),
@@ -414,7 +493,11 @@ async function perform(
             ? "/actions/" + s.id + "/" + op
             : "/steps/" + s.id + "/" + op;
       const canRelay = props.modelConfigured !== false;
-      if (!opts?.silent && props.sid && canRelay) body.relay = relayTextFor(op, s, body);
+      if (!opts?.silent && props.sid && canRelay) {
+        body.relay = relayTextFor(op, s, body);
+        const modelNote = relayModelNoteFor(op, s, body);
+        if (modelNote) body.model_note = modelNote;
+      }
       const res = await post<Record<string, any>>(root.value + path, body);
       if (op === "capture" && res.read_results) {
         error.value = res.read_results.filter((r: { error?: string }) => r.error)
@@ -678,16 +761,21 @@ async function focusParent(kind: string, oid: string) {
     <WorkSubject v-if="!trial" class="run-subject" :key="displayOrder.order_id" compact :order="displayOrder" :editable="!isHistorical && displayOrder.can_write !== false"
       @renamed="emit('result', $event); emit('changed')" />
     <div v-if="displayOrder.result_summary || displayOrder.external_attempted" class="stage-answer">
-      <div>
-        <p v-if="displayOrder.result_summary" class="stage-text">{{ displayOrder.result_summary }}</p>
+      <div class="stage-answer-body">
+        <p v-if="displayOrder.result_summary" class="stage-text" :class="{ clamped: stageIsLong && !stageExpanded }">{{ displayOrder.result_summary }}</p>
         <strong v-if="displayOrder.external_unadopted_count">{{ t("work.stage.verify") }}</strong>
         <small v-if="displayOrder.external_attempt_count">{{ t("work.stage.counts", {
           sent: displayOrder.external_attempt_count, received: displayOrder.external_receipt_count || 0,
           used: displayOrder.external_adopted_count || 0 }) }}</small>
       </div>
-      <button v-if="displayOrder.result_summary" class="link-btn" type="button" @click="copyHandoff">
-        {{ copied || t("work.stage.copy") }}
-      </button>
+      <div v-if="displayOrder.result_summary" class="stage-answer-actions">
+        <button v-if="stageIsLong" class="link-btn" type="button" @click="stageExpanded = !stageExpanded">
+          {{ stageExpanded ? t("work.track.collapseSummary") : t("work.track.expandSummary") }}
+        </button>
+        <button class="link-btn" type="button" @click="copyHandoff">
+          {{ copied || t("work.stage.copy") }}
+        </button>
+      </div>
     </div>
     <div v-if="isHistorical" class="run-banner historical" role="status">
       <strong>{{ t("work.track.historicalTitle", { rev: displayOrder.revision }) }}</strong>
@@ -709,13 +797,16 @@ async function focusParent(kind: string, oid: string) {
       <strong>
         {{ displayOrder.frozen ? t("work.track.bannerFrozen") : displayOrder.goal_met
           ? t(delivered(displayOrder.outcome) ? "work.track.bannerDone" : "work.outcome.archived") : waitingForUser || (activeLamp && lampState(activeLamp) === "waiting")
-          ? t("work.needsDecision") : running ? t("work.working") : activeLamp?.kind === "delivery"
+          ? t("work.needsDecision") : activeLamp && hasPendingActionReceipt(activeLamp)
+          ? t("work.track.state.pendingReview") : running ? t("work.working") : activeLamp?.kind === "delivery"
           ? t("work.needsFiles") : t("work.needsInput") }}
       </strong>
       <span v-if="displayOrder.frozen">{{ displayOrder.frozen.message }}</span>
       <details v-else-if="displayOrder.goal_met && archivedFileNames.length" class="run-archive" :key="displayOrder.order_id">
-        <summary>{{ t("work.track.archivedOriginalsLabel") }}</summary>
-        {{ archivedFileNames.join(t("work.listSep")) }}
+        <summary>{{ t("work.track.archivedOriginalsLabel") }} · {{ archivedFileNames.length }}</summary>
+        <div class="archive-chips">
+          <span v-for="name in archivedFileNames" :key="name" class="archive-chip">{{ name }}</span>
+        </div>
       </details>
       <button v-else-if="!displayOrder.goal_met && activeLamp" class="jump-current" type="button"
         :title="t('work.track.jumpCurrent')" @click="jumpToCurrent">
@@ -723,7 +814,7 @@ async function focusParent(kind: string, oid: string) {
       </button>
       <span v-else-if="!displayOrder.goal_met">{{ displayOrder.next || t("work.track.defaultNext") }}</span>
       <button
-        v-if="!trial && !isHistorical && !displayOrder.frozen && displayOrder.can_write !== false && (displayOrder.steps.length > 1 || displayOrder.closed_steps?.length || displayOrder.not_reached_steps?.length)"
+        v-if="showGoalAdjustBtn"
         type="button"
         class="btn ghost compact"
         style="margin-left: auto; flex-shrink: 0"
@@ -894,7 +985,7 @@ async function focusParent(kind: string, oid: string) {
                 <div class="pod-top">
                   <button type="button" class="pod-title" :aria-pressed="selected === s.id"
                     @click.stop="selected = selected === s.id ? '' : s.id">{{ s.label }}</button>
-                  <span class="pod-state-label">{{ stateLabels[lampState(s)] }}</span>
+                  <span class="pod-state-label">{{ stepStateLabel(s) }}</span>
                 </div>
 
                 <details v-if="!trial && !s.skip_reason && s.description?.length > 90 && (!s.missing || s.missing === s.description)"
@@ -916,19 +1007,19 @@ async function focusParent(kind: string, oid: string) {
                 <p v-else-if="displayOrder.frozen?.step === s.id && displayOrder.frozen.confirmation_mode === 'full_auto' && displayOrder.frozen.by" class="pod-provenance auto">
                   <NavIcon name="zap" :size="11" />{{ t("ledger.stepBadge.autoSent", { by: displayOrder.frozen.by }) }}
                 </p>
-                <div v-if="s.receipt_modified || s.kind !== 'delivery' || (s.capabilities?.length || 0) > 1 || s.sub_order?.has_fallback || (s.needs_confirm && !['action', 'sub_order'].includes(s.kind))" class="pod-badges">
+                <div v-if="s.receipt_modified || s.sub_order?.has_fallback || (s.state !== 'done' && !displayOrder.goal_met && (s.kind !== 'delivery' || (s.capabilities?.length || 0) > 1 || (s.needs_confirm && !['action', 'sub_order'].includes(s.kind))))" class="pod-badges">
                   <span v-if="s.receipt_modified" class="badge confirm">{{ t("work.receipts.modified") }}</span>
-                  <span v-if="s.kind !== 'delivery'" class="badge seal"><NavIcon v-if="['capture', 'action'].includes(s.kind)" name="lock" :size="11" />{{ kindLabels[s.kind] }}</span>
-                  <span v-if="(s.capabilities?.length || 0) > 1" class="badge seal">{{ t("work.track.badgeCapabilities", { count: s.capabilities!.length }) }}</span>
+                  <span v-if="s.state !== 'done' && !displayOrder.goal_met && s.kind !== 'delivery'" class="badge seal"><NavIcon v-if="['capture', 'action'].includes(s.kind)" name="lock" :size="11" />{{ kindLabels[s.kind] }}</span>
+                  <span v-if="s.state !== 'done' && !displayOrder.goal_met && (s.capabilities?.length || 0) > 1" class="badge seal">{{ t("work.track.badgeCapabilities", { count: s.capabilities!.length }) }}</span>
                   <span v-if="s.sub_order?.has_fallback" class="badge soft">{{ t('work.sub.fallback') }}</span>
-                  <span v-if="s.needs_confirm && !['action', 'sub_order'].includes(s.kind)" class="badge confirm">{{ t("work.track.badgeConfirm") }}</span>
+                  <span v-if="s.state !== 'done' && !displayOrder.goal_met && s.needs_confirm && !['action', 'sub_order'].includes(s.kind)" class="badge confirm">{{ t("work.track.badgeConfirm") }}</span>
                 </div>
                 <div
-                  v-if="(s.optional || s.stoppable || s.skill || s.prompt) && (selected === s.id || (!isHistorical && ['waiting', 'pending', 'todo'].includes(lampState(s))))"
+                  v-if="s.state !== 'done' && !displayOrder.goal_met && (s.optional || s.stoppable || s.skill || s.prompt) && (selected === s.id || (!isHistorical && ['waiting', 'pending', 'todo'].includes(lampState(s))))"
                   class="pod-meta-line"
                 >
                   <span v-if="s.optional">{{ t("work.track.badgeOptional") }}</span>
-                  <span v-if="s.stoppable" class="meta-good">{{ t("work.track.badgeStoppable") }}</span>
+                  <span v-if="s.stoppable" class="meta-good" :title="t('work.track.badgeStoppableTitle')">{{ t("work.track.badgeStoppable") }}</span>
                   <span v-if="s.skill" class="meta-icon"><NavIcon name="skills" :size="11" />{{ s.skill }}</span>
                   <span v-if="s.prompt" class="meta-icon"><NavIcon name="file-text" :size="11" />{{ t("work.track.badgePrompt") }}</span>
                 </div>
@@ -974,14 +1065,20 @@ async function focusParent(kind: string, oid: string) {
                   <div v-else-if="readOnly" class="done-detail">
                     <StepVerificationCard :verification="s.verification" />
                     <p v-if="s.kind === 'delivery' && s.evidence?.provisional === true" class="provisional-text">{{ t("work.provisional") }} · {{ s.evidence.provisional_note }}</p>
-                    <div v-if="s.summary || s.receipt_summary" class="fact-md">
-                      <MarkdownText :source="String(s.summary || s.receipt_summary)" />
+                    <div v-if="stepSummaryText(s) && !isDuplicateStickySummary(s)" class="fact-md-wrap">
+                      <div class="fact-md" :class="{ 'fact-md-clamped': isLongStepNote(stepSummaryText(s)) && !expandedNotes[s.id] }">
+                        <MarkdownText :source="stepSummaryText(s)" />
+                      </div>
+                      <button v-if="isLongStepNote(stepSummaryText(s))" type="button" class="link-btn note-toggle" @click="expandedNotes[s.id] = !expandedNotes[s.id]">
+                        {{ expandedNotes[s.id] ? t("work.track.collapseFullNote") : t("work.track.expandFullNote") }}
+                      </button>
                     </div>
                     <ArtifactPreview
                       v-for="f in s.files"
                       :key="f.sha256 + f.filename"
                       :root="root"
                       :file="f"
+                      :sub-badge="artifactSubBadge(s, f)"
                       :revision="displayOrder.revision"
                       :initially-open="s.kind === 'capture' && selected === s.id"
                     />
@@ -1266,33 +1363,76 @@ async function focusParent(kind: string, oid: string) {
                     </template>
 
                     <template v-else-if="s.kind === 'action'">
-                      <p>{{ t("work.track.actionDesc") }}</p>
-                      <div class="trial-btns">
-                        <button
-                          v-if="!trial && sid && !readOnly && modelConfigured !== false"
-                          class="btn soft sm"
-                          type="button"
-                          :disabled="busy || running"
-                          @click="askAssistantContinue(s)"
-                        >
-                          {{ t("work.track.askAssistantContinue") }}
-                        </button>
-                        <button
-                          class="btn sm"
-                          type="button"
-                          @click="toggleManualPreview(s)"
-                        >
-                          {{ manualOpen[s.id] ? t("work.track.hideManualProposal") : t("work.track.manualPreview") }}
-                        </button>
-                        <button
-                          v-if="s.optional"
-                          class="btn ghost sm"
-                          :disabled="busy"
-                          @click="perform('skip', s, { reason: t('work.track.skipBySelf') })"
-                        >
-                          {{ t("work.track.skipStep") }}
-                        </button>
-                      </div>
+                      <template v-if="hasPendingActionReceipt(s)">
+                        <details class="more-actions-fold">
+                          <summary>{{ t("work.track.moreActions") }}</summary>
+                          <p class="more-actions-warn">{{ t("work.track.moreActionsWarn") }}</p>
+                          <div class="trial-btns">
+                            <button
+                              v-if="!trial && sid && !readOnly && modelConfigured !== false"
+                              class="btn soft sm"
+                              type="button"
+                              :disabled="busy || running"
+                              @click="askAssistantContinue(s)"
+                            >
+                              {{ t("work.track.askAssistantContinue") }}
+                            </button>
+                            <button
+                              class="btn sm"
+                              type="button"
+                              @click="toggleManualPreview(s)"
+                            >
+                              {{ manualOpen[s.id] ? t("work.track.hideManualProposal") : t("work.track.manualPreview") }}
+                            </button>
+                            <button
+                              v-if="!trial && !isHistorical && displayOrder.can_approve !== false && !downstreamExecutedActions(s.id).length"
+                              class="btn ghost sm"
+                              type="button"
+                              :disabled="busy || !!displayOrder.frozen || !!s.sub_order?.frozen"
+                              @click="relightOpen[s.id] = !relightOpen[s.id]; relightReason = ''"
+                            >
+                              {{ relightOpen[s.id] ? t("work.track.cancelRedo") : t("work.track.redoStep") }}
+                            </button>
+                            <button
+                              v-if="s.optional"
+                              class="btn ghost sm"
+                              :disabled="busy"
+                              @click="perform('skip', s, { reason: t('work.track.skipBySelf') })"
+                            >
+                              {{ t("work.track.skipStep") }}
+                            </button>
+                          </div>
+                        </details>
+                      </template>
+                      <template v-else>
+                        <p>{{ t("work.track.actionDesc") }}</p>
+                        <div class="trial-btns">
+                          <button
+                            v-if="!trial && sid && !readOnly && modelConfigured !== false"
+                            class="btn soft sm"
+                            type="button"
+                            :disabled="busy || running"
+                            @click="askAssistantContinue(s)"
+                          >
+                            {{ t("work.track.askAssistantContinue") }}
+                          </button>
+                          <button
+                            class="btn sm"
+                            type="button"
+                            @click="toggleManualPreview(s)"
+                          >
+                            {{ manualOpen[s.id] ? t("work.track.hideManualProposal") : t("work.track.manualPreview") }}
+                          </button>
+                          <button
+                            v-if="s.optional"
+                            class="btn ghost sm"
+                            :disabled="busy"
+                            @click="perform('skip', s, { reason: t('work.track.skipBySelf') })"
+                          >
+                            {{ t("work.track.skipStep") }}
+                          </button>
+                        </div>
+                      </template>
                       <p v-if="!trial && sid && !readOnly && modelConfigured === false" class="muted" style="margin: 6px 0 0; font-size: 12px">
                         {{ t("work.track.noModelManualHint") }}
                         <RouterLink to="/me/settings?tab=model">{{ t("work.opening.configureModelLink") }}</RouterLink>
@@ -1432,15 +1572,20 @@ async function focusParent(kind: string, oid: string) {
                   <div v-else-if="selected === s.id" class="done-detail">
                     <StepVerificationCard :verification="s.verification" />
                     <p v-if="s.kind === 'delivery' && s.evidence?.provisional === true" class="provisional-text">{{ t("work.provisional") }} · {{ s.evidence.provisional_note }}</p>
-                    <div v-if="s.summary || s.receipt_summary" class="fact-md">
-                      <MarkdownText :source="String(s.summary || s.receipt_summary)" />
+                    <div v-if="stepSummaryText(s) && !isDuplicateStickySummary(s)" class="fact-md-wrap">
+                      <div class="fact-md" :class="{ 'fact-md-clamped': isLongStepNote(stepSummaryText(s)) && !expandedNotes[s.id] }">
+                        <MarkdownText :source="stepSummaryText(s)" />
+                      </div>
+                      <button v-if="isLongStepNote(stepSummaryText(s))" type="button" class="link-btn note-toggle" @click="expandedNotes[s.id] = !expandedNotes[s.id]">
+                        {{ expandedNotes[s.id] ? t("work.track.collapseFullNote") : t("work.track.expandFullNote") }}
+                      </button>
                     </div>
-                    <ArtifactPreview v-for="f in s.files" :key="f.sha256 + f.filename" :root="root" :file="f" :initially-open="s.kind === 'capture' && selected === s.id" />
+                    <ArtifactPreview v-for="f in s.files" :key="f.sha256 + f.filename" :root="root" :file="f" :sub-badge="artifactSubBadge(s, f)" :initially-open="s.kind === 'capture' && selected === s.id" />
                   </div>
 
                   <!-- Secondary lamp actions (hidden in historical snapshot mode) -->
                   <div v-if="!trial && !isHistorical && selected === s.id" class="pod-foot-links">
-                    <template v-if="(s.state === 'done' || s.state === 'skipped' || (s.state === 'todo' && Boolean(s.receipts?.length))) && displayOrder.can_approve !== false">
+                    <template v-if="(s.state === 'done' || s.state === 'skipped' || (s.state === 'todo' && Boolean(s.receipts?.length) && !hasPendingActionReceipt(s))) && displayOrder.can_approve !== false">
                       <button
                         v-if="!downstreamExecutedActions(s.id).length"
                         class="relight"
@@ -1574,9 +1719,10 @@ async function focusParent(kind: string, oid: string) {
         </header>
         <div class="modal-body history-list">
           <p v-if="!history.length" class="muted">{{ t("work.track.noHistory") }}</p>
+          <p v-else class="muted history-folded-note">{{ t("work.track.historyInternalFolded") }}</p>
           <article v-for="h in history.filter(isBusinessHistory)" :key="h.revision + ':' + h.at" class="business-history-row">
-            <time class="muted">{{ formatTime(h.at) }}</time>
-            <span class="history-description">{{ h.by || t("work.system") }} · {{ historyActionLabel(h, stepLabelMap) }}<template v-if="h.stage"> · {{ stepLabelMap[h.stage] || h.stage }}</template></span>
+            <time class="muted" :title="formatTimeWithZone(h.at)">{{ formatTime(h.at) }}</time>
+            <span class="history-description">{{ actorLabel(h.by) }} · {{ historyActionLabel(h, stepLabelMap) }}<template v-if="h.stage && !historyIncludesStage(h)"> · {{ stepLabelMap[h.stage] || h.stage }}</template></span>
             <button type="button" class="btn ghost compact" @click="openSnapshot(h.revision)">{{ t("work.track.viewRevision", { rev: h.revision }) }}</button>
           </article>
           <button v-if="moreHistory" class="btn ghost sm" type="button" @click="loadHistory(historyStep, true)">
@@ -1632,7 +1778,7 @@ async function focusParent(kind: string, oid: string) {
 .sub-breadcrumb > * { max-width: 100%; }
 .run-summary {
   flex: 0 0 auto;
-  max-height: 46%;
+  max-height: 32%;
   overflow-y: auto;
   overflow-wrap: anywhere;
   background: var(--card);
@@ -1641,7 +1787,15 @@ async function focusParent(kind: string, oid: string) {
   display: flex; align-items: start; justify-content: space-between; gap: 10px;
   padding: 7px 16px; border-bottom: 1px solid var(--line); font-size: 12.8px; line-height: 1.5;
 }
+.stage-answer-body { min-width: 0; flex: 1 1 auto; }
+.stage-answer-actions { display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto; white-space: nowrap; }
 .stage-text { margin: 0; white-space: pre-wrap; }
+.stage-text.clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .stage-answer .link-btn { flex: none; }
 .stage-answer strong, .stage-answer small { display: block; }
 .stage-answer small { font-size: 12px; color: var(--muted); }
@@ -1684,9 +1838,10 @@ async function focusParent(kind: string, oid: string) {
 .run-banner {
   flex: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 4px 12px 4px 16px;
+  gap: 6px 10px;
+  padding: 5px 12px 5px 16px;
   min-height: 34px;
   background: #fbf3e7;
   border-bottom: 1px solid #e6cfa9;
@@ -1708,6 +1863,21 @@ async function focusParent(kind: string, oid: string) {
 .jump-current span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .jump-current:hover span:first-child { text-decoration: underline; }
 .run-archive, .instructions { min-width: 0; overflow-wrap: anywhere; }
+.run-archive summary { cursor: pointer; white-space: nowrap; }
+.run-archive[open] { flex: 1 0 100%; order: 10; padding: 2px 0 4px; }
+.archive-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.archive-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid #c2e0cd;
+  font-size: 11.5px;
+  color: var(--ink);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .instructions summary { font-size: 12px; padding-block: 2px; }
 .instructions[open] summary { margin-bottom: 6px; }
 .run-banner strong {
@@ -1850,6 +2020,49 @@ async function focusParent(kind: string, oid: string) {
   background: #fff;
   border: 1px solid #ede6da;
   font-size: 13px;
+}
+.fact-md-wrap { margin-bottom: 4px; }
+.fact-md-clamped {
+  max-height: 5.4em;
+  overflow: hidden;
+  position: relative;
+}
+.fact-md-clamped::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  height: 22px;
+  background: linear-gradient(transparent, #fff);
+  pointer-events: none;
+}
+.note-toggle {
+  margin-top: 4px;
+  font-size: 12px;
+}
+.more-actions-fold {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line-strong);
+  font-size: 12px;
+  color: var(--muted);
+}
+.more-actions-fold > summary {
+  cursor: pointer;
+  font-weight: 500;
+}
+.more-actions-warn {
+  margin: 6px 0 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #fbf3e7;
+  color: #7c4410;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.history-folded-note {
+  margin: 0 0 8px;
+  font-size: 12px;
 }
 .fact-list {
   display: grid;

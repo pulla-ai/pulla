@@ -4,7 +4,7 @@ import { useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router';
 import { droppedFiles, relativeName } from '../../droppedFiles';
 import { fileApi, joinPath, parentPath, sizeLabel, type FileContext, type FileEntry, type TrashEntry } from '../../fileApi';
 import { t, type MessageKey } from '../../i18n';
-import { formatShortTime, formatTime } from '../../api';
+import { formatShortTime, formatTime, formatTimeWithZone } from '../../api';
 
 const SHORTCUT_KEYS: Record<string, MessageKey> = {
   '/pulla': 'files.shortcutAll',
@@ -39,16 +39,45 @@ let uploadController: AbortController | undefined, initialization = 0, generatio
 const menu = ref<{ x: number; y: number } | null>(null);
 const dialog = ref<{ kind: 'name' | 'conflict' | 'confirm'; title: string; value?: string; action?: string; text?: string } | null>(null);
 let choice: ((value: string) => void) | undefined;
-const filteredSessions = computed(() => context.value?.sessions.filter(s => (s.title + s.id).toLowerCase().includes(sessionQuery.value.toLowerCase())) || []);
+const filteredSessions = computed(() => context.value?.sessions.filter(s => (s.title + ' ' + (s.work_subject || '') + ' ' + (s.work_id || '') + ' ' + s.id).toLowerCase().includes(sessionQuery.value.toLowerCase())) || []);
 const picked = computed(() => rows.value.filter(f => selected.value.includes(f.path)));
 const one = computed(() => picked.value.length === 1 ? picked.value[0] : null);
 const docker = computed(() => context.value?.mode === 'docker');
 const crumbs = computed(() => [{ label: t(docker.value ? 'files.rootContainer' : 'files.localRoot'), path: '/' }, ...path.value.split('/').filter(Boolean).map((part, i, parts) => { const full = '/' + parts.slice(0, i + 1).join('/'); const sc = context.value?.shortcuts.find(s => s.path === full); return { label: (sc ? shortcutLabel(sc) : '') || (part === 'sessions' ? t('files.sessionsFolder') : context.value?.sessions.find(s => s.id === part)?.title || part), path: full }; })]);
 const activeSession = computed(() => context.value?.sessions.find(s => path.value === s.path || path.value.startsWith(s.path + '/')));
+const isSessionRoot = computed(() => Boolean(activeSession.value && path.value === activeSession.value.path));
+const AUX_DIRS = new Set(['scripts', 'inputs', '__pycache__', '.pulla']);
+const DELIVERABLE_EXTS = new Set(['xlsx', 'xls', 'csv', 'md', 'pdf', 'docx', 'doc', 'pptx', 'png', 'jpg', 'jpeg', 'webp', 'json']);
+function isSharedLink(f: FileEntry): boolean {
+  return f.name === 'shared' && Boolean(f.symlink);
+}
+function isAuxEntry(f: FileEntry): boolean {
+  return isSessionRoot.value && f.kind === 'dir' && AUX_DIRS.has(f.name);
+}
+function entryPriority(f: FileEntry): number {
+  if (!isSessionRoot.value) return 1;
+  if (isAuxEntry(f)) return 4;
+  if (isSharedLink(f)) return 3;
+  if (f.kind === 'file') {
+    const ext = f.name.split('.').pop()?.toLowerCase() || '';
+    if (DELIVERABLE_EXTS.has(ext)) return 0;
+    return 1;
+  }
+  return 2;
+}
+const displayRows = computed(() => {
+  if (!isSessionRoot.value || query.value.trim() || sort.value !== 'name') return rows.value;
+  return [...rows.value].sort((a, b) => entryPriority(a) - entryPriority(b));
+});
 const timeLabel = (value: number) => formatShortTime(new Date(value * 1000).toISOString());
-const fullTimeLabel = (value: number) => formatTime(new Date(value * 1000).toISOString());
+const fullTimeLabel = (value: number) => formatTimeWithZone(new Date(value * 1000).toISOString());
 const format = (f: FileEntry) => f.kind === 'dir' ? t('files.kindFolder') : (f.name.includes('.') ? f.name.split('.').pop()?.toUpperCase() : t('files.kindFile')) || t('files.kindFile');
-const fileLabel = (f: FileEntry) => { if (f.kind !== 'dir') return f.name; const sc = context.value?.shortcuts.find(s => s.path === f.path); return context.value?.sessions.find(s => s.path === f.path)?.title || (sc ? shortcutLabel(sc) : '') || (f.path === '/pulla/sessions' ? t('files.sessionsFolder') : f.name); };
+const fileLabel = (f: FileEntry) => {
+  if (isSharedLink(f)) return t('files.sharedLibraryName');
+  if (f.kind !== 'dir') return f.name;
+  const sc = context.value?.shortcuts.find(s => s.path === f.path);
+  return context.value?.sessions.find(s => s.path === f.path)?.title || (sc ? shortcutLabel(sc) : '') || (f.path === '/pulla/sessions' ? t('files.sessionsFolder') : f.name);
+};
 function fail(e: unknown) { error.value = e instanceof Error ? e.message : String(e); }
 
 async function refresh(append = false, quiet = false) {
@@ -283,15 +312,15 @@ defineExpose({ refresh, canLeave });
             <div v-else-if="!rows.length && !error" class="fm-empty"><strong>{{ query ? t('files.emptySearchTitle') : t('files.emptyFolderTitle') }}</strong><span>{{ query ? t('files.emptySearchHint') : t('files.emptyFolderHint') }}</span></div>
             <div v-else :class="grid ? 'fm-grid' : 'fm-list'" role="list" :aria-label="t('files.fileListAria')">
               <div v-if="!grid" class="fm-list-head"><input type="checkbox" :checked="!!rows.length && selected.length === rows.length" :aria-label="t('files.selectAllAria')" @change="all" /><span>{{ t('files.sortName') }}</span><span>{{ t('files.sortModified') }}</span><span>{{ t('files.sortSize') }}</span><span /></div>
-              <div v-for="file in rows" :key="file.path" class="fm-file" :class="{ selected: selected.includes(file.path), cut: clipboard?.mode === 'move' && clipboard.files.some(f => f.path === file.path) }" role="listitem" draggable="true" @dragstart="dragStart(file, $event)" @dragover.stop.prevent @drop.stop.prevent="drop($event, file.kind === 'dir' ? file.path : path)" @click="choose(file, $event)" @dblclick="file.kind === 'dir' ? navigate(file.path) : (previewWide = true)" @contextmenu.prevent.stop="contextMenu(file, $event)">
+              <div v-for="file in displayRows" :key="file.path" class="fm-file" :class="{ selected: selected.includes(file.path), cut: clipboard?.mode === 'move' && clipboard.files.some(f => f.path === file.path), aux: isAuxEntry(file) }" role="listitem" draggable="true" @dragstart="dragStart(file, $event)" @dragover.stop.prevent @drop.stop.prevent="drop($event, file.kind === 'dir' ? file.path : path)" @click="choose(file, $event)" @dblclick="file.kind === 'dir' ? navigate(file.path) : (previewWide = true)" @contextmenu.prevent.stop="contextMenu(file, $event)">
                 <input type="checkbox" :checked="selected.includes(file.path)" :aria-label="t('files.selectFileAria', { name: fileLabel(file) })" @click.stop @change="toggle(file.path)" />
-                <button class="fm-file-name" type="button" :title="file.path" @click.stop="file.kind === 'dir' ? navigate(file.path) : choose(file, $event)"><span class="fm-icon" :class="{ folder: file.kind === 'dir' }"><img v-if="grid && file.mime.startsWith('image/') && file.size < 10000000 && !file.name.endsWith('.svg')" :src="fileApi.url([file.path], true)" loading="lazy" alt="" /><template v-else-if="file.kind !== 'dir'">{{ format(file).slice(0, 5) }}</template></span><span><strong>{{ fileLabel(file) }}</strong><small v-if="query || (activeSession && file.kind === 'dir' && fileLabel(file) !== file.name)">{{ query ? parentPath(file.path) : file.name }}</small><small v-if="file.symlink">{{ t('files.symlink') }}{{ file.target ? ' → ' + file.target : '' }}</small></span></button>
+                <button class="fm-file-name" type="button" :title="fileLabel(file)" @click.stop="file.kind === 'dir' ? navigate(file.path) : choose(file, $event)"><span class="fm-icon" :class="{ folder: file.kind === 'dir' }"><img v-if="grid && file.mime.startsWith('image/') && file.size < 10000000 && !file.name.endsWith('.svg')" :src="fileApi.url([file.path], true)" loading="lazy" alt="" /><template v-else-if="file.kind !== 'dir'">{{ format(file).slice(0, 5) }}</template></span><span><strong>{{ fileLabel(file) }}<span v-if="isAuxEntry(file)" class="fm-aux-tag">{{ t('files.auxiliaryGroup') }}</span></strong><small v-if="query || (activeSession && file.kind === 'dir' && fileLabel(file) !== file.name && !isSharedLink(file))">{{ query ? parentPath(file.path) : file.name }}</small><small v-if="file.symlink && !isSharedLink(file)">{{ t('files.symlink') }}</small></span></button>
                 <span class="fm-date" :title="fullTimeLabel(file.modified)">{{ timeLabel(file.modified) }}</span><span class="fm-size">{{ file.kind === 'dir' ? '—' : sizeLabel(file.size) }}</span><button class="fm-more" type="button" :aria-label="t('files.moreActionsAria', { name: file.name })" @click.stop="contextMenu(file, $event)"><NavIcon name="more" :size="15" /></button>
               </div>
             </div>
             <button v-if="nextOffset != null" class="btn fm-load-more" type="button" :disabled="busy" @click="refresh(true)">{{ t('files.loadMore') }}</button><p v-if="truncated" class="muted">{{ t('files.truncatedHint') }}</p>
           </div>
-          <div v-else-if="view === 'sessions'" class="fm-session-list"><input v-model="sessionQuery" type="search" :placeholder="t('files.searchSessionsPlaceholder')" :aria-label="t('files.searchSessionsAria')" /><div v-if="!filteredSessions.length" class="fm-empty">{{ t('files.noMatchingSessions') }}</div><button v-for="session in filteredSessions" :key="session.id" class="fm-session" type="button" @click="navigate(session.path)"><span class="fm-icon folder" aria-hidden="true"></span><span><strong>{{ session.title || t('files.untitledSession') }}</strong><small>{{ formatTime(session.updated_at) }}<template v-if="session.builder_id"> · {{ t('files.templateBuilderTag') }}</template></small></span><span>{{ t('files.enterFolder') }}</span></button></div>
+          <div v-else-if="view === 'sessions'" class="fm-session-list"><input v-model="sessionQuery" type="search" :placeholder="t('files.searchSessionsPlaceholder')" :aria-label="t('files.searchSessionsAria')" /><div v-if="!filteredSessions.length" class="fm-empty">{{ t('files.noMatchingSessions') }}</div><button v-for="session in filteredSessions" :key="session.id" class="fm-session" type="button" @click="navigate(session.path)"><span class="fm-icon folder" aria-hidden="true"></span><span><strong class="fm-session-title">{{ session.work_subject || session.title || t('files.untitledSession') }}<span v-if="session.work_status" class="fm-work-badge" :class="session.work_status === 'goal_met' ? 'archived' : 'active'">{{ session.work_status === 'goal_met' ? t('files.workStatusArchived') : t('files.workStatusActive') }}</span></strong><small :title="formatTimeWithZone(session.updated_at)">{{ formatTime(session.updated_at) }}<template v-if="session.work_id"> · {{ session.work_id.slice(0, 8) }}</template><template v-if="session.builder_id"> · {{ t('files.templateBuilderTag') }}</template></small></span><span>{{ t('files.enterFolder') }}</span></button></div>
           <div v-else class="fm-trash"><div v-if="!trashItems.length" class="fm-empty">{{ t('files.trashEmpty') }}</div><div v-for="item in trashItems" :key="item.id" class="fm-trash-row"><div><strong>{{ item.name }}</strong><small>{{ item.path }}</small><small>{{ timeLabel(item.deleted_at) }}</small></div><button class="btn" type="button" :disabled="working" @click="restore(item)">{{ t('files.restore') }}</button><button class="btn ghost" type="button" :disabled="working" @click="purge(item)">{{ t('files.purgeTitle') }}</button></div></div>
           <aside v-if="preview && !compact && !previewWide" class="fm-preview"><div class="fm-preview-top"><button class="fm-small" type="button" @click="canLeave() && (previewWide = true)">{{ t('files.expandPreview') }}</button></div><FilePreview ref="previewComponent" :file="preview" @close="preview = null" @changed="refresh(); emit('changed')" /></aside>
         </div>
@@ -357,6 +386,12 @@ defineExpose({ refresh, canLeave });
 .fm-file:hover{background:var(--surface-soft,#f7f4ed)}
 .fm-file.selected{background:var(--paper,#eee7db)}
 .fm-file.cut{opacity:.55}
+.fm-file.aux{opacity:.72}
+.fm-aux-tag{margin-left:6px;font-size:10.5px;font-weight:500;padding:1px 5px;border-radius:4px;background:var(--surface-soft,#f2ede3);color:var(--muted)}
+.fm-session-title{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.fm-work-badge{font-size:11px;font-weight:500;padding:1px 6px;border-radius:4px;white-space:nowrap}
+.fm-work-badge.active{background:#fbf1df;color:#8a4b12}
+.fm-work-badge.archived{background:#e6f3eb;color:#207448}
 .fm-file-name{display:flex;align-items:center;gap:10px;min-width:0;border:0;background:transparent;text-align:left;color:inherit;padding:4px 0;cursor:pointer}
 .fm-file-name>span:last-child{min-width:0;flex:1}
 .fm-file-name strong{display:block;font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

@@ -564,58 +564,58 @@ export function setTimezone(zone: string) {
   localStorage.setItem(timezoneKey, value);
 }
 
+function formatDateTimeParts(
+  date: Date,
+  timeZone: string,
+  withSeconds: boolean,
+): { date: string; time: string; zoneName: string } {
+  const tz = timeZone || DEFAULT_TIMEZONE;
+  const build = (zone: string) => {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: zone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: withSeconds ? "2-digit" : undefined,
+      timeZoneName: "shortOffset",
+      hour12: false,
+    }).formatToParts(date);
+    const get = (type: string) => parts.find((p) => p.type === type)?.value || "";
+    const rawHour = get("hour");
+    const hour = rawHour === "24" ? "00" : rawHour;
+    const d = `${get("year")}-${get("month")}-${get("day")}`;
+    const t = withSeconds ? `${hour}:${get("minute")}:${get("second")}` : `${hour}:${get("minute")}`;
+    const zoneName = get("timeZoneName") || zone;
+    return { date: d, time: t, zoneName };
+  };
+  try {
+    return build(tz);
+  } catch {
+    return build(DEFAULT_TIMEZONE);
+  }
+}
+
 export function formatTime(iso?: string | null, timeZone = getTimezone(), withSeconds = false): string {
   if (!iso) return "—";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  const tag = isEnLocale() ? "en-US" : "zh-CN";
-  try {
-    return new Intl.DateTimeFormat(tag, {
-      timeZone: timeZone || DEFAULT_TIMEZONE,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: withSeconds ? "2-digit" : undefined,
-      timeZoneName: "shortOffset",
-      hour12: false,
-    }).format(date);
-  } catch {
-    return new Intl.DateTimeFormat(tag, {
-      timeZone: DEFAULT_TIMEZONE,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: withSeconds ? "2-digit" : undefined,
-      timeZoneName: "shortOffset",
-      hour12: false,
-    }).format(date);
-  }
+  const { date: d, time: t } = formatDateTimeParts(date, timeZone, withSeconds);
+  return `${d} ${t}`;
 }
 
-export function formatShortTime(iso?: string | null, timeZone = getTimezone()): string {
+export function formatTimeWithZone(iso?: string | null, timeZone = getTimezone(), withSeconds = true): string {
   if (!iso) return "—";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  const tag = isEnLocale() ? "en-US" : "zh-CN";
-  const sameYear = date.getFullYear() === new Date().getFullYear();
-  const opts: Intl.DateTimeFormatOptions = {
-    timeZone: timeZone || DEFAULT_TIMEZONE,
-    ...(sameYear ? {} : { year: "numeric" }),
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  };
-  try {
-    return new Intl.DateTimeFormat(tag, opts).format(date);
-  } catch {
-    return new Intl.DateTimeFormat(tag, { ...opts, timeZone: DEFAULT_TIMEZONE }).format(date);
-  }
+  const tz = timeZone || DEFAULT_TIMEZONE;
+  const { date: d, time: t, zoneName } = formatDateTimeParts(date, tz, withSeconds);
+  return `${d} ${t} (${zoneName} · ${tz})`;
+}
+
+export function formatShortTime(iso?: string | null, timeZone = getTimezone()): string {
+  return formatTime(iso, timeZone, false);
 }
 
 export type TemplateLampPreview = {
@@ -767,7 +767,7 @@ export type WorkLinkItem = {
 export type ChatTurn = {
   seq: number;
   role: string;
-  body: { text?: string; tool_trace?: ToolStep[]; error_code?: string; status?: string; work_links?: WorkLinkItem[]; work_relay_id?: string };
+  body: { text?: string; tool_trace?: ToolStep[]; error_code?: string; status?: string; work_links?: WorkLinkItem[]; work_relay_id?: string; source?: string };
   created_at: string;
 };
 
@@ -1164,29 +1164,10 @@ function clockLabel(hour: string, minute: string): string {
 }
 
 export function formatLocalStamp(value: string, zone = getTimezone()): string {
-  const dt = new Date(value.includes("T") ? value : value.replace(" ", "T"));
+  const iso = value.includes("T") ? value : value.replace(" ", "T");
+  const dt = new Date(iso);
   if (Number.isNaN(dt.getTime())) return value;
-  const en = isEnLocale();
-  if (en) {
-    return new Intl.DateTimeFormat("en-US", {
-      timeZone: zone,
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(dt);
-  }
-  const parts = new Intl.DateTimeFormat("zh-CN", {
-    timeZone: zone,
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).formatToParts(dt);
-  const get = (type: string) => parts.find((part) => part.type === type)?.value || "";
-  return `${get("month")}月${get("day")}日 ${get("hour")}:${get("minute")}`;
+  return formatTime(iso, zone, false);
 }
 
 export function formatSchedule(expression: string, zone = getTimezone()): string {
@@ -1247,26 +1228,31 @@ export function formatSchedule(expression: string, zone = getTimezone()): string
 }
 
 export const TOOL_TITLES: Record<string, string> = {
-  Bash: "运行命令",
+  Bash: "运行处理脚本",
   BashOutput: "查看命令输出",
   KillShell: "停止命令",
   Read: "阅读文件",
   Write: "写入文件",
   Edit: "修改文件",
-  Glob: "按名称查找文件",
+  MultiEdit: "批量修改文件",
+  NotebookEdit: "修改笔记文件",
+  Glob: "查找文件",
   Grep: "搜索内容",
-  LS: "列出文件",
-  ListWorkspace: "列出文件",
+  LS: "查看目录",
+  ListWorkspace: "查看工作目录",
   ReadWorkspaceFile: "阅读文件",
   WriteWorkspaceFile: "写入文件",
+  ReadSpreadsheet: "查看表格数据",
   ListSkills: "查看可用技能",
   ReadSkill: "阅读技能说明",
   CheckoutPersonalSkill: "读取技能草稿",
   SavePersonalSkill: "保存个人技能",
   Browser: "使用浏览器",
-  BrowserExecute: "使用浏览器",
+  BrowserExecute: "操作浏览器",
   SearchWeb: "联网搜索",
+  WebSearch: "联网搜索",
   FetchWeb: "读取网页",
+  WebFetch: "读取网页",
   Agent: "运行子任务",
   Task: "运行后台任务",
   AskUserQuestion: "向你确认选择",
@@ -1275,32 +1261,41 @@ export const TOOL_TITLES: Record<string, string> = {
   InspectGrantedFiles: "查看已授权文件",
   CopyGrantedFile: "复制已授权文件到当前会话",
   ToolSearch: "查找可用工具",
-  ListWorkTemplates: "查看企业工单模板",
-  OpenWork: "发起开单确认卡",
-  SearchWorkLedger: "查找工单",
+  ManageMyWorkspace: "管理个人空间",
+  ManageEnterprise: "管理企业配置",
+  ListWorkTemplates: "查看成果流模板",
+  OpenWork: "发起成果流确认",
+  OpenSubOrder: "发起子成果流",
+  SwitchWorkOrder: "切换成果流",
+  SearchWorkLedger: "查找成果流",
   ReadArchivedWork: "查阅历史归档原件",
-  ImportArchivedFiles: "批量导入归档原件",
-  WorkTemplate: "查看工单模板要求",
-  ReadWork: "查看当前工单",
-  PutWorkSlot: "提交常规交付",
+  ImportArchivedFiles: "导入归档原件",
+  ListAvailableActions: "查看可用操作",
+  ProposeWorkAction: "发起确认卡片",
+  WorkTemplate: "查看模板要求",
+  ReadWork: "查看当前成果流",
+  PutWorkSlot: "提交步骤交付",
+  CompleteWorkStep: "完成步骤并归档",
+  CaptureWorkSlot: "读取外部业务数据",
+  RefreshWorkSnapshot: "复查外部数据快照",
   SkipWorkStep: "提议跳过当前步骤",
-  PrepareWorkAction: "生成写回变更预览",
+  PrepareWorkAction: "准备外部变更预览",
   ConfirmWorkEvidence: "提交待确认交付",
   RedoWorkStep: "重做此步骤",
-  CloseWorkStep: "移出后续步骤",
-  RestoreWorkStep: "接回步骤",
-  ReconcileWorkEffect: "只读核对外部回执",
-  PutWorkArtifact: "上传工单交付附件",
-  ReadWorkFile: "读取工单留档文件",
-  RestoreWorkFile: "恢复留档原件到工作区",
-  ReadWorkHistory: "查看此步骤修订历史",
-  ReadLampBoard: "查看工单模板草稿",
+  CloseWorkStep: "调整成果流范围",
+  RestoreWorkStep: "恢复步骤",
+  ReconcileWorkEffect: "核对外部回执",
+  PutWorkArtifact: "上传交付原件",
+  ReadWorkFile: "读取成果流原件",
+  RestoreWorkFile: "还原留档原件",
+  ReadWorkHistory: "查看修订历史",
+  ReadLampBoard: "查看模板草稿",
   ReadBoardMaterial: "阅读导入的模板材料",
-  ApplyLampBoard: "整板编排工单模板",
-  ProposeTemplateDesign: "直达工单模板设计台",
-  UpsertLamp: "编排工单模板步骤",
-  ReorderLamps: "调整工单模板顺序",
-  RemoveLamp: "移除工单模板步骤",
+  ApplyLampBoard: "编排成果流模板",
+  ProposeTemplateDesign: "直达成果流模板设计台",
+  UpsertLamp: "调整模板步骤",
+  ReorderLamps: "调整模板顺序",
+  RemoveLamp: "移除模板步骤",
   UpdateBoardMeta: "更新模板基础配置",
   ForgeSealedHandler: "配置步骤使用的连接器能力",
   TestSealedHandler: "试跑验证连接器能力",
@@ -1309,23 +1304,37 @@ export const TOOL_TITLES: Record<string, string> = {
   ListSealedLibrary: "查看企业连接器",
   SaveToSealedLibrary: "沉淀到企业连接器",
   AdoptSealedLibraryTool: "引入企业连接器能力",
-  CheckCredentialSlot: "检查安全凭证槽状态",
+  ListEnterpriseConnectors: "查看企业连接器",
+  ListConnectorDirectory: "查看企业连接器目录",
+  ListEnterpriseMcpCatalog: "查看企业 MCP 池",
+  UpsertEnterpriseConnector: "配置企业连接器",
+  RegisterConnectorMcpSource: "登记连接器 MCP 源",
+  InspectConnectorMcpSource: "查看 MCP 源工具",
+  ProbeConnector: "测试环境只读探针",
+  SaveConnectorCapability: "保存连接器能力",
+  BatchSaveConnectorCapabilities: "批量封装连接器能力",
+  TestConnectorCapability: "试跑连接器能力",
+  BindConnectorCapability: "绑定连接器能力",
+  CheckCredentialSlot: "检查安全凭证状态",
   RequestCredentialSlot: "弹出安全凭证录入卡",
 };
 
 export const TOOL_TITLES_EN: Record<string, string> = {
-  Bash: "Run command",
+  Bash: "Run script",
   BashOutput: "Read command output",
   KillShell: "Stop command",
   Read: "Read file",
   Write: "Write file",
   Edit: "Edit file",
-  Glob: "Find files by name",
+  MultiEdit: "Edit files",
+  NotebookEdit: "Edit notebook",
+  Glob: "Find files",
   Grep: "Search content",
-  LS: "List files",
-  ListWorkspace: "List files",
+  LS: "List folder",
+  ListWorkspace: "List workspace",
   ReadWorkspaceFile: "Read file",
   WriteWorkspaceFile: "Write file",
+  ReadSpreadsheet: "Read spreadsheet",
   ListSkills: "List available skills",
   ReadSkill: "Read skill guide",
   CheckoutPersonalSkill: "Load skill draft",
@@ -1333,7 +1342,9 @@ export const TOOL_TITLES_EN: Record<string, string> = {
   Browser: "Use browser",
   BrowserExecute: "Use browser",
   SearchWeb: "Search web",
+  WebSearch: "Search web",
   FetchWeb: "Fetch web page",
+  WebFetch: "Fetch web page",
   Agent: "Run subtask",
   Task: "Run background task",
   AskUserQuestion: "Ask for your choice",
@@ -1342,25 +1353,34 @@ export const TOOL_TITLES_EN: Record<string, string> = {
   InspectGrantedFiles: "Inspect granted files",
   CopyGrantedFile: "Copy granted file to session",
   ToolSearch: "Search available tools",
-  ListWorkTemplates: "List work order templates",
-  OpenWork: "Propose new work order",
-  SearchWorkLedger: "Find work orders",
-  ReadArchivedWork: "Read archived artifact",
+  ManageMyWorkspace: "Manage personal workspace",
+  ManageEnterprise: "Manage enterprise settings",
+  ListWorkTemplates: "Browse resultflow templates",
+  OpenWork: "Propose new resultflow",
+  OpenSubOrder: "Start child resultflow",
+  SwitchWorkOrder: "Switch resultflow",
+  SearchWorkLedger: "Find resultflows",
+  ReadArchivedWork: "Read archived resultflow",
   ImportArchivedFiles: "Import archived files",
+  ListAvailableActions: "List available actions",
+  ProposeWorkAction: "Propose confirmation card",
   WorkTemplate: "Inspect template requirements",
-  ReadWork: "Inspect current work order",
+  ReadWork: "View current resultflow",
   PutWorkSlot: "Submit step deliverable",
+  CompleteWorkStep: "Complete step & archive",
+  CaptureWorkSlot: "Read external business data",
+  RefreshWorkSnapshot: "Recheck external snapshot",
   SkipWorkStep: "Propose skipping step",
-  PrepareWorkAction: "Prepare write-back preview",
+  PrepareWorkAction: "Prepare external change preview",
   ConfirmWorkEvidence: "Submit deliverable for review",
-  RedoWorkStep: "Redo this step",
-  CloseWorkStep: "Trim remaining steps",
+  RedoWorkStep: "Redo step",
+  CloseWorkStep: "Adjust resultflow scope",
   RestoreWorkStep: "Restore step",
-  ReconcileWorkEffect: "Reconcile external receipt",
-  PutWorkArtifact: "Upload work order artifact",
-  ReadWorkFile: "Read archived work file",
-  RestoreWorkFile: "Restore archived file to workspace",
-  ReadWorkHistory: "View step revision history",
+  ReconcileWorkEffect: "Verify external receipt",
+  PutWorkArtifact: "Upload deliverable file",
+  ReadWorkFile: "Read resultflow file",
+  RestoreWorkFile: "Restore archived file",
+  ReadWorkHistory: "View revision history",
   ReadLampBoard: "Inspect template draft",
   ReadBoardMaterial: "Read uploaded reference material",
   ApplyLampBoard: "Update full template draft",
@@ -1376,6 +1396,17 @@ export const TOOL_TITLES_EN: Record<string, string> = {
   ListSealedLibrary: "List enterprise connectors",
   SaveToSealedLibrary: "Save to enterprise connectors",
   AdoptSealedLibraryTool: "Adopt enterprise connector capability",
+  ListEnterpriseConnectors: "List enterprise connectors",
+  ListConnectorDirectory: "Browse connector directory",
+  ListEnterpriseMcpCatalog: "Browse enterprise MCP pool",
+  UpsertEnterpriseConnector: "Save enterprise connector",
+  RegisterConnectorMcpSource: "Register connector MCP source",
+  InspectConnectorMcpSource: "Inspect MCP source tools",
+  ProbeConnector: "Probe test endpoint",
+  SaveConnectorCapability: "Save connector capability",
+  BatchSaveConnectorCapabilities: "Batch save capabilities",
+  TestConnectorCapability: "Test connector capability",
+  BindConnectorCapability: "Bind connector capability",
   CheckCredentialSlot: "Check credential status",
   RequestCredentialSlot: "Prompt for secure credentials",
 };
@@ -1383,14 +1414,18 @@ export const TOOL_TITLES_EN: Record<string, string> = {
 export function toolTitle(name: string): string {
   const short = name.includes("__") ? name.split("__").pop() || name : name;
   const table = isEnLocale() ? TOOL_TITLES_EN : TOOL_TITLES;
-  return table[short] || table[name] || short;
+  if (table[short]) return table[short];
+  if (table[name]) return table[name];
+  return short.replace(/[_-]+/g, " ");
 }
 
-function cleanDisplayPath(raw: string): string {
+export function cleanDisplayPath(raw: string): string {
   const sharedPrefix = isEnLocale() ? "Shared Library/" : "共享资料库/";
-  return raw
-    .replace(/\/(?:Users|home|var|private|tmp)\/[^\s"'<>]*?\/sessions\/[a-f0-9-]+\//g, "")
-    .replace(/\/(?:Users|home|var|private|tmp)\/[^\s"'<>]*?\/shared\//g, sharedPrefix);
+  return String(raw || "")
+    .replace(/\/(?:private\/)?(?:Users|home|var|tmp)\/[^\s"'<>]*?\/sessions\/[a-f0-9-]+\//gi, "")
+    .replace(/\/pulla\/sessions\/[a-f0-9-]+\//gi, "")
+    .replace(/\/(?:private\/)?(?:Users|home|var|tmp)\/[^\s"'<>]*?\/shared\//gi, sharedPrefix)
+    .replace(/\/pulla\/files\//gi, sharedPrefix);
 }
 
 export function summarizeArgs(args?: Record<string, unknown> | null): string {
