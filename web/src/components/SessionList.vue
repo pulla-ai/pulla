@@ -2,7 +2,7 @@
 import { computed, inject, onMounted, onUnmounted, ref, watch } from "vue";
 import { api, formatShortTime, formatTimeWithZone, type ChatSessionSummary } from "../api";
 import { sessionBusiness } from "../utils/sessionLabel";
-import { chatSearchKey } from "../utils/chatHistory";
+import { chatRenameKey, chatSearchKey, vSelectTitle, withSessionTitle } from "../utils/chatHistory";
 import { t } from "../i18n";
 import NavIcon from "./NavIcon.vue";
 
@@ -11,7 +11,7 @@ const props = withDefaults(
   { layout: "sidebar", collapsed: false, activeId: "" },
 );
 const emit = defineEmits<{ open: [id: string]; toggle: []; compose: [] }>();
-const renameLock = inject<{ claim: (key: string) => boolean; release: (key: string) => void } | null>("pulla-rename", null);
+const renameLock = inject(chatRenameKey, null);
 
 const items = ref<ChatSessionSummary[]>([]);
 const error = ref("");
@@ -93,10 +93,10 @@ async function saveRename(item: ChatSessionSummary) {
   if (!title || title === item.title) return;
   error.value = "";
   try {
-    const updated = await api.renameSession(item.id, title);
-    items.value = items.value.map((row) =>
-      row.id === item.id ? { ...row, title: updated.title, updated_at: updated.updated_at } : row,
-    );
+    const { id, title: savedTitle, updated_at, title_locked } = await api.renameSession(item.id, title);
+    const updated = { id, title: savedTitle, updated_at, title_locked };
+    items.value = items.value.map(row => withSessionTitle(row, updated));
+    if (renameLock && id === props.activeId) renameLock.sidebarTitle.value = updated;
   } catch (err) {
     error.value = err instanceof Error ? err.message : t("chat.renameFailed");
     await load();
@@ -222,7 +222,7 @@ defineExpose({ load });
         <li v-if="!items.length && !loading" class="muted empty-hint">{{ emptyLabel }}</li>
         <li v-for="item in items" :key="item.id" :class="{ active: item.id === activeId, pinned: item.pinned }">
           <div v-if="editingId === item.id" class="rename-box">
-            <input v-model="titleDraft" class="title-edit" @keydown.enter.prevent="saveRename(item)" @keydown.escape="cancelRename" />
+            <input v-select-title v-model="titleDraft" class="title-edit" :aria-label="t('chat.titleAria')" @keydown.enter="!$event.isComposing && saveRename(item)" @keydown.escape="!$event.isComposing && cancelRename()" />
             <div class="rename-actions">
               <button class="btn primary compact" type="button" @click="saveRename(item)">{{ t("chat.confirm") }}</button>
               <button class="btn ghost compact" type="button" @click="cancelRename">{{ t("chat.cancel") }}</button>

@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --frozen --python 3.12 --extra dev --extra server --extra harness --extra postgres
-      - run: uv run --no-sync pytest tests/test_release_checks.py tests/test_production_ready.py tests/test_skills_pool.py tests/test_skill_folders.py tests/test_session_admin_flow.py tests/test_mcp_server.py -ra
+      - run: uv run --no-sync pytest tests/test_release_checks.py tests/test_production_ready.py tests/test_skills_pool.py tests/test_skill_folders.py tests/test_session_admin_flow.py tests/test_mcp_server.py tests/test_2026_12_31v2.py -ra
   frontend:
     runs-on: ubuntu-latest
     defaults:

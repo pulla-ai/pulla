@@ -6,14 +6,13 @@ from collections.abc import Mapping
 from pathlib import Path
 from threading import Lock
 
-import psycopg
-from psycopg_pool import ConnectionPool
-
 _pools = {}
 _pool_lock = Lock()
 
 
 def pool():
+    from psycopg_pool import ConnectionPool
+
     url = os.environ["PULLA_DATABASE_URL"]
     with _pool_lock:
         if url not in _pools:
@@ -70,7 +69,7 @@ WORK_TABLES = {
         "last_receipt_sha256 text NOT NULL DEFAULT '', next_poll_at text NOT NULL DEFAULT '', "
         "poll_interval integer NOT NULL DEFAULT 30, expires_at text NOT NULL DEFAULT '', "
         "wake_count integer NOT NULL DEFAULT 0, closed_at text NOT NULL DEFAULT '', "
-        "created_at text NOT NULL DEFAULT ''",
+        "created_at text NOT NULL DEFAULT '', pending_delivery_receipt_id text NOT NULL DEFAULT ''",
         "dispatch_id",
     ),
     "event": ("work_id text, revision integer, body text NOT NULL", "work_id,revision"),
@@ -134,6 +133,8 @@ class Connection:
         self.scope = work_kind or self.path.stem
 
     def execute(self, query, args=()):
+        import psycopg
+
         sql = query.strip()
         if sql == "PRAGMA journal_mode=WAL":
             return self.raw.execute("SELECT 'postgresql'")
@@ -230,6 +231,8 @@ class Connection:
         self.raw.execute("COMMIT")
 
     def close(self):
+        import psycopg
+
         try:
             if self.raw.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                 self.raw.execute("ROLLBACK")

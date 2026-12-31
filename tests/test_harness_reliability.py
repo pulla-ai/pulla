@@ -341,6 +341,16 @@ def test_mcp_env_never_inherits_provider_secrets(monkeypatch):
     assert env['MCP_TOKEN']=='declared-key' and env['APP_MODE']=='ro'
 
 
+def test_mcp_docker_client_uses_host_socket_without_exporting_it(monkeypatch):
+    from pulla.mcp.client import _docker_stdio_env
+    monkeypatch.setenv("DOCKER_HOST", "unix:///test/pulla.sock")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "private")
+    cli, forwarded = _docker_stdio_env({"DOCKER_HOST": "other", "MCP_TOKEN": "declared"})
+    assert cli["DOCKER_HOST"] == "unix:///test/pulla.sock"
+    assert "ANTHROPIC_API_KEY" not in cli
+    assert forwarded == {"MCP_TOKEN": "declared"}
+
+
 def test_cancel_interrupts_http_read_and_preparation():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import urllib.request
@@ -859,6 +869,48 @@ def test_supplement_during_connect_is_buffered_and_merged(tmp_path):
     worker.join(timeout=5)
     assert out.get("status") == "done"
     assert any("顺便加上第二条" in q and "马上撤回这条" not in q for q in queries)
+
+
+@pytest.mark.parametrize("fail_at", ["connect", "query", "response"])
+def test_startup_supplement_survives_sdk_retry_once(tmp_path, monkeypatch, fail_at):
+    from pulla.sdkhost.runtime import SdkRuntime
+    monkeypatch.setattr("random.uniform", lambda *_: 0)
+    queries, events = [], []
+
+    class Client:
+        attempts = 0
+
+        def __init__(self, options):
+            Client.attempts += 1
+
+        def maybe_fail(self, phase):
+            if Client.attempts == 1 and phase == fail_at:
+                raise RuntimeError("HTTP 429 rate limit")
+
+        async def connect(self):
+            if Client.attempts == 1:
+                sdk.supplement(request.session_id, "只处理第二份", input_id="early")
+            self.maybe_fail("connect")
+
+        async def disconnect(self):
+            pass
+
+        async def query(self, prompt):
+            self.maybe_fail("query")
+            async for item in prompt:
+                queries.append(item["message"]["content"])
+
+        async def receive_response(self):
+            self.maybe_fail("response")
+            yield {"type": "assistant", "content": [{"type": "text", "text": "ok"}]}
+            yield {"type": "result", "subtype": "success"}
+
+    request = req(tmp_path)
+    sdk = SdkRuntime(credential=ModelCredential(api_key="fixture"), client_factory=Client)
+    out = sdk.run(request, TurnController(emit=events.append))
+    assert out["status"] == "done" and Client.attempts == 2
+    assert queries[-1].count("只处理第二份") == 1
+    assert [e.data["state"] for e in events if e.type == "supplement"] == ["delivered"]
 
 
 def test_session_detail_never_returns_stale_messages_after_turn_finishes(tmp_path, monkeypatch):

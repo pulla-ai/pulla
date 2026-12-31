@@ -283,78 +283,10 @@ def newer_read(doc, step, receipt):
     return None
 
 
-_BUSINESS_REF_KEYS = (
-    "receipt_no",
-    "close_id",
-    "close_no",
-    "approval_id",
-    "approval_no",
-    "external_ref",
-    "external_id",
-    "voucher_no",
-    "posting_id",
-    "po_no",
-    "order_no",
-    "application_no",
-    "doc_no",
-    "bill_no",
-    "ticket_no",
-    "case_no",
-    "ref_no",
-    "reference",
-    "supplier_code",
-    "vendor_code",
-    "key",
-)
-_GENERIC_REF_VALUES = frozenset({"ok", "true", "false", "closed", "approved", "success", "done", "none", "null", "0", "200", "201", "202"})
-
-
-def _extract_external_ref(raw_body) -> str:
-    """Best-effort display-only business reference extraction from raw receipt payload.
-
-    Strictly for human-readable labeling in UI; never used for business success/failure decisions.
-    """
-    if not isinstance(raw_body, dict):
-        return ""
-
-    def _pick(obj: dict) -> str:
-        for key in _BUSINESS_REF_KEYS:
-            val = obj.get(key)
-            if isinstance(val, (str, int)) and not isinstance(val, bool):
-                text = str(val).strip()
-                if text and len(text) <= 64 and text.lower() not in _GENERIC_REF_VALUES:
-                    return text
-        for key in ("code", "no", "number"):
-            val = obj.get(key)
-            if isinstance(val, str):
-                text = val.strip()
-                if (
-                    text
-                    and 3 <= len(text) <= 48
-                    and text.lower() not in _GENERIC_REF_VALUES
-                    and any(ch.isalpha() for ch in text)
-                    and any(ch.isdigit() for ch in text)
-                ):
-                    return text
-        return ""
-
-    found = _pick(raw_body)
-    if found:
-        return found
-    for nested_key in ("data", "record", "result", "ticket", "received", "voucher", "order"):
-        nested = raw_body.get(nested_key)
-        if isinstance(nested, dict):
-            found = _pick(nested)
-            if found:
-                return found
-    return ""
-
-
 def receipt_view(doc, step, receipt, *, adopted=False):
     stale = line.stale_receipt(doc, step, receipt)
     newer = newer_read(doc, step, receipt)
-    business_ref = _extract_external_ref(receipt.get("raw_body"))
-    return {**receipt, "adopted": adopted, "stale_upstream": stale, "business_ref": business_ref,
+    return {**receipt, "adopted": adopted, "stale_upstream": stale,
             **({"newer_receipt_id": newer["receipt_id"], "newer_at": newer["recorded_at"],
                 "body_changed": newer["sha256"] != receipt["sha256"]} if newer else {}),
             **({"baseline_revision": doc["step_baseline_revision"][step]} if stale else {})}
@@ -569,6 +501,7 @@ def view(doc, pack: BusinessPack):
             step_auto_by=str(sa.get("by") or "") if step_auto_active else "",
             executions=executions,
             write_count=len(step_writes),
+            locks_upstream=line.is_external_executed(doc, step),
             waiting_confirm=waiting,
             skip_reason=doc.get("skipped", {}).get(step), confirmed_by=doc["confirmed"].get(step),
             confirmation_mode=(step_writes[-1].get("confirmation_mode", "manual") if step_writes else
@@ -707,7 +640,6 @@ def view(doc, pack: BusinessPack):
     sources = [{"step": row["id"], **{key: r[key] for key in (
         "receipt_id", "handler", "connector_tool", "capability_title", "request_id", "recorded_at",
         "recorded_revision", "sha256", "protocol_error", "http_status", "newer_receipt_id", "stale_upstream",
-        "business_ref",
     ) if key in r}} for row in rows for r in row["receipts"] if r["adopted"]]
     if ended and (endpoint := actual_endpoint(rows, closed, receipts, doc["history"])):
         outcome["endpoint"] = endpoint

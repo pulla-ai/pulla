@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS async_dispatch (
     wake_count INTEGER NOT NULL DEFAULT 0,
     closed_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT '',
+    pending_delivery_receipt_id TEXT NOT NULL DEFAULT '',
     UNIQUE(work_id, request)
 );
 CREATE INDEX IF NOT EXISTS async_dispatch_open ON async_dispatch(closed_at, next_poll_at);
@@ -97,6 +98,46 @@ def _is_async_action_handler(handler) -> bool:
     if isinstance(spec, dict):
         return spec.get("kind") == "action" and spec.get("sync_receipt") is False
     return getattr(handler, "sync_receipt", True) is False
+
+
+def _decode_pending_receipt_ids(raw: str | None) -> list[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                out: list[str] = []
+                for item in parsed:
+                    rid = str(item or "").strip()
+                    if rid and rid not in out:
+                        out.append(rid)
+                return out
+        except ValueError:
+            pass
+    return [text]
+
+
+def _encode_pending_receipt_ids(receipt_ids: list[str]) -> str:
+    clean: list[str] = []
+    for item in receipt_ids:
+        rid = str(item or "").strip()
+        if rid and rid not in clean:
+            clean.append(rid)
+    if not clean:
+        return ""
+    if len(clean) == 1:
+        return clean[0]
+    return json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+
+
+def _append_pending_receipt_id(raw: str | None, receipt_id: str) -> str:
+    ids = _decode_pending_receipt_ids(raw)
+    rid = str(receipt_id or "").strip()
+    if rid and rid not in ids:
+        ids.append(rid)
+    return _encode_pending_receipt_ids(ids)
 
 
 def _reply_bytes_and_valid(data) -> tuple[bytes, str, bool]:
@@ -183,8 +224,61 @@ def _async_dispatch_table(db):
                 db.execute(stmt)
 
 
+def _async_dispatch_v045(db):
+    if hasattr(db, "raw"):
+        from pulla.pg import initialize_work
+        db.raw.execute(
+            "ALTER TABLE pulla_async_dispatch "
+            "ADD COLUMN IF NOT EXISTS pending_delivery_receipt_id text NOT NULL DEFAULT ''"
+        )
+        db.raw.execute(
+            """DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1
+                    FROM pg_index i
+                    JOIN pg_class c ON c.oid = i.indrelid
+                    WHERE c.relname = 'pulla_async_dispatch'
+                      AND pg_table_is_visible(c.oid)
+                      AND i.indisunique
+                      AND i.indisvalid
+                      AND i.indpred IS NULL
+                      AND i.indnkeyatts = 3
+                      AND (
+                          SELECT array_agg(a.attname::text ORDER BY a.attname)
+                          FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                          JOIN pg_attribute a
+                            ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                          WHERE k.ord <= i.indnkeyatts
+                      ) = ARRAY['request', 'work_id', 'work_kind']
+                ) THEN
+                    DELETE FROM pulla_async_dispatch a
+                    USING (
+                        SELECT ctid,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY work_kind, work_id, request
+                                   ORDER BY (closed_at = '') DESC, created_at DESC, ctid DESC
+                               ) AS rn
+                        FROM pulla_async_dispatch
+                    ) d
+                    WHERE a.ctid = d.ctid AND d.rn > 1;
+                    CREATE UNIQUE INDEX IF NOT EXISTS pulla_async_dispatch_work_req
+                        ON pulla_async_dispatch(work_kind, work_id, request);
+                END IF;
+            END
+            $$"""
+        )
+        initialize_work(db, only="async_dispatch")
+    else:
+        cols = table_columns(db, "async_dispatch")
+        if "pending_delivery_receipt_id" not in cols:
+            db.execute(
+                "ALTER TABLE async_dispatch ADD COLUMN pending_delivery_receipt_id TEXT NOT NULL DEFAULT ''"
+            )
+
+
 class Store(RecordStore):
-    schema_upgrades = (_ledger_indexes, _ledger_excerpts, _async_dispatch_table)
+    schema_upgrades = (_ledger_indexes, _ledger_excerpts, _async_dispatch_table, _async_dispatch_v045)
 
     def __init__(self, path, pack: BusinessPack, registry=None, *, locations=None, public_base_url=None):
         super().__init__(path)
@@ -1648,8 +1742,8 @@ class Store(RecordStore):
                     """INSERT INTO async_dispatch(
                         dispatch_id, work_id, request, step, actor, session_id, handler_name, capability_title,
                         callback_token_hash, last_receipt_sha256, next_poll_at, poll_interval, expires_at,
-                        wake_count, closed_at, created_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        wake_count, closed_at, created_at, pending_delivery_receipt_id
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         dispatch_id,
                         doc["order_id"],
@@ -1667,6 +1761,7 @@ class Store(RecordStore):
                         0,
                         "",
                         created_at,
+                        "",
                     ),
                 )
             db.execute(
@@ -2047,24 +2142,13 @@ class Store(RecordStore):
 
     # ---- async dispatch tracking & receipt ingestion ------------------------------------
 
-    def _is_async_dispatch_active(self, db, doc: dict, step: str, request_id: str, row, *, at: datetime | None = None) -> bool:
-        if not row or row["closed_at"]:
-            return False
+    def _is_async_dispatch_on_live_step(self, db, doc: dict, step: str, request_id: str) -> bool:
         if doc.get("deleted_at"):
             return False
         if step not in doc.get("line", ()):
             return False
         if line.current(doc) != step or line.states(doc).get(step) != line.TODO:
             return False
-        if int(row["wake_count"] or 0) >= ASYNC_MAX_WAKES:
-            return False
-        expires = row["expires_at"]
-        if expires:
-            try:
-                if _utc_now(at) >= parse_time(expires):
-                    return False
-            except ValueError:
-                pass
         baseline = int((doc.get("step_baseline_revision") or {}).get(step, 0) or 0)
         if baseline > 0:
             drec = self._dispatch_record(db, doc["order_id"], request_id)
@@ -2079,17 +2163,40 @@ class Store(RecordStore):
                 return False
         return True
 
+    def _is_async_dispatch_active(self, db, doc: dict, step: str, request_id: str, row, *, at: datetime | None = None) -> bool:
+        if not row or row["closed_at"]:
+            return False
+        if not self._is_async_dispatch_on_live_step(db, doc, step, request_id):
+            return False
+        if int(row["wake_count"] or 0) >= ASYNC_MAX_WAKES:
+            return False
+        expires = row["expires_at"]
+        if expires:
+            try:
+                if _utc_now(at) >= parse_time(expires):
+                    return False
+            except ValueError:
+                pass
+        return True
+
     def _sync_async_dispatches(self, db, doc: dict) -> None:
         rows = db.execute(
-            "SELECT dispatch_id, request, step, wake_count, expires_at, closed_at "
-            "FROM async_dispatch WHERE work_id=? AND closed_at=''",
+            "SELECT dispatch_id, request, step, wake_count, expires_at, closed_at, pending_delivery_receipt_id "
+            "FROM async_dispatch WHERE work_id=? AND (closed_at='' OR pending_delivery_receipt_id != '')",
             (doc["order_id"],),
         ).fetchall()
         if not rows:
             return
         stamp = now()
         for row in rows:
-            if not self._is_async_dispatch_active(db, doc, row["step"], row["request"], row):
+            if not self._is_async_dispatch_on_live_step(db, doc, row["step"], row["request"]):
+                db.execute(
+                    "UPDATE async_dispatch "
+                    "SET closed_at=CASE WHEN closed_at='' THEN ? ELSE closed_at END, "
+                    "pending_delivery_receipt_id='' WHERE dispatch_id=?",
+                    (stamp, row["dispatch_id"]),
+                )
+            elif not row["closed_at"] and not self._is_async_dispatch_active(db, doc, row["step"], row["request"], row):
                 db.execute(
                     "UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=? AND closed_at=''",
                     (stamp, row["dispatch_id"]),
@@ -2117,6 +2224,77 @@ class Store(RecordStore):
                 (cutoff, int(limit)),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_pending_async_deliveries(self, *, limit: int | None = 50) -> list[dict]:
+        corrections = []
+        items: list[dict] = []
+        with self.tx(False) as db:
+            rows = db.execute(
+                "SELECT dispatch_id, actor, session_id, work_id, step, request, pending_delivery_receipt_id "
+                "FROM async_dispatch WHERE pending_delivery_receipt_id != '' ORDER BY created_at, dispatch_id"
+            ).fetchall()
+            for row in rows:
+                if limit is not None and len(items) >= limit:
+                    break
+                actor, oid, step, request = row["actor"], row["work_id"], row["step"], row["request"]
+                raw = row["pending_delivery_receipt_id"]
+                try:
+                    doc = self.load(db, actor, oid)
+                except Missing:
+                    doc = None
+                live = doc is not None and self._is_async_dispatch_on_live_step(db, doc, step, request)
+                if not live:
+                    corrections.append(("", now(), row["dispatch_id"], raw))
+                    continue
+                # A step may contain several independent requests. Never pair a
+                # receipt with another request when recovering an older queue.
+                matching = {
+                    r["receipt_id"] for r in doc.get("receipts", {}).get(step, ())
+                    if r.get("request_id") == request and not line.stale_receipt(doc, step, r)
+                }
+                valid = [rid for rid in _decode_pending_receipt_ids(raw) if rid in matching]
+                cleaned = _encode_pending_receipt_ids(valid)
+                if cleaned != raw:
+                    corrections.append((cleaned, "", row["dispatch_id"], raw))
+                label = self.labels_for(doc).get(step, step)
+                if limit is not None:
+                    valid = valid[:limit - len(items)]
+                for rid in valid:
+                    items.append(dict(
+                        dispatch_id=row["dispatch_id"], actor=actor, session_id=row["session_id"] or "",
+                        kind=self.kind, order_id=oid, step=step, step_label=label,
+                        request_id=request, receipt_id=rid,
+                    ))
+        if corrections:
+            with self.tx() as db:
+                for values in corrections:
+                    # Skip the cleanup if a callback or another acknowledgement won the race.
+                    db.execute(
+                        "UPDATE async_dispatch SET pending_delivery_receipt_id=?, "
+                        "closed_at=CASE WHEN closed_at='' THEN ? ELSE closed_at END "
+                        "WHERE dispatch_id=? AND pending_delivery_receipt_id=?", values,
+                    )
+        return items
+
+    def async_delivery_pending(self, dispatch_id: str, receipt_id: str) -> bool:
+        row = self.get_async_dispatch(dispatch_id)
+        return bool(row and receipt_id in _decode_pending_receipt_ids(row["pending_delivery_receipt_id"]))
+
+    def mark_async_delivery_done(self, dispatch_id: str, receipt_id: str) -> bool:
+        with self.tx() as db:
+            row = db.execute(
+                "SELECT pending_delivery_receipt_id FROM async_dispatch WHERE dispatch_id=?", (dispatch_id,),
+            ).fetchone()
+            ids = _decode_pending_receipt_ids(row[0]) if row else []
+            if receipt_id not in ids:
+                return False
+            ids.remove(receipt_id)
+            result = db.execute(
+                "UPDATE async_dispatch SET pending_delivery_receipt_id=? "
+                "WHERE dispatch_id=? AND pending_delivery_receipt_id=?",
+                (_encode_pending_receipt_ids(ids), dispatch_id, row[0]),
+            )
+            return result.rowcount == 1
 
     def _async_source_meta(self, db, doc: dict, step: str, request_id: str, row) -> dict:
         pending = doc.get("pending")
@@ -2165,61 +2343,62 @@ class Store(RecordStore):
                     "SELECT * FROM async_dispatch WHERE work_id=? AND request=?",
                     (str(order_id), str(request_id)),
                 ).fetchone()
-            if not row or row["closed_at"]:
+            if (not row or row["closed_at"] or row["actor"] != actor or row["work_id"] != order_id
+                    or row["step"] != step or row["request"] != request_id):
                 return {"ok": False, "active": False, "recorded": False}
             try:
                 doc = self.load(db, actor, order_id)
             except Missing:
                 db.execute(
-                    "UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=? AND closed_at=''",
+                    "UPDATE async_dispatch SET closed_at=?, pending_delivery_receipt_id='' "
+                    "WHERE dispatch_id=? AND closed_at=''",
                     (stamp, row["dispatch_id"]),
                 )
                 return {"ok": False, "active": False, "recorded": False}
             if not self._is_async_dispatch_active(db, doc, step, request_id, row, at=now_dt):
-                db.execute(
-                    "UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=? AND closed_at=''",
-                    (stamp, row["dispatch_id"]),
-                )
+                if not self._is_async_dispatch_on_live_step(db, doc, step, request_id):
+                    db.execute(
+                        "UPDATE async_dispatch SET closed_at=?, pending_delivery_receipt_id='' "
+                        "WHERE dispatch_id=? AND closed_at=''",
+                        (stamp, row["dispatch_id"]),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=? AND closed_at=''",
+                        (stamp, row["dispatch_id"]),
+                    )
                 return {"ok": False, "active": False, "recorded": False}
             if new_sha == row["last_receipt_sha256"]:
                 return {"ok": True, "active": True, "recorded": False, "deduped": True, "sha256": new_sha}
-            meta = self._async_source_meta(db, doc, step, request_id, row)
             result = ActionResult("received", request_id, reply)
-            cur_pending = doc.get("pending") or {}
-            if cur_pending.get("step") == step and str(cur_pending.get("request")) == request_id:
-                outcome = self._apply_action(db, doc, step, request_id, result, by=actor, reconciled_at=stamp)
-            else:
-                outcome = self._append_response(db, doc, step, meta, result, actor, reconciled_at=stamp)
-            new_wakes = int(row["wake_count"] or 0) + 1
-            closed = stamp if new_wakes >= ASYNC_MAX_WAKES else ""
-            db.execute(
-                "UPDATE async_dispatch SET last_receipt_sha256=?, wake_count=?, poll_interval=?, next_poll_at=?, closed_at=? "
-                "WHERE dispatch_id=?",
-                (
-                    new_sha,
-                    new_wakes,
-                    ASYNC_INITIAL_POLL_SECONDS,
-                    _iso_after(ASYNC_INITIAL_POLL_SECONDS, base=now_dt),
-                    closed,
-                    row["dispatch_id"],
-                ),
-            )
-            receipt = outcome["receipt"]
-            return {
-                "ok": True,
-                "active": True,
-                "recorded": True,
-                "receipt": receipt,
-                "receipt_id": receipt["receipt_id"],
-                "sha256": new_sha,
-                "actor": actor,
-                "session_id": row["session_id"] or "",
-                "kind": self.kind,
-                "order_id": order_id,
-                "step": step,
-                "step_label": self.labels_for(doc).get(step, step),
-                "request_id": request_id,
-            }
+            outcome = self._record_async_reply(db, doc, row, result, new_sha, now_dt)
+            return {"ok": True, "active": True, **outcome}
+
+    def _record_async_reply(self, db, doc, row, result, sha, now_dt):
+        """Store the original and its delivery marker together for both transports."""
+        actor, step, request = row["actor"], row["step"], row["request"]
+        stamp = _utc_now(now_dt).isoformat()
+        pending = doc.get("pending") or {}
+        if pending.get("step") == step and pending.get("request") == request:
+            outcome = self._apply_action(db, doc, step, request, result, by=actor, reconciled_at=stamp)
+        else:
+            meta = self._async_source_meta(db, doc, step, request, row)
+            outcome = self._append_response(db, doc, step, meta, result, actor, reconciled_at=stamp)
+        receipt = outcome["receipt"]
+        wakes = int(row["wake_count"] or 0) + 1
+        queue = _append_pending_receipt_id(row["pending_delivery_receipt_id"], receipt["receipt_id"])
+        db.execute(
+            "UPDATE async_dispatch SET last_receipt_sha256=?, wake_count=?, poll_interval=?, next_poll_at=?, "
+            "closed_at=?, pending_delivery_receipt_id=? WHERE dispatch_id=?",
+            (sha, wakes, ASYNC_INITIAL_POLL_SECONDS, _iso_after(ASYNC_INITIAL_POLL_SECONDS, base=now_dt),
+             stamp if wakes >= ASYNC_MAX_WAKES else "", queue, row["dispatch_id"]),
+        )
+        return {
+            "recorded": True, "dispatch_id": row["dispatch_id"], "receipt": receipt,
+            "receipt_id": receipt["receipt_id"], "sha256": sha, "actor": actor,
+            "session_id": row["session_id"] or "", "kind": self.kind, "order_id": row["work_id"],
+            "step": step, "step_label": self.labels_for(doc).get(step, step), "request_id": request,
+        }
 
     def prepare_async_poll(self, dispatch_id: str, *, now_dt: datetime | None = None) -> dict | None:
         """Read-only phase of background async reconcile; closes inactive/expired rows."""
@@ -2234,7 +2413,8 @@ class Store(RecordStore):
                 doc = self.load(db, actor, order_id)
             except Missing:
                 doc = None
-            active = doc is not None and self._is_async_dispatch_active(db, doc, step, req_id, row_dict, at=now_dt)
+            on_live = doc is not None and self._is_async_dispatch_on_live_step(db, doc, step, req_id)
+            active = on_live and self._is_async_dispatch_active(db, doc, step, req_id, row_dict, at=now_dt)
             if active:
                 pack_obj = self.pack_for(doc)
                 drec = self._dispatch_record(db, order_id, req_id)
@@ -2252,10 +2432,17 @@ class Store(RecordStore):
                         "reconcile_target": drec.get("reconcile_target"),
                     }
         with self.tx() as db:
-            db.execute(
-                "UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=? AND closed_at=''",
-                (stamp, str(dispatch_id)),
-            )
+            if not on_live:
+                db.execute(
+                    "UPDATE async_dispatch SET closed_at=?, pending_delivery_receipt_id='' "
+                    "WHERE dispatch_id=? AND closed_at=''",
+                    (stamp, str(dispatch_id)),
+                )
+            else:
+                db.execute(
+                    "UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=? AND closed_at=''",
+                    (stamp, str(dispatch_id)),
+                )
         return None
 
     @staticmethod
@@ -2317,11 +2504,30 @@ class Store(RecordStore):
             try:
                 doc = self.load(db, actor, order_id)
             except Missing:
-                db.execute("UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=?", (stamp, dispatch_id))
+                db.execute(
+                    "UPDATE async_dispatch SET closed_at=?, pending_delivery_receipt_id='' WHERE dispatch_id=?",
+                    (stamp, dispatch_id),
+                )
                 return {"recorded": False, "closed": True}
             if not self._is_async_dispatch_active(db, doc, step, req_id, row, at=now_dt):
-                db.execute("UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=?", (stamp, dispatch_id))
+                if not self._is_async_dispatch_on_live_step(db, doc, step, req_id):
+                    db.execute(
+                        "UPDATE async_dispatch SET closed_at=?, pending_delivery_receipt_id='' WHERE dispatch_id=?",
+                        (stamp, dispatch_id),
+                    )
+                else:
+                    db.execute("UPDATE async_dispatch SET closed_at=? WHERE dispatch_id=?", (stamp, dispatch_id))
                 return {"recorded": False, "closed": True}
+            if (
+                str(row["last_receipt_sha256"] or "") != str(row_info.get("last_receipt_sha256") or "")
+                or int(row["wake_count"] or 0) != int(row_info.get("wake_count") or 0)
+            ):
+                next_iv = max(ASYNC_INITIAL_POLL_SECONDS, int(row["poll_interval"] or ASYNC_INITIAL_POLL_SECONDS))
+                db.execute(
+                    "UPDATE async_dispatch SET next_poll_at=? WHERE dispatch_id=?",
+                    (_iso_after(next_iv, base=now_dt), dispatch_id),
+                )
+                return {"recorded": False, "stale_poll": True}
             if polled["status"] != "received":
                 next_iv = _next_poll_interval(row["poll_interval"])
                 db.execute(
@@ -2337,41 +2543,7 @@ class Store(RecordStore):
                     (next_iv, _iso_after(next_iv, base=now_dt), dispatch_id),
                 )
                 return {"recorded": False, "deduped": True, "sha256": new_sha}
-            result = polled["result"]
-            meta = self._async_source_meta(db, doc, step, req_id, row)
-            cur_pending = doc.get("pending") or {}
-            if cur_pending.get("step") == step and str(cur_pending.get("request")) == req_id:
-                outcome = self._apply_action(db, doc, step, req_id, result, by=actor, reconciled_at=stamp)
-            else:
-                outcome = self._append_response(db, doc, step, meta, result, actor, reconciled_at=stamp)
-            new_wakes = int(row["wake_count"] or 0) + 1
-            closed = stamp if new_wakes >= ASYNC_MAX_WAKES else ""
-            db.execute(
-                "UPDATE async_dispatch SET last_receipt_sha256=?, wake_count=?, poll_interval=?, next_poll_at=?, closed_at=? "
-                "WHERE dispatch_id=?",
-                (
-                    new_sha,
-                    new_wakes,
-                    ASYNC_INITIAL_POLL_SECONDS,
-                    _iso_after(ASYNC_INITIAL_POLL_SECONDS, base=now_dt),
-                    closed,
-                    dispatch_id,
-                ),
-            )
-            receipt = outcome["receipt"]
-            return {
-                "recorded": True,
-                "receipt": receipt,
-                "receipt_id": receipt["receipt_id"],
-                "sha256": new_sha,
-                "actor": actor,
-                "session_id": row["session_id"] or "",
-                "kind": self.kind,
-                "order_id": order_id,
-                "step": step,
-                "step_label": self.labels_for(doc).get(step, step),
-                "request_id": req_id,
-            }
+            return self._record_async_reply(db, doc, row, polled["result"], new_sha, now_dt)
 
     def poll_async_dispatch(self, dispatch_id: str, *, now_dt: datetime | None = None) -> dict:
         prepared = self.prepare_async_poll(dispatch_id, now_dt=now_dt)

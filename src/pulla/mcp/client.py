@@ -140,6 +140,19 @@ def _env_from_schema(service: dict, credentials: dict) -> dict[str, str]:
     return env
 
 
+def _docker_stdio_env(env):
+    # docker exec -e NAME reads the value from its own environment. Only the
+    # registered service variables go on that list, never the host's socket.
+    host_keys = {
+        "PATH", "TMPDIR", "SYSTEMROOT", "HOME", "USERPROFILE", "SSH_AUTH_SOCK",
+        "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH",
+        "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_API_VERSION",
+    }
+    forwarded = {k: v for k, v in env.items() if k.upper() not in host_keys}
+    host = {k: os.environ[k] for k in host_keys if k in os.environ}
+    return {**host, **forwarded}, forwarded
+
+
 def _apply_header_prefix(value: str, prefix: str = "") -> str:
     val = str(value).strip()
     pre = str(prefix or "")
@@ -229,8 +242,7 @@ class StdioConnection:
             env = _env_from_schema(service, credentials)
         if not local_dir and service.get("_data_dir"):
             from pulla.container.docker import manager_for
-            # Host PATH/temp directories are not meaningful inside Linux.
-            forwarded = {k: v for k, v in env.items() if k not in {"PATH", "TMPDIR", "SYSTEMROOT"}}
+            env, forwarded = _docker_stdio_env(env)
             argv, lease = manager_for(service["_data_dir"]).managed_command(service["_actor"], argv, forwarded)
         err = tempfile.TemporaryFile()
         try:

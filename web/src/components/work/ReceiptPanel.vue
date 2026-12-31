@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { missingFiles, describeFiles } from "../../utils/fileContract";
+import { isHistoricalReceipt } from "../../utils/workStepDisplay";
 import type { Lamp, OriginalReceipt, ReceiptSelection } from "../../workApi";
 import { formatTime, formatTimeWithZone } from "../../api";
 import { t } from "../../i18n";
@@ -27,21 +28,10 @@ function isHttpError(r: OriginalReceipt): r is OriginalReceipt & { http_status: 
 function isProtocolError(r: OriginalReceipt) {
   return isHttpError(r) || r.protocol_error;
 }
-function isHistoricalReceipt(r: OriginalReceipt) {
-  return !r.adopted && Boolean(r.stale_upstream || r.newer_receipt_id);
-}
 function humanCapTitle(r: OriginalReceipt): string {
   const cap = (r.capability_title || "").trim();
   if (cap && cap !== r.handler && !cap.startsWith("starters.")) return cap;
   return props.step.label || cap || r.handler;
-}
-function receiptMainTitle(r: OriginalReceipt): string {
-  const refCode = (r.business_ref || "").trim();
-  const base = props.step.label || humanCapTitle(r);
-  if (refCode) {
-    return base && base !== refCode ? `${base} · ${refCode}` : refCode;
-  }
-  return humanCapTitle(r);
 }
 const sortedReceipts = computed(() => {
   const list = [...(props.step.receipts || [])];
@@ -109,7 +99,7 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
         <label>
           <input v-if="editable && !r.adopted" v-model="checked"
             type="checkbox" :value="r.receipt_id" :disabled="busy" />
-          <strong class="receipt-title" :title="receiptMainTitle(r)">{{ receiptMainTitle(r) }}</strong>
+          <strong class="receipt-title" :title="humanCapTitle(r)">{{ humanCapTitle(r) }}</strong>
           <span v-if="isHttpError(r)" class="http-warning">HTTP {{ r.http_status }}</span>
           <span v-if="r.protocol_error" class="http-warning">{{ t("work.receipts.mcpError") }}</span>
           <span v-if="r.adopted" class="status-pill accepted">{{ t("work.receipts.accepted") }}</span>
@@ -152,7 +142,7 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
           <label>
             <input v-if="editable && !r.adopted" v-model="checked"
               type="checkbox" :value="r.receipt_id" :disabled="busy" />
-            <strong class="receipt-title" :title="receiptMainTitle(r)">{{ receiptMainTitle(r) }}</strong>
+            <strong class="receipt-title" :title="humanCapTitle(r)">{{ humanCapTitle(r) }}</strong>
             <span v-if="isHttpError(r)" class="http-warning">HTTP {{ r.http_status }}</span>
             <span v-if="r.protocol_error" class="http-warning">{{ t("work.receipts.mcpError") }}</span>
             <span class="status-pill old">{{ t("work.receipts.statusHistorical") }}</span>

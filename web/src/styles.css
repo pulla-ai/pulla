@@ -1189,13 +1189,6 @@ body:has(.login-page) { overflow: auto; height: auto; }
 }
 .rail .rail-logout:hover { color: #f4efe6; }
 
-@media (max-width: 720px) {
-  .chat-pane .pane-head { flex-wrap: wrap; align-items: flex-start; }
-  .chat-pane .pane-head .title { flex-basis: 100%; }
-  .chat-toolbar { width: 100%; justify-content: flex-end; }
-  .chat-toolbar .model-switcher { max-width: none; flex: 1 1 auto; }
-}
-
 .failure-detail { margin-top: 6px; color: var(--muted, #6f6a60); font-size: 12px; }
 .failure-detail summary { cursor: pointer; }
 .failure-detail pre {
@@ -3983,6 +3976,12 @@ select:focus {
   width: 100%;
   min-height: 34px;
 }
+.chat-pane:not(.is-studio) .pane-head { flex-wrap: nowrap; }
+.chat-pane:not(.is-studio) .chat-toolbar { flex: none; flex-wrap: nowrap; }
+@media (max-width: 640px) {
+  .chat-pane:not(.is-studio) > header.chat-header { padding-inline: 14px; }
+  .chat-pane .header-rename .btn { flex: none; padding-inline: 8px; }
+}
 .chat-pane .pane-head .title {
   font-size: 15px;
   font-weight: 600;
@@ -4955,6 +4954,7 @@ h1, h2, h3, .title, .page-title, .entity-title, .card-title, .section-title, .mo
   /* Docked right workbench tab floating quietly on the dark tray */
   .pane-dock {
     padding: 8px 0 8px var(--float-gap);
+    border-left: 0;
     background: transparent;
   }
   .pane-dock .dock-btn {

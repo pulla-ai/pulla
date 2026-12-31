@@ -77,17 +77,26 @@ export function stepRiskBadges(s: Lamp): { key: string; label: string; tone: "wa
 }
 
 export function stepBusinessRef(s: Lamp): string {
-  const fromVerify = (s.verification?.external_ref || "").trim();
-  if (fromVerify) return fromVerify;
-  const adopted = (s.receipts || []).find((r) => r.adopted && (r.business_ref || "").trim());
-  return (adopted?.business_ref || "").trim();
+  return (s.verification?.external_ref || "").trim();
+}
+
+export function isHistoricalReceipt(r: OriginalReceipt): boolean {
+  return !r.adopted && Boolean(r.stale_upstream || r.newer_receipt_id);
+}
+
+export function stepHasActionExecution(s: Lamp): boolean {
+  return Boolean(
+    (s.write_count || 0) > 0 ||
+      (s.receipts || []).some((r) => r.kind === "action" && !isHistoricalReceipt(r)) ||
+      (s.executions || []).some((e) => e.kind === "action"),
+  );
 }
 
 export function stepEndorsementStamp(s: Lamp): string {
   return s.executed_at || s.recorded_at || s.captured_at || s.sent_at || "";
 }
 
-export function stepEndorsementText(s: Lamp, externalAttempted?: boolean): string {
+export function stepEndorsementText(s: Lamp): string {
   let label: string;
   if (s.kind !== "delivery" && s.is_fallback) {
     label = t("work.track.endorseFallback");
@@ -96,12 +105,12 @@ export function stepEndorsementText(s: Lamp, externalAttempted?: boolean): strin
       by: actorLabel(s.verification?.verified_by || s.confirmed_by),
     });
   } else if (s.kind === "action") {
-    if (s.confirmation_mode === "full_auto") {
+    if (!stepHasActionExecution(s)) {
+      label = t("work.track.endorseReadOnly");
+    } else if (s.confirmation_mode === "full_auto") {
       label = t("work.track.endorseAutoWrite", { by: actorLabel(s.confirmed_by) });
     } else if (s.confirmation_mode === "step_authorized") {
       label = t("work.track.endorseStepAuthWrite", { by: actorLabel(s.confirmed_by) });
-    } else if (!s.write_count && !externalAttempted) {
-      label = t("work.track.endorseReadOnly");
     } else if (s.confirmed_by) {
       label = t("work.track.endorseConfirmedWrite", { by: actorLabel(s.confirmed_by) });
     } else {
@@ -118,9 +127,10 @@ export function stepEndorsementText(s: Lamp, externalAttempted?: boolean): strin
   return stamp ? `${label} · ${formatTime(stamp)}` : label;
 }
 
-export function stepConfirmLabel(s: Lamp, externalAttempted?: boolean): string {
+export function stepConfirmLabel(s: Lamp): string {
   if (s.step_open) return t("work.track.openStep");
-  if (s.kind === "action" && !s.write_count && !s.is_fallback && s.state === "done" && !externalAttempted) {
+  if (s.kind !== "delivery" && s.provenance === "manual_verified") return t("work.track.provenanceManual");
+  if (s.kind === "action" && !stepHasActionExecution(s) && !s.is_fallback && s.state === "done") {
     return t("ledger.stepBadge.readOnly");
   }
   const who = actorLabel(s.confirmed_by);

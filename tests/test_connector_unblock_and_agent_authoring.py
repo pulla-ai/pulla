@@ -574,7 +574,7 @@ for line in sys.stdin:
             route = ROOT + "/" + system["id"] + "/capabilities"
             good(c.post(route, json={"name":"read", "kind":"capture", "driver":"mcp_sealed",
                          "default_output_file":"order.json", "spec":{"service":source, "capture":"lookup"}}))
-            assert good(c.post(route + "/read/test", json={}))["result"] == {"order":"sample"}
+            assert good(c.post(route + "/read/test", json={}))["result"] == {"structuredContent": {"order": "sample"}}
         finally:
             manager._docker("rm", "-f", manager.container_name(source + "-test"), check=False)
             manager.shutdown()

@@ -356,7 +356,8 @@ class SessionService:
         self._permission_meta: dict[str, dict] = {}
         self._active_runtimes: dict[str, object] = {}
         self._pending_supplements: dict[str, list[tuple[str, str]]] = {}
-        self._deferred_relays: dict[str, list[dict]] = {}
+        self._deferred_relays: dict[str, dict[str, dict]] = {}
+        self._async_delivery_inflight: set[str] = set()
         self._unfinalized_turns: set[str] = set()
         self._session_generations: dict[str, int] = {}
         self._turn_generations: dict[str, int] = {}
@@ -508,12 +509,13 @@ class SessionService:
             try:
                 item["work"] = self.work.read(actor, work_kind, work_id)
                 relay = self.store.work_relay(actor, session_id, oid=work_id)
-                if relay and relay["revision"] == item["work"]["revision"]:
+                if relay:
                     try:
                         self._check_relay(item, relay, item["work"])
                     except StaleContinuation:
                         pass  # A newer preview can invalidate the clicked step without a revision bump.
                     else:
+                        relay.pop("model_note", None)
                         item["work_relay"] = relay
                 if getattr(self, "workbench", None):
                     recs = self.skills.work_skills(actor, item["work"], workspace=workspace, effective=effective, bodies=False)
@@ -825,11 +827,27 @@ class SessionService:
         return self.run_turn(actor, session_id, text, wait=False, include_session=include_session)
 
     @staticmethod
+    def _live_receipt(view, request_id, receipt_id, step=None):
+        return not view.get("goal_met") and any(
+            r.get("request_id") == request_id and r.get("receipt_id") == receipt_id and not r.get("stale_upstream")
+            for s in view.get("steps") or () if s.get("state") == "todo" and (step is None or s.get("id") == step)
+            for r in s.get("receipts") or ()
+        )
+
+    @staticmethod
     def _check_relay(item, relay, view):
         if (item.get("work_id") != relay["order_id"] or item.get("work_kind") != relay["kind"]
                 or (item.get("work_card") or {}).get("type") == "opening"
                 or view.get("order_id") != relay["order_id"] or view.get("kind") != relay["kind"]
-                or view.get("revision") != relay["revision"] or view.get("can_write") is False):
+                or view.get("can_write") is False):
+            raise StaleContinuation()
+        if relay["relay_id"].startswith("async:"):
+            # Another receipt can advance the revision while this turn is starting.
+            # The original request must still belong to the current, unrevised step.
+            request_id, _, receipt_id = relay["relay_id"][6:].rpartition(":")
+            if not SessionService._live_receipt(view, request_id, receipt_id):
+                raise StaleContinuation()
+        elif view.get("revision") != relay["revision"]:
             raise StaleContinuation()
         if relay["relay_id"].startswith("continue:"):
             # Persist the clicked step in the relay key so retries have the same guard.
@@ -1006,22 +1024,15 @@ class SessionService:
             "（如已满足条件可采纳结步，如仍在流转中可汇报进展并继续等待，如已拒绝请说明原因）。"
         )
 
-    @staticmethod
-    def _async_receipt_prompt(step_label: str, request_id: str, receipt_id: str) -> str:
-        return SessionService._async_receipt_model_note(step_label, request_id, receipt_id)
-
-    def _async_delivery_target(self, actor: str, session_id: str, kind: str, order_id: str, step: str) -> tuple[dict | None, str]:
+    def _async_delivery_target(self, actor, session_id, kind, order_id, step, request_id, receipt_id):
         if not session_id or self.work is None:
             return None, "no_session"
         try:
             ctx = self.store.work_context(actor, session_id)
         except Missing:
             return None, "session_missing"
-        if (
-            ctx.get("work_kind") != kind
-            or ctx.get("work_id") != order_id
-            or (ctx.get("work_card") or {}).get("type") == "opening"
-        ):
+        if (ctx.get("work_kind") != kind or ctx.get("work_id") != order_id
+                or (ctx.get("work_card") or {}).get("type") == "opening"):
             return None, "focus_changed"
         try:
             view = self.work.read(actor, kind, order_id)
@@ -1029,193 +1040,114 @@ class SessionService:
             return None, "order_missing"
         if view.get("can_write") is False:
             return None, "readonly"
-        if view.get("goal_met") or not any(
-            s.get("id") == step and s.get("state") == "todo" for s in (view.get("steps") or ())
-        ):
-            return None, "step_not_todo"
+        if not self._live_receipt(view, request_id, receipt_id, step):
+            return None, "stale_redo"
         return view, ""
-
-    def _queue_deferred_relay(self, running_turn_id: str, entry: dict) -> bool:
-        with self._lock:
-            if self._running.get(entry["session_id"]) != running_turn_id:
-                return False
-            bucket = self._deferred_relays.setdefault(running_turn_id, [])
-            if not any(item.get("relay_id") == entry["relay_id"] for item in bucket):
-                bucket.append(entry)
-            return True
 
     def _drain_deferred_relays(self, finished_turn_id: str) -> None:
         with self._lock:
-            deferred = self._deferred_relays.pop(finished_turn_id, [])
-        for entry in deferred:
+            deferred = self._deferred_relays.pop(finished_turn_id, {})
+        for key, entry in deferred.items():
             try:
-                self._deliver_async_idle(
-                    entry["actor"],
-                    entry["session_id"],
-                    entry["kind"],
-                    entry["order_id"],
-                    entry["step"],
-                    entry["request_id"],
-                    entry["receipt_id"],
-                    entry["prompt"],
-                    model_note=entry.get("model_note", ""),
-                )
+                self.deliver_async_receipt(**entry)
             except Exception:
-                LOGGER.warning(
-                    "deferred async receipt wake failed session=%s relay=%s",
-                    entry.get("session_id"),
-                    entry.get("relay_id"),
-                    exc_info=True,
-                )
-
-    def _deliver_async_idle(
-        self,
-        actor: str,
-        session_id: str,
-        kind: str,
-        order_id: str,
-        step: str,
-        request_id: str,
-        receipt_id: str,
-        prompt: str,
-        *,
-        model_note: str = "",
-    ) -> dict:
-        relay_id = f"async:{request_id}:{receipt_id}"
-        view, reason = self._async_delivery_target(actor, session_id, kind, order_id, step)
-        if view is None:
-            return {"notified": True, "delivered": False, "mode": "notify_only", "reason": reason}
-        existing = self.store.work_relay(actor, session_id, key=relay_id)
-        if existing and existing.get("turn_id"):
-            return {"notified": True, "delivered": False, "mode": "duplicate", "relay_id": relay_id, "turn_id": existing["turn_id"]}
-        self.store.prepare_relay(
-            actor, session_id, view, "async_receipt", prompt, relay_id=relay_id, model_note=model_note
-        )
-        try:
-            started = self.start_relay(actor, session_id, relay_id)
-            return {
-                "notified": True,
-                "delivered": True,
-                "mode": "relay",
-                "relay_id": relay_id,
-                "turn_id": started["turn_id"],
-            }
-        except StaleContinuation:
-            return {"notified": True, "delivered": False, "mode": "notify_only", "reason": "stale"}
-        except Conflict:
-            # Another turn may have started in the gap; try live supplement or defer onto it.
-            with self._lock:
-                new_running = self._running.get(session_id)
-            if new_running:
-                if not new_running.startswith("compact-"):
-                    try:
-                        sup_text = f"{prompt}\n\n{model_note}".strip() if model_note else prompt
-                        sup = self.supplement(
-                            actor,
-                            session_id,
-                            new_running,
-                            sup_text,
-                            display_text=prompt,
-                            source="work_relay",
-                        )
-                        self.store.record_delivered_relay(
-                            actor, session_id, view, relay_id, prompt, new_running, model_note=model_note
-                        )
-                        return {
-                            "notified": True,
-                            "delivered": True,
-                            "mode": "supplement",
-                            "relay_id": relay_id,
-                            "turn_id": new_running,
-                            "input_id": sup["input_id"],
-                        }
-                    except (SessionInputClosed, Conflict):
-                        pass
-                entry = {
-                    "actor": actor,
-                    "session_id": session_id,
-                    "kind": kind,
-                    "order_id": order_id,
-                    "step": step,
-                    "request_id": request_id,
-                    "receipt_id": receipt_id,
-                    "relay_id": relay_id,
-                    "prompt": prompt,
-                    "model_note": model_note,
-                }
-                if self._queue_deferred_relay(new_running, entry):
-                    return {"notified": True, "delivered": True, "mode": "deferred_relay", "relay_id": relay_id}
-            return {"notified": True, "delivered": False, "mode": "notify_only", "reason": "conflict"}
+                # The dispatch still holds the receipt. The poller will retry it.
+                LOGGER.warning("deferred async receipt wake failed relay=%s", key, exc_info=True)
 
     def deliver_async_receipt(
-        self,
-        actor: str,
-        session_id: str | None,
-        kind: str,
-        order_id: str,
-        step: str,
-        step_label: str,
-        request_id: str,
-        receipt_id: str,
+        self, actor: str, session_id: str | None, kind: str, order_id: str, step: str,
+        step_label: str, request_id: str, receipt_id: str, *, dispatch_id: str = "",
     ) -> dict:
-        """Persist an in-app notification and deliver a neutral receipt prompt to the originating session."""
-        clean_sid = str(session_id or "").strip()
+        """One claim and one acknowledgement path for webhook, poll and deferred delivery."""
+        sid = str(session_id or "").strip()
         label = str(step_label or step)
-        self.store.record_async_receipt_notification(
-            actor, clean_sid, kind, order_id, step, label, request_id, receipt_id
-        )
-        view, reason = self._async_delivery_target(actor, clean_sid, kind, order_id, step)
-        if view is None:
-            return {"notified": True, "delivered": False, "mode": "notify_only", "reason": reason}
-        relay_id = f"async:{request_id}:{receipt_id}"
-        existing = self.store.work_relay(actor, clean_sid, key=relay_id)
-        if existing and existing.get("turn_id"):
-            return {"notified": True, "delivered": False, "mode": "duplicate", "relay_id": relay_id, "turn_id": existing["turn_id"]}
-        display_prompt = self._async_receipt_display(label)
-        model_note = self._async_receipt_model_note(label, request_id, receipt_id)
+        key = f"async:{request_id}:{receipt_id}"
+        entry = dict(actor=actor, session_id=sid, kind=kind, order_id=order_id, step=step,
+                     step_label=label, request_id=request_id, receipt_id=receipt_id, dispatch_id=dispatch_id)
         with self._lock:
-            running_turn_id = self._running.get(clean_sid)
-        if running_turn_id:
-            if not running_turn_id.startswith("compact-"):
+            if key in self._async_delivery_inflight:
+                return {"notified": False, "delivered": False, "mode": "in_progress", "relay_id": key}
+            if key in self._deferred_relays.get(self._running.get(sid), {}):
+                return {"notified": True, "delivered": False, "mode": "deferred_relay", "relay_id": key}
+            self._async_delivery_inflight.add(key)
+        try:
+            first = self.store.record_async_receipt_notification(
+                actor, sid, kind, order_id, step, label, request_id, receipt_id
+            )
+            view, reason = self._async_delivery_target(actor, sid, kind, order_id, step, request_id, receipt_id)
+            if view is None:
+                result = {"mode": "notify_only", "reason": reason}
+            else:
+                result = self._send_receipt(entry, key, view, first)
+            if dispatch_id and self.work is not None and result["mode"] not in {"in_progress", "deferred_relay"}:
+                self.work.mark_async_delivery_done(kind, dispatch_id, receipt_id)
+            return {"notified": True, "delivered": result["mode"] in {"relay", "supplement"},
+                    "relay_id": key, **result}
+        finally:
+            with self._lock:
+                self._async_delivery_inflight.discard(key)
+
+    def _send_receipt(self, entry, key, view, first):
+        actor, sid = entry["actor"], entry["session_id"]
+        existing = self.store.work_relay(actor, sid, key=key)
+        if existing and existing.get("turn_id"):
+            return {"mode": "duplicate", "turn_id": existing["turn_id"]}
+        prompt = self._async_receipt_display(entry["step_label"])
+        note = self._async_receipt_model_note(entry["step_label"], entry["request_id"], entry["receipt_id"])
+
+        # The SDK may have accepted an input before the relay write failed, or
+        # acknowledged a queued input since the last attempt. Never send it twice.
+        delivered = None if first else self.store.delivered_supplement(actor, sid, key)
+        if delivered:
+            self.store.record_delivered_relay(actor, sid, view, key, prompt, delivered, model_note=note)
+            return {"mode": "duplicate", "turn_id": delivered}
+
+        with self._lock:
+            running = self._running.get(sid)
+            ready = running not in self._pending_supplements and not (running or "").startswith("compact-")
+        # Stop may have cancelled a follow-up since the poller read its batch.
+        if not first and entry["dispatch_id"] and not self.work.store(entry["kind"]).async_delivery_pending(
+            entry["dispatch_id"], entry["receipt_id"]
+        ):
+            return {"mode": "duplicate"}
+        if running:
+            if ready:
                 try:
-                    sup = self.supplement(
-                        actor,
-                        clean_sid,
-                        running_turn_id,
-                        model_note,
-                        display_text=display_prompt,
-                        source="work_relay",
-                    )
-                    self.store.record_delivered_relay(
-                        actor, clean_sid, view, relay_id, display_prompt, running_turn_id, model_note=model_note
-                    )
-                    return {
-                        "notified": True,
-                        "delivered": True,
-                        "mode": "supplement",
-                        "relay_id": relay_id,
-                        "turn_id": running_turn_id,
-                        "input_id": sup["input_id"],
-                    }
+                    sup = self.supplement(actor, sid, running, note, display_text=prompt,
+                                          source="work_relay", input_id=key)
                 except (SessionInputClosed, Conflict):
                     pass
-            entry = {
-                "actor": actor,
-                "session_id": clean_sid,
-                "kind": kind,
-                "order_id": order_id,
-                "step": step,
-                "request_id": request_id,
-                "receipt_id": receipt_id,
-                "relay_id": relay_id,
-                "prompt": display_prompt,
-                "model_note": model_note,
-            }
-            if self._queue_deferred_relay(running_turn_id, entry):
-                return {"notified": True, "delivered": True, "mode": "deferred_relay", "relay_id": relay_id}
-        return self._deliver_async_idle(
-            actor, clean_sid, kind, order_id, step, request_id, receipt_id, display_prompt, model_note=model_note
-        )
+                else:
+                    if sup["state"] == "delivered":
+                        self.store.record_delivered_relay(actor, sid, view, key, prompt, running, model_note=note)
+                        return {"mode": "supplement", "turn_id": running, "input_id": key}
+            # Starting, closing, or accepted into the SDK queue but not yet sent.
+            # Recheck the actual SDK acknowledgement when this turn ends.
+            with self._lock:
+                if self._running.get(sid) == running:
+                    self._deferred_relays.setdefault(running, {})[key] = entry
+                    return {"mode": "deferred_relay"}
+            if self.store.delivered_supplement(actor, sid, key):
+                self.store.record_delivered_relay(actor, sid, view, key, prompt, running, model_note=note)
+                return {"mode": "duplicate", "turn_id": running}
+            latest = self.store.latest_turn(actor, sid)
+            if latest and latest["id"] == running and latest["status"] == "stopped":
+                return {"mode": "notify_only", "reason": "stopped"}
+
+        self.store.prepare_relay(actor, sid, view, "async_receipt", prompt, relay_id=key, model_note=note)
+        try:
+            started = self.start_relay(actor, sid, key)
+        except StaleContinuation:
+            return {"mode": "notify_only", "reason": "stale"}
+        except Conflict:
+            # A user turn won the race. Keep the durable marker even if it just finished.
+            with self._lock:
+                running = self._running.get(sid)
+                if running:
+                    self._deferred_relays.setdefault(running, {})[key] = entry
+                    return {"mode": "deferred_relay"}
+            return {"mode": "in_progress"}
+        return {"mode": "relay", "turn_id": started["turn_id"]}
 
     def _run_worker(
         self,
@@ -1792,10 +1724,16 @@ class SessionService:
                 event=("stopped", {"message": "已停止", "interrupt_summary": summary}),
                 preserve_stream=not compacting,
             )
+            # Queued receipts already have a durable notification. Stopping this
+            # turn cancels its queued follow-ups, not future callbacks.
+            deferred = self._deferred_relays.pop(running, {})
             if not compacting:
                 self._running.pop(session_id, None)
                 self._active_runtimes.pop(session_id, None)
                 self._execution_scopes.pop(session_id, None)
+            for entry in deferred.values():
+                if entry["dispatch_id"]:
+                    self.work.mark_async_delivery_done(entry["kind"], entry["dispatch_id"], entry["receipt_id"])
         return {"ok": True, "session_id": session_id, "turn_id": running, "running": compacting}
 
     def supplement(
@@ -1807,6 +1745,7 @@ class SessionService:
         *,
         display_text: str | None = None,
         source: str = "",
+        input_id: str = "",
     ) -> dict:
         """Send a mid-turn follow-up message to the running session without 500s during startup."""
         text = (text or "").strip()
@@ -1821,7 +1760,7 @@ class SessionService:
             raise SessionInputClosed("当前没有正在进行的回复；请直接发送新消息", status=400)
         if turn_id and turn_id != "current" and running != turn_id:
             raise SessionInputClosed("这一轮已经结束，请作为新消息发送", status=400)
-        input_id = str(uuid4())
+        input_id = input_id or str(uuid4())
         state = "queued"
         delivered_live = False
         live_input = getattr(runtime, "supplement", None)
@@ -1847,6 +1786,15 @@ class SessionService:
         if source:
             msg_body["source"] = source
             event_data["source"] = source
+        if source == "work_relay":
+            # The runtime has already accepted the input. A display write must
+            # not prevent the caller from persisting its delivery acknowledgement.
+            try:
+                self.store.append_event(running, "supplement_user", event_data)
+                self.store.append(actor, session_id, "user", msg_body)
+            except Exception:
+                LOGGER.warning("receipt display write failed turn=%s", running, exc_info=True)
+            return {"ok": True, "input_id": input_id, "state": state}
         self.store.append(actor, session_id, "user", msg_body)
         self.store.append_event(running, "supplement_user", event_data)
         return {"ok": True, "input_id": input_id, "state": state, "session": self.get(actor, session_id)}

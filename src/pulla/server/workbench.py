@@ -1164,17 +1164,7 @@ def work_routes(board):
             return JSONResponse({"error": "forbidden"}, status_code=403)
         if outcome.get("recorded"):
             try:
-                await run_in_threadpool(
-                    app.sessions.deliver_async_receipt,
-                    outcome["actor"],
-                    outcome["session_id"],
-                    outcome["kind"],
-                    outcome["order_id"],
-                    outcome["step"],
-                    outcome["step_label"],
-                    outcome["request_id"],
-                    outcome["receipt_id"],
-                )
+                await run_in_threadpool(app._deliver_receipt, outcome)
             except Exception:
                 logging.getLogger("pulla.work.async").exception(
                     "async receipt webhook delivery failed dispatch_id=%s", dispatch_id

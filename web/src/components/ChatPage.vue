@@ -4,6 +4,7 @@ import { useRoute, useRouter } from "vue-router";
 import SessionList from "./SessionList.vue";
 import Workbench from "./Workbench.vue";
 import { t } from "../i18n";
+import { chatRenameKey } from "../utils/chatHistory";
 
 const props = defineProps<{ sessionId?: string }>();
 const route = useRoute();
@@ -65,7 +66,8 @@ onUnmounted(() => window.removeEventListener("resize", syncNarrow));
 watch(currentId, () => { if (narrowScreen.value) collapsed.value = true; });
 
 const renameOwner = ref("");
-provide("pulla-rename", {
+provide(chatRenameKey, {
+  sidebarTitle: ref(null),
   claim(key: string) {
     if (renameOwner.value && renameOwner.value !== key) return false;
     renameOwner.value = key;

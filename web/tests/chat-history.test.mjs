@@ -4,7 +4,26 @@ import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 const src = readFileSync(new URL('../src/utils/chatHistory.ts', import.meta.url), 'utf8');
 const js = ts.transpileModule(src, {compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022}}).outputText;
-const {mergeHistory} = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
+const {mergeHistory, updateSupplement, withSessionTitle} = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
+
+test('a late rename only updates its own title and preserves newer messages and work', () => {
+  const current = {id:'b', title:'original', messages:[1,2], work:{revision:6}};
+  const saved = {id:'a', title:'new title', title_locked:true, updated_at:'now', messages:[], work:null};
+  assert.equal(withSessionTitle(current, saved), current);
+  assert.deepEqual(withSessionTitle(current, {...saved, id:'b'}), {
+    ...current, title:'new title', title_locked:true, updated_at:'now',
+  });
+});
+
+test('late supplement text and HTTP replies cannot revert a terminal SDK state to queued', () => {
+  for (const state of ['delivered', 'rejected', 'cancelled']) {
+    const items = [];
+    updateSupplement(items, {input_id:'a', text:'', state});
+    updateSupplement(items, {input_id:'a', text:'外部回执', state:'queued', source:'work_relay'});
+    updateSupplement(items, {input_id:'a', text:'外部回执', state:'queued'});
+    assert.deepEqual(items, [{input_id:'a', text:'外部回执', state, source:'work_relay'}]);
+  }
+});
 
 test('loaded pages survive refresh only with the same session and immutable overlap', () => {
   const message = seq => ({seq, created_at:`time-${seq}`});

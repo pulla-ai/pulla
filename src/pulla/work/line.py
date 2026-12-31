@@ -120,7 +120,7 @@ def put(doc, labels, step, value):
     old = doc["slots"].get(step)
     if old == value:
         return []
-    if value.get("provenance") == "self_reported" and _is_external_executed(doc, step):
+    if value.get("provenance") == "self_reported" and is_external_executed(doc, step):
         raise Conflict(f"「{labels[step]}」已采纳外部写入回执，不能用自述替代文件覆盖已签发回执。如确实需要重办，请显式重做或基于此单新建后续工单。")
     protect_downstream(doc, labels, step)
     doc.get("skipped", {}).pop(step, None)
@@ -129,7 +129,7 @@ def put(doc, labels, step, value):
     return clear_after(doc, step)
 
 
-def _is_external_executed(doc, step):
+def is_external_executed(doc, step):
     """Legacy completed actions stay protected; explicit file substitutes do not."""
     if step not in doc["actions"] or step in doc.get("skipped", {}):
         return False
@@ -143,7 +143,7 @@ def _is_external_executed(doc, step):
 
 def protect_downstream(doc, labels, step):
     for later in doc["line"][doc["line"].index(step) + 1:]:
-        if _is_external_executed(doc, later):
+        if is_external_executed(doc, later):
             raise Conflict(f"下游「{labels[later]}」已采纳外部写入回执，不能通过修改上游回退。请基于此单新建后续工单。")
 
 

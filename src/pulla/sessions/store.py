@@ -735,6 +735,15 @@ class SessionStore(SqliteStore):
                        (sid, actor, key, kind, oid, rev, instruction.strip(), note, now()))
         return key
 
+    def delivered_supplement(self, actor, sid, input_id):
+        """Only a delivered event is an acknowledgement. Queued inputs can be rejected."""
+        with self.tx(False) as db:
+            row = db.execute("""SELECT e.turn_id FROM chat_event e JOIN chat_turn t ON t.id=e.turn_id
+                              WHERE t.actor=? AND t.session_id=? AND e.type IN ('supplement','supplement_user')
+                                AND json_extract(body,'$.input_id')=? AND json_extract(body,'$.state')='delivered'
+                              LIMIT 1""", (actor, sid, input_id)).fetchone()
+        return row[0] if row else None
+
     def record_delivered_relay(self, actor, sid, view, relay_id, instruction, turn_id, *, model_note=""):
         if not (sid and relay_id and turn_id):
             return
@@ -742,7 +751,8 @@ class SessionStore(SqliteStore):
         with self.tx() as db:
             db.execute(
                 """INSERT INTO work_relay(session_id,actor,relay_id,kind,order_id,revision,instruction,model_note,turn_id,created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id,actor,relay_id) DO UPDATE
+                   SET turn_id=excluded.turn_id, revision=excluded.revision WHERE work_relay.turn_id IS NULL""",
                 (sid, actor, relay_id, view["kind"], view["order_id"], view["revision"],
                  str(instruction or "").strip(), note, turn_id, now()),
             )

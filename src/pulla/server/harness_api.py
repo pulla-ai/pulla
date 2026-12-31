@@ -73,20 +73,41 @@ class HarnessApp:
         import threading
         self._async_poll_lock = threading.Lock()
         self._async_poll_inflight: set[str] = set()
+        self._async_retry_offset = 0
         attach_error_wrappers(self)
 
+    def _deliver_receipt(self, item: dict) -> dict:
+        return self.sessions.deliver_async_receipt(
+            item["actor"], item["session_id"], item["kind"], item["order_id"], item["step"],
+            item["step_label"], item["request_id"], item["receipt_id"], dispatch_id=item["dispatch_id"],
+        )
+
     def tick_async_receipts(self, *, now_dt=None) -> list[dict]:
-        """Poll due open async work dispatches once and deliver any new receipts to sessions."""
+        """Retry durable deliveries and poll due external requests."""
         from concurrent.futures import ThreadPoolExecutor
         import logging
 
         if self.work is None:
             return []
         log = logging.getLogger("pulla.work.async")
+        recovered = []
+        pending = self.work.list_pending_async_deliveries(limit=None)
+        # Long-running turns may keep the first batch queued for many ticks.
+        # Rotate the retry window so they cannot starve unrelated sessions.
+        batch = 50
+        start = self._async_retry_offset if self._async_retry_offset < len(pending) else 0
+        self._async_retry_offset = start + batch if start + batch < len(pending) else 0
+        for item in pending[start:start + batch]:
+            try:
+                delivery = self._deliver_receipt(item)
+                recovered.append({**item, "recorded": False, "recovered_delivery": True, "delivery": delivery})
+            except Exception:
+                log.exception("async receipt delivery retry failed dispatch_id=%s", item["dispatch_id"])
+
         effective_now = now_dt if now_dt is not None else (self.clock() if callable(self.clock) else None)
         due = self.work.list_due_async_dispatches(now_dt=effective_now)
         if not due:
-            return []
+            return recovered
         claimed: list[tuple[str, str]] = []
         with self._async_poll_lock:
             for kind, row in due:
@@ -95,24 +116,15 @@ class HarnessApp:
                     self._async_poll_inflight.add(did)
                     claimed.append((kind, did))
         if not claimed:
-            return []
+            return recovered
 
         def _run_one(kind: str, dispatch_id: str) -> dict:
             try:
                 outcome = self.work.poll_async_dispatch(kind, dispatch_id, now_dt=effective_now)
                 if outcome.get("recorded"):
                     try:
-                        outcome["delivery"] = self.sessions.deliver_async_receipt(
-                            outcome["actor"],
-                            outcome["session_id"],
-                            outcome["kind"],
-                            outcome["order_id"],
-                            outcome["step"],
-                            outcome["step_label"],
-                            outcome["request_id"],
-                            outcome["receipt_id"],
-                        )
-                    except Exception:  # noqa: BLE001 — keep poller alive
+                        outcome["delivery"] = self._deliver_receipt(outcome)
+                    except Exception:  # noqa: BLE001 — keep poller alive and retry via pending_delivery_receipt_id
                         log.exception("async receipt delivery failed dispatch_id=%s", dispatch_id)
                 return outcome
             except Exception:  # noqa: BLE001 — keep poller alive
@@ -123,10 +135,10 @@ class HarnessApp:
                     self._async_poll_inflight.discard(dispatch_id)
 
         if len(claimed) == 1:
-            return [_run_one(*claimed[0])]
+            return [*recovered, _run_one(*claimed[0])]
         with ThreadPoolExecutor(max_workers=min(4, len(claimed)), thread_name_prefix="pulla-async-poll") as pool:
             futures = [pool.submit(_run_one, kind, did) for kind, did in claimed]
-            return [f.result() for f in futures]
+            return [*recovered, *(f.result() for f in futures)]
 
     def start_scheduler(self, interval: float = 15.0, async_interval: float = 10.0):
         """Run due jobs and async receipt polls in separate background threads."""

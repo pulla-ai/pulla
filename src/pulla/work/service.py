@@ -765,6 +765,20 @@ class WorkService(SubOrders):
         due.sort(key=lambda item: item[1].get("next_poll_at") or "")
         return due[:limit]
 
+    def list_pending_async_deliveries(self, *, limit: int | None = 50) -> list[dict]:
+        pending: list[dict] = []
+        for kind, store in self._existing_stores():
+            for item in store.list_pending_async_deliveries(limit=None if limit is None else limit - len(pending)):
+                with self._sub_locks_guard:
+                    self._dispatch_kinds[item["dispatch_id"]] = kind
+                pending.append(item)
+                if limit is not None and len(pending) >= limit:
+                    return pending
+        return pending
+
+    def mark_async_delivery_done(self, kind: str, dispatch_id: str, receipt_id: str) -> bool:
+        return self.store(kind).mark_async_delivery_done(dispatch_id, receipt_id)
+
     def ingest_async_webhook(
         self,
         dispatch_id: str,

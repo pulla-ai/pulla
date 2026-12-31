@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { domainText } from "../../workApi";
+import { domainText, visibleTemplateTags } from "../../workApi";
 import TemplateAccess from "../TemplateAccess.vue";
 import MiniLampStrip from "../work/MiniLampStrip.vue";
 import { computed, onMounted, onUnmounted, ref } from "vue";
@@ -38,7 +38,7 @@ const tags = computed(() => [...new Set(items.value.flatMap(item => item.tags ||
 const filtered = computed(() => {
   return items.value.filter(i => (statusFilter.value === "all" || i.status === statusFilter.value) &&
     (!tag.value || i.tags?.includes(tag.value)) &&
-    [i.title,i.kind,i.domain,...(i.tags || [])].join(" ").toLowerCase().includes(query.value.trim().toLowerCase()));
+    [i.title, i.kind, i.domain, domainText(i.domain), ...(i.tags || [])].join(" ").toLowerCase().includes(query.value.trim().toLowerCase()));
 });
 
 async function load() {
@@ -388,7 +388,7 @@ onUnmounted(() => {
         </header>
         <div class="entity-meta">
           <span class="domain-chip">{{ domainText(item.domain) }}</span>
-          <span v-for="itemTag in item.tags" :key="itemTag" class="pill">{{ itemTag }}</span>
+          <span v-for="itemTag in visibleTemplateTags(item.domain, item.tags)" :key="itemTag" class="pill">{{ itemTag }}</span>
           <button v-if="item.kind" type="button" class="link-btn access-link" @click.stop="editingAccess = item">{{ t("studio.list.accessAndTags") }}</button>
         </div>
 

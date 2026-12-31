@@ -16,25 +16,68 @@ const domainKeys: Record<string, MessageKey> = {
   general: "work.domain.general",
   support: "work.domain.support",
   ops: "work.domain.ops",
+  operations: "work.domain.ops",
   finance: "work.domain.finance",
   legal: "work.domain.legal",
+  procurement: "work.domain.procurement",
+  purchasing: "work.domain.procurement",
   hr: "work.domain.hr",
   ecommerce: "work.domain.ecommerce",
   marketing: "work.domain.marketing",
+  sales: "work.domain.sales",
   data: "work.domain.data",
   customer: "work.domain.customer",
   customer_service: "work.domain.customer_service",
   customer_success: "work.domain.customer_success",
   supply: "work.domain.supply",
+  supply_chain: "work.domain.supply",
+  logistics: "work.domain.logistics",
+  warehouse: "work.domain.warehouse",
+  inventory: "work.domain.warehouse",
   factory: "work.domain.factory",
+  manufacturing: "work.domain.factory",
+  product: "work.domain.product",
+  engineering: "work.domain.engineering",
+  rnd: "work.domain.engineering",
+  r_d: "work.domain.engineering",
+  compliance: "work.domain.compliance",
+  admin: "work.domain.admin",
+  administration: "work.domain.admin",
+  security: "work.domain.security",
+  quality: "work.domain.quality",
+  qa: "work.domain.quality",
+  research: "work.domain.research",
+  design: "work.domain.design",
   brand: "work.domain.brand",
   it: "work.domain.it",
   management: "work.domain.management",
+  demo: "work.domain.demo",
 };
 export function domainText(code?: string) {
-  if (!code) return t("work.domain.general");
-  const key = domainKeys[code];
-  return key ? t(key) : code;
+  const trimmed = (code || "").trim();
+  if (!trimmed) return t("work.domain.general");
+  const normalized = trimmed.toLowerCase().replace(/[\s-]+/g, "_");
+  const key = domainKeys[normalized];
+  return typeof key === "string" ? t(key) : trimmed;
+}
+
+export function visibleTemplateTags(domain?: string, tags?: readonly string[] | null): string[] {
+  if (!tags?.length) return [];
+  const seen = new Set<string>();
+  const rawDomain = (domain || "").trim().toLowerCase();
+  const labelDomain = domainText(domain).trim().toLowerCase();
+  if (rawDomain) seen.add(rawDomain);
+  if (labelDomain) seen.add(labelDomain);
+  const out: string[] = [];
+  for (const rawTag of tags) {
+    const clean = String(rawTag || "").trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
 }
 
 export interface Field {
@@ -220,7 +263,6 @@ export interface OriginalReceipt extends EvidenceTimeFields {
   dispatched_revision?: number;
   related_request_id?: string;
   receipt_id: string;
-  business_ref?: string;
   request_id: string;
   kind: "action" | "capture";
   handler: string;
@@ -277,6 +319,7 @@ export interface Lamp extends EvidenceTimeFields {
   ready_reads?: { handler: string }[];
   executions?: StepExecution[];
   write_count?: number;
+  locks_upstream?: boolean;
   step_open?: boolean;
   step_auto_active?: boolean;
   step_auto_by?: string;

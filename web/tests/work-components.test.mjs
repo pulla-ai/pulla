@@ -437,7 +437,7 @@ test("2026-12-30v1 LampTrack: archived banner handoff, 3-line substantive clamp,
           expected_files: ["close_receipt.json"], files: [],
           receipts: [{
             receipt_id: "rcpt_pending_1", kind: "action", handler: "starters.finance.post_month_close",
-            capability_title: "关账过账", business_ref: "CLOSE-202611-3142BF",
+            capability_title: "关账过账",
             adopted: false, http_status: 200, raw_body: { close_id: "CLOSE-202611-3142BF" },
             files: [{ filename: "close_receipt.json", sha256: "c1" }],
           }],
@@ -456,7 +456,7 @@ test("2026-12-30v1 LampTrack: archived banner handoff, 3-line substantive clamp,
   }
 });
 
-test("2026-12-30v1 ReceiptPanel uses business_ref title, puts adopted first, and groups stale receipts", async () => {
+test("2026-12-30v1 ReceiptPanel uses humanCapTitle without guessed business_ref, puts adopted first, and groups stale receipts", async () => {
   const { default: Panel } = await vite.ssrLoadModule("/src/components/work/ReceiptPanel.vue");
   const { locale } = await vite.ssrLoadModule("/src/i18n/index.ts");
   const saved = locale.value;
@@ -470,20 +470,23 @@ test("2026-12-30v1 ReceiptPanel uses business_ref title, puts adopted first, and
       receipts: [
         {
           receipt_id: "rcpt_old_1", kind: "action", handler: "starters.finance.post_month_close",
-          capability_title: "starters.finance.post_month_close", business_ref: "CLOSE-OLD-001",
-          adopted: false, stale_upstream: true, baseline_revision: 3, http_status: 200, raw_body: {}, files: [],
+          capability_title: "starters.finance.post_month_close",
+          adopted: false, stale_upstream: true, baseline_revision: 3, http_status: 200,
+          raw_body: { code: "E403", message: "未创建", data: { approval_no: "AP-009" } }, files: [],
         },
         {
           receipt_id: "rcpt_adopted_2", kind: "action", handler: "starters.finance.post_month_close",
-          capability_title: "关账过账", business_ref: "CLOSE-202611-3142BF",
-          adopted: true, http_status: 200, raw_body: {}, files: [],
+          capability_title: "关账过账",
+          adopted: true, http_status: 200,
+          raw_body: { code: "E403", message: "未创建", data: { approval_no: "AP-009" } }, files: [],
         },
       ],
     };
     const html = await renderToString(createSSRApp(Panel, { editable: false, step }));
-    assert.match(html, /关账过账 · CLOSE-202611-3142BF/);
+    assert.match(html, /class="receipt-title"[^>]*>关账过账</);
+    assert.doesNotMatch(html, /class="receipt-title"[^>]*>[^<]*(E403|AP-009)/);
     assert.match(html, /class="older-group"/);
-    assert.ok(html.indexOf("CLOSE-202611-3142BF") < html.indexOf("CLOSE-OLD-001"), "adopted receipt must render before stale older receipts");
+    assert.ok(html.indexOf("rcpt_adopted_2") < html.indexOf("rcpt_old_1"), "adopted receipt must render before stale older receipts");
   } finally {
     locale.value = saved;
   }
@@ -680,7 +683,6 @@ test("2026-12-31v1 quiet normal archive: originals at top, quiet endorsement, un
         kind: "action",
         handler: "starters.finance.post_month_close",
         capability_title: "关账过账",
-        business_ref: "CLOSE-202611-3142BF",
         adopted: true,
         http_status: 200,
         recorded_at: "2026-12-31T02:13:03Z",
@@ -691,7 +693,8 @@ test("2026-12-31v1 quiet normal archive: originals at top, quiet endorsement, un
     const embeddedHtml = await renderToString(createSSRApp(ReceiptPanel, { step: rcptStep, editable: false, embedded: true }));
     assert.match(embeddedHtml, /receipts-embedded/);
     assert.doesNotMatch(embeddedHtml, /查看系统原始回执/);
-    assert.match(embeddedHtml, /关账过账 · CLOSE-202611-3142BF/);
+    assert.match(embeddedHtml, /class="receipt-title"[^>]*>关账过账</);
+    assert.doesNotMatch(embeddedHtml, /关账过账 · CLOSE-202611-3142BF/);
     assert.match(embeddedHtml, /rcpt_9afe5872/);
 
     const archivedOrder = {
@@ -1015,7 +1018,7 @@ test("2026-12-31v2 LedgerPage: quiet list cards + 3-layer archive detail with au
           receipts: [{
             receipt_id: "rcpt_9afe5872", request_id: "44862b2b-18c3-4c8b-bf38-d275a5ebac3c",
             kind: "action", handler: "starters.finance.post_month_close", capability_title: "关账过账",
-            business_ref: "CLOSE-202611-3142BF", adopted: true, http_status: 200,
+            adopted: true, http_status: 200,
             raw_body: { close_id: "CLOSE-202611-3142BF" }, files: [],
           }],
           evidence: {},
@@ -1210,6 +1213,232 @@ test("2026-12-31v2 CloudComputer, Jobs, SessionPane, Connectors, TemplateList, E
     const appShell = readFileSync(path.join(root, "src/components/AppShell.vue"), "utf8");
     assert.doesNotMatch(appShell, /<span>\{\{ t\("notice\.keepOriginals"\) \}\}<\/span>/);
     assert.match(appShell, /:title="t\('notice\.keepOriginals'\)"/);
+  } finally {
+    locale.value = saved;
+  }
+});
+
+test("2026-12-31v1 P1-3 & P2-1: stepBusinessRef uses only explicit external_ref and readonly action step is judged per-step", async () => {
+  const {
+    stepBusinessRef,
+    isHistoricalReceipt,
+    stepHasActionExecution,
+    stepEndorsementText,
+    stepConfirmLabel,
+  } = await vite.ssrLoadModule("/src/utils/workStepDisplay.ts");
+  const { default: Track } = await vite.ssrLoadModule("/src/components/work/LampTrack.vue");
+  const { default: LedgerPage } = await vite.ssrLoadModule("/src/components/work/LedgerPage.vue");
+  const { locale } = await vite.ssrLoadModule("/src/i18n/index.ts");
+  const { createMemoryHistory, createRouter } = await import("vue-router");
+  const saved = locale.value;
+  try {
+    locale.value = "zh";
+
+    // P1-3: stepBusinessRef ignores arbitrary receipt fields and only reads explicit verification.external_ref.
+    assert.equal(
+      stepBusinessRef({
+        id: "s1", label: "外部审批", state: "done", kind: "action",
+        receipts: [{ receipt_id: "r1", kind: "action", adopted: true, raw_body: { code: "E403", data: { approval_no: "AP-009" } } }],
+      }),
+      "",
+    );
+    assert.equal(
+      stepBusinessRef({
+        id: "s1", label: "外部审批", state: "done", kind: "action",
+        verification: { source: "external_api", has_api_receipt: true, external_ref: "EXT-EXPLICIT-01" },
+      }),
+      "EXT-EXPLICIT-01",
+    );
+
+    // P2-1: Two-step Resultflow where step 1 executed an external write (so order.external_attempted = true),
+    // while step 2 is kind="action" completed read-only (write_count=0 and only a kind="capture" receipt).
+    const step1 = {
+      id: "write_step",
+      label: "发起入账",
+      state: "done",
+      kind: "action",
+      confirmed_by: "admin",
+      confirmation_mode: "manual",
+      write_count: 1,
+      expected_files: [],
+      files: [{ filename: "voucher.json", sha256: "v1" }],
+      receipts: [{ receipt_id: "r_write", kind: "action", handler: "erp.post", capability_title: "发起入账", adopted: true, http_status: 200, raw_body: {}, files: [] }],
+    };
+    const step2 = {
+      id: "check_step",
+      label: "复核余额",
+      state: "done",
+      kind: "action",
+      confirmed_by: "admin",
+      confirmation_mode: "manual",
+      write_count: 0,
+      expected_files: [],
+      files: [{ filename: "balance.json", sha256: "b1" }],
+      receipts: [{ receipt_id: "r_read", kind: "capture", handler: "erp.query", capability_title: "查询余额", adopted: true, http_status: 200, raw_body: {}, files: [] }],
+      executions: [{ kind: "capture", request_id: "q1" }],
+    };
+
+    assert.equal(stepHasActionExecution(step1), true);
+    assert.equal(stepHasActionExecution(step2), false);
+    const previous = { kind: "action", stale_upstream: true, adopted: false };
+    assert.equal(isHistoricalReceipt(previous), true);
+    assert.equal(isHistoricalReceipt({ newer_receipt_id: "updated" }), true);
+    assert.equal(stepHasActionExecution({ ...step2, receipts: [previous] }), false);
+    assert.equal(isHistoricalReceipt({ ...previous, adopted: true }), false);
+    assert.equal(stepHasActionExecution({ ...step2, receipts: [{ ...previous, adopted: true }] }), true);
+    assert.doesNotMatch(stepConfirmLabel({ ...step2, provenance: "manual_verified" }), /只读完成/);
+    assert.equal(stepConfirmLabel(step1), "管理员 逐次确认执行");
+    assert.equal(stepConfirmLabel(step2), "已确认发起 · 只读完成（无外部写入）");
+    assert.match(stepEndorsementText(step2), /只读完成（无外部写入）/);
+    assert.doesNotMatch(stepEndorsementText(step2), /确认写入/);
+
+    const twoStepOrder = {
+      kind: "finance_two_step",
+      order_id: "ord-p2-1",
+      title: "两步成果流测试",
+      subject: "两步成果流测试",
+      intent: "第1步写入第2步只读",
+      owner: "admin",
+      status: "goal_met",
+      revision: 4,
+      template_version: 1,
+      goal_met: true,
+      next: "",
+      external_attempted: true,
+      can_write: true,
+      can_approve: true,
+      steps: [step1, step2],
+      closed_steps: [],
+      not_reached_steps: [],
+    };
+
+    // LampTrack defaults to expanding the last step (step2) and must display read-only completion!
+    let setup;
+    const trackHtml = await renderToString(createSSRApp({
+      ...Track,
+      setup(p, ctx) { setup = Track.setup(p, ctx); return setup; },
+    }, { order: twoStepOrder }));
+    assert.match(trackHtml, /只读完成（无外部写入）/);
+    assert.deepEqual(setup.downstreamExecutedActions(step1.id), []);
+    assert.equal(setup.hasPendingActionReceipt({ ...step2, state: "todo", receipts: [previous] }), false);
+    assert.equal(setup.hasPendingActionReceipt({ ...step2, state: "todo", receipts: [{ ...previous, stale_upstream: false }] }), true);
+
+    // LedgerPage detail renders both steps and must display read-only completion for step 2.
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: "/:pathMatch(.*)*", component: { render: () => null } }],
+    });
+    await router.push("/ledger?tab=mine");
+    await router.isReady();
+    const ledgerApp = createSSRApp({
+      ...LedgerPage,
+      setup(p, ctx) {
+        const state = LedgerPage.setup(p, ctx);
+        state.detail.value = twoStepOrder;
+        return state;
+      },
+    });
+    ledgerApp.use(router);
+    const ledgerHtml = await renderToString(ledgerApp);
+    assert.match(ledgerHtml, /只读完成（无外部写入）/);
+    assert.match(ledgerHtml, /管理员确认写入/);
+  } finally {
+    locale.value = saved;
+  }
+});
+
+test("2026-12-31v1 Polish: domain mappings zh/en parity and template tag deduplication", async () => {
+  const { domainText, visibleTemplateTags } = await vite.ssrLoadModule("/src/workApi.ts");
+  const { workZh } = await vite.ssrLoadModule("/src/i18n/locales/work.zh.ts");
+  const { workEn } = await vite.ssrLoadModule("/src/i18n/locales/work.en.ts");
+  const { default: TemplateList } = await vite.ssrLoadModule("/src/components/templates/TemplateList.vue");
+  const { default: TemplatePreview } = await vite.ssrLoadModule("/src/components/work/TemplatePreview.vue");
+  const { locale } = await vite.ssrLoadModule("/src/i18n/index.ts");
+  const saved = locale.value;
+  try {
+    // 100% key parity between zh and en domain locale entries.
+    const zhDomainKeys = Object.keys(workZh).filter((k) => k.startsWith("work.domain.")).sort();
+    const enDomainKeys = Object.keys(workEn).filter((k) => k.startsWith("work.domain.")).sort();
+    assert.deepEqual(zhDomainKeys, enDomainKeys);
+
+    locale.value = "zh";
+    assert.equal(domainText("procurement"), "采购");
+    assert.equal(domainText("Procurement"), "采购");
+    assert.equal(domainText("constructor"), "constructor");
+    assert.equal(domainText("supply-chain"), "供应链");
+    assert.equal(domainText("sales"), "销售");
+    assert.equal(domainText("logistics"), "物流");
+    assert.equal(domainText("warehouse"), "仓储");
+    assert.equal(domainText("product"), "产品");
+    assert.equal(domainText("engineering"), "研发");
+    assert.equal(domainText("compliance"), "合规");
+    assert.equal(domainText("support"), "服务支持");
+
+    assert.deepEqual(
+      visibleTemplateTags("finance", ["财务", " 月结 ", "FINANCE", "月结", "对账", ""]),
+      ["月结", "对账"],
+    );
+    assert.deepEqual(
+      visibleTemplateTags("procurement", ["采购", "Procurement", "合同审批", "合同审批"]),
+      ["合同审批"],
+    );
+
+    const { createMemoryHistory, createRouter } = await import("vue-router");
+    const templateItem = {
+      id: "tpl-proc-1",
+      kind: "procurement_approval",
+      title: "采购合同审批",
+      domain: "procurement",
+      version: 2,
+      published_version: 2,
+      tags: ["采购", "Procurement", "合同审批", "合同审批"],
+      status: "published",
+      description: "采购合同复核与审批归档",
+      route_count: 1,
+      lamps: [{ id: "s1", label: "拟定", kind: "delivery" }, { id: "s2", label: "审批", kind: "action" }],
+    };
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: "/:pathMatch(.*)*", component: { render: () => null } }],
+    });
+    await router.push("/admin/templates");
+    await router.isReady();
+    const listApp = createSSRApp({
+      ...TemplateList,
+      setup(p, ctx) {
+        const state = TemplateList.setup(p, ctx);
+        state.items.value = [templateItem];
+        return state;
+      },
+    });
+    listApp.use(router);
+    const listHtml = await renderToString(listApp);
+    const cardHtml = listHtml.match(/<article class="entity-card"[\s\S]*?<\/article>/)?.[0] || "";
+    assert.match(cardHtml, /class="domain-chip"[^>]*>采购</);
+    assert.match(cardHtml, /class="pill"[^>]*>合同审批</);
+    assert.doesNotMatch(cardHtml, />procurement</i);
+    assert.equal((cardHtml.match(/>采购</g) || []).length, 1, "domain label must not duplicate as a tag pill");
+
+    const ssrCtx = {};
+    await renderToString(createSSRApp(TemplatePreview, {
+      busy: false,
+      item: { ...templateItem, routes: [{ id: "r1", label: "标准路线", steps: ["s1", "s2"] }], slots: [] },
+    }), ssrCtx);
+    const previewHtml = ssrCtx.teleports?.body || "";
+    assert.match(previewHtml, /采购 · v2 · 合同审批/);
+    assert.doesNotMatch(previewHtml, /采购 · 采购/);
+    assert.doesNotMatch(previewHtml, /procurement/i);
+
+    locale.value = "en";
+    assert.equal(domainText("procurement"), "Procurement");
+    assert.equal(domainText("sales"), "Sales");
+    assert.equal(domainText("logistics"), "Logistics");
+    assert.equal(domainText("warehouse"), "Warehouse");
+    assert.equal(domainText("product"), "Product");
+    assert.equal(domainText("engineering"), "Engineering");
+    assert.equal(domainText("compliance"), "Compliance");
+    assert.equal(domainText("support"), "Support");
+    assert.deepEqual(visibleTemplateTags("procurement", ["Procurement", "Vendor", "vendor"]), ["Vendor"]);
   } finally {
     locale.value = saved;
   }

@@ -11,9 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import sys
 import time
-import types
 from pathlib import Path
 
 import pytest
@@ -44,7 +42,7 @@ from pulla.templates.store import (
     add_trial_diagnostics,
 )
 from pulla.work.declaration import load_pack
-from pulla.work.store import Store, _async_dispatch_table, _ledger_excerpts, _ledger_indexes
+from pulla.work.store import Store, _async_dispatch_table, _async_dispatch_v045, _ledger_excerpts, _ledger_indexes
 
 
 def _seed_legacy_sessions_db(
@@ -255,11 +253,10 @@ def test_fresh_install_initializes_complete_schema(tmp_path: Path):
     assert _migration_versions(db_path) == list(range(1, 11))
 
 
-def test_postgres_migration_path_heals_damaged_v043(tmp_path: Path, monkeypatch):
+def test_postgres_migration_path_heals_damaged_v043(tmp_path: Path):
     """Simulate DatabaseStore._migrate_postgres on a damaged 0.4.3 PostgreSQL DB (v1..v9 recorded, model_note missing)."""
     db_path = tmp_path / "pg_sim.sqlite"
     _seed_legacy_sessions_db(db_path, max_version=9, include_async_notifications=True)
-    monkeypatch.setitem(sys.modules, "pulla.pg", types.SimpleNamespace(initialize_work=lambda db, only=None: None))
 
     class FakePostgresConn:
         def __init__(self, path: Path):
@@ -516,8 +513,8 @@ def test_work_store_async_dispatch_upgrade_from_v041_preserves_transaction(tmp_p
 
     upgraded = Store(db_path, pack)
     with upgraded.tx(False) as db:
-        assert {"dispatch_id", "work_id", "request", "closed_at"} <= table_columns(db, "async_dispatch")
-    assert _migration_versions(db_path, module="work") == [1, 2, 3, 4]
+        assert {"dispatch_id", "work_id", "request", "closed_at", "pending_delivery_receipt_id"} <= table_columns(db, "async_dispatch")
+    assert _migration_versions(db_path, module="work") == [1, 2, 3, 4, 5]
 
 
 def test_all_stores_schema_upgrades_append_only_registry():
@@ -533,10 +530,11 @@ def test_all_stores_schema_upgrades_append_only_registry():
         add_work_relay_model_note,
         repair_session_schema_v043,
     )
-    assert Store.schema_upgrades[:3] == (
+    assert Store.schema_upgrades[:4] == (
         _ledger_indexes,
         _ledger_excerpts,
         _async_dispatch_table,
+        _async_dispatch_v045,
     )
     assert AccountStore.schema_upgrades[:2] == (
         migrate_tokens,

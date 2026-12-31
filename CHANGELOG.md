@@ -2,6 +2,15 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.4.5] - 2026-12-31
+
+### Highlights
+
+- **Async Dispatch Concurrency & Delivery Hardening**: Added `_async_dispatch_v045` schema upgrade and concurrency-safe async delivery/wake guards (`ASYNC_MAX_WAKES`) in `src/pulla/work/store.py`, redo guards in `src/pulla/work/service.py` and `src/pulla/work/line.py`, and PostgreSQL compatibility fixes in `src/pulla/pg.py`.
+- **Session Relay, Runtime & MCP Client Reliability**: Hardened session relay and deferred relay flows in `src/pulla/sessions/service.py` and `src/pulla/sessions/store.py`, improved `HarnessApp` (`src/pulla/server/harness_api.py`), `SdkRuntime` (`src/pulla/sdkhost/runtime.py`), `StdioConnection` env handling (`src/pulla/mcp/client.py`), and work view/workbench cleanup (`src/pulla/work/view.py`, `src/pulla/server/workbench.py`).
+- **Workbench, Chat History & Lamp Track UI Polish**: Refined `ChatPage.vue`, `SessionList.vue`, `SessionPane.vue`, `Settings.vue`, `TemplateList.vue`, `LampTrack.vue`, `LedgerPage.vue`, `ReceiptPanel.vue`, `TemplatePreview.vue`, `web/src/utils/chatHistory.ts`, `web/src/utils/workStepDisplay.ts`, `web/src/workApi.ts`, `web/src/styles.css`, and `work` locales.
+- **Tests & CI**: Added `tests/test_2026_12_31v1.py` and `tests/test_2026_12_31v2.py`, expanded `tests/test_harness_reliability.py`, `tests/test_session_migrations.py`, `web/tests/chat-history.test.mjs`, and `web/tests/work-components.test.mjs`, and updated `.github/workflows/ci.yml`.
+
 ## [0.4.4] - 2026-12-31
 
 ### Highlights

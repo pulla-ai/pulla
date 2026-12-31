@@ -131,6 +131,7 @@ def test_multi_capability_step_and_unlimited_unsealed_executions(tmp_path):
     after_cap = adopt(work, "alice", work.capture("alice", "srm_batch_sync", oid, "sync", handler_name="srm.read"), keep_open=True)
     assert after_cap["steps"][0]["state"] == "todo"
     assert after_cap["steps"][0]["step_open"] is True
+    assert after_cap["steps"][0]["locks_upstream"] is False
     assert len(after_cap["steps"][0]["executions"]) == 1
 
     # 2) Invoke action capability `srm.sku_upsert` 3 times during the SAME unsealed step!
@@ -141,6 +142,7 @@ def test_multi_capability_step_and_unlimited_unsealed_executions(tmp_path):
         after_sku = adopt(work, "alice", work.submit_action("alice", "srm_batch_sync", oid, "sync", token=prev["token"], user_confirmed=True), keep_open=True)
         assert after_sku["steps"][0]["state"] == "todo"
         assert after_sku["steps"][0]["step_open"] is True
+        assert after_sku["steps"][0]["locks_upstream"] is True
 
     # 3) Invoke the SAME action payload again with allow_repeat=True (no artificial cap).
     rep = work.prepare_action(

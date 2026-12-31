@@ -196,7 +196,11 @@ class SdkRuntime:
             else: controller._emit(event)
         proxy = TurnController(emit=emit, decide=controller.decide, ask=controller.ask_question,
                                interact=controller.ask_form, should_stop=controller.stopped)
-        result = await self._arun_once(request, proxy, allow_retry=True)
+        # Startup input belongs to the user turn, not to a single SDK connection.
+        # Keep the merged prompt for a safe retry without changing the caller's request.
+        request = replace(request)
+        startup: list[tuple[str, str]] = []
+        result = await self._arun_once(request, proxy, startup, allow_retry=True)
         fresh = result.get("_retry_fresh")
         transient = result.get("retry_safe") and result.get("error_code") in {"rate_limit", "upstream", "network", "timeout"}
         if (fresh or transient) and not controller.stopped():
@@ -226,13 +230,15 @@ class SdkRuntime:
                     return {"text":"已停止", "status":"stopped", "runtime":self.name}
                 await asyncio.sleep(0.1)
             result = await self._arun_once(replace(request, sdk_session_id=None) if fresh else request,
-                                           proxy, allow_retry=False)
+                                           proxy, startup, allow_retry=False)
             if fresh and not result.get("sdk_session_id"):
                 result["reset_sdk_session"] = True
+        for input_id, _ in startup:
+            controller.emit("supplement", input_id=input_id, state="rejected")
         for event in pending: controller._emit(event)
         return result
 
-    async def _arun_once(self, request: TurnRequest, controller: TurnController, *, allow_retry: bool) -> dict:
+    async def _arun_once(self, request: TurnRequest, controller: TurnController, startup, *, allow_retry: bool) -> dict:
         from claude_agent_sdk import ClaudeSDKClient
 
         text_parts: list[str] = []
@@ -583,7 +589,7 @@ class SdkRuntime:
         query_started: float | None = None
 
         async def consume():
-            nonlocal sdk_session_id, query_started, prompt
+            nonlocal sdk_session_id, query_started
             await asyncio.wait_for(native.connect(), 30)
             if request.compact_before and request.sdk_session_id:
                 emit_safe("status", phase="compacting")
@@ -599,18 +605,18 @@ class SdkRuntime:
                 write_progress(request.workspace, text="上下文已整理；继续以当前文件和工单槽位为准。", work=request.work)
                 emit_safe("compact", trigger="auto", message="已整理上下文")
             with self._lock:
-                early = self._early_supplements.pop(request.session_id, [])
+                startup.extend(self._early_supplements.pop(request.session_id, []))
                 self._active_sessions[request.session_id] = (loop, native)
                 self._session_phase[request.session_id] = "active"
-            if early:
-                extra = "\n".join(f"[用户补充说明]：{s_text}" for _, s_text in early)
-                prompt = f"{prompt}\n\n{extra}"
-                for s_id, _ in early:
-                    emit_safe("supplement", input_id=s_id, state="delivered")
+            extra = "".join(f"\n\n[用户补充说明]：{text}" for _, text in startup)
             nonlocal last_activity
             query_started = time.monotonic()
             last_activity = query_started
-            await native.query(prompt)
+            await native.query(prompt + extra)
+            request.text += extra
+            for s_id, _ in startup:
+                emit_safe("supplement", input_id=s_id, state="delivered")
+            startup.clear()
             async for message in native.receive_response():
                 last_activity = time.monotonic()
                 if stop_requested():
@@ -691,7 +697,7 @@ class SdkRuntime:
             with self._lock:
                 self._session_phase[request.session_id] = "closing"
                 self._active_sessions.pop(request.session_id, None)
-                self._early_supplements.pop(request.session_id, None)
+                startup.extend(self._early_supplements.pop(request.session_id, []))
             if task is not None and not task.done():
                 task.cancel()
             try:
@@ -701,7 +707,6 @@ class SdkRuntime:
             with self._lock:
                 self._clients.pop(request.session_id, None)
                 self._active_sessions.pop(request.session_id, None)
-                self._early_supplements.pop(request.session_id, None)
                 self._stop.discard(request.session_id)
 
         if not failed and not stopped and stream_state.get("failure_code"):

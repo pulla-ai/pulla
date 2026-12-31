@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
 import pytest
+from receipt_support import adopt_web
 
 from pulla.secrets import SecretBox
 from pulla.work.sealed_runner import SealedHandler
@@ -167,5 +168,10 @@ def test_isolated_python_contract_and_credential_environments(tmp_path, monkeypa
         json={"session_id": sid, "kind": "isolated_check", "intent": "核验", "scope": {"sample": "prod"}},
     ).json()
     view = client.post("/api/work/open", json={"session_id": sid, "card_id": card["id"]}).json()
+    assert not view["goal_met"]
+    assert view["steps"][0]["receipts"][0]["raw_body"] == {
+        "sample": "prod", "uid": 65534, "host_credential_absent": True,
+    }
+    view = adopt_web(client, view)
     assert view["goal_met"] and view["steps"][0]["evidence"]["host_credential_absent"]
     assert "fixture-prod" not in str(view)

@@ -2,7 +2,7 @@
 import ReceiptPanel from "./ReceiptPanel.vue";
 import EvidenceTime from "./EvidenceTime.vue";
 import SubOrderTree from "./SubOrderTree.vue";
-import { domainText, openingLocation } from "../../workApi";
+import { domainText, openingLocation, visibleTemplateTags } from "../../workApi";
 import { downloadFile } from "../../api";
 import { t } from "../../i18n";
 import ActionComparison from "./ActionComparison.vue";
@@ -38,6 +38,7 @@ import {
   stepConfirmLabel,
   stepEndorsementStamp,
   stepEndorsementText,
+  stepHasActionExecution,
   stepHasRisk,
 } from "../../utils/workStepDisplay";
 import ConfirmButton from "../ConfirmButton.vue";
@@ -272,24 +273,11 @@ function stepStateBadge(s: Lamp, d: Order): { cls: string; text: string } {
   }
   if (s.state === "done") {
     if (s.is_fallback) return { cls: "fallback", text: t("ledger.stepBadge.fallback") };
-    if (s.kind === "action" && s.write_count === 0 && !d.external_attempted && d.goal_met)
-      return { cls: "done", text: t("ledger.stepBadge.readOnly") };
     if (s.kind !== "delivery" && s.provenance === "manual_verified") {
       return { cls: "done", text: t("work.track.provenanceManual") };
     }
-    return {
-      cls: "done",
-      text: s.confirmed_by
-        ? t(
-            s.confirmation_mode === "full_auto"
-              ? "ledger.stepBadge.autoBy"
-              : s.confirmation_mode === "step_authorized"
-                ? "ledger.stepBadge.stepAuthBy"
-                : s.write_count ? "ledger.stepBadge.manual" : "ledger.stepBadge.confirmedBy",
-            { by: actorLabel(s.confirmed_by) },
-          )
-        : t("ledger.stepBadge.done"),
-    };
+    const readOnly = s.kind === "action" && !stepHasActionExecution(s);
+    return { cls: "done", text: s.confirmed_by || readOnly ? stepConfirmLabel(s) : t("ledger.stepBadge.done") };
   }
   if (s.waiting_confirm || d.preview?.step === s.id) return { cls: "waiting", text: t("ledger.stepBadge.waiting") };
   if (s.state === "todo") return { cls: "todo", text: t("ledger.stepBadge.todo") };
@@ -827,9 +815,9 @@ function closeDetail() {
           <header class="entity-head">
             <div class="entity-title-wrap">
               <h2 class="entity-title">{{ tpl.title }}</h2>
-              <div v-if="tpl.tags?.length" class="entity-meta">
-                <span v-for="tagItem in tpl.tags.slice(0, 3)" :key="tagItem" class="pill">{{ tagItem }}</span>
-                <small v-if="tpl.tags.length > 3">+{{ tpl.tags.length - 3 }}</small>
+              <div v-if="visibleTemplateTags(tpl.domain, tpl.tags).length" class="entity-meta">
+                <span v-for="tagItem in visibleTemplateTags(tpl.domain, tpl.tags).slice(0, 3)" :key="tagItem" class="pill">{{ tagItem }}</span>
+                <small v-if="visibleTemplateTags(tpl.domain, tpl.tags).length > 3">+{{ visibleTemplateTags(tpl.domain, tpl.tags).length - 3 }}</small>
               </div>
             </div>
             <span v-if="tpl.connector_unverified" class="status-chip st-waiting"><i class="status-dot" />{{ t("ledger.connectorUnverified") }}</span>
@@ -946,7 +934,7 @@ function closeDetail() {
               <i class="status-dot" />{{ cardBadge(r).text }}
             </span>
           </header>
-          <div class="toolbar" v-if="r.tags?.length"><span v-for="tagItem in r.tags" :key="tagItem" class="pill">{{ tagItem }}</span></div>
+          <div class="toolbar" v-if="visibleTemplateTags(r.domain, r.tags).length"><span v-for="tagItem in visibleTemplateTags(r.domain, r.tags)" :key="tagItem" class="pill">{{ tagItem }}</span></div>
 
           <OutcomeNotes :outcome="r.outcome" />
           <p v-if="r.result_summary" class="result-summary" :title="r.result_summary"><b>{{ t(r.status === "goal_met" ? "ledger.submittedSummary" : "work.stage.open") }}</b> · {{ r.result_summary }}</p>
@@ -1349,7 +1337,7 @@ function closeDetail() {
                     </div>
                     <div v-if="s.confirmation_mode === 'full_auto' || s.confirmation_mode === 'step_authorized'" class="done-risk-callout tone-warn" role="note">
                       <NavIcon name="zap" :size="13" />
-                      <div><strong>{{ stepConfirmLabel(s, detail.external_attempted) }}</strong></div>
+                      <div><strong>{{ stepConfirmLabel(s) }}</strong></div>
                     </div>
                     <div v-if="s.kind === 'delivery' && s.evidence?.provisional === true" class="done-risk-callout tone-warn" role="note">
                       <NavIcon name="alert" :size="13" />
@@ -1380,7 +1368,7 @@ function closeDetail() {
                         :title="stepEndorsementStamp(s) ? formatTimeWithZone(stepEndorsementStamp(s)) : undefined"
                       >
                         <NavIcon name="shield" :size="13" class="endorse-icon" />
-                        <span>{{ stepEndorsementText(s, detail.external_attempted) }}</span>
+                        <span>{{ stepEndorsementText(s) }}</span>
                       </span>
                       <button
                         type="button"
@@ -1396,7 +1384,7 @@ function closeDetail() {
                     <div v-if="detailAuditOpen[s.id]" class="audit-drawer">
                       <div v-if="s.confirmed_by && !s.is_fallback" class="audit-meta-row">
                         <span class="audit-meta-label">{{ t("work.track.auditConfirmMode") }}</span>
-                        <span>{{ stepConfirmLabel(s, detail.external_attempted) }}</span>
+                        <span>{{ stepConfirmLabel(s) }}</span>
                       </div>
                       <EvidenceTime :item="s" />
                       <StepVerificationCard v-if="s.verification?.source === 'external_api'" :verification="s.verification" />

@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import { request } from "../../api";
 import { t } from "../../i18n";
-import { domainText, routeLabel, type CatalogueItem, type TemplateLampPreview } from "../../workApi";
+import { domainText, routeLabel, visibleTemplateTags, type CatalogueItem, type TemplateLampPreview } from "../../workApi";
 import { describeFiles } from "../../utils/fileContract";
 import DetailDrawer from "../DetailDrawer.vue";
 
@@ -18,9 +18,15 @@ const preview = ref<Preview>();
 const routeId = ref("");
 const error = ref("");
 const route = computed(() => preview.value?.routes.find(r => r.id === routeId.value));
-const subtitle = computed(() => [...new Set([
-  domainText(props.item.domain), props.item.version && 'v' + props.item.version, ...(props.item.tags || []),
-].filter(Boolean))].join(" · "));
+const subtitle = computed(() => {
+  const version = props.item.version ? "v" + props.item.version : "";
+  const versionKey = version.toLowerCase();
+  return [
+    domainText(props.item.domain),
+    version,
+    ...visibleTemplateTags(props.item.domain, props.item.tags).filter((tag) => tag.toLowerCase() !== versionKey),
+  ].filter(Boolean).join(" · ");
+});
 const fields = computed(() => [
   { name: "intent", label: t("work.opening.intentLabel"), required: true },
   ...(props.item.opening_fields || []),

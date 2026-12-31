@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, inject, onMounted, ref } from "vue";
+import { computed, defineAsyncComponent, inject, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api, getTimezone, getTimezones, setSession, setTimezone, toolTitle, type BuiltInTool, type CommandAllow } from "../api";
 import { t, type MessageKey } from "../i18n";
@@ -92,6 +92,12 @@ const tab = computed<TabId>(() => {
 function pickTab(id: TabId) {
   router.replace({ path: "/me/settings", query: id === "account" ? {} : { tab: id } });
 }
+const tabNav = ref<HTMLElement | null>(null);
+watch([tabNav, tab, visibleTabs], ([nav]) => {
+  if (nav && nav.scrollWidth > nav.clientWidth) {
+    nav.querySelector(".active")?.scrollIntoView({ block: "nearest", inline: "center" });
+  }
+}, { flush: "post" });
 
 const emit = defineEmits<{ actorChange: []; modelChange: [] }>();
 const logout = inject<() => Promise<void>>("pulla-logout");
@@ -208,7 +214,7 @@ onMounted(() => {
       </div>
     </header>
     <div class="settings-layout">
-    <nav class="settings-nav" :aria-label="t('settings.navAria')">
+    <nav ref="tabNav" class="settings-nav" :aria-label="t('settings.navAria')">
       <template v-for="item in visibleTabs" :key="item.id">
       <span v-if="item.id === 'model'" class="settings-advanced-label">{{ t("settings.advanced") }}</span>
       <button

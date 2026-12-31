@@ -36,6 +36,7 @@ import StepVerificationCard from "./StepVerificationCard.vue";
 import { delivered } from "../../utils/orderOutcome";
 import {
   actorLabel,
+  isHistoricalReceipt,
   isHollowReceiptSummary,
   stepAdoptedProtocolError,
   stepBusinessRef,
@@ -153,7 +154,7 @@ function isCleanDoneStep(s: Lamp): boolean {
   return lampState(s) === "done" && s.kind !== "sub_order";
 }
 function stepEndorsementText(s: Lamp): string {
-  return formatStepEndorsementText(s, displayOrder.value.external_attempted);
+  return formatStepEndorsementText(s);
 }
 function isLongStepNote(text: string): boolean {
   return text.length > 120 || text.split("\n").length > 3;
@@ -163,7 +164,7 @@ function hasPendingActionReceipt(s: Lamp): boolean {
     s.kind === "action" &&
     s.state === "todo" &&
     !displayOrder.value.frozen &&
-    (s.receipts || []).some((r) => !r.adopted)
+    (s.receipts || []).some((r) => !r.adopted && !isHistoricalReceipt(r))
   );
 }
 function stepStateLabel(s: Lamp): string {
@@ -337,7 +338,7 @@ function downstreamExecutedActions(stepId: string): string[] {
   if (idx < 0) return [];
   return displayOrder.value.steps
     .slice(idx + 1)
-    .filter((s) => s.kind === "action" && ((s.state === "done" && s.provenance !== "self_reported") || s.state === "pending" || displayOrder.value.frozen?.step === s.id))
+    .filter((s) => s.locks_upstream || s.state === "pending" || displayOrder.value.frozen?.step === s.id)
     .map((s) => s.label);
 }
 
@@ -368,7 +369,7 @@ function writeLabels(s: Lamp) {
     .map(c => [c.connector_name, c.title || c.handler].filter(Boolean).join(" · ")).join(t("chat.listSeparator"));
 }
 function stepConfirmLabel(s: Lamp): string {
-  return formatStepConfirmLabel(s, displayOrder.value.external_attempted);
+  return formatStepConfirmLabel(s);
 }
 
 function relayTextFor(op: string, s: Lamp, body: Record<string, unknown>): string | undefined {

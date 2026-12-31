@@ -13,7 +13,7 @@ from pulla.work.ledger import _clip_sentence, result_summary_with_step
 from pulla.work.pack import BusinessPack, Route, SlotSpec
 from pulla.work.preview import _BUILTIN_SYSTEM_NAMES, _source
 from pulla.work.store import Store
-from pulla.work.view import _extract_external_ref, receipt_view
+from pulla.work.view import receipt_view
 
 
 def test_clip_sentence_avoids_broken_brackets_and_torn_words():
@@ -45,12 +45,8 @@ def test_result_summary_with_step_reports_source_step_id():
     assert "CLOSE-202611-3142BF" in summary
 
 
-def test_business_ref_extraction_and_starter_human_preview():
-    assert _extract_external_ref({"close_id": "CLOSE-202611-3142BF", "status": "closed"}) == "CLOSE-202611-3142BF"
-    assert _extract_external_ref({"approval_id": "APPR-202612-001", "ok": True}) == "APPR-202612-001"
-    assert _extract_external_ref({"data": {"receipt_no": "SUP1009"}}) == "SUP1009"
-    assert _extract_external_ref("plain text") == ""
-
+def test_receipt_view_no_business_ref_guessing_and_starter_human_preview():
+    # Engine must never guess business reference fields from opaque external JSON payloads.
     raw_receipt = {
         "receipt_id": "rcpt_abc123",
         "request_id": "req_xyz",
@@ -58,12 +54,14 @@ def test_business_ref_extraction_and_starter_human_preview():
         "handler": "starters.finance.post_month_close",
         "capability_title": "关账过账",
         "recorded_at": "2026-12-30T10:00:00+00:00",
-        "raw_body": {"close_id": "CLOSE-202611-3142BF", "period_status": "closed"},
+        "raw_body": {"code": "E403", "message": "未创建", "data": {"approval_no": "AP-009"}},
         "files": [],
     }
     doc = {"order_id": "o1", "kind": "finance", "revision": 2, "line": ["post_close"], "slots": {}, "receipts": {"post_close": [raw_receipt]}}
     rv = receipt_view(doc, "post_close", raw_receipt)
-    assert rv["business_ref"] == "CLOSE-202611-3142BF"
+    assert "business_ref" not in rv
+    assert rv["receipt_id"] == "rcpt_abc123"
+    assert rv["raw_body"]["code"] == "E403"
 
     # Starter system names must never leak raw "starters" and must supply Chinese parameter schemas.
     assert _BUILTIN_SYSTEM_NAMES["starters.finance.post_month_close"] == "本地关账系统"

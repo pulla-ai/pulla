@@ -5,7 +5,7 @@ import {relativeName, droppedFiles} from "../droppedFiles";
 import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import WorkLinks from "./work/WorkLinks.vue";
 import { composerDraftsKey, draftKey } from "../utils/composerDrafts";
-import { chatSearchKey, mergeHistory } from "../utils/chatHistory";
+import { chatRenameKey, chatSearchKey, mergeHistory, updateSupplement, vSelectTitle, withSessionTitle, type Supplement } from "../utils/chatHistory";
 import {
   dispatchInteractiveFreeText,
   findActiveInteractiveCard,
@@ -47,6 +47,7 @@ const props = defineProps<{ sessionId: string; studio?: boolean; connectorStudio
   createOpeningSession?: () => Promise<string>; saveOpeningEdits?: () => Promise<void> }>();
 const emit = defineEmits<{
   deleted: [];
+  changed: [];
   created: [id: string];
   updated: [detail: ChatSessionDetail];
   connectorChanged: [name: string, args: Record<string, unknown>];
@@ -536,7 +537,6 @@ async function load() {
   if (!props.sessionId) {
     detail.value = null;
     files.value = [];
-    titleDraft.value = t("chat.newChat");
     return;
   }
   const sid = props.sessionId, generation = pumpGen.value;
@@ -549,7 +549,6 @@ async function load() {
       return;
     }
     detail.value = snapshot;
-    titleDraft.value = detail.value.title;
     emit("updated", detail.value);
     void applySearchHit();
     if (locatedSeq.value == null) scrollToBottom();
@@ -625,7 +624,8 @@ async function cancelSupplement(id: string) {
     await syncWork();
   } catch (err) { error.value = err instanceof Error ? err.message : t("chat.cancelSupplementFailed"); }
 }
-const queuedSupplements = ref<{ input_id: string; text: string; state: string; source?: string }[]>([]);
+const queuedSupplements = ref<Supplement[]>([]);
+const visibleSupplements = computed(() => queuedSupplements.value.filter(s => s.text));
 const liveTurnUserMessages = ref<{ id: string; text: string }[]>([]);
 const activeInteractiveCard = computed(() => findActiveInteractiveCard(permissions.value));
 
@@ -1050,16 +1050,10 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
           }
         }
         if ((event.type === "supplement" || event.type === "supplement_user") && data.input_id) {
-          const sidInput = String(data.input_id);
-          const st = String(data.state || "queued");
-          const src = typeof data.source === "string" ? data.source : undefined;
-          const item = queuedSupplements.value.find(q => q.input_id === sidInput);
-          if (item && item.state !== "cancelled" && !(item.state === "delivered" && st === "queued")) {
-            item.state = st;
-            if (src && !item.source) item.source = src;
-          } else if (!item && data.text) {
-            queuedSupplements.value.push({ input_id: sidInput, text: String(data.text), state: st, source: src });
-          }
+          updateSupplement(queuedSupplements.value, {
+            input_id: String(data.input_id), state: String(data.state || "queued"),
+            text: String(data.text || ""), source: typeof data.source === "string" ? data.source : undefined,
+          });
         }
       }
       finalStatus = page.turn.status;
@@ -1091,7 +1085,6 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
         const latest = await api.getSession(sessionId);
         if (mine() && ticket === workSync) {
           detail.value = mergeHistory(detail.value, latest);
-          titleDraft.value = latest.title;
           emit("updated", detail.value);
           if (latest.active_turn_id) {
             if (latest.active_turn_id === id) window.setTimeout(reconnect, 1500);
@@ -1163,7 +1156,6 @@ function showLocalUser(message: string) {
     updated_at: now,
     messages: [...existing, { seq, role: "user", body: { text: message }, created_at: now } as ChatTurn],
   };
-  titleDraft.value = title;
   emit("updated", detail.value);
 }
 
@@ -1259,7 +1251,8 @@ async function send() {
       if (props.sessionId !== sid || epoch !== draftEpoch) return;
       if (text.value === typed) text.value = "";
       uploadedDraftPaths.value = [];
-      if (!queuedSupplements.value.some(q => q.input_id === res.input_id)) queuedSupplements.value.push({ input_id: res.input_id, text: supplement, state: res.state || "queued" });
+      if (turnId.value !== id || generation !== pumpGen.value) return;
+      updateSupplement(queuedSupplements.value, { input_id: res.input_id, text: supplement, state: res.state || "queued" });
       if (!liveTurnUserMessages.value.some(m => m.id === res.input_id)) {
         liveTurnUserMessages.value = [...liveTurnUserMessages.value, { id: res.input_id, text: supplement }];
       }
@@ -1352,7 +1345,6 @@ async function send() {
       if (!id) throw new Error(t("chat.createSessionFailed"));
       if (started.session) {
         detail.value = started.session;
-        titleDraft.value = started.session.title || titleDraft.value;
         emit("updated", started.session);
       }
       emit("created", id);
@@ -1671,21 +1663,21 @@ function startRename() {
 
 async function saveTitle() {
   if (!editingTitle.value || !props.sessionId) return;
+  const sid = props.sessionId;
   const title = titleDraft.value.trim();
-  editingTitle.value = false;
-  renameLock?.release("header");
-  if (!title || title === detail.value?.title) {
-    titleDraft.value = detail.value?.title || "";
-    return;
-  }
+  closeRename();
+  if (!title || title === detail.value?.title) return;
   error.value = "";
   try {
-    detail.value = await api.renameSession(props.sessionId, title);
-    titleDraft.value = detail.value.title;
+    const saved = await api.renameSession(sid, title);
+    if (sid !== props.sessionId || !detail.value) {
+      emit("changed");
+      return;
+    }
+    detail.value = withSessionTitle(detail.value, saved);
     emit("updated", detail.value);
   } catch (item) {
-    error.value = item instanceof Error ? item.message : t("chat.renameFailed");
-    titleDraft.value = detail.value?.title || "";
+    if (sid === props.sessionId) error.value = item instanceof Error ? item.message : t("chat.renameFailed");
   }
 }
 
@@ -1766,7 +1758,12 @@ const dragging = ref(false);
 const highlight = ref("");
 const locatedSeq = ref<number | null>(null);
 const compacting = ref(false);
-const renameLock = inject<{ claim: (key: string) => boolean; release: (key: string) => void } | null>("pulla-rename", null);
+const renameLock = inject(chatRenameKey, null);
+if (renameLock) watch(renameLock.sidebarTitle, saved => {
+  if (!saved || !detail.value || saved.id !== props.sessionId) return;
+  detail.value = withSessionTitle(detail.value, saved);
+  emit("updated", detail.value);
+});
 const enterpriseTemplates = ref<CatalogueItem[]>([]);
 const templateTotal = ref(0);
 const openingGreeting = computed(() => {
@@ -2420,6 +2417,7 @@ watch(
   () => props.sessionId,
   (sid) => {
     leaveTurn();
+    closeRename();
     draftPermission = undefined; materializing = undefined;
     const promoted = Boolean(sid && sid === draftModeSession);
     draftModeSession = "";
@@ -2507,9 +2505,9 @@ onUnmounted(() => {
             v-model="titleDraft"
             class="title-edit title"
             :aria-label="t('chat.titleAria')"
-            autofocus
-            @keydown.enter.prevent="saveTitle"
-            @keydown.escape.prevent="closeRename"
+            v-select-title
+            @keydown.enter="!$event.isComposing && saveTitle()"
+            @keydown.escape="!$event.isComposing && closeRename()"
           />
           <button class="btn primary" type="button" @click="saveTitle">{{ t("chat.confirm") }}</button>
           <button class="btn ghost" type="button" @click="closeRename">{{ t("chat.cancel") }}</button>
@@ -2837,8 +2835,8 @@ onUnmounted(() => {
           </li>
         </ol>
       </div>
-      <div v-if="queuedSupplements.length" class="muted" style="font-size: 12px; margin: 4px 0; display: flex; flex-wrap: wrap; gap: 8px">
-        <span v-for="sup in queuedSupplements" :key="sup.input_id" class="tag">
+      <div v-if="visibleSupplements.length" class="muted" style="font-size: 12px; margin: 4px 0; display: flex; flex-wrap: wrap; gap: 8px">
+        <span v-for="sup in visibleSupplements" :key="sup.input_id" class="tag">
           <template v-if="sup.source === 'work_relay'">{{ cleanRelayDisplayText(sup.text) }}</template>
           <template v-else>{{ t("chat.supplementChip", { text: sup.text.slice(0, 18) + (sup.text.length > 18 ? "…" : "") }) }}</template>
           {{ sup.state === "delivered" ? t("chat.supplementDelivered") : sup.state === "rejected" ? t("chat.supplementRejected") : sup.state === "cancelled" ? t("chat.supplementCancelled") : t("chat.supplementQueued") }}
