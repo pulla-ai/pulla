@@ -205,33 +205,6 @@ def _clean_filename(raw: object) -> str:
     return base
 
 
-def _extract_produced_files(name: str, arguments: dict | None = None) -> list[str]:
-    short = str(name or "").split("__")[-1]
-    args = arguments if isinstance(arguments, dict) else {}
-    found: list[str] = []
-    if short in {"Write", "Edit", "MultiEdit", "NotebookEdit", "WriteWorkspaceFile", "RestoreWorkFile", "PutWorkArtifact"}:
-        for key in ("file_path", "path", "filename", "target", "dest", "destination"):
-            fn = _clean_filename(args.get(key))
-            if fn and fn not in found:
-                found.append(fn)
-    elif short == "PutWorkSlot":
-        for item in args.get("workspace_files") or []:
-            fn = _clean_filename(item)
-            if fn and fn not in found:
-                found.append(fn)
-        for item in args.get("files") or []:
-            if isinstance(item, dict):
-                fn = _clean_filename(item.get("filename"))
-                if fn and fn not in found:
-                    found.append(fn)
-        if isinstance(args.get("uploads"), dict):
-            for key in args["uploads"]:
-                fn = _clean_filename(key)
-                if fn and fn not in found:
-                    found.append(fn)
-    return found
-
-
 _SCAN_IGNORED_DIRS = frozenset({
     ".pulla",
     ".git",
@@ -242,7 +215,86 @@ _SCAN_IGNORED_DIRS = frozenset({
     ".mypy_cache",
     ".pytest_cache",
     ".ruff_cache",
+    "uploads",
+    "imports",
 })
+_INTERMEDIATE_SUFFIXES = frozenset({
+    ".py",
+    ".pyc",
+    ".pyo",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".ps1",
+    ".tmp",
+    ".temp",
+    ".bak",
+    ".part",
+    ".swp",
+    ".swo",
+    ".log",
+    ".lock",
+})
+
+
+def _is_business_produced_path(raw: object) -> bool:
+    """Exclude incoming uploads, restored imports, hidden paths, and temp/helper scripts from produced_files summary."""
+    if not isinstance(raw, str):
+        return False
+    cleaned = sanitize_display_path(raw).strip().replace("\\", "/")
+    if not cleaned:
+        return False
+    parts = [p for p in cleaned.split("/") if p and p != "."]
+    if not parts:
+        return False
+    if any(p.startswith(".") or p in _SCAN_IGNORED_DIRS for p in parts[:-1]):
+        return False
+    base = parts[-1]
+    if not base or base in {".", ".."} or base.startswith("."):
+        return False
+    suffix = Path(base).suffix.lower()
+    if suffix in _INTERMEDIATE_SUFFIXES:
+        return False
+    return True
+
+
+def _extract_produced_files(name: str, arguments: dict | None = None) -> list[str]:
+    short = str(name or "").split("__")[-1]
+    args = arguments if isinstance(arguments, dict) else {}
+    found: list[str] = []
+    if short in {"Write", "Edit", "MultiEdit", "NotebookEdit", "WriteWorkspaceFile", "PutWorkArtifact"}:
+        for key in ("file_path", "path", "filename", "target", "dest", "destination"):
+            raw_val = args.get(key)
+            if not _is_business_produced_path(raw_val):
+                continue
+            fn = _clean_filename(raw_val)
+            if fn and fn not in found:
+                found.append(fn)
+    elif short == "PutWorkSlot":
+        for item in args.get("workspace_files") or []:
+            if not _is_business_produced_path(item):
+                continue
+            fn = _clean_filename(item)
+            if fn and fn not in found:
+                found.append(fn)
+        for item in args.get("files") or []:
+            if isinstance(item, dict):
+                raw_fn = item.get("filename")
+                if not _is_business_produced_path(raw_fn):
+                    continue
+                fn = _clean_filename(raw_fn)
+                if fn and fn not in found:
+                    found.append(fn)
+        if isinstance(args.get("uploads"), dict):
+            for key in args["uploads"]:
+                if not _is_business_produced_path(key):
+                    continue
+                fn = _clean_filename(key)
+                if fn and fn not in found:
+                    found.append(fn)
+    return found
+
+
 _WORKSPACE_SCAN_COOLDOWN_SECONDS = 3.0
 _USAGE_PERSIST_INTERVAL_SECONDS = 5.0
 _USAGE_PERSIST_RATIO_DELTA = 0.02
@@ -265,6 +317,12 @@ def _scan_recent_workspace_files(workspace_root: Path, since_ts: float, *, limit
                     continue
                 item = Path(root) / name
                 if item.is_symlink():
+                    continue
+                try:
+                    rel = item.relative_to(workspace_root).as_posix()
+                except ValueError:
+                    rel = name
+                if not _is_business_produced_path(rel):
                     continue
                 try:
                     mtime = item.stat().st_mtime

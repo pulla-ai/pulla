@@ -207,6 +207,7 @@ export interface WorkCard {
   choices?: { value: string; label: string }[];
   step?: string;
   reason?: string;
+  required_step?: boolean;
   revision?: number;
   order_id?: string;
   continues?: OrderBrief;
@@ -351,6 +352,7 @@ export interface Order {
   last_source_at?: string;
   external_attempt_count?: number;
   external_adopted_count?: number;
+  external_error_count?: number;
   kind: string;
   title: string;
   intent: string;
@@ -455,6 +457,7 @@ export interface LedgerRow {
   external_receipt_count?: number;
   external_attempt_count?: number;
   external_adopted_count?: number;
+  external_error_count?: number;
   external_unadopted_count?: number;
   confirmed_by?: string | null;
   confirmation_mode?: "manual" | "full_auto" | "step_authorized" | null;

@@ -33,7 +33,7 @@ import PriorExecutionNotice from "./PriorExecutionNotice.vue";
 import SubOrderCard from "./SubOrderCard.vue";
 import OutcomeNotes from "./OutcomeNotes.vue";
 import StepVerificationCard from "./StepVerificationCard.vue";
-import { delivered } from "../../utils/orderOutcome";
+import { delivered, hasProtocolError } from "../../utils/orderOutcome";
 import {
   actorLabel,
   isHistoricalReceipt,
@@ -120,6 +120,8 @@ function selectCapability(s: Lamp, handler: string) {
 const rejectOpen = ref<Record<string, boolean>>({});
 const relightOpen = ref<Record<string, boolean>>({});
 const relightReason = ref("");
+const skipOpen = ref<Record<string, boolean>>({});
+const skipReason = ref("");
 const resolveOpen = ref<Record<string, boolean>>({});
 const resolveOutcome = ref<"confirmed_done" | "confirmed_not_applied">("confirmed_done");
 const resolveNote = ref("");
@@ -232,20 +234,46 @@ function jumpToCurrent() {
 }
 const root = computed(() => orderPath(props.order.kind, props.order.order_id));
 const litCount = computed(() => displayOrder.value.steps.filter((s) => s.state === "done").length);
-const archivedFileNames = computed(() => {
-  const names: string[] = [];
+const archivedOriginals = computed(() => {
+  const raw: { key: string; filename: string; stepLabel: string; sha256: string }[] = [];
+  const seen = new Set<string>();
   for (const s of displayOrder.value.steps || []) {
     for (const f of s.files || []) {
-      if (!f.generated_summary && f.filename && !names.includes(f.filename)) names.push(f.filename);
+      if (f.generated_summary || !f.filename) continue;
+      const sha = String(f.sha256 || "").trim();
+      const dedupKey = sha ? `${sha}:${f.filename}` : `${s.id}:${f.filename}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      raw.push({
+        key: `${s.id}:${sha || f.filename}:${raw.length}`,
+        filename: f.filename,
+        stepLabel: s.label || s.id,
+        sha256: sha,
+      });
     }
   }
-  return names;
+  const nameCounts = new Map<string, number>();
+  for (const item of raw) {
+    nameCounts.set(item.filename, (nameCounts.get(item.filename) || 0) + 1);
+  }
+  return raw.map((item) => ({
+    ...item,
+    label: (nameCounts.get(item.filename) || 0) > 1
+      ? `${item.filename} · ${item.stepLabel}`
+      : item.filename,
+  }));
 });
 const unresolvedReceipts = computed(() =>
   (displayOrder.value.unresolved_receipts || []).filter((u) => u.status === "unresolved"),
 );
 const adoptedProtocolErrors = computed(() =>
   (displayOrder.value.steps || []).some((s) => stepAdoptedProtocolError(s)),
+);
+const archivedProtocolError = computed(() =>
+  Boolean(
+    displayOrder.value.goal_met &&
+      (hasProtocolError(displayOrder.value.outcome) || adoptedProtocolErrors.value),
+  ),
 );
 const hasExternalException = computed(() =>
   Boolean(
@@ -303,6 +331,8 @@ watch(
     provisionalNote.value = "";
     reason.value = "";
     relightReason.value = "";
+    skipOpen.value = {};
+    skipReason.value = "";
     files.value = [];
     deliveryError.value = "";
     editActionOpen.value = false;
@@ -792,21 +822,21 @@ async function focusParent(kind: string, oid: string) {
     <div
       v-else
       class="run-banner"
-      :class="{ frozen: displayOrder.frozen, done: displayOrder.goal_met && delivered(displayOrder.outcome) }"
+      :class="{ frozen: displayOrder.frozen, warn: archivedProtocolError, done: displayOrder.goal_met && delivered(displayOrder.outcome) }"
       role="status"
     >
       <strong>
         <span v-if="displayOrder.goal_met && delivered(displayOrder.outcome)" aria-hidden="true">✓ </span>{{ displayOrder.frozen ? t("work.track.bannerFrozen") : displayOrder.goal_met
-          ? t(delivered(displayOrder.outcome) ? "work.track.bannerDone" : "work.outcome.archived") : waitingForUser || (activeLamp && lampState(activeLamp) === "waiting")
+          ? t(archivedProtocolError ? "work.track.bannerArchivedProtocolError" : delivered(displayOrder.outcome) ? "work.track.bannerDone" : "work.outcome.archived") : waitingForUser || (activeLamp && lampState(activeLamp) === "waiting")
           ? t("work.needsDecision") : activeLamp && hasPendingActionReceipt(activeLamp)
           ? t("work.track.state.pendingReview") : running ? t("work.working") : activeLamp?.kind === "delivery"
           ? t("work.needsFiles") : t("work.needsInput") }}
       </strong>
       <span v-if="displayOrder.frozen">{{ displayOrder.frozen.message }}</span>
-      <details v-else-if="displayOrder.goal_met && archivedFileNames.length" class="run-archive" :key="displayOrder.order_id">
-        <summary>{{ t("work.track.archivedOriginalsLabel") }} · {{ archivedFileNames.length }}</summary>
+      <details v-else-if="displayOrder.goal_met && archivedOriginals.length" class="run-archive" :key="displayOrder.order_id">
+        <summary>{{ t("work.track.archivedOriginalsLabel") }} · {{ archivedOriginals.length }}</summary>
         <div class="archive-chips">
-          <span v-for="name in archivedFileNames" :key="name" class="archive-chip">{{ name }}</span>
+          <span v-for="item in archivedOriginals" :key="item.key" class="archive-chip">{{ item.label }}</span>
         </div>
       </details>
       <button v-else-if="!displayOrder.goal_met && activeLamp" class="jump-current" type="button"
@@ -835,6 +865,10 @@ async function focusParent(kind: string, oid: string) {
         </button>
       </div>
     </div>
+
+    <p v-if="displayOrder.result_summary" class="run-conclusion" :title="displayOrder.result_summary">
+      <strong>{{ t("work.track.conclusionLabel") }}</strong> · {{ displayOrder.result_summary }}
+    </p>
 
     <div
       v-if="hasExternalException && ((displayOrder.external_unadopted_count || 0) > 0 || (displayOrder.external_attempt_count || 0) > 0 || adoptedProtocolErrors)"
@@ -1255,7 +1289,7 @@ async function focusParent(kind: string, oid: string) {
                   <EvidenceTime v-if="displayOrder.frozen?.step === s.id" :item="displayOrder.frozen" />
                   <EvidenceTime :item="s" />
                   <ReceiptPanel :step="s" :editable="!readOnly && s.state === 'todo' && !displayOrder.frozen"
-                    :busy="busy || running" :root="trial ? undefined : root" :revision="isHistorical ? displayOrder.revision : undefined"
+                    :busy="busy" :assistant-running="running" :root="trial ? undefined : root" :revision="isHistorical ? displayOrder.revision : undefined"
                     :attachments="files" :modified-warning="modifiedWarning"
                     @change="modifiedWarning = false; modificationNote = ''"
                     @adopt="perform($event.receipt_ids || s.step_open ? 'complete' : 'deliver', s, {
@@ -1479,12 +1513,13 @@ async function focusParent(kind: string, oid: string) {
                       v-if="card?.type === 'skip' && card.step === s.id && card.revision === displayOrder.revision"
                       class="skip-proposal"
                     >
+                      <p v-if="card.required_step" class="skip-required-notice">{{ t("work.track.skipRequiredNotice") }}</p>
                       <p>{{ t("work.track.skipProposal", { reason: card.reason || "" }) }}</p>
                       <div class="trial-btns">
                         <button
                           class="btn warm sm"
-                          :disabled="busy"
-                          @click="perform('skip', s, { reason: card.reason })"
+                          :disabled="busy || (card.required_step && !(card.reason || '').trim())"
+                          @click="perform('skip', s, { reason: card.reason, ...(card.required_step ? { allow_required: true } : {}) })"
                         >
                           {{ t("work.track.approveSkip") }}
                         </button>
@@ -1829,6 +1864,15 @@ async function focusParent(kind: string, oid: string) {
                       </span>
                     </template>
                     <button class="link-btn" type="button" @click="loadHistory(s.id)">{{ t("work.track.stepHistory") }}</button>
+                    <button
+                      v-if="!readOnly && s.state === 'todo' && !s.optional && !displayOrder.frozen && !s.sub_order?.frozen && displayOrder.can_write !== false"
+                      class="link-btn"
+                      type="button"
+                      :disabled="busy"
+                      @click="skipOpen[s.id] = !skipOpen[s.id]; skipReason = ''"
+                    >
+                      {{ skipOpen[s.id] ? t("work.cancel") : t("work.track.skipRequiredBtn") }}
+                    </button>
                     <ConfirmButton
                       v-if="s.state !== 'done' && s.state !== 'skipped' && !s.sub_order?.frozen && displayOrder.can_write !== false"
                       :label="t('work.track.removeStepAndAfter')"
@@ -1837,6 +1881,26 @@ async function focusParent(kind: string, oid: string) {
                       :message="t('work.track.removeStepMsg', { label: s.label })"
                       @confirm="closeFrom(s)"
                     />
+                  </div>
+
+                  <!-- Explicit human confirmation box for skipping a required step -->
+                  <div v-if="!trial && !isHistorical && skipOpen[s.id] && s.state === 'todo' && !s.optional && !displayOrder.frozen" class="manual-box">
+                    <p class="skip-required-notice">{{ t("work.track.skipRequiredNotice") }}</p>
+                    <label class="field">
+                      {{ t("work.track.skipReasonLabel") }}
+                      <input v-model="skipReason" :placeholder="t('work.track.skipReasonPlaceholder')" />
+                    </label>
+                    <div class="trial-btns" style="flex-wrap: wrap">
+                      <button
+                        class="btn warm sm"
+                        type="button"
+                        :disabled="busy || !skipReason.trim()"
+                        @click="perform('skip', s, { reason: skipReason.trim(), allow_required: true }); skipOpen[s.id] = false"
+                      >
+                        {{ t("work.track.approveSkip") }}
+                      </button>
+                      <button class="btn ghost sm" type="button" @click="skipOpen[s.id] = false">{{ t("work.cancel") }}</button>
+                    </div>
                   </div>
 
                   <!-- Safe confirmation box before cascade relight -->
@@ -2168,6 +2232,30 @@ async function focusParent(kind: string, oid: string) {
   background: var(--good-soft);
   border-bottom-color: #c2e0cd;
   color: var(--good);
+}
+.run-banner.warn {
+  background: #fdf2ec;
+  border-bottom-color: #efc4b0;
+  color: #993813;
+}
+.run-conclusion {
+  margin: 0;
+  padding: 6px 16px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  background: var(--surface-soft, #faf7f2);
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.skip-required-notice {
+  margin: 0 0 6px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #8c5319;
+  background: rgba(182, 124, 52, 0.12);
 }
 .run-banner.historical {
   background: #fdf4dc;

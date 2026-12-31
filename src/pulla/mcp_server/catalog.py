@@ -82,7 +82,7 @@ TOOLS = {
         Tool("whoami", "检查当前接入凭证对应的账号、管理权限与可见工单模板数量。", obj({})),
         Tool(
             "list_templates",
-            "按短关键词 query 分页查可用模板；大目录默认给摘要。传入 kind 可查看该模板完整 opening_fields、路线与各步必交文件。",
+            "按短关键词 query 分页查可用模板。传 kind 查看 opening_fields、路线、能力来源、步骤是否可选及各项必交文件。",
             obj({
                 "query": desc(S, "可选：业务短关键词、标签、领域或 kind。"),
                 "kind": desc(S, "可选：指定模板标识以获取完整开单字段、路线与必交原件要求。"),
@@ -121,7 +121,7 @@ TOOLS = {
         ),
         Tool(
             "get_order",
-            "读取工单。compact=true 返回进度、待办和原件引用。filename 单独读取原件（content_text 或 content_base64），同名需 sha256。带 offset=0 预览 text / rows，按 next_offset 和 next_column 继续，保留 sheet。历史快照传 revision。",
+            "读取工单。compact=true 返回进度、待办、跳过理由和原件引用。external_write_count 为已采纳外部写入回执数（含协议错误回执）。结合 external_error_count 与 outcome.flags 核对协议异常，业务结果看原文与 result_summary。filename 单独读取原件（content_text 或 content_base64），同名需 sha256。带 offset=0 预览 text / rows，按 next_offset 和 next_column 继续，保留 sheet。历史快照传 revision。",
             obj({
                 **ORDER,
                 "filename": desc(S, "可选：读取留档或尚未采纳的回执原件。"),
@@ -153,7 +153,7 @@ TOOLS = {
                     **STEP,
                     "revision": desc(I, "当前核对的工单修订号；修改已交原件必填。"),
                     "compact": desc(B, "长单默认只返回本次收件、进度与当前待办；false 展开全部步骤。"),
-                    "files": desc({"type": "array", "items": FILE}, "交付文件列表（每项 content_text 与 content_base64 二选一）。"),
+                    "files": desc({"type": "array", "items": FILE}, "每项 expected_files 各需一份独立原件，同项内 | 表示任选。每份用 content_text 或 content_base64。"),
                     "summary": desc(S, "可选：写给业务同事一眼看懂的 1 句业务结论（建议 ≤ 60–80 字），严禁堆入 UUID/rcpt_*/SHA-256/调试字段；正文与明细必须写在文件里。"),
                     "proposal": desc(O, "调用本步读取能力时传入参数，无参数传 {}。"),
                     "reads": READS_FIELD,
@@ -184,10 +184,10 @@ TOOLS = {
         ),
         Tool(
             "reconcile_action",
-            "对外部写入回执未知导致冻结的请求进行只读对账，绝不重复写入。",
+            "按原请求号只读对账，可核对冻结请求或追查当前步骤已收到的写入回执。不会重发写入，核对新原文后再决定是否采纳。",
             obj({
                 **STEP,
-                "request_id": desc(S, "可选：指定待核对的请求号；省略时核对当前冻结请求。"),
+                "request_id": desc(S, "原写入的 request_id，多笔写入时需指定。省略时优先核对当前冻结请求。"),
             }, ["order_id", "step"]),
             AC,
         ),
@@ -208,7 +208,7 @@ TOOLS = {
         ),
         Tool(
             "search_archive",
-            "检索可见的已归档工单；传入 order_id 读取详情，附 filename 读取归档原件。归档内容仅供参考，不等于结论必然正确。",
+            "检索可见归档。result_summary_step 标明结论来源步骤，external_error_count 标明已采纳写入回执中的协议异常数。传 order_id 读详情，附 filename 读原件。业务结果须核对原文。",
             obj({
                 **ORDER,
                 "q": desc(S, "可选：业务短关键词。"),
@@ -236,7 +236,7 @@ TOOLS = {
         ),
         Tool(
             "template_draft",
-            "按客观事实坍缩点创建、基于已发布版本修订或保存模板草稿（禁编排过程式 Workflow；少数关键分叉用必交说明文件，大量细碎分支合并为决策交付物）。",
+            "按客观事实坍缩点创建、修订或保存模板草稿。按交付物设计，禁编排过程式 Workflow。issues 阻止发布，warnings 提醒核对文件要求等。",
             obj(
                 {
                     "op": desc(enum("create", "revise", "save"), "必填：create 新建、revise 基于版本修订、save 覆盖保存草稿。"),
@@ -263,7 +263,7 @@ TOOLS = {
         ),
         Tool(
             "connector_manage",
-            "管理企业连接器、登记或查询专用 MCP 源、只读探针、保存及绑定能力。探针和试跑返回原文，业务含义由你判断。凭据只在系统加密表单录入。",
+            "管理企业连接器、专用 MCP 源、只读探针、保存及绑定能力。用 get 核对 driver、target 和试跑时间。探针和试跑返回原文，业务含义由你判断。凭据只在系统加密表单录入。",
             obj(
                 {
                     "op": desc(enum("list", "get", "create_connector", "update_connector", "register_mcp_source",
@@ -325,6 +325,7 @@ TOOLS = {
                         "必填：工单控制操作。",
                     ),
                     "reason": desc(S, "redo/skip/close 说明原因。"),
+                    "allow_required": desc(B, "skip 时可选：true 表示本人显式确认跳过非可选的必经步骤（必须同时提供非空 reason）。"),
                     "subject": desc(S, "rename 新的成果标题。"),
                     "target_kind": desc(S, "continue 目标模板标识 kind。"),
                     "intent": desc(S, "continue 新单意图。"),

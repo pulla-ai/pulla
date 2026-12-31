@@ -36,7 +36,7 @@ const fetchedModelConfigured = ref(false);
 const hasModel = computed(() => (props.modelConfigured !== undefined ? props.modelConfigured : fetchedModelConfigured.value));
 const chosenMode = ref<boolean>();
 const useAssistant = computed({
-  get: () => hasModel.value && (chosenMode.value ?? !props.batch),
+  get: () => hasModel.value && (chosenMode.value ?? true),
   set: (value: boolean) => { chosenMode.value = value; },
 });
 const highlights = ref<string[]>([]);

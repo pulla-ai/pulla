@@ -2,6 +2,15 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.4.6] - 2026-12-31
+
+### Highlights
+
+- **Strict File Contracts, Archive Honesty & Explicit Human Skip**: Enforced strict one-to-one file contract matching, order-independent sample matching, duplicate-filename rejection, and publish overlap warnings (`src/pulla/work/file_contract.py`, `src/pulla/templates/forge.py`, `web/src/utils/fileContract.ts`). Separated `protocol_error` archive honesty and reconciled HTTP 200 handling (`src/pulla/work/outcome.py`, `src/pulla/work/ledger.py`, `src/pulla/work/view.py`, `web/src/utils/orderOutcome.ts`), and required explicit human confirmation to skip required steps (`src/pulla/work/line.py`, `src/pulla/work/service.py`, `src/pulla/work/store.py`).
+- **Harness Discipline & Produced-File Filtering**: Tightened agent harness prompts, bindings, adapter, and recent workspace produced-file filtering (`src/pulla/harness/prompts.py`, `src/pulla/harness/bindings.py`, `src/pulla/harness/adapter.py`, `src/pulla/sessions/service.py`, `src/pulla/server/workbench.py`).
+- **MCP Server & MCP Apps Updates**: Updated MCP tool catalog, order cards, management endpoints, protocol, and skill docs (`src/pulla/mcp_server/{catalog,management,orders,protocol,tools}.py`, `docs/MCP_SERVER.md`, `skills/pulla/SKILL.md`, `src/pulla/mcp_server/assets/SKILL.md`) and rebuilt the four bundled MCP App cards (`web/mcp-apps/card.{ts,css}`, `src/pulla/mcp_server/assets/*.html`).
+- **Workbench UI Polish & Regression Tests**: Refined `LampTrack.vue`, `LedgerPage.vue`, `ReceiptPanel.vue`, `OpeningCard.vue`, `ActionComparison.vue`, `StructuredValuePreview.vue`, `SessionPane.vue`, `EnterpriseConnectors.vue`, `FileManager.vue`, locales, and styles. Added `tests/test_2026_12_31v3.py` and expanded `tests/test_mcp_server.py`, `tests/test_work_inbox.py`, `web/tests/file-contract.test.mjs`, and `web/tests/work-components.test.mjs`.
+
 ## [0.4.5] - 2026-12-31
 
 ### Highlights

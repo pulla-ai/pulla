@@ -78,7 +78,7 @@ const rawScalarEntries = computed(() => {
           <dd>
             <details v-if="r.detail">
               <summary>{{ t("work.compare.viewContent") }}</summary>
-              <StructuredValuePreview :value="r.raw" />
+              <StructuredValuePreview :value="r.raw" :submit-scope="false" />
             </details>
             <template v-else>{{ r.scalar }}</template>
           </dd>
@@ -110,11 +110,11 @@ const rawScalarEntries = computed(() => {
               <span v-if="r.unit" class="param-unit">{{ r.unit }}</span>
               <details>
                 <summary>{{ t("work.compare.viewFileContent") }}</summary>
-                <StructuredValuePreview :value="r.content" />
+                <StructuredValuePreview :value="r.content" :submit-scope="true" />
               </details>
             </template>
             <template v-else-if="r.name && isStructured(rowRaw(r.name))">
-              <StructuredValuePreview :value="rowRaw(r.name)" />
+              <StructuredValuePreview :value="rowRaw(r.name)" :submit-scope="true" />
             </template>
             <template v-else>
               <span class="param-val">{{ r.value }}</span>

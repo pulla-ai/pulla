@@ -8,7 +8,7 @@ import { t } from "../../i18n";
 import ActionComparison from "./ActionComparison.vue";
 import OutcomeNotes from "./OutcomeNotes.vue";
 import StepVerificationCard from "./StepVerificationCard.vue";
-import { delivered } from "../../utils/orderOutcome";
+import { delivered, hasProtocolError } from "../../utils/orderOutcome";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
 import { api, formatShortTime, formatTime, formatTimeWithZone, getActor, request } from "../../api";
@@ -204,6 +204,8 @@ const statusFilterLabels = computed<Record<string, string>>(() => ({
 function ledgerRowHasExternalAlert(row: LedgerRow): boolean {
   return Boolean(
     (row.external_unadopted_count || 0) > 0 ||
+      (row.external_error_count || 0) > 0 ||
+      hasProtocolError(row.outcome) ||
       row.status === "frozen" ||
       row.status === "pending" ||
       row.lamps?.some((l) => l.state === "pending"),
@@ -242,9 +244,14 @@ function confirmationLabel(row: LedgerRow) {
 }
 
 function cardBadge(row: LedgerRow): { cls: string; text: string } {
-  if (row.status === "goal_met") return delivered(row.outcome)
-    ? { cls: "done", text: t("ledger.badge.done") }
-    : { cls: "archived", text: t("work.outcome.archived") };
+  if (row.status === "goal_met") {
+    if (hasProtocolError(row.outcome)) {
+      return { cls: "warn", text: t("work.track.bannerArchivedProtocolError") };
+    }
+    return delivered(row.outcome)
+      ? { cls: "done", text: t("ledger.badge.done") }
+      : { cls: "archived", text: t("work.outcome.archived") };
+  }
   if (row.status === "pending" || row.lamps?.some((l) => l.state === "pending")) {
     return { cls: "pending", text: t("ledger.badge.pending") };
   }
@@ -936,12 +943,12 @@ function closeDetail() {
           </header>
           <div class="toolbar" v-if="visibleTemplateTags(r.domain, r.tags).length"><span v-for="tagItem in visibleTemplateTags(r.domain, r.tags)" :key="tagItem" class="pill">{{ tagItem }}</span></div>
 
+          <p v-if="r.result_summary" class="result-summary" :title="r.result_summary"><b>{{ t("work.track.conclusionLabel") }}</b> · {{ r.result_summary }}</p>
           <OutcomeNotes :outcome="r.outcome" />
-          <p v-if="r.result_summary" class="result-summary" :title="r.result_summary"><b>{{ t(r.status === "goal_met" ? "ledger.submittedSummary" : "work.stage.open") }}</b> · {{ r.result_summary }}</p>
-          <div v-if="ledgerRowHasExternalAlert(r) && ((r.external_unadopted_count || 0) > 0 || (r.external_attempt_count || 0) > 0)" class="card-external-alert" role="status">
+          <div v-if="ledgerRowHasExternalAlert(r) && ((r.external_unadopted_count || 0) > 0 || (r.external_attempt_count || 0) > 0 || hasProtocolError(r.outcome))" class="card-external-alert" role="status">
             <span class="card-external-alert-head">
               <NavIcon name="alert" :size="12" />
-              <strong>{{ r.external_unadopted_count ? t("work.stage.verify") : t("work.track.externalExceptionTitle") }}</strong>
+              <strong>{{ r.external_unadopted_count ? t("work.stage.verify") : hasProtocolError(r.outcome) ? t("work.outcome.protocol_error") : t("work.track.externalExceptionTitle") }}</strong>
             </span>
             <small v-if="r.external_attempt_count">
               {{ t("work.stage.counts", { sent: r.external_attempt_count, received: r.external_receipt_count || 0, used: r.external_adopted_count || 0 }) }}
@@ -1065,8 +1072,8 @@ function closeDetail() {
             <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
               <WorkSubject compact :order="detail" :editable="!!detail.can_write && !detail.historical && route.query.resume_reason !== 'busy'"
                 @renamed="detail = $event; load()" />
-              <span v-if="detail.goal_met" class="pill" :class="{ published: delivered(detail.outcome) }">
-                {{ t(delivered(detail.outcome) ? "ledger.badge.done" : "work.outcome.archived") }}
+              <span v-if="detail.goal_met" class="pill" :class="{ published: delivered(detail.outcome), warn: hasProtocolError(detail.outcome) }">
+                {{ t(hasProtocolError(detail.outcome) ? "work.track.bannerArchivedProtocolError" : delivered(detail.outcome) ? "ledger.badge.done" : "work.outcome.archived") }}
               </span>
               <span v-else-if="detail.frozen" class="pill pending">{{ t("ledger.badge.pending") }}</span>
               <span v-else-if="detailActionableLamp" class="pill pending">{{ t("ledger.badge.waiting") }}</span>

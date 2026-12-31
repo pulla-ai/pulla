@@ -234,6 +234,24 @@ const matches = computed(() => directory.value.connectors);
 const capabilities = computed(() =>
   (system.value?.capabilities || []).filter((item) => !filter.value || item.kind === filter.value),
 );
+
+function capabilityTargetSummary(cap: Capability): string {
+  const spec = cap.spec || {};
+  if (cap.driver === "mcp_sealed") {
+    const tool = spec.capture || spec.execute || "";
+    const main = [spec.service, tool].filter(Boolean).join(".");
+    return spec.reconcile ? `${main} / ${spec.reconcile}` : main;
+  }
+  if (cap.driver === "http_declarative") {
+    const method = String(spec.method || (cap.kind === "capture" ? "GET" : "POST")).toUpperCase();
+    const endpoint = spec.endpoint || spec.test?.capture || spec.test?.execute || "";
+    return [method, endpoint].filter(Boolean).join(" ");
+  }
+  if (cap.driver === "python_isolated") {
+    return t("connector.scriptTarget");
+  }
+  return "";
+}
 const commonSourceLines = computed(() =>
   system.value?.common_source ? system.value.common_source.split("\n").length : 0,
 );
@@ -785,11 +803,14 @@ function credentialText(s: System, env: string) {
           <div class="cap-info">
             <div class="cap-title-row">
               <strong>{{ cap.title }}</strong>
+              <span class="protocol-badge" :class="'proto-' + cap.driver">{{ drivers[cap.driver] || cap.driver }}</span>
+              <code v-if="capabilityTargetSummary(cap)" class="cap-target" :title="capabilityTargetSummary(cap)">{{ capabilityTargetSummary(cap) }}</code>
               <span v-if="isHighlighted(cap)" class="linked-badge">✓ {{ t("connector.author.linked") }}</span>
             </div>
             <small :class="cap.verified_at ? 'verified' : 'muted'">
               {{ cap.kind === "capture" ? t("connector.kindCapture") : t("connector.kindAction") }} ·
               {{ t(cap.verified_at ? "connector.verifiedClean" : cap.http_status != null ? "connector.notReusable" : "connector.unverified") }}
+              <template v-if="cap.http_status != null"> · HTTP {{ cap.http_status }}</template>
             </small>
             <details class="cap-protocol-details">
               <summary>{{ t("connector.protocolDetails") }}</summary>
@@ -1215,6 +1236,41 @@ function credentialText(s: System, env: string) {
   margin-top: 4px;
   font-size: 11.5px;
   color: var(--muted);
+}
+.protocol-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  background: rgba(120, 113, 108, 0.14);
+  color: var(--ink);
+  flex-shrink: 0;
+}
+.protocol-badge.proto-mcp_sealed {
+  background: rgba(34, 116, 165, 0.14);
+  color: #17547a;
+}
+.protocol-badge.proto-http_declarative {
+  background: rgba(182, 124, 52, 0.16);
+  color: #8c5319;
+}
+.protocol-badge.proto-python_isolated {
+  background: rgba(32, 116, 72, 0.14);
+  color: #1a5c39;
+}
+.cap-target {
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--surface-soft, #f6f2ea);
+  padding: 1px 6px;
+  border-radius: 4px;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .cap-protocol-details > summary {
   cursor: pointer;

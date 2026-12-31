@@ -637,6 +637,7 @@ class Ledger:
             "confirmed_by": confirmation[0] if confirmation else None,
             "last_source_at": max((s["recorded_at"] for s in view["result_sources"] if s.get("recorded_at")), default=None),
             **{k: view[k] for k in ("external_attempt_count", "external_adopted_count",
+                                    "external_error_count",
                                     "external_receipt_count", "external_unadopted_count")},
             "confirmation_mode": confirmation[1] if confirmation else None,
             "confirmation_event": confirmation[2] if confirmation else None, "continues": None,
@@ -648,7 +649,7 @@ class Ledger:
         if owner != actor and not view["goal_met"]:
             # Share only an explicitly adopted stage, never an unfinished draft or raw payload.
             stages = [s for s in view["steps"] if s.get("receipt_ids") and s.get("summary")]
-            item["result_summary"] = result_summary(stages)
+            item["result_summary"], item["result_summary_step"] = result_summary_with_step(stages)
         if origin.get("continues"):
             item["continues"] = {"kind": origin.get("continues_kind") or store.kind, "order_id": origin["continues"]}
         if owner == actor and origin.get("kind") == "session" and origin.get("session_id"):
@@ -755,7 +756,7 @@ class Ledger:
                         "outcome",
                         "unresolved_receipts",
                         "external_receipt_count", "external_unadopted_count",
-                        "external_write_count", "external_requests", "external_attempt_count", "external_adopted_count", "result_sources",
+                        "external_write_count", "external_error_count", "external_requests", "external_attempt_count", "external_adopted_count", "result_sources",
                         "external_attempted",
                         "last_external_write",
                         "last_external_write_at",

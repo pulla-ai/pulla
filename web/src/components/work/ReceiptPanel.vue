@@ -15,10 +15,12 @@ const props = defineProps<{
   embedded?: boolean;
   rehearsal?: boolean;
   busy?: boolean;
+  assistantRunning?: boolean;
   attachments?: File[];
   modifiedWarning?: boolean;
 }>();
 const emit = defineEmits<{ adopt: [selection: ReceiptSelection]; change: [] }>();
+const controlsLocked = computed(() => Boolean(props.busy || props.assistantRunning));
 const checked = ref<string[]>([]);
 const confirmed = ref(false);
 const note = ref("");
@@ -33,16 +35,25 @@ function humanCapTitle(r: OriginalReceipt): string {
   if (cap && cap !== r.handler && !cap.startsWith("starters.")) return cap;
   return props.step.label || cap || r.handler;
 }
+const hasAdoptedReceipt = computed(() => (props.step.receipts || []).some((r) => r.adopted));
+function isSupersededReceipt(r: OriginalReceipt): boolean {
+  if (r.adopted) return false;
+  if (isHistoricalReceipt(r)) return true;
+  // Once a step is completed with an adopted receipt (e.g. initial 503 later reconciled to 200),
+  // keep older unadopted receipts cleanly folded under the historical group.
+  if (hasAdoptedReceipt.value && (props.step.state === "done" || !props.editable)) return true;
+  return false;
+}
 const sortedReceipts = computed(() => {
   const list = [...(props.step.receipts || [])];
   list.sort((a, b) => {
-    const rank = (r: OriginalReceipt) => (r.adopted ? 0 : isHistoricalReceipt(r) ? 2 : 1);
+    const rank = (r: OriginalReceipt) => (r.adopted ? 0 : isSupersededReceipt(r) ? 2 : 1);
     return rank(a) - rank(b);
   });
   return list;
 });
-const primaryReceipts = computed(() => sortedReceipts.value.filter(r => r.adopted || !isHistoricalReceipt(r)));
-const olderReceipts = computed(() => sortedReceipts.value.filter(r => isHistoricalReceipt(r)));
+const primaryReceipts = computed(() => sortedReceipts.value.filter(r => r.adopted || !isSupersededReceipt(r)));
+const olderReceipts = computed(() => sortedReceipts.value.filter(r => isSupersededReceipt(r)));
 const pending = computed(() => (props.step.receipts || []).filter(r => !r.adopted));
 const adoptedStatuses = computed(() => [...new Set((props.step.receipts || []).flatMap(r =>
   r.adopted && r.kind === "action" && isHttpError(r)
@@ -98,12 +109,12 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
       >
         <label>
           <input v-if="editable && !r.adopted" v-model="checked"
-            type="checkbox" :value="r.receipt_id" :disabled="busy" />
+            type="checkbox" :value="r.receipt_id" :disabled="controlsLocked" />
           <strong class="receipt-title" :title="humanCapTitle(r)">{{ humanCapTitle(r) }}</strong>
           <span v-if="isHttpError(r)" class="http-warning">HTTP {{ r.http_status }}</span>
           <span v-if="r.protocol_error" class="http-warning">{{ t("work.receipts.mcpError") }}</span>
           <span v-if="r.adopted" class="status-pill accepted">{{ t("work.receipts.accepted") }}</span>
-          <span v-else-if="isHistoricalReceipt(r)" class="status-pill old">{{ t("work.receipts.statusHistorical") }}</span>
+          <span v-else-if="isSupersededReceipt(r)" class="status-pill old">{{ t("work.receipts.statusHistorical") }}</span>
           <span v-else class="status-pill pending">{{ t("work.receipts.statusPending") }}</span>
           <span v-if="r.provenance === 'manual_verified'" class="muted">{{ t("work.track.provenanceManual") }}</span>
         </label>
@@ -141,7 +152,7 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
         >
           <label>
             <input v-if="editable && !r.adopted" v-model="checked"
-              type="checkbox" :value="r.receipt_id" :disabled="busy" />
+              type="checkbox" :value="r.receipt_id" :disabled="controlsLocked" />
             <strong class="receipt-title" :title="humanCapTitle(r)">{{ humanCapTitle(r) }}</strong>
             <span v-if="isHttpError(r)" class="http-warning">HTTP {{ r.http_status }}</span>
             <span v-if="r.protocol_error" class="http-warning">{{ t("work.receipts.mcpError") }}</span>
@@ -151,7 +162,7 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
             {{ t(r.body_changed ? "work.receipts.newValue" : "work.receipts.newRead", { id: r.newer_receipt_id }) }}
           </div>
           <div v-if="r.stale_upstream" class="historical">{{ t("work.receipts.stale", { revision: r.baseline_revision ?? '' }) }}</div>
-          <details :open="isProtocolError(r)">
+          <details :open="false">
             <summary :title="r.recorded_at ? formatTimeWithZone(r.recorded_at) : undefined">
               <template v-if="r.recorded_at">{{ formatTime(r.recorded_at, undefined, true) }} · </template>{{ t("work.receipts.techDetails") }}
             </summary>
@@ -173,19 +184,22 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
         </div>
       </details>
       <template v-if="editable && (pending.length || step.step_open)">
-        <small v-if="pending.length && !chosen.length && !attachments?.length" class="select-hint">
+        <small v-if="assistantRunning" class="assistant-review-hint" role="status">
+          {{ t("work.receipts.assistantReviewingHint") }}
+        </small>
+        <small v-else-if="!busy && pending.length && !chosen.length && !attachments?.length" class="select-hint">
           {{ t("work.receipts.selectToAdoptHint") }}
         </small>
-        <small v-else-if="(chosen.length || attachments?.length || rehearsal) && missing.length" class="need">{{ t("work.track.needFiles", {
+        <small v-else-if="!controlsLocked && (chosen.length || attachments?.length || rehearsal) && missing.length" class="need">{{ t("work.track.needFiles", {
           files: describeFiles(missing, t("work.filesOr"), t("work.listSep"), t("work.anyFileLabel")),
         }) }}</small>
         <slot />
         <div v-if="stale" class="historical">
-          <label><input v-model="confirmed" type="checkbox" :disabled="busy" />{{ t("work.receipts.confirmStale") }}</label>
-          <input v-if="confirmed" v-model="note" :placeholder="t(replaced ? 'work.receipts.reason' : 'work.receipts.staleNote')" :aria-label="t(replaced ? 'work.receipts.reason' : 'work.receipts.staleNote')" :disabled="busy" />
+          <label><input v-model="confirmed" type="checkbox" :disabled="controlsLocked" />{{ t("work.receipts.confirmStale") }}</label>
+          <input v-if="confirmed" v-model="note" :placeholder="t(replaced ? 'work.receipts.reason' : 'work.receipts.staleNote')" :aria-label="t(replaced ? 'work.receipts.reason' : 'work.receipts.staleNote')" :disabled="controlsLocked" />
         </div>
         <button type="button" class="btn sm delivery-submit" :class="modifiedWarning ? 'warm' : 'primary'"
-          :disabled="busy || (!chosen.length && !attachments?.length && !step.step_open) || (stale && !confirmed)"
+          :disabled="controlsLocked || (!chosen.length && !attachments?.length && !step.step_open) || (stale && !confirmed)"
           @click="submit">{{ t(simulate ? "work.receipts.simulate" : modifiedWarning ? "work.receipts.override" : attachments?.length
             ? (chosen.length || step.step_open ? "work.receipts.supplement" : "work.track.submitDelivery")
             : "work.receipts.adopt") }}</button>
@@ -215,8 +229,9 @@ summary { cursor: pointer; font-weight: 600; }
 .older-group > summary { font-size: 11.5px; color: var(--muted); font-weight: 500; }
 .tech-meta { margin: 4px 0 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); }
 .historical { background: #c7881512; border-inline-start: 3px solid #c78815; padding: 6px 9px; margin: 6px 0; }
-.historical label, .need, .select-hint { display: block; margin-block: 6px; }
+.historical label, .need, .select-hint, .assistant-review-hint { display: block; margin-block: 6px; }
 .select-hint { color: #8a4b12; font-weight: 500; }
+.assistant-review-hint { color: var(--muted); font-weight: 500; }
 .need { color: #82430e; }
 .historical input:not([type=checkbox]) { width: 100%; }
 .entry input, .historical input[type=checkbox] { width: auto; accent-color: currentColor; }

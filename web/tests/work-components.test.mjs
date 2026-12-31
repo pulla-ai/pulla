@@ -446,11 +446,16 @@ test("2026-12-30v1 LampTrack: archived banner handoff, 3-line substantive clamp,
       closed_steps: [],
       not_reached_steps: [],
     };
-    const pendingHtml = await renderToString(createSSRApp(Track, { order: pendingOrder, sid: "sess-1", running: true, modelConfigured: true }));
+    const pendingHtml = await renderToString(createSSRApp(Track, { order: pendingOrder, sid: "sess-1", running: false, modelConfigured: true }));
     assert.match(pendingHtml, /回执待核对/);
     assert.match(pendingHtml, /more-actions-fold/);
     assert.match(pendingHtml, /请先勾选上方要采纳的回执/);
     assert.doesNotMatch(pendingHtml, /还需添加 close_receipt\.json/);
+
+    // When assistant is actively running, ReceiptPanel must hide contradictory selectToAdoptHint and show assistantReviewingHint.
+    const pendingRunningHtml = await renderToString(createSSRApp(Track, { order: pendingOrder, sid: "sess-1", running: true, modelConfigured: true }));
+    assert.doesNotMatch(pendingRunningHtml, /请先勾选上方要采纳的回执/);
+    assert.match(pendingRunningHtml, /助手正在核对本步骤回执/);
   } finally {
     locale.value = saved;
   }
@@ -1439,6 +1444,294 @@ test("2026-12-31v1 Polish: domain mappings zh/en parity and template tag dedupli
     assert.equal(domainText("compliance"), "Compliance");
     assert.equal(domainText("support"), "Support");
     assert.deepEqual(visibleTemplateTags("procurement", ["Procurement", "Vendor", "vendor"]), ["Vendor"]);
+  } finally {
+    locale.value = saved;
+  }
+});
+
+test("2026-12-31v3 & v4 UI: protocol_error honesty, WL-9104 folding, honest confirm scope, archivedOriginals, ReceiptPanel, OpeningCard & connector badges", async () => {
+  const { delivered, hasProtocolError } = await vite.ssrLoadModule("/src/utils/orderOutcome.ts");
+  const structuredMod = await vite.ssrLoadModule("/src/utils/structuredPreview.ts");
+  const { default: Track } = await vite.ssrLoadModule("/src/components/work/LampTrack.vue");
+  const { default: LedgerPage } = await vite.ssrLoadModule("/src/components/work/LedgerPage.vue");
+  const { default: ReceiptPanel } = await vite.ssrLoadModule("/src/components/work/ReceiptPanel.vue");
+  const { default: StructuredValuePreview } = await vite.ssrLoadModule("/src/components/work/StructuredValuePreview.vue");
+  const { default: ActionComparison } = await vite.ssrLoadModule("/src/components/work/ActionComparison.vue");
+  const { default: OpeningCard } = await vite.ssrLoadModule("/src/components/work/OpeningCard.vue");
+  const { default: EnterpriseConnectors } = await vite.ssrLoadModule("/src/components/connectors/EnterpriseConnectors.vue");
+  const { locale } = await vite.ssrLoadModule("/src/i18n/index.ts");
+  const { createMemoryHistory, createRouter } = await import("vue-router");
+  const { readFileSync } = await import("node:fs");
+  const path = await import("node:path");
+  const root = path.resolve(import.meta.dirname, "..");
+  const saved = locale.value;
+  try {
+    locale.value = "zh";
+
+    // 1.1: protocol_error flag disables green delivered state and renders warning banner + conclusion.
+    const errOutcome = { original_count: 1, flags: ["protocol_error"], child_flags: [] };
+    assert.equal(delivered(errOutcome), false);
+    assert.equal(hasProtocolError(errOutcome), true);
+
+    const errOrder = {
+      kind: "crm_followup",
+      order_id: "ord-403",
+      title: "CRM 跟进写回",
+      subject: "20号补测 CRM 403",
+      intent: "写CRM",
+      revision: 3,
+      goal_met: true,
+      outcome: errOutcome,
+      result_summary: "CRM 返回 HTTP 403（未写入），已留存失败回执原件。",
+      external_attempted: true,
+      external_attempt_count: 1,
+      external_receipt_count: 1,
+      external_adopted_count: 1,
+      external_error_count: 1,
+      external_unadopted_count: 0,
+      can_write: true,
+      can_approve: true,
+      steps: [{
+        id: "write_crm", label: "写 CRM 跟进", state: "done", kind: "action", write_count: 1,
+        expected_files: ["any_file"], files: [{ filename: "receipt.json", sha256: "a1" }],
+        receipts: [{
+          receipt_id: "rcpt_403", kind: "action", handler: "crm.write", capability_title: "写 CRM 跟进",
+          adopted: true, http_status: 403, raw_body: { error: "forbidden" }, files: [],
+        }],
+      }],
+      closed_steps: [],
+      not_reached_steps: [],
+    };
+    const errTrackHtml = await renderToString(createSSRApp(Track, { order: errOrder }));
+    assert.match(errTrackHtml, /已归档 · 含协议错误回执/);
+    assert.match(errTrackHtml, /run-conclusion[\s\S]*CRM 返回 HTTP 403（未写入）/);
+    assert.match(errTrackHtml, /class="[^"]*\bwarn\b[^"]*\brun-banner\b|class="[^"]*\brun-banner\b[^"]*\bwarn\b/);
+
+    // Ledger card badge shows protocol error warning rather than clean delivered green.
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: "/:pathMatch(.*)*", component: { render: () => null } }],
+    });
+    await router.push("/ledger?tab=mine");
+    await router.isReady();
+    const ledgerHtml = await renderToString((() => {
+      const app = createSSRApp({
+        ...LedgerPage,
+        setup(p, ctx) {
+          const s = LedgerPage.setup(p, ctx);
+          s.scope.value = "mine";
+          s.items.value = [{
+            kind: "crm_followup", order_id: "ord-403", version: 1, owner: "alice",
+            title: "CRM 跟进写回", intent: "写CRM", subject: "20号补测 CRM 403",
+            domain: "sales", status: "goal_met", updated: "2026-12-31T10:00:00Z",
+            outcome: errOutcome,
+            result_summary: "CRM 返回 HTTP 403（未写入）。",
+            external_attempt_count: 1, external_receipt_count: 1, external_adopted_count: 1, external_error_count: 1, external_unadopted_count: 0,
+            lamps: [{ id: "write_crm", label: "写 CRM 跟进", kind: "action", state: "done" }],
+          }];
+          return s;
+        },
+      });
+      app.use(router);
+      return app;
+    })());
+    assert.match(ledgerHtml, /st-warn/);
+    assert.match(ledgerHtml, /已归档 · 含协议错误回执/);
+    assert.ok(ledgerHtml.indexOf("result-summary") < ledgerHtml.indexOf("outcome-notes"), "result_summary must appear before outcome tags on ledger card");
+
+    // 1.1 WL-9104: Historical unadopted 503 + adopted 200 on a DONE step folds 503 into older-group without error alert.
+    const wl9104Step = {
+      id: "write_crm", label: "写外部系统", state: "done", kind: "action", write_count: 1,
+      expected_files: [], files: [],
+      receipts: [
+        { receipt_id: "rcpt_503", request_id: "req_9104", kind: "action", handler: "erp.write", capability_title: "写外部系统", adopted: false, http_status: 503, raw_body: { err: "unavailable" }, files: [] },
+        { receipt_id: "rcpt_200", request_id: "req_9104", kind: "action", handler: "erp.write", capability_title: "写外部系统", adopted: true, http_status: 200, raw_body: { ok: true }, files: [] },
+      ],
+    };
+    const wlPanelHtml = await renderToString(createSSRApp(ReceiptPanel, { step: wl9104Step, editable: false, embedded: true }));
+    assert.match(wlPanelHtml, /class="older-group"/);
+    assert.ok(wlPanelHtml.indexOf("rcpt_200") < wlPanelHtml.indexOf("older-group"), "adopted 200 must stay primary");
+    assert.ok(wlPanelHtml.indexOf("older-group") < wlPanelHtml.indexOf("rcpt_503"), "historical unadopted 503 must fold into older-group");
+
+    // 1.3: Required step skip card displays required-step notice on LampTrack.
+    const reqSkipOrder = {
+      kind: "purchase_rush", order_id: "ord-skip-req", title: "采购插单", intent: "插单",
+      revision: 4, goal_met: false, can_write: true, can_approve: true,
+      steps: [{ id: "rfq_draft", label: "保存询价草稿", state: "todo", kind: "delivery", optional: false, expected_files: ["rfq.md"], files: [], receipts: [] }],
+      closed_steps: [], not_reached_steps: [],
+    };
+    const reqSkipHtml = await renderToString(createSSRApp(Track, {
+      order: reqSkipOrder,
+      card: { type: "skip", id: "c1", step: "rfq_draft", revision: 4, reason: "缺口为0", required_step: true },
+    }));
+    assert.match(reqSkipHtml, /此步骤原为模板必经步骤/);
+
+    // 2.2: EnterpriseConnectors renders explicit protocol badge + bound tool/endpoint directly in capability list.
+    const connRouter = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: "/:pathMatch(.*)*", component: { render: () => null } }],
+    });
+    await connRouter.push("/admin/connectors");
+    await connRouter.isReady();
+    const connHtml = await renderToString((() => {
+      const app = createSSRApp({
+        ...EnterpriseConnectors,
+        setup(p, ctx) {
+          const s = EnterpriseConnectors.setup(p, ctx);
+          s.directory.value = {
+            connectors: [{
+              id: "sys-1", slug: "srm", name: "SRM 采购", description: "", allowed_hosts: ["srm.local"],
+              credential_slot: "srm", credential_fields: [], personal_credential_fields: [],
+              base_url_test: "https://srm.local", base_url_prod: "",
+              credentials: { test: { keys: [], configured: false }, prod: { keys: [], configured: false } },
+              capabilities: [
+                { name: "srm.query", title: "查回执", description: "", kind: "capture", driver: "http_declarative", default_output_file: "snap.json", param_schema: [], spec: { method: "GET", endpoint: "/api/receipt" }, http_status: 200, verified_at: "2026-12-31T01:00:00Z" },
+                { name: "srm.save", title: "存草稿", description: "", kind: "action", driver: "mcp_sealed", default_output_file: "rcpt.json", param_schema: [], spec: { service: "srm_mcp", execute: "save_draft" }, verified_at: "2026-12-31T01:00:00Z" },
+              ],
+            }],
+            ungrouped: [],
+          };
+          s.system.value = s.directory.value.connectors[0];
+          return s;
+        },
+      });
+      app.use(connRouter);
+      return app;
+    })());
+    assert.match(connHtml, /proto-http_declarative[^>]*>HTTP</);
+    assert.match(connHtml, /GET \/api\/receipt/);
+    assert.match(connHtml, /proto-mcp_sealed[^>]*>MCP</);
+    assert.match(connHtml, /srm_mcp\.save_draft/);
+
+    // v4 P1-1: Never guess business record counts from arbitrary arrays (no batchCollectionCount, no "共 N 条" on button).
+    assert.equal("batchCollectionCount" in structuredMod, false, "batchCollectionCount must be removed");
+    const supplierOrder = {
+      kind: "create_vendor", order_id: "ord-vendor-1", title: "新建供应商", intent: "建档",
+      revision: 2, goal_met: false, can_write: true, can_approve: true,
+      preview: {
+        step: "create", token: "tok_v", capability_title: "创建供应商",
+        prepared: { after: { name: "甲供应商", tags: ["A类", "华东", "优先"] } },
+      },
+      steps: [{ id: "create", label: "创建供应商", state: "todo", kind: "action", expected_files: ["receipt.json"], files: [], receipts: [] }],
+      closed_steps: [], not_reached_steps: [],
+    };
+    const supplierHtml = await renderToString(createSSRApp(Track, { order: supplierOrder }));
+    assert.match(supplierHtml, />确认执行</);
+    assert.doesNotMatch(supplierHtml, /共 3 条/);
+
+    const notifyOrder = {
+      kind: "send_orders", order_id: "ord-notify-1", title: "发送订单", intent: "发送",
+      revision: 2, goal_met: false, can_write: true, can_approve: true,
+      preview: {
+        step: "send", token: "tok_n", capability_title: "发送通知",
+        prepared: { after: { orders: [{ id: "O1" }, { id: "O2" }], recipients: ["u1", "u2", "u3", "u4", "u5"] } },
+      },
+      steps: [{ id: "send", label: "发送通知", state: "todo", kind: "action", expected_files: ["receipt.json"], files: [], receipts: [] }],
+      closed_steps: [], not_reached_steps: [],
+    };
+    const notifyHtml = await renderToString(createSSRApp(Track, { order: notifyOrder }));
+    assert.match(notifyHtml, />确认执行</);
+    assert.doesNotMatch(notifyHtml, /共 5 条/);
+
+    // v4 P1-1: Filter scope notice appears ONLY when submitScope=true (after), NEVER on read-only before snapshot!
+    const snapshotRows = Array.from({ length: 80 }, (_, idx) => ({ code: `OLD-${idx + 1}`, val: idx }));
+    const beforeFilteredHtml = await renderToString(createSSRApp({
+      ...StructuredValuePreview,
+      setup(p, ctx) {
+        const s = StructuredValuePreview.setup(p, ctx);
+        s.query.value = "OLD-1";
+        return s;
+      },
+    }, { value: snapshotRows, submitScope: false }));
+    assert.doesNotMatch(beforeFilteredHtml, /提交/);
+    assert.doesNotMatch(beforeFilteredHtml, /sp-filter-scope/);
+
+    const batchItems = Array.from({ length: 10 }, (_, idx) => ({ sku: `HJ2Q1609${idx}`, qty: idx + 1 }));
+    const afterFilteredHtml = await renderToString(createSSRApp({
+      ...StructuredValuePreview,
+      setup(p, ctx) {
+        const s = StructuredValuePreview.setup(p, ctx);
+        s.query.value = "HJ2Q16090";
+        return s;
+      },
+    }, { value: batchItems, submitScope: true }));
+    assert.match(afterFilteredHtml, /筛选仅用于预览查看（当前显示 1 \/ 10 项），不影响实际提交内容/);
+
+    // ActionComparison passes submit-scope=false for before snapshot and submit-scope=true for after payload.
+    const acSrc = readFileSync(path.join(root, "src/components/work/ActionComparison.vue"), "utf8");
+    assert.match(acSrc, /:value="r\.raw" :submit-scope="false"/);
+    assert.match(acSrc, /:value="rowRaw\(r\.name\)" :submit-scope="true"/);
+    const acHtml = await renderToString(createSSRApp(ActionComparison, {
+      preview: {
+        current_snapshot: { rows: snapshotRows },
+        prepared: { after: { lines: batchItems } },
+      },
+    }));
+    assert.match(acHtml, /共 80 条/);
+    assert.match(acHtml, /共 10 条/);
+
+    // MCP Apps source & built HTML contain neither batchCollectionCount nor "确认执行（共 N 条）".
+    const mcpCardSrc = readFileSync(path.join(root, "mcp-apps/card.ts"), "utf8");
+    assert.doesNotMatch(mcpCardSrc, /batchCollectionCount/);
+    assert.doesNotMatch(mcpCardSrc, /确认执行（共/);
+    const confirmAsset = readFileSync(path.join(root, "../src/pulla/mcp_server/assets/confirm-action.html"), "utf8");
+    assert.doesNotMatch(confirmAsset, /确认执行（共/);
+    assert.match(confirmAsset, /筛选仅用于预览查看/);
+
+    // v4 P2-2: Two steps delivering same-named report.json with different sha256 stay distinct (count=2) with step labels!
+    const sameNameArchivedOrder = {
+      kind: "two_report_pack", order_id: "ord-same-name", title: "双阶段报告", intent: "双报告归档",
+      revision: 4, goal_met: true,
+      outcome: { original_count: 2, flags: [], child_flags: [] },
+      can_write: true, can_approve: true,
+      steps: [
+        { id: "s1", label: "步骤一", state: "done", kind: "delivery", expected_files: ["report.json"], files: [{ filename: "report.json", sha256: "sha_step1_aaa" }], receipts: [] },
+        { id: "s2", label: "步骤二", state: "done", kind: "delivery", expected_files: ["report.json"], files: [{ filename: "report.json", sha256: "sha_step2_bbb" }], receipts: [] },
+      ],
+      closed_steps: [], not_reached_steps: [],
+    };
+    const sameNameHtml = await renderToString(createSSRApp(Track, { order: sameNameArchivedOrder }));
+    assert.match(sameNameHtml, /留档原件 · 2/);
+    assert.match(sameNameHtml, /report\.json · 步骤一/);
+    assert.match(sameNameHtml, /report\.json · 步骤二/);
+
+    // 3.2: ReceiptPanel hides selectToAdoptHint when busy=true and shows assistantReviewingHint when assistantRunning=true.
+    const rcptTodoStep = {
+      id: "post", label: "入账", state: "todo", kind: "action", expected_files: [], files: [],
+      receipts: [{ receipt_id: "r1", kind: "action", handler: "erp.post", capability_title: "入账", adopted: false, http_status: 200, raw_body: {}, files: [] }],
+    };
+    const busyPanelHtml = await renderToString(createSSRApp(ReceiptPanel, { step: rcptTodoStep, editable: true, busy: true }));
+    assert.doesNotMatch(busyPanelHtml, /请先勾选上方要采纳的回执/);
+    const runningPanelHtml = await renderToString(createSSRApp(ReceiptPanel, { step: rcptTodoStep, editable: true, assistantRunning: true }));
+    assert.doesNotMatch(runningPanelHtml, /请先勾选上方要采纳的回执/);
+    assert.match(runningPanelHtml, /助手正在核对本步骤回执/);
+
+    // 3.4: OpeningCard with batch=true and modelConfigured=true keeps assistant enabled by default (not forced manual!).
+    let batchUseAssistant = false;
+    await renderToString(createSSRApp({
+      ...OpeningCard,
+      setup(p, ctx) {
+        const s = OpeningCard.setup(p, ctx);
+        batchUseAssistant = s.useAssistant.value;
+        return s;
+      },
+    }, {
+      sid: "s1",
+      batch: true,
+      modelConfigured: true,
+      card: { id: "c-batch", type: "opening", kind: "demo", intent: "批量卡1", scope: {}, steps: ["s1"], labels: { s1: "交付" } },
+    }));
+    assert.equal(batchUseAssistant, true, "batch opening card with configured model must default to assistant execution");
+
+    // 3.3 & 3.4: SessionPane enterprise archive visibility bar & producing badge; FileManager compact mtime/size.
+    const sessionPaneSrc = readFileSync(path.join(root, "src/components/SessionPane.vue"), "utf8");
+    assert.match(sessionPaneSrc, /archive-visibility-bar/);
+    assert.match(sessionPaneSrc, /chat\.startPrivateNewChat/);
+    assert.match(sessionPaneSrc, /chat\.progress\.producingTag/);
+    assert.match(sessionPaneSrc, /allow_required: true/);
+    const fmSrc = readFileSync(path.join(root, "src/components/files/FileManager.vue"), "utf8");
+    assert.match(fmSrc, /fm-compact-meta/);
+    assert.match(fmSrc, /fm-producing-tag/);
   } finally {
     locale.value = saved;
   }

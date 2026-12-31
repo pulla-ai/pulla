@@ -832,6 +832,20 @@ class Store(RecordStore):
                     )
                 )
             stored.sort(key=lambda f: f["filename"])
+            seen_names: set[str] = set()
+            dup_names: list[str] = []
+            for item in stored:
+                base = PurePosixPath(str(item.get("filename") or "")).name
+                key = base.casefold()
+                if key in seen_names:
+                    if base not in dup_names:
+                        dup_names.append(base)
+                else:
+                    seen_names.add(key)
+            if dup_names:
+                raise ValueError(
+                    f"同一步骤不能重复提交同名文件（{'、'.join(dup_names)}），请提供不同的独立文件"
+                )
 
             received = [r for r in doc.get("receipts", {}).get(slot, ()) if r["transport_status"] == "received"]
             selected = self._selected(doc, slot, receipt_ids) if receipt_ids is not None else []
@@ -964,14 +978,18 @@ class Store(RecordStore):
             self.save(db, doc, "user_confirmed", {"stage": stage, "by": actor, "confirmation_mode": mode})
             return self.render(doc)
 
-    def skip(self, actor, order_id, step, reason=None, *, revision=None):
+    def skip(self, actor, order_id, step, reason=None, *, revision=None, allow_required=False):
         with self.tx() as db:
             doc = self.load(db, actor, order_id)
             self._check_revision(doc, revision)
             self._clear_step_auto(doc)
-            line.skip(doc, self.labels_for(doc), step, reason)
+            required_override = step not in doc.get("optional", ())
+            line.skip(doc, self.labels_for(doc), step, reason, allow_required=allow_required)
             detached = self.detach_sub_orders(doc, [step])
-            self.save(db, doc, "skipped", {"stage": step, "reason": reason, "by": actor})
+            event = {"stage": step, "reason": doc["skipped"][step], "by": actor}
+            if required_override:
+                event["required_override"] = True
+            self.save(db, doc, "skipped", event)
             return self.render(doc) | {"detached_sub_orders": detached}
 
     def redo(self, actor, order_id, step, reason=None, *, rehearsal=False, revision=None):

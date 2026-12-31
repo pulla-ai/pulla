@@ -23,7 +23,7 @@ TOOL_SPECS = {
     "OpenWork": "申请开一张工单，须本人在开单卡确认终点后才正式开出。",
     "ReadWork": "读取当前工单进度、缺项与可执行动作；传 revision 可读历史只读快照。压缩后先调此工具。",
     "PutWorkSlot": "用 receipt_ids 原样采纳本步回执，也可用 workspace_files 交文件。已有回执时改交其他内容会提醒，确需修改再传 confirm_modified_receipt=true 和 modification_note。修改已交原件先 ReadWork 核对并传 revision。submitted_receipt 仅证收件。可标 provisional=true + provisional_note；data.summary 写给业务同事看的 1 句业务结论（≤60–80 字，严禁堆入 UUID/rcpt_*/SHA-256/调试字段）。",
-    "SkipWorkStep": "提议跳过当前可选步骤（填 step、reason），须本人确认。",
+    "SkipWorkStep": "提议跳过当前步骤（填 step、reason），须本人确认；非可选步骤必须写明理由，且任何模式下均须本人显式确认。",
     "PrepareWorkAction": "按 proposal_schema 生成外部写入预览，多能力用 handler。按当前授权返回预览或原始 receipt。亲自核实内容再采纳。冻结时只能只读对账。",
     "RefreshWorkSnapshot": "只读复查已完成的 capture 步骤（不替换原件、不改预览），多能力节点可传 handler 指定。",
     "CaptureWorkSlot": "读取本步外部数据。单次查询用 handler，独立来源用 reads 并行。按 read_results 核对哪些来源有回执，阅读原文后判断业务含义。用 receipt_ids 采纳所选原件。",
@@ -219,10 +219,22 @@ class HarnessAdapter:
             )
         if name == "SkipWorkStep":
             view = service.read(actor, kind, order_id)
-            if "SkipWorkStep" not in view["actions"] or view["actions"]["SkipWorkStep"]["step"] != arguments["step"]:
-                raise Conflict("只能提议跳过当前可选步骤")
-            return {"type": "skip", "step": arguments["step"], "reason": arguments.get("reason") or "本次无需补充",
-                    "revision": view["revision"], "order_id": order_id, "kind": kind}
+            skip_action = (view.get("actions") or {}).get("SkipWorkStep")
+            if not skip_action or skip_action.get("step") != arguments["step"]:
+                raise Conflict("只能提议跳过当前待办步骤")
+            required_step = not bool(skip_action.get("optional"))
+            clean_reason = str(arguments.get("reason") or "").strip()
+            if required_step and not clean_reason:
+                raise Conflict("跳过必经步骤必须填写明确的跳过理由")
+            return {
+                "type": "skip",
+                "step": arguments["step"],
+                "reason": clean_reason or "本次无需补充",
+                "required_step": required_step,
+                "revision": view["revision"],
+                "order_id": order_id,
+                "kind": kind,
+            }
         if name == "ConfirmWorkEvidence" and not user_confirmed:
             return {"type": "confirm", "stage": arguments["stage"], "order_id": order_id, "notice": "请本人在步骤卡片核对"}
         if name == "ConfirmWorkEvidence":

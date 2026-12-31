@@ -1,7 +1,7 @@
 /** Mirrors the dict returned by pulla.work.view.view. */
 
 export type StepState = "grey" | "todo" | "done" | "closed" | "skipped";
-export type OutcomeFlag = "unresolved" | "early_close" | "provisional" | "no_original" | "fallback" | "skipped";
+export type OutcomeFlag = "unresolved" | "protocol_error" | "early_close" | "provisional" | "no_original" | "fallback" | "skipped";
 export interface OrderOutcome {
   endpoint?: string;
   original_count: number;

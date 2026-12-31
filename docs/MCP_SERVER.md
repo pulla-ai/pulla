@@ -18,7 +18,9 @@
 - `pulla_list_skills`、`pulla_read_skill` 只针对本账号已启用技能，包括强推方法，不会替你安装未启用的企业技能。企业技能的 `version` 是实际读取版本，`mandatory`、`follow_latest` 和 `pin_version` 区分强推、跟随与钉版。网页会话中的工作区草稿不对外部 MCP 开放，也不计入企业技能读取次数。
 - `pulla_submit_step`、`pulla_prepare_action` 应传最近核对的顶层 `revision`。兼容旧客户端首次填写空文件槽；替换已有交付必须带修订。若发生冲突，请先读取最新状态并核对，不要盲目重试。`submitted_receipt` 只证明本次收件，用其 `recorded_revision` 和 `files` 核对。后续自动取得快照或并发编辑可能使顶层修订更新。
 - 超过 8 步的成果流提交默认返回重点步骤、进度、例外和完整链接；传 `compact=false` 或调用 `pulla_get_order` 可看全貌。`pulla_get_order` 也可传 `compact=true` 看重点；查历史原件同时传 `revision`、`filename`、`sha256`。
-- `pulla_get_order` 的 `result_summary` 是本次成果流记录的结论。`result_sources` 列出已采纳的回执来源。当前步骤的 `current.received` 列出已收到的回执标识，`current.unread_sources` 给出还没有回执的读取能力。先核对原件，再决定是否补查。只需要进度时传 `compact=true`。
+- `pulla_get_order` 的 `result_summary` 是本次成果流记录的结论，`result_summary_step` 标明来源步骤。`result_sources` 列出已采纳的回执来源。当前步骤的 `current.received` 列出当前回执和已采纳回执，`current.unread_sources` 给出尚需读取的来源。重做前的历史回执仍可在步骤详情查阅。先核对原件，再决定是否补查。只需要进度时传 `compact=true`。
+- 模板的每项 `expected_files` 都需要独立原件。例如 `["报告.pdf|报告.docx", "数据.xlsx"]` 需要一份报告和一份数据表。草稿中的 `warnings` 供核对，`issues` 会阻止发布。
+- 需要跳过当前必经步骤时，由本人在卡片「调整步骤」中填写理由并确认。精简视图也保留 `skip_reason`。
 - 查原件用 `pulla_get_order`，带上 `order_id`、`filename` 和 `sha256`。完整原件的 `file.representation` 为 `original`，看 `content_text` 或 `content_base64`。带 `offset=0` 或表格参数会返回 `preview`，正文在 `file.text`，按 `file.next_offset` 续读。历史修订每页沿用相同 `revision`。
 - Excel 用 `sheet`、`offset`、`column` 选择工作表、行和列，均从 0 开始。`file.sheets` 列出工作表，`rows` 与原表行号 `row_numbers` 一一对应。每页最多 201 行、40 列，可传 `row_limit` 和 `column_limit` 缩小范围。保持行偏移不变按 `next_column` 向右翻，按 `next_offset` 向下翻时从第 0 列重新查看。用 `find` 搜索选中工作表的所有列，翻页时保留搜索词。公式读取文件保存的缓存值。
 
@@ -43,15 +45,15 @@
 `reads` 支持 1 至 12 项，仅限本步读取能力，与顶层 `proposal`、`handler`、`files`、`receipt_ids` 分开使用。每项 `read_results` 返回 `receipt_id` 或调用错误。MCP 工具协议报错标为 `protocol_error`，HTTP 业务返回按原文交给调用方。相同查询的最新有效重查返回内容发生变化时，旧回执给出 `newer_receipt_id`（若重查内容相同或重查失败/截断则不阻断）。确有必要引用已被新内容替代的旧回执时，采纳请求需带 `confirm_stale_receipt=true`（`stale_receipt_note` 为可选说明）。
 
 1. 同一步有多项能力时用 `handler` 指定。读取用 `pulla_submit_step(proposal=...)`，写入用 `pulla_prepare_action` 生成预览。只有需要在本步连续办理时才传 `keep_open=true`。
-2. 本人可在卡片上确认单次执行，或明确授权本步后续写入。即使已有授权，普通预览仍只生成预览。Agent 需在 `step_auto_active=true` 时明确传 `execute_if_authorized=true` 才会直接执行。本人可在卡片撤销，离开本步后授权自动失效。批量执行记录为 `step_authorized`。
+2. 本人可在卡片上确认单次执行，或明确授权本步后续写入。即使已有授权，普通预览仍只生成预览。Agent 需在 `step_auto_active=true` 时明确传 `execute_if_authorized=true` 才会直接执行。本人可在卡片撤销，离开本步后授权自动失效。批量执行记录为 `step_authorized`。筛选预览只影响显示，确认仍会提交全部记录。部分提交需先改参数并重新预览。
 3. `receipt` 只说明收到了回包。核对原文后，办理人可在卡片勾选回执，Agent 可用 `pulla_submit_step(receipt_ids=...)` 采纳。采纳时传 `keep_open=true` 可继续办理，完成时只需再传 `order_id`、`step`、最新 `revision`，也可在卡片上完成。无需重复调用外部能力。
-4. 本人可在卡片恢复移出的步骤。如有未决外部请求，先核实已有回执，避免重复写入。整体交付状态看 `delivery_state`。
+4. 当前写入已有回执仍需追查时，可用原 `request_id` 调 `pulla_reconcile_action` 只读对账。核对后选择要采纳的回执。本人可在卡片恢复移出的步骤。如有未决外部请求，先核实已有回执，避免重复写入。整体交付状态看 `delivery_state`。
 
-`external_requests` 按请求号列出是否收到、是否采纳及人工核实结果。`external_attempt_count` 是发出请求数，`external_adopted_count` 和兼容字段 `external_write_count` 统计已采纳的写回记录。即使只采纳了一份拒绝回执，这个数字也会增加。请依据原始回执或只读复查结果说明业务是否实际生效。`manual_resolution=unknown` 表示没有登记人工核实结论。
+`external_requests` 按请求号列出是否收到、是否采纳及人工核实结果。`external_attempt_count` 是发出请求数，`external_adopted_count` 和兼容字段 `external_write_count` 统计已采纳的写回记录。详情与台账的 `external_error_count` 统计已完成步骤中采纳的写入回执里 HTTP 400 及以上或 MCP 协议报错的数量。归档时 `outcome.flags` 会标记 `protocol_error`。未采纳的旧回执仍保留原文，不计入该数量。请依据原始回执或只读复查结果说明业务是否实际生效。`manual_resolution=unknown` 表示没有登记人工核实结论。
 
 ## 从现有对接创建成果流能力
 
-拥有连接器管理权限且已为接入凭证开放管理工具的用户，可以让个人 Agent 用 `pulla_connector_manage` 建立企业系统目录、登记已接通的 HTTP MCP 源、按系统标识保存所需能力，并在卡片上用测试环境试跑。连接器专用源供成果流封印调用，日常对话的可订阅 MCP 清单独立维护。
+拥有连接器管理权限且已为接入凭证开放管理工具的用户，可以让个人 Agent 用 `pulla_connector_manage` 建立企业系统目录、登记已接通的 HTTP MCP 源、按系统标识保存所需能力，并在卡片上用测试环境试跑。用 `op=get` 查看能力的协议、调用目标和最近试跑时间。目标仅显示工具名或方法与路径，省略请求头、查询参数与脚本。连接器专用源供成果流封印调用，日常对话的可订阅 MCP 清单独立维护。
 
 - `register_mcp_source` 默认同步工具，传 `source.sync=false` 只保存配置。`inspect_mcp_source` 用 `source.name` 查询已登记的专用源，可按 `query` 过滤，传 `tool_name` 查看完整工具入参。
 - `probe` 用测试环境临时查询 HTTP、MCP 或 Python 能力，不会保存为正式能力。返回内容交给 Agent 或办理人判断。`get` 返回共享凭证和当前本人凭证的配置状态，密钥仍在网页填写。

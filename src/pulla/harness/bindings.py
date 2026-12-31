@@ -1135,15 +1135,19 @@ def _work_tools(
                 with authorize_dispatch() as authorized:
                     can_auto_skip = bool(authorized)
                 if can_auto_skip:
-                    work_service.skip(
-                        actor,
-                        kind,
-                        order_id,
-                        args["step"],
-                        args.get("reason") or "全自动模式按条件跳过",
-                        revision=args.get("revision"),
-                    )
-                    return focus_result(refresh_active(kind, order_id))
+                    cur_view = work_service.read(actor, kind, order_id)
+                    skip_action = (cur_view.get("actions") or {}).get("SkipWorkStep") or {}
+                    # Required (non-optional) steps must NEVER be auto-skipped even in full_auto mode.
+                    if skip_action.get("step") == args.get("step") and skip_action.get("optional"):
+                        work_service.skip(
+                            actor,
+                            kind,
+                            order_id,
+                            args["step"],
+                            args.get("reason") or "全自动模式按条件跳过",
+                            revision=args.get("revision"),
+                        )
+                        return focus_result(refresh_active(kind, order_id))
             if _name == "ConfirmWorkEvidence" and authorize_dispatch:
                 confirmed = work_service.confirm(
                     actor,
@@ -1201,12 +1205,29 @@ def _work_tools(
                     raise ValueError("workspace_files 必须是工作区相对路径列表")
                 ws = board.sessions.workspace(actor, session_id)
                 uploads = dict(args.get("uploads") or {})
+                seen_basenames: set[str] = {
+                    Path(str(k).replace("\\", "/")).name.casefold()
+                    for k in uploads
+                    if str(k).strip()
+                }
+                dup_names: list[str] = []
                 for rel in rel_paths:
                     rel_str = str(rel or "").strip()
                     if not rel_str:
                         continue
+                    base = Path(rel_str.replace("\\", "/")).name
+                    bkey = base.casefold()
+                    if bkey in seen_basenames:
+                        if base not in dup_names:
+                            dup_names.append(base)
+                        continue
+                    seen_basenames.add(bkey)
                     raw, _ = ws.download(rel_str)
                     uploads[rel_str] = raw
+                if dup_names:
+                    raise ValueError(
+                        f"同一步骤不能重复提交同名文件（{'、'.join(dup_names)}），请提供不同的独立文件"
+                    )
                 args["uploads"] = uploads
             result = _adapter.handle(actor, _name, args)
             if _name == "PutWorkSlot" and authorize_dispatch and not result.get("rejected"):

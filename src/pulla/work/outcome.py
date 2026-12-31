@@ -5,6 +5,7 @@ from pulla.work import line
 
 LABELS = {
     "unresolved": "外部回执未决",
+    "protocol_error": "含协议错误回执",
     "early_close": "提前结束",
     "no_original": "无交付原件",
     "fallback": "含自述替代",
@@ -26,6 +27,13 @@ def summarize(steps, closed, receipts, *, ended):
             flags.add("skipped")
         if step["state"] != line.DONE:
             continue
+        for receipt in step.get("receipts") or ():
+            if not receipt.get("adopted"):
+                continue
+            status = receipt.get("http_status")
+            if receipt.get("protocol_error") or (status is not None and int(status) >= 400):
+                flags.add("protocol_error")
+                break
         if step["kind"] == "delivery" and (step.get("evidence") or {}).get("provisional") is True:
             flags.add("provisional")
         if step["is_fallback"]:
@@ -79,7 +87,7 @@ def skill_completion(view):
         return 0
     outcome = view.get("outcome") or {}
     flags = set(outcome.get("flags", [])) | set(outcome.get("child_flags", []))
-    if not outcome.get("original_count") or flags & {"fallback", "no_original", "provisional", "unresolved"}:
+    if not outcome.get("original_count") or flags & {"fallback", "no_original", "provisional", "unresolved", "protocol_error"}:
         return 2
     return 1
 

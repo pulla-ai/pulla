@@ -958,7 +958,16 @@ def work_routes(board):
                 modification_note=body.get("modification_note", ""), keep_open=body.get("keep_open") is True,
             )
         elif op == "skip":
-            await run_in_threadpool(work.skip, actor, kind, oid, step, body.get("reason"), body.get("revision"))
+            await run_in_threadpool(
+                work.skip,
+                actor,
+                kind,
+                oid,
+                step,
+                body.get("reason"),
+                body.get("revision"),
+                allow_required=body.get("allow_required") is True,
+            )
         elif op == "redo":
             redone = await run_in_threadpool(work.redo, actor, kind, oid, step, body.get("reason"), revision=body.get("revision"))
             await run_in_threadpool(board.app.skills.store.set_order_completed, kind, oid, skill_completion(redone))

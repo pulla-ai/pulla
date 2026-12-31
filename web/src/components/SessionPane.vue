@@ -735,11 +735,21 @@ const skipCardStepLabel = computed(() => {
   if (!card?.step) return "";
   return workStepLabelMap.value[card.step] || card.labels?.[card.step] || card.step;
 });
+const skipCardReason = ref("");
+watch(
+  skipCard,
+  (card) => {
+    skipCardReason.value = card?.reason || "";
+  },
+  { immediate: true },
+);
 
 async function approveSkipCard() {
   const card = skipCard.value;
   const order = detail.value?.work as import("../workApi").Order | undefined;
   if (!card?.step || !order || !props.sessionId || actionBusy.value) return;
+  const effectiveReason = card.required_step ? skipCardReason.value.trim() : (card.reason || "");
+  if (card.required_step && !effectiveReason) return;
   actionBusy.value = true;
   error.value = "";
   try {
@@ -748,7 +758,8 @@ async function approveSkipCard() {
       session_id: props.sessionId,
       step: card.step,
       revision: card.revision ?? order.revision,
-      reason: card.reason || "",
+      reason: effectiveReason,
+      ...(card.required_step ? { allow_required: true } : {}),
     };
     if (detail.value?.model_configured !== false) {
       payload.relay = t("work.track.relaySkip", { label });
@@ -2733,14 +2744,21 @@ onUnmounted(() => {
         <div class="permission-head">
           <strong>{{ t("chat.skipCardTitle", { label: skipCardStepLabel }) }}</strong>
         </div>
-        <p v-if="skipCard.reason" style="margin: 6px 0 10px; font-size: 13px; line-height: 1.55; white-space: pre-wrap">
+        <p v-if="skipCard.required_step" class="skip-required-banner">
+          {{ t("chat.skipCardRequiredNotice") }}
+        </p>
+        <label v-if="skipCard.required_step" class="field" style="margin: 6px 0 10px">
+          <span style="font-size: 12px; color: var(--muted)">{{ t("chat.skipCardReasonLabel") }}</span>
+          <input v-model="skipCardReason" :placeholder="t('chat.skipCardReasonPlaceholder')" />
+        </label>
+        <p v-else-if="skipCard.reason" style="margin: 6px 0 10px; font-size: 13px; line-height: 1.55; white-space: pre-wrap">
           {{ skipCard.reason }}
         </p>
         <div class="permission-actions">
           <button
             type="button"
             class="btn primary compact"
-            :disabled="actionBusy || busy"
+            :disabled="actionBusy || busy || (skipCard.required_step && !skipCardReason.trim())"
             @click="approveSkipCard"
           >
             {{ t("chat.skipCardConfirm", { label: skipCardStepLabel }) }}
@@ -2867,6 +2885,7 @@ onUnmounted(() => {
           <span v-if="activeExternalBadge" class="tp-pill" :class="'ext-' + activeExternalBadge.cls">{{ activeExternalBadge.text }}</span>
           <template v-if="liveProgress?.produced_files?.length">
             <span class="tp-files-label">{{ t("chat.progress.producedFiles") }}</span>
+            <span v-if="busy" class="tp-producing-tag">{{ t("chat.progress.producingTag") }}</span>
             <span
               v-for="fn in (progressExpanded ? liveProgress.produced_files : liveProgress.produced_files.slice(0, 3))"
               :key="fn"
@@ -3045,6 +3064,7 @@ onUnmounted(() => {
       @dblclick="filesWidth = 400"
     />
     <FileManager v-if="sessionId && showFiles" ref="fileManager" :session-id="sessionId" compact
+      :producing-files="busy ? (liveProgress?.produced_files || []) : []"
       :style="{ width: filesWidth + 'px', flexBasis: filesWidth + 'px', flexShrink: 0 }"
       @close="closeFiles" @changed="refreshFiles" @reference="path => mention(` @${JSON.stringify(path)} `)" />
     <button v-if="showJump" class="jump-bottom" type="button" @click="scrollToBottom">{{ t("chat.jumpToBottom") }}</button>
@@ -3080,6 +3100,16 @@ onUnmounted(() => {
           </li>
         </template>
       </ul>
+      <div
+        v-if="detail?.work && detail.work.visibility !== 'private'"
+        class="archive-visibility-bar"
+        role="note"
+      >
+        <span>{{ t("chat.archiveVisibilityBar") }}</span>
+        <button type="button" class="link-btn" @click="router.push('/chat/new')">
+          {{ t("chat.startPrivateNewChat") }}
+        </button>
+      </div>
       <div class="composer-box">
         <textarea
           ref="composerBox"
@@ -3638,6 +3668,39 @@ onUnmounted(() => {
 .suggestion-buttons { display:flex; flex-wrap:wrap; gap:8px; }
 .card-close-btn { margin-left: auto; padding: 2px 7px; font-size: 13px; line-height: 1.2; }
 .tool-window-toggle { margin: 6px 0 4px; font-size: 12px; }
+.skip-required-banner {
+  margin: 6px 0 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #8c5319;
+  background: rgba(182, 124, 52, 0.12);
+}
+.tp-producing-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #8c5319;
+  background: rgba(182, 124, 52, 0.16);
+}
+.archive-visibility-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 4px 10px;
+  margin-bottom: 6px;
+  border-radius: 7px;
+  background: var(--surface-soft, #faf7f2);
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--muted);
+}
 .message.relay-event {
   align-self: stretch;
   max-width: 100%;

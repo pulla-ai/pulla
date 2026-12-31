@@ -210,6 +210,14 @@ summary {
   font-size: 0.82em;
   color: var(--color-text-secondary, light-dark(#685b49, #d8caba));
 }
+.sp-filter-scope {
+  font-size: 0.82em;
+  font-weight: 600;
+  padding: 0.2rem 0.5rem;
+  border-radius: 6px;
+  background: light-dark(rgba(182, 124, 52, 0.14), rgba(244, 207, 152, 0.18));
+  color: light-dark(#8c5319, #f4cf98);
+}
 .sp-filter {
   margin-left: auto;
   min-width: 8rem;

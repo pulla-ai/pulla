@@ -7,7 +7,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 from pulla.work import connector_files, line
-from pulla.work.file_contract import alternatives, sample_names, missing_files
+from pulla.work.file_contract import alternatives, sample_names, missing_files, overlapping_file_declarations
 from pulla.work.declaration import load_pack, slot_capabilities
 from pulla.work.errors import Conflict, Missing
 from pulla.work.hashing import fingerprint, pack
@@ -404,6 +404,18 @@ class Forge:
             from pulla.work.service import WorkService
             labels = pack_obj.labels()
             for slot in pack_obj.slots:
+                overlaps = overlapping_file_declarations(slot.expected_files)
+                if overlaps:
+                    pair_text = "、".join(f"{a} 与 {b}" for a, b in overlaps[:3])
+                    warnings.append({
+                        "code": "expected_files_overlap",
+                        "step": slot.id,
+                        "overlaps": [list(pair) for pair in overlaps],
+                        "message": (
+                            f"「{slot.label}」必交文件声明存在模式重叠（{pair_text}），"
+                            "执行期会要求使用不同独立文件分别满足每一项，建议给出明确文件名避免办理人困惑"
+                        ),
+                    })
                 bindings = pack_obj.capture_handlers(slot.id) | pack_obj.action_handlers(slot.id)
                 if len(bindings) > 1:
                     names = {name: (getattr(h, "spec", {}) or {}).get("output_file") for name, h in bindings.items()}

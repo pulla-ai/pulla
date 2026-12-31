@@ -373,8 +373,8 @@ class WorkService(SubOrders):
                         return self.read(actor, kind, order_id) | {"capture_notice": {"step": step, "message": str(exc)}}
         return self.read(actor, kind, order_id)
 
-    def skip(self, actor, kind, order_id, step, reason=None, revision=None):
-        return self._mutate("skip", actor, kind, order_id, step, reason, revision=revision)
+    def skip(self, actor, kind, order_id, step, reason=None, revision=None, *, allow_required=False):
+        return self._mutate("skip", actor, kind, order_id, step, reason, revision=revision, allow_required=allow_required)
 
     def template(self, kind: str):
 

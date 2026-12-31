@@ -195,13 +195,23 @@ def confirm(doc, labels, step, by):
     doc["confirmed"][step] = by
 
 
-def skip(doc, labels, step, reason):
+def skip(doc, labels, step, reason, *, allow_required=False):
     require(doc, labels, step)
-    if step != current(doc) or step not in doc.get("optional", ()):
-        raise Blocked(step, [], "只能跳过当前可选步骤")
+    if step != current(doc):
+        raise Blocked(step, [], "只能跳过当前步骤")
+    is_optional = step in doc.get("optional", ())
+    clean_reason = str(reason or "").strip()
+    if not is_optional:
+        if not allow_required:
+            raise Blocked(step, [], "只能跳过当前可选步骤")
+        if not clean_reason:
+            raise Blocked(step, [], "跳过必经步骤必须填写跳过理由")
     _clear(doc, [step])
-    doc.setdefault("skipped", {})[step] = str(reason or "本人跳过")
-    doc["history"].append({"step": step, "skipped": doc["skipped"][step]})
+    doc.setdefault("skipped", {})[step] = clean_reason or "本人跳过"
+    entry = {"step": step, "skipped": doc["skipped"][step]}
+    if not is_optional:
+        entry["required_override"] = True
+    doc["history"].append(entry)
 
 
 def redo(doc, labels, step, *, rehearsal=False):

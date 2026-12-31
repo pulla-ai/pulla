@@ -46,3 +46,20 @@ test("a storage collision suffix cannot satisfy a second exact filename", () => 
   const files = [{ name: "res.json" }, { name: "res-2.json", original_filename: "res.json" }];
   assert.deepEqual(missingFiles(["res.json", "res-2.json"], files), ["res-2.json"]);
 });
+
+test("2026-12-31v3 strict 1-to-1 file matching prevents one file satisfying multiple overlapping slots", () => {
+  const expected = ["*.xlsx|*.xls", "*.csv", "门店更正.csv"];
+  // 2 files: 门店更正.csv matches the exact slot, leaving *.csv missing!
+  assert.deepEqual(
+    missingFiles(expected, [{ name: "汇总.xlsx" }, { name: "门店更正.csv" }]),
+    ["*.csv"],
+  );
+  // Adding a 3rd independent CSV satisfies all 3 slots.
+  assert.deepEqual(
+    missingFiles(expected, [{ name: "汇总.xlsx" }, { name: "门店更正.csv" }, { name: "底单.csv" }]),
+    [],
+  );
+  // Duplicate any_file slots require distinct independent originals.
+  assert.deepEqual(missingFiles(["any_file", "any_file"], [{ name: "a.txt" }]), ["any_file"]);
+  assert.deepEqual(missingFiles(["any_file", "any_file"], [{ name: "a.txt" }, { name: "b.txt" }]), []);
+});

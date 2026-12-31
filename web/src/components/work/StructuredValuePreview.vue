@@ -15,6 +15,7 @@ import {
 const props = defineProps<{
   value: unknown;
   nested?: boolean;
+  submitScope?: boolean;
 }>();
 
 const query = ref("");
@@ -133,6 +134,9 @@ function onToggleRaw(event: Event) {
       <span class="sp-meta">
         {{ t("work.compare.pageRange", { start: recordsPage.start, end: recordsPage.end, total: recordsPage.filteredTotal }) }}
       </span>
+      <span v-if="submitScope && query.trim() && recordsPage.filteredTotal < structured.total" class="sp-filter-scope" role="status">
+        {{ t("work.compare.filterScopeNotice", { shown: recordsPage.filteredTotal, total: structured.total }) }}
+      </span>
       <div v-if="recordsPage.totalPages > 1" class="sp-pager-btns">
         <button type="button" class="btn ghost compact" :disabled="recordsPage.page <= 0" @click="page = recordsPage.page - 1">
           {{ t("work.compare.prevPage") }}
@@ -175,6 +179,9 @@ function onToggleRaw(event: Event) {
       <span class="sp-meta">
         {{ t("work.compare.pageRange", { start: listPage.start, end: listPage.end, total: listPage.filteredTotal }) }}
       </span>
+      <span v-if="submitScope && query.trim() && listPage.filteredTotal < structured.total" class="sp-filter-scope" role="status">
+        {{ t("work.compare.filterScopeNotice", { shown: listPage.filteredTotal, total: structured.total }) }}
+      </span>
       <div v-if="listPage.totalPages > 1" class="sp-pager-btns">
         <button type="button" class="btn ghost compact" :disabled="listPage.page <= 0" @click="page = listPage.page - 1">
           {{ t("work.compare.prevPage") }}
@@ -211,7 +218,7 @@ function onToggleRaw(event: Event) {
       <template v-for="entry in objectPage.items" :key="entry.key">
         <dt>{{ entry.key }}</dt>
         <dd>
-          <StructuredValuePreview v-if="entry.isNestedCollection && !nested" :value="entry.raw" nested />
+          <StructuredValuePreview v-if="entry.isNestedCollection && !nested" :value="entry.raw" nested :submit-scope="submitScope" />
           <template v-else>{{ entry.summary }}</template>
         </dd>
       </template>
@@ -219,6 +226,9 @@ function onToggleRaw(event: Event) {
     <div v-if="objectPage.totalPages > 1 || query.trim()" class="sp-pager">
       <span class="sp-meta">
         {{ t("work.compare.pageRange", { start: objectPage.start, end: objectPage.end, total: objectPage.filteredTotal }) }}
+      </span>
+      <span v-if="submitScope && query.trim() && objectPage.filteredTotal < structured.totalKeys" class="sp-filter-scope" role="status">
+        {{ t("work.compare.filterScopeNotice", { shown: objectPage.filteredTotal, total: structured.totalKeys }) }}
       </span>
       <div v-if="objectPage.totalPages > 1" class="sp-pager-btns">
         <button type="button" class="btn ghost compact" :disabled="objectPage.page <= 0" @click="page = objectPage.page - 1">
@@ -282,6 +292,14 @@ function onToggleRaw(event: Event) {
 .sp-meta {
   font-size: 11.5px;
   color: var(--muted);
+}
+.sp-filter-scope {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #8c5319;
+  background: rgba(182, 124, 52, 0.14);
+  padding: 2px 7px;
+  border-radius: 5px;
 }
 .sp-filter {
   margin-left: auto;

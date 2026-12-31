@@ -184,7 +184,8 @@ def test_catalogue_threshold_and_file_declarations():
     expected = ["*.xlsx|*.csv", "说明.md"]
     assert valid_declaration(expected[0]) and not valid_declaration("*.xlsx||*.csv")
     assert len(sample_names(expected, "s")) == 2
-    assert sample_names(["*.xlsx|*.csv", "exact.csv"], "s") == ["exact.csv"]
+    assert sample_names(["*.xlsx|*.csv", "exact.csv"], "s") == ["s.xlsx", "exact.csv"]
+    assert missing_files(["*.xlsx|*.csv", "exact.csv"], [{"filename": "exact.csv"}]) == ["*.xlsx|*.csv"]
     assert missing_files(expected, [{"filename": "raw.xlsx"}]) == ["说明.md"]
     assert missing_files(["*.xlsx", "*.csv"], [{"filename": "a.csv"}]) == ["*.xlsx"]
     assert not missing_files(expected, [{"filename": "a.CSV"}, {"filename": "说明.md"}])

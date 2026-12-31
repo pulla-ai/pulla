@@ -788,9 +788,11 @@ export type SkillOrigin = {
 export type WorkSummary = {
   external_write_count?: number;
   external_adopted_count?: number;
+  external_error_count?: number;
   external_attempt_count?: number;
   external_receipt_count?: number;
   external_unadopted_count?: number;
+  visibility?: string;
   last_external_write?: string;
   last_external_write_at?: string;
   external_attempted?: boolean;

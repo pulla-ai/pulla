@@ -4,6 +4,13 @@ export function delivered(outcome?: OrderOutcome): boolean {
   return !!outcome && outcome.original_count > 0 && !outcome.flags.length && !outcome.child_flags.length;
 }
 
+export function hasProtocolError(outcome?: OrderOutcome): boolean {
+  return Boolean(
+    outcome &&
+      (outcome.flags?.includes("protocol_error") || outcome.child_flags?.includes("protocol_error")),
+  );
+}
+
 export function outcomeNotes(
   outcome: OrderOutcome | undefined,
   label: (flag: OutcomeFlag) => string,

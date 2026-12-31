@@ -22,8 +22,12 @@ function shortcutLabel(s?: { path: string; name: string } | null): string {
 import FilePreview from './FilePreview.vue';
 import NavIcon from '../NavIcon.vue';
 
-const props = defineProps<{ sessionId?: string; compact?: boolean; initialPath?: string }>();
+const props = defineProps<{ sessionId?: string; compact?: boolean; initialPath?: string; producingFiles?: string[] }>();
 const emit = defineEmits<{ changed: []; close: []; reference: [path: string] }>();
+const producingSet = computed(() => new Set((props.producingFiles || []).map(f => f.split('/').pop()!.toLowerCase())));
+function isProducingFile(file: FileEntry): boolean {
+  return file.kind !== 'dir' && producingSet.value.has((file.name || '').toLowerCase());
+}
 const router = useRouter();
 const context = ref<FileContext | null>(null), path = ref('/pulla'), address = ref(''), addressOpen = ref(false);
 const rows = ref<FileEntry[]>([]), selected = ref<string[]>([]), preview = ref<FileEntry | null>(null), previewWide = ref(false);
@@ -314,7 +318,7 @@ defineExpose({ refresh, canLeave });
               <div v-if="!grid" class="fm-list-head"><input type="checkbox" :checked="!!rows.length && selected.length === rows.length" :aria-label="t('files.selectAllAria')" @change="all" /><span>{{ t('files.sortName') }}</span><span>{{ t('files.sortModified') }}</span><span>{{ t('files.sortSize') }}</span><span /></div>
               <div v-for="file in displayRows" :key="file.path" class="fm-file" :class="{ selected: selected.includes(file.path), cut: clipboard?.mode === 'move' && clipboard.files.some(f => f.path === file.path), aux: isAuxEntry(file) }" role="listitem" draggable="true" @dragstart="dragStart(file, $event)" @dragover.stop.prevent @drop.stop.prevent="drop($event, file.kind === 'dir' ? file.path : path)" @click="choose(file, $event)" @dblclick="file.kind === 'dir' ? navigate(file.path) : (previewWide = true)" @contextmenu.prevent.stop="contextMenu(file, $event)">
                 <input type="checkbox" :checked="selected.includes(file.path)" :aria-label="t('files.selectFileAria', { name: fileLabel(file) })" @click.stop @change="toggle(file.path)" />
-                <button class="fm-file-name" type="button" :title="fileLabel(file)" @click.stop="file.kind === 'dir' ? navigate(file.path) : choose(file, $event)"><span class="fm-icon" :class="{ folder: file.kind === 'dir' }"><img v-if="grid && file.mime.startsWith('image/') && file.size < 10000000 && !file.name.endsWith('.svg')" :src="fileApi.url([file.path], true)" loading="lazy" alt="" /><template v-else-if="file.kind !== 'dir'">{{ format(file).slice(0, 5) }}</template></span><span><strong>{{ fileLabel(file) }}<span v-if="isAuxEntry(file)" class="fm-aux-tag">{{ t('files.auxiliaryGroup') }}</span></strong><small v-if="query || (activeSession && file.kind === 'dir' && fileLabel(file) !== file.name && !isSharedLink(file))">{{ query ? parentPath(file.path) : file.name }}</small><small v-if="file.symlink && !isSharedLink(file)">{{ t('files.symlink') }}</small></span></button>
+                <button class="fm-file-name" type="button" :title="fileLabel(file)" @click.stop="file.kind === 'dir' ? navigate(file.path) : choose(file, $event)"><span class="fm-icon" :class="{ folder: file.kind === 'dir' }"><img v-if="grid && file.mime.startsWith('image/') && file.size < 10000000 && !file.name.endsWith('.svg')" :src="fileApi.url([file.path], true)" loading="lazy" alt="" /><template v-else-if="file.kind !== 'dir'">{{ format(file).slice(0, 5) }}</template></span><span><strong>{{ fileLabel(file) }}<span v-if="isProducingFile(file)" class="fm-producing-tag">{{ t('chat.progress.producingTag') }}</span><span v-if="isAuxEntry(file)" class="fm-aux-tag">{{ t('files.auxiliaryGroup') }}</span></strong><small v-if="compact && file.kind !== 'dir'" class="fm-compact-meta" :title="fullTimeLabel(file.modified)">{{ timeLabel(file.modified) }} · {{ sizeLabel(file.size) }}</small><small v-if="query || (activeSession && file.kind === 'dir' && fileLabel(file) !== file.name && !isSharedLink(file))">{{ query ? parentPath(file.path) : file.name }}</small><small v-if="file.symlink && !isSharedLink(file)">{{ t('files.symlink') }}</small></span></button>
                 <span class="fm-date" :title="fullTimeLabel(file.modified)">{{ timeLabel(file.modified) }}</span><span class="fm-size">{{ file.kind === 'dir' ? '—' : sizeLabel(file.size) }}</span><button class="fm-more" type="button" :aria-label="t('files.moreActionsAria', { name: file.name })" @click.stop="contextMenu(file, $event)"><NavIcon name="more" :size="15" /></button>
               </div>
             </div>
@@ -404,6 +408,8 @@ defineExpose({ refresh, canLeave });
 }
 .fm-icon img{height:100%;width:100%;object-fit:cover}
 .fm-date,.fm-size{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.fm-compact-meta{display:block;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.fm-producing-tag{display:inline-block;margin-left:5px;padding:0 5px;border-radius:4px;font-size:10.5px;font-weight:600;color:#8c5319;background:rgba(182,124,52,0.16)}
 .fm-more{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}
 .fm-more:hover{background:var(--line);color:var(--ink)}
 .fm-notice-close{display:inline-flex;align-items:center;justify-content:center}

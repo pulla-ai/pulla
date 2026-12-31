@@ -3643,6 +3643,19 @@ select:focus {
   border-color: #e6cca8;
   color: var(--brand);
 }
+/* Warning / protocol error archived: crisp alert tone */
+.status-chip.st-warn,
+.pill.warn {
+  background: #fdf2ec;
+  border-color: #efc4b0;
+  color: #993813;
+}
+.status-chip.st-warn .status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
 /* Draft / disabled: crisp horizontal dash */
 .status-chip.st-draft .status-dot,
 .status-chip.st-disabled .status-dot {

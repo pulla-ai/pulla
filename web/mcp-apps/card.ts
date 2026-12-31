@@ -10,7 +10,8 @@ import {
   sliceObject,
   sliceRecords,
 } from "../src/utils/structuredPreview";
-import { outcomeNotes } from "../src/utils/orderOutcome";
+import { describeFiles } from "../src/utils/fileContract";
+import { hasProtocolError, outcomeNotes } from "../src/utils/orderOutcome";
 import { keepStepOpen } from "../src/utils/workStatus";
 import type { OrderOutcome, OutcomeFlag } from "../src/types/work";
 import "./card.css";
@@ -106,11 +107,19 @@ function lazyRawDetails(parent: Element, title: string, raw: unknown) {
   };
   return d;
 }
-function renderStructuredValue(parent: Element, value: unknown, nested = false): boolean {
+function renderStructuredValue(parent: Element, value: unknown, nested = false, submitScope = false): boolean {
   const info = inspectStructuredValue(value);
   if (info.kind === "scalar") return false;
   const box = el("div", parent);
   box.className = "sp-box";
+  const showScope = (bar: Element, shown: number, total: number) => {
+    bar.querySelector(".sp-filter-scope")?.remove();
+    if (!submitScope || shown >= total) return;
+    el("span", bar, L(
+      `筛选仅用于预览查看（当前显示 ${shown} / ${total} 项），不影响实际提交内容`,
+      `Filter is for preview only (showing ${shown} / ${total} items) and does not change what will be submitted.`,
+    )).className = "sp-filter-scope";
+  };
   if (info.kind === "records") {
     let query = "";
     let page = 0;
@@ -146,6 +155,7 @@ function renderStructuredValue(parent: Element, value: unknown, nested = false):
       body.textContent = "";
       pager.textContent = "";
       const slice = sliceRecords(info, { query, page, pageSize: DEFAULT_PAGE_SIZE });
+      showScope(bar, slice.filteredTotal, info.total);
       page = slice.page;
       if (!slice.items.length) {
         const empty = el("p", body, L("没有匹配的记录。", "No matching rows."));
@@ -244,6 +254,7 @@ function renderStructuredValue(parent: Element, value: unknown, nested = false):
       body.textContent = "";
       pager.textContent = "";
       const slice = sliceList(info, { query, page, pageSize: DEFAULT_PAGE_SIZE });
+      showScope(bar, slice.filteredTotal, info.total);
       page = slice.page;
       if (!slice.items.length) {
         el("p", body, L("没有匹配的记录。", "No matching items.")).className = "sp-meta";
@@ -297,6 +308,7 @@ function renderStructuredValue(parent: Element, value: unknown, nested = false):
       body.textContent = "";
       pager.textContent = "";
       const slice = sliceObject(info, { query, page, pageSize: DEFAULT_PAGE_SIZE });
+      showScope(bar, slice.filteredTotal, info.totalKeys);
       page = slice.page;
       if (!slice.items.length) {
         el("p", body, L("没有匹配的字段。", "No matching fields.")).className = "sp-meta";
@@ -307,7 +319,7 @@ function renderStructuredValue(parent: Element, value: unknown, nested = false):
           el("dt", dl, entry.key);
           const dd = el("dd", dl);
           if (entry.isNestedCollection && !nested) {
-            renderStructuredValue(dd, entry.raw, true);
+            renderStructuredValue(dd, entry.raw, true, submitScope);
           } else {
             dd.textContent = entry.summary;
           }
@@ -392,7 +404,7 @@ async function call(name: string, args: Data, label: string, mutating = false) {
       const revText = next.order_id
         ? " · " + next.order_id + (isCardEn() ? " · Rev " : " · 修订 ") + next.revision
         : "";
-      const text = doneText + revText + (receipt && !receipt.adopted && !next.frozen
+      const text = [doneText + revText, ...outcomeLabels(next.outcome)].join(" · ") + (receipt && !receipt.adopted && !next.frozen
         ? L("。请用 pulla_get_order 查阅回执原文，决定是否用 pulla_submit_step 的 receipt_ids 采纳。",
             ". Inspect the original with pulla_get_order before deciding whether to adopt via pulla_submit_step receipt_ids.")
         : "");
@@ -517,7 +529,7 @@ function confirmCard() {
     if (!targetHead.childNodes.length) targetHead.remove();
     if (preview.current_snapshot != null) {
       el("h3", sec, L("模板指定的对照快照", "Comparison snapshot"));
-      if (!renderStructuredValue(sec, preview.current_snapshot)) {
+      if (!renderStructuredValue(sec, preview.current_snapshot, false, false)) {
         el("pre", sec, view(preview.current_snapshot));
       }
     } else {
@@ -566,10 +578,10 @@ function confirmCard() {
           }
           const fd = el("details", dd);
           el("summary", fd, L("查看文件内容", "View file content"));
-          if (!renderStructuredValue(fd, r.content)) {
+          if (!renderStructuredValue(fd, r.content, false, true)) {
             el("pre", fd, view(r.content));
           }
-        } else if (r.name && Object.hasOwn(payload, r.name) && renderStructuredValue(dd, payload[r.name])) {
+        } else if (r.name && Object.hasOwn(payload, r.name) && renderStructuredValue(dd, payload[r.name], false, true)) {
           // Structured preview rendered directly inside dd.
         } else {
           el("span", dd, r.value);
@@ -581,7 +593,7 @@ function confirmCard() {
       }
     } else {
       const fallback = prepared.after ?? prepared.change ?? prepared.proposal ?? prepared.summary ?? {};
-      if (!renderStructuredValue(sec, fallback)) el("pre", sec, view(fallback));
+      if (!renderStructuredValue(sec, fallback, false, true)) el("pre", sec, view(fallback));
     }
     if (preview.prior_executions?.count)
       details(sec, L("此前写入记录", "Prior Write History"), preview.prior_executions);
@@ -631,7 +643,7 @@ function confirmCard() {
     const sec = section(L("回执待核实", "Receipt Pending Verification"));
     el("p", sec, p.message || p.request);
     const args = () => ({ ...orderRef(), step: p.step, request_id: p.request });
-    action(sec, L("查回执", "Check Receipt"), "reconcile_action", args, false, false);
+    action(sec, L("查回执", "Check Receipt"), "reconcile_action", args);
     const outcome = el("select", el("label", sec, L("核实结论", "Verification Result")));
     for (const [val, text] of [
       ["confirmed_done", L("已执行", "Applied")],
@@ -648,18 +660,35 @@ function confirmCard() {
     }));
   }
 }
-function showOutcome(parent: Element, outcome?: OrderOutcome) {
-  if (outcome?.endpoint) el("p", parent, outcome.endpoint);
+function outcomeLabels(outcome?: OrderOutcome) {
   const labels: Record<OutcomeFlag, string> = {
     provisional: L("含暂用待补原件", "Includes provisional files"),
     unresolved: L("外部回执未决", "External receipt unresolved"),
+    protocol_error: L("含协议错误回执", "Includes protocol error receipt"),
     early_close: L("提前结束", "Closed early"),
     no_original: L("无交付原件", "No original files delivered"),
     fallback: L("含自述替代", "Includes self-reported evidence"),
     skipped: L("含跳过步骤", "Includes skipped steps"),
   };
-  for (const note of outcomeNotes(outcome, key => labels[key], text => L("子单 · ", "Sub-order · ") + text))
-    el("p", parent, note);
+  return outcomeNotes(outcome, key => labels[key], text => L("子单 · ", "Sub-order · ") + text);
+}
+function showOutcome(parent: Element, order: Data) {
+  const outcome = order.outcome;
+  if (outcome?.endpoint) el("p", parent, outcome.endpoint);
+  if (order.external_unadopted_count)
+    el("p", parent, L("回执待核对，请勿重复执行。", "Review the saved receipt. Do not resend.")).className = "notice";
+  const notes = outcomeLabels(outcome);
+  if (order.external_error_count)
+    notes.push(L("已采纳的协议异常写入回执 · ", "Adopted write receipts with protocol errors · ") + order.external_error_count);
+  if (notes.length)
+    el("p", parent, notes.join(" · ")).className = hasProtocolError(outcome) || order.external_error_count ? "notice" : "";
+}
+function fileRequirements(row: Element, step: Data) {
+  if (!step.expected_files?.length) return;
+  const names = describeFiles(step.expected_files, L(" 或 ", " or "), L("、", ", "), L("任意 1 份真实原件", "any original file"));
+  el("p", row, L("必交 · ", "Required · ") + names);
+  if (step.expected_files.length > 1)
+    el("small", row, L("每项各需一份独立原件。", "Provide a distinct original file for each requirement."));
 }
 function receiptLabel(r: Data) {
   const state = r.adopted ? L("已采纳回执", "Adopted receipt") : L("收到回执，未采纳", "Receipt received, not adopted");
@@ -668,9 +697,11 @@ function receiptLabel(r: Data) {
     r.newer_receipt_id && L("同一查询有新回执 ", "Newer receipt ") + r.newer_receipt_id, r.receipt_id, r.http_status != null && "HTTP " + r.http_status,
     r.truncated && L("仅保存部分内容", "Partial body stored")].filter(Boolean).join(" · ");
 }
+function readRef() {
+  return { ...orderRef(), ...(data.snapshot_revision != null ? { revision: data.snapshot_revision } : {}) };
+}
 function readFile(file: Data, offset = 0, sheet = 0) {
-  return { ...orderRef(), filename: file.filename, sha256: file.sha256, offset, sheet,
-    ...(data.historical ? { revision: data.revision } : {}) };
+  return { ...readRef(), filename: file.filename, sha256: file.sha256, offset, sheet };
 }
 function fileButton(row: Element, file: Data) {
   const label = file.generated_summary ? L("查看系统摘要 ", "View generated summary ") : L("查看 ", "View ");
@@ -679,6 +710,11 @@ function fileButton(row: Element, file: Data) {
 function receiptSelection(row: Element, step: Data) {
   const pending: Data[] = (step.receipts ?? []).filter((r: Data) => !r.adopted && r.transport_status === "received");
   if (!pending.length) return;
+  const requests = new Set(pending.filter(r => r.kind === "action" && r.request_id && !r.stale_upstream)
+    .map(r => r.request_id));
+  for (const request_id of requests)
+    action(row, L("只读查回执 · ", "Check receipt · ") + request_id, "reconcile_action",
+      () => ({ ...orderRef(), step: step.id, request_id }));
   const select = el("details", row);
   el("summary", select, L("核对并采纳回执", "Review and adopt receipts"));
   const checkbox = (parent: Element, text: string) => {
@@ -761,14 +797,12 @@ function order() {
       const progress = row.total_count && (row.done_count + "/" + row.total_count);
       el("p", item, [row.owner, progress, state, row.can_open === false && L("仅可见摘要", "Summary only")].filter(Boolean).join(" · "));
       if (row.result_summary) el("p", item, row.result_summary);
-      showOutcome(item, row.outcome);
+      showOutcome(item, row);
     }
     return;
   }
   el("h1", main, data.subject || data.intent || L("成果流进度", "Resultflow Progress"));
   if (data.result_summary) el("strong", main, data.result_summary);
-  if (data.external_unadopted_count)
-    el("p", main, L("回执待核对，请勿重复执行。", "Review the saved receipt. Do not resend."));
   if (data.external_attempt_count) el("p", main, [
     L("外部请求 ", "Requests ") + data.external_attempt_count, L("收到回执 ", "Replies ") + data.external_receipt_count,
     L("采纳 ", "Adopted ") + data.external_adopted_count,
@@ -784,11 +818,12 @@ function order() {
       "get_order", () => ({ kind: data.parent_lit.kind, order_id: data.parent_lit.order_id }), false, false);
   el("p", main, data.goal_met ? L("已归档", "Archived")
     : data.frozen ? L("等待核对外部回执", "Awaiting receipt reconciliation") : data.next || L("正在办理", "In Progress"));
-  showOutcome(main, data.outcome);
+  showOutcome(main, data);
   if (data.compact) {
     action(main, L("查看全部步骤", "View all steps") + ` (${data.progress.total})`, "get_order",
-      () => ({ ...orderRef(), ...(data.historical ? { revision: data.revision } : {}) }), false, false);
-  }
+      readRef, false, false);
+  } else if (data.snapshot_revision == null && !data.goal_met)
+    action(main, L("刷新进度", "Refresh progress"), "get_order", orderRef, false, false);
   if (data.closed_steps?.length)
     el("p", main, L("已移出本次办理范围 · ", "Removed from this order · ") +
       data.closed_steps.map((s: Data) => s.label).join(sep));
@@ -808,7 +843,7 @@ function order() {
     el("p", main, L("连带重置 · ", "Cascade reset · ") + data.last_cascade.cleared_labels.join(sep));
   if (data.visibility && data.can_approve && !data.goal_met) showVisibility(data.visibility);
   if (data.can_approve !== false) confirmCard();
-  for (const s of data.steps ?? []) {
+  for (const [index, s] of (data.steps ?? []).entries()) {
     const row = el("article", main);
     el("h3", row, s.label);
     const states: Data = {
@@ -823,13 +858,15 @@ function order() {
       row,
       s.waiting_confirm ? L("待本人确认", "Pending Confirm") : states[s.state] || s.state,
     ).className = "state";
+    if (s.state === "skipped" && s.skip_reason) el("p", row, L("跳过理由 · ", "Reason for skipping · ") + s.skip_reason);
     if (s.summary) el("p", row, s.summary);
     if (s.stale_receipt_adopted) el("p", row, [L("沿用历史回执", "Historical receipt reused"), ...(s.stale_receipt_ids || []), s.stale_receipt_note].filter(Boolean).join(" · "));
     for (const r of s.receipts || []) {
       const original = r.receipt_id === data.receipt?.receipt_id ? data.receipt : r;
       if (Object.hasOwn(original, "raw_body")) {
         const body = details(row, receiptLabel(r), original.raw_body);
-        body.open = Boolean(r.protocol_error) && !r.adopted;
+        const httpError = r.http_status != null && (r.http_status < 200 || r.http_status >= 300);
+        body.open = !r.adopted && s.state === "todo" && !r.stale_upstream && !r.newer_receipt_id && (r.protocol_error || httpError);
       }
       else el("p", row, receiptLabel(r));
       if (!r.adopted) for (const file of r.files ?? []) fileButton(row, file);
@@ -843,7 +880,7 @@ function order() {
       el("p", row, L("子成果流 · ", "Child Resultflow · ") + (child.subject || child.sub_title || child.sub_kind));
       if (child.mode) el("small", row, child.mode === "attached"
         ? L("归档快照 r", "Archive snapshot r") + child.revision : L("自动派生", "Derived resultflow"));
-      if (child.outcome) showOutcome(row, child.outcome);
+      if (child.outcome) showOutcome(row, child);
       else {
         if (child.truncated) el("p", row, L("提前结束", "Closed early"));
         if (child.has_fallback) el("p", row, L("含自述替代", "Includes self-reported evidence"));
@@ -851,30 +888,18 @@ function order() {
       if (child.frozen) el("p", row, L("子成果流等待外部回执，请先核对。", "Child resultflow awaits an external receipt. Reconcile it first."));
       if (child.order_id && child.can_access !== false)
         action(row, L("查看子成果流", "View child resultflow"), "get_order", () => ({ kind: child.sub_kind, order_id: child.order_id,
-          ...((child.mode === "attached" || data.historical) && child.revision ? { revision: child.revision } : {}) }), false, false);
+          ...((child.mode === "attached" || data.snapshot_revision != null) && child.revision ? { revision: child.revision } : {}) }), false, false);
       else if (child.can_access === false)
         el("p", row, L("无权查阅子成果流详情。", "Child resultflow details are not accessible."));
     }
-    if (s.expected_files?.length)
-      el(
-        "p",
-        row,
-        L("必交 · ", "Required · ") +
-          s.expected_files
-            .map((f: string) =>
-              f.trim().toLowerCase() === "any_file"
-                ? L("任意 1 份真实原件", "any original file")
-                : f,
-            )
-            .join(sep),
-      );
+    fileRequirements(row, s);
     for (const f of s.files ?? []) fileButton(row, f);
-    if (data.can_approve === false || data.historical || data.frozen || s.sub_order?.frozen) continue;
+    if (data.can_write === false || data.can_approve === false || data.historical || data.frozen || s.sub_order?.frozen) continue;
     if (s.step_open) el("p", row, L("本步已采纳 ", "Adopted in this step · ") + (s.receipt_ids?.length || 0));
     if (s.step_auto_active)
       orderControl(row, L("撤销本步批量授权", "Revoke authorization for this step"), "revoke_auto", s.id);
     if (s.state === "todo" && !s.waiting_confirm && !data.preview) {
-      if (s.ready_reads?.length && data.can_write !== false) {
+      if (s.ready_reads?.length) {
         const n = s.ready_reads.length;
         action(row, L(`一并读取 ${n} 个未查来源`, `Read ${n} remaining sources together`), "submit_step",
           () => ({ ...orderRef(), revision: data.revision, step: s.id, reads: s.ready_reads }));
@@ -887,10 +912,27 @@ function order() {
       orderControl(row, L("确认步骤交付", "Confirm Deliverable"), "confirm", s.id);
     const more = el("details", row);
     el("summary", more, L("调整步骤", "Manage step"));
-    if (["done", "skipped"].includes(s.state) || s.waiting_confirm)
-      orderControl(more, L("重做此步骤", "Redo Step"), "redo", s.id);
-    if (s.optional && s.state === "todo")
-      orderControl(more, L("跳过可选步骤", "Skip Optional Step"), "skip", s.id);
+    if (["done", "skipped"].includes(s.state) || s.waiting_confirm) {
+      const locked = data.steps.slice(index + 1).find((later: Data) => later.locks_upstream || later.state === "pending");
+      if (locked) el("p", more, L(`下游「${locked.label}」已有外部写入，不能重做上游步骤。`,
+        `Cannot redo an earlier step after an external write in “${locked.label}”.`));
+      else if (!data.compact || s.state !== "skipped")
+        orderControl(more, L("重做此步骤", "Redo Step"), "redo", s.id);
+    }
+    if (s.state === "todo" && data.current?.step === s.id) {
+      if (s.optional) orderControl(more, L("跳过可选步骤", "Skip Optional Step"), "skip", s.id);
+      else {
+        const skip = el("details", more);
+        el("summary", skip, L("跳过必经步骤", "Skip required step"));
+        el("p", skip, L("跳过后将继续办理，理由会保留在成果流中。", "The resultflow will move on and keep your reason."));
+        const reason = field(skip, L("跳过理由（必填）", "Reason for skipping (required)"), "", true);
+        orderControl(skip, L("确认跳过", "Confirm skip"), "skip", s.id, () => {
+          const text = reason.value.trim();
+          if (!text) throw new Error(L("请填写跳过理由", "Enter a reason for skipping"));
+          return { allow_required: true, reason: text };
+        });
+      }
+    }
     if (s.state === "todo" && !data.goal_met && data.current?.can_close_from_here)
       orderControl(more, L("从此步截断收尾", "Close from Here"), "close", s.id);
     if (more.childElementCount === 1) more.remove();
@@ -903,7 +945,7 @@ function order() {
       subject: input.value,
     }));
   }
-  if (data.goal_met) {
+  if (data.goal_met && data.snapshot_revision == null && !data.historical) {
     const sec = section(L("承接新成果流", "Continue with New Resultflow"));
     const intent = field(sec, L("新成果流意图", "New Resultflow Intent"));
     const kind = field(sec, L("目标模板标识", "Target Template ID"), data.kind),
@@ -944,13 +986,14 @@ function template() {
   for (const s of data.draft?.slots ?? []) {
     const row = el("article", main);
     el("h3", row, s.label);
-    el("p", row, (s.expected_files ?? []).join(sep));
+    fileRequirements(row, s);
     const tools = (s.capabilities ?? [s]).map((c: Data) => c.connector_tool).filter(Boolean);
     if (tools.length) el("small", row, tools.join(sep));
   }
   const sec = section(L("发布检查", "Publish Check"));
   if (data.issues?.length) for (const i of data.issues) el("p", sec, i.message);
   else el("p", sec, L("已具备发布条件", "Ready to publish"));
+  for (const warning of data.warnings ?? []) el("p", sec, warning.message);
   const args = () => ({ template_id: data.id, draft_no: data.draft_no });
   if (data.draft?.routes?.length) {
     const route = el("select", el("label", sec, L("预演路线", "Rehearsal Route")));
@@ -1085,6 +1128,11 @@ function admin() {
     if (data.needs_test) el("p", main, L("副本待试跑 · 修改项 ", "Copy needs a test · Changed fields ") + data.changed_fields.join(", "));
     for (const c of data.capabilities ?? []) {
       const sec = section(c.title || c.name);
+      const protocol = { mcp_sealed: "MCP", http_declarative: "HTTP", python_isolated: "Python" }[String(c.driver)];
+      const trial = c.verified_at
+        ? L("上次有效试跑 ", "Last verified trial ") + c.verified_at
+        : L("待试跑", "Trial needed");
+      el("small", sec, [protocol || c.driver, c.target, trial, c.http_status && "HTTP " + c.http_status].filter(Boolean).join(" · "));
       el("p", sec, c.description || c.name);
       if (c.param_schema?.length) details(sec, L("参数说明", "Parameters Schema"), c.param_schema);
       const typed = c.param_schema?.length && !c.param_schema.some((f: Data) => f.type === "file");

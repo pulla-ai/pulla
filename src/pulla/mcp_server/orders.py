@@ -4,9 +4,14 @@ import base64
 from urllib.parse import urlencode
 
 from pulla.tabular import table_options
-from pulla.work.view import agent_receipts
 from pulla.work.errors import Conflict, Missing
 from pulla.work.uploads import FILE_LIMIT, uploads
+from pulla.work.view import agent_receipts, current_receipts
+
+LEDGER_FACTS = (
+    "external_attempt_count external_receipt_count external_adopted_count external_error_count "
+    "external_unadopted_count last_source_at"
+)
 
 
 def select(data, keys):
@@ -30,7 +35,7 @@ def catalogue(ctx, args):
         pack = ctx.work.registry.get(row["kind"], version=row["version"])
         item = select(
             row,
-            "kind title domain trigger_hint tags version opening_fields visibility connector_names connector_unverified sealed_capabilities",
+            "kind title domain trigger_hint tags version opening_fields visibility connector_names connector_unverified sealed_capabilities capability_sources",
         )
         item["routes"] = [
             {
@@ -46,6 +51,7 @@ def catalogue(ctx, args):
                 "id": s.id,
                 "label": s.label,
                 "kind": s.kind,
+                "optional": s.optional,
                 "expected_files": list(s.expected_files),
                 **({"sub_kind": s.sub_kind} if s.kind == "sub_order" else {}),
             }
@@ -87,16 +93,19 @@ def order_card(ctx, view, *, revision=None, receipt=None):
         view,
         "kind order_id intent title subject revision current_revision template_version visibility historical status goal_met "
         "outcome steps closed_steps not_reached_steps next frozen last_cascade unresolved_receipts can_write can_approve "
-        "result_summary result_sources external_requests parent_chain parent_lit external_attempt_count external_adopted_count external_write_count external_receipt_count external_unadopted_count external_attempted",
+        "result_summary_step result_summary result_sources external_requests parent_chain parent_lit "
+        "external_attempt_count external_adopted_count external_write_count external_error_count "
+        "external_receipt_count external_unadopted_count external_attempted",
     )
     result["delivery_state"] = delivery_state(view)
     current = next((s for s in result["steps"] if s["state"] == "todo"), None)
     if current:
+        receipts = current_receipts(current.get("receipts", ()))
         result["current"] = {"step": current["id"], "label": current["label"],
-                             "received": [r["receipt_id"] for r in current.get("receipts", [])],
+                             "received": [r["receipt_id"] for r in receipts],
                              "missing": current.get("missing"), "open": current.get("step_open", False)}
         if not view.get("frozen") and revision is None and view.get("can_write") is not False:
-            seen = {r["handler"] for r in current.get("receipts", ()) if r["kind"] == "capture"}
+            seen = {r["handler"] for r in receipts if r["kind"] == "capture"}
             card = result["current"]
             card["unread_sources"] = [c["handler"] for c in current.get("capabilities", ())
                                       if c["kind"] == "capture" and c["handler"] not in seen]
@@ -120,7 +129,7 @@ def order_card(ctx, view, *, revision=None, receipt=None):
         )
     )
     if revision is not None:
-        result.update(can_write=False, can_approve=False)
+        result.update(can_write=False, can_approve=False, snapshot_revision=revision)
     if view.get("preview") and revision is None:
         preview = view["preview"]
         result["preview"] = {
@@ -140,15 +149,18 @@ def compact_card(card, *, submitted=None):
     latest = done[-1]["id"] if done else None
     card["progress"] = {"total": len(steps), "done": len(done),
                         "skipped": sum(s["state"] == "skipped" for s in steps)}
-    card["steps"] = [s for s in steps if s["id"] in (submitted, latest) or s["state"] == "todo"
-                     or s.get("waiting_confirm") or s["id"] == (card.get("frozen") or {}).get("step")]
+    card["steps"] = [
+        select(s, "id label kind state optional skip_reason") if s["state"] == "skipped" else s
+        for s in steps if s["id"] in (submitted, latest) or s["state"] in {"todo", "skipped"}
+        or s.get("waiting_confirm") or s["id"] == (card.get("frozen") or {}).get("step")
+    ]
     if submitted is None:
         for row in card["steps"]:
             row.pop("evidence", None)
             row.pop("executions", None)
             row["receipts"] = [select(r, "handler connector_tool receipt_id request_id recorded_at http_status "
                                          "protocol_error adopted kind transport_status files sha256 stale_upstream "
-                                         "newer_receipt_id truncated") for r in row.get("receipts", ())]
+                                         "baseline_revision newer_receipt_id truncated") for r in row.get("receipts", ())]
         for key in ("closed_steps", "not_reached_steps"):
             card[key] = [select(s, "id label state") for s in card.get(key, [])]
         card["read_with"] = "pulla_get_order(order_id, filename, sha256, offset=0)"
@@ -202,11 +214,11 @@ def search_orders(ctx, a):
         item["step"] = next((s for s in row["lamps"] if s["state"] in {"todo", "pending"}), None)
         # Other people's active work is discoverable, but its drafts remain private.
         item["can_open"] = row["role"] == "owner" or row["status"] == "goal_met"
-        item.update(select(row, "external_attempt_count external_receipt_count external_adopted_count last_source_at"))
-        if row.get("result_summary"):
-            item["result_summary"] = row["result_summary"]
+        item.update(select(row, LEDGER_FACTS))
+        if item["can_open"] or row.get("result_summary"):
+            item.update(select(row, "result_summary result_summary_step"))
         if item["can_open"]:
-            item.update(select(row, "outcome result_summary confirmed_by confirmation_mode continues continued_count"))
+            item.update(select(row, "outcome confirmed_by confirmation_mode continues continued_count"))
             item["web_url"] = url + "&" + urlencode({"kind": row["kind"], "order": row["order_id"], "in_progress": "1"})
         result.append(item)
     payload = {**page, "items": result, "scope": scope, "status": status, "web_url": url}
@@ -226,7 +238,7 @@ def archive(ctx, a):
             "items": [
                 select(
                     row,
-                    "order_id kind title subject intent owner updated revision status outcome result_summary last_source_at",
+                    "order_id kind title subject intent owner updated revision status outcome result_summary result_summary_step " + LEDGER_FACTS,
                 )
                 for row in result["items"]
             ],
@@ -443,8 +455,18 @@ def handle_order(ctx, name, a):
             ctx.work.complete_step(actor, kind, oid, a["step"], revision=rev)
         elif op == "revoke_auto":
             ctx.work.revoke_step_auto(actor, kind, oid, a["step"], revision=rev)
+        elif op == "skip":
+            ctx.work.skip(
+                actor,
+                kind,
+                oid,
+                a["step"],
+                a.get("reason"),
+                revision=rev,
+                allow_required=a.get("allow_required") is True,
+            )
         else:
-            method = {"skip": ctx.work.skip, "redo": ctx.work.redo, "close": ctx.work.close_step, "restore": ctx.work.restore_step}[op]
+            method = {"redo": ctx.work.redo, "close": ctx.work.close_step, "restore": ctx.work.restore_step}[op]
             method(actor, kind, oid, a["step"], a.get("reason"), revision=rev)
     read = ctx.work.read if "read_results" in accepted else ctx.board.refresh
     card = order_card(ctx, read(actor, kind, oid), receipt=accepted.get("receipt"))

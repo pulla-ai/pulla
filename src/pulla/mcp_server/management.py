@@ -1,5 +1,5 @@
 import difflib
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from pulla.mcp_server.orders import order_kind, select
 from pulla.server.builder import run_trial
@@ -8,6 +8,7 @@ from pulla.templates.board import operate
 from pulla.work.errors import Conflict, Missing
 from pulla.work.hashing import fingerprint
 from pulla.work.outcome import skill_completion
+from pulla.work.sealed_runner import SealedHandler
 
 
 def account_skills(ctx):
@@ -172,11 +173,24 @@ def skill_review(ctx, sid):
 def template_card(ctx, detail):
     body = ctx.board.templates._business_body(detail["draft"]["body"])
     return {
-        **select(detail, "id title kind issues ready focus versions current_version pending_publication draft_diff binding_help"),
+        **select(detail, "id title kind issues warnings ready focus versions current_version pending_publication draft_diff binding_help"),
         "draft": body,
         "draft_no": detail["draft"]["draft_no"],
         "web_url": ctx.base + "/admin/templates/" + quote(detail["id"], safe=""),
     }
+
+
+def capability_target(tool):
+    """Identify the binding without exporting scripts, headers or URL parameters."""
+    spec = tool["spec"]
+    phase = "capture" if tool["kind"] == "capture" else "execute"
+    if tool["driver"] == "mcp_sealed":
+        main = ".".join(filter(None, (spec.get("service"), spec.get(phase))))
+        return " / ".join(filter(None, (main, spec.get("reconcile"))))
+    if tool["driver"] == "http_declarative":
+        endpoint = spec.get("endpoint") or spec.get("relative_endpoint") or (spec.get("test") or {}).get(phase) or ""
+        return f"{SealedHandler.http_method(spec, phase)} {urlsplit(endpoint).path}".strip()
+    return ""
 
 
 def connector(ctx, cid):
@@ -185,6 +199,8 @@ def connector(ctx, cid):
     caps = [
         {
             **directory.public_tool(t),
+            "driver": t["driver"],
+            "target": capability_target(t),
             "updated_at": t["updated_at"],
             "preview_digest": fingerprint(
                 [cid, t["name"], t["updated_at"], item["updated_at"]]

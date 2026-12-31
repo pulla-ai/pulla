@@ -58,8 +58,8 @@ def dispatch(ctx, method, p):
             "instructions": (
                 "围绕事实坍缩点办单，不编排 Workflow。"
                 "续办查 pulla_search_orders。开单查 pulla_list_templates 并征得同意。技能用 pulla_list_skills/pulla_read_skill。"
-                "提交带 revision，冲突先复核。自行核对回包后用 pulla_submit_step(receipt_ids) 采纳。"
-                "按 delivery_state 汇报，收件不等于归档。写入须本人确认或本步授权，发布须本人确认。子单看 parent_lit。"
+                "提交带 revision，冲突先复核。核对原文后用 pulla_submit_step(receipt_ids) 采纳。"
+                "按 delivery_state 汇报，归档不代表业务成功。写入须本人确认或本步授权，发布和跳过必经步骤由本人操作。子单看 parent_lit。"
             ),
         }
     if method == "ping":

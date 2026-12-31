@@ -292,6 +292,11 @@ def receipt_view(doc, step, receipt, *, adopted=False):
             **({"baseline_revision": doc["step_baseline_revision"][step]} if stale else {})}
 
 
+def current_receipts(originals):
+    """Keep adopted evidence and fresh replies, leaving superseded originals in history."""
+    return [r for r in originals if r.get("adopted") or not (r.get("stale_upstream") or r.get("newer_receipt_id"))]
+
+
 def _receipts(doc, step, value):
     adopted = set(value.get("receipt_ids", ()))
     return [receipt_view(doc, step, r, adopted=r["receipt_id"] in adopted)
@@ -436,8 +441,13 @@ def view(doc, pack: BusinessPack):
                         actions["AttachSubOrder"] = {"order_id": oid, "step": step}
                     if step_open or any(r["transport_status"] == "received" for r in originals):
                         actions["CompleteWorkStep"] = {"order_id": oid, "step": step, "revision": doc["revision"]}
-        if state == line.TODO and not pending and slot_spec.optional:
-            actions["SkipWorkStep"] = {"step": step, "revision": doc["revision"]}
+        if state == line.TODO and not pending:
+            actions["SkipWorkStep"] = {
+                "step": step,
+                "revision": doc["revision"],
+                "optional": bool(slot_spec.optional),
+                "required_step": not slot_spec.optional,
+            }
         step_caps_meta: list[dict] = []
         cap_handlers_map = pack.capture_handlers(step)
         act_handlers_map = pack.action_handlers(step)
@@ -516,7 +526,7 @@ def view(doc, pack: BusinessPack):
         if step_caps_meta:
             row_data["capabilities"] = step_caps_meta
             if current == step and not pending and not waiting:
-                seen = {r["handler"] for r in originals if r["kind"] == "capture"}
+                seen = {r["handler"] for r in current_receipts(originals) if r["kind"] == "capture"}
                 ready = []
                 for cap in step_caps_meta:
                     params = cap.get("action_params", {})
@@ -651,6 +661,18 @@ def view(doc, pack: BusinessPack):
         last_external_label = last_step_label or raw_last_title
     else:
         last_external_label = raw_last_title
+    external_error_count = sum(
+        1
+        for row in rows
+        if row["state"] == line.DONE
+        for r in row["receipts"]
+        if r.get("adopted")
+        and r.get("kind") == "action"
+        and (
+            bool(r.get("protocol_error"))
+            or (r.get("http_status") is not None and int(r["http_status"]) >= 400)
+        )
+    )
     return {
         k: doc[k] for k in ("order_id", "intent", "revision", "goal", "kind", "scope")
     } | {
@@ -676,6 +698,7 @@ def view(doc, pack: BusinessPack):
         "external_unadopted_count": len(received - {h["completed"] for h in writes}),
         "external_write_count": len(writes),  # v0.3 alias, never a business-success count
         "external_adopted_count": len(writes),
+        "external_error_count": external_error_count,
         "external_attempt_count": len(requests),
         "external_requests": requests,
         "last_external_write_at": latest.get("at"),

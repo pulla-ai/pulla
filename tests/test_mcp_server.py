@@ -658,9 +658,13 @@ def test_mcp_enterprise_search_respects_active_order_visibility(site):
     item, = s.tool(peer, "search_orders", search)["items"]
     assert item["owner"] == "staff" and not item["can_open"] and item["order_id"] == ref["order_id"]
     assert "web_url" not in item and "result_summary" not in item and "内部草稿内容" not in str(item)
+    assert "result_summary_step" not in item
     assert s.tool(peer, "search_orders", {**search, "q": "内部草稿内容"})["total"] == 0
     file = {**ref, "filename": "brief.md", "sha256": submitted["steps"][0]["files"][0]["sha256"], "offset": 0}
     s.tool(peer, "get_order", file, error=True)
+    snapshot = s.tool(staff, "get_order", {**file, "revision": submitted["revision"], "compact": True})
+    assert snapshot["snapshot_revision"] == submitted["revision"]
+    assert not snapshot["can_write"] and not snapshot["can_approve"]
     page = s.tool(staff, "get_order", file)["file"]
     assert page["filename"] == "brief.md" and page["next_offset"]
     tail = s.tool(staff, "get_order", {**file, "offset": page["next_offset"]})["file"]
@@ -702,10 +706,106 @@ def test_mcp_batch_grant_requires_confirmation_and_explicit_dispatch(site):
     assert not revoked["steps"][-1]["step_auto_active"]
     third = s.tool(pat, "prepare_action", {**args, "proposal": {"note": "第三条"}})
     assert third["preview"] and len(s.effect.receipts) == 2
-    kept = s.tool(pat, "submit_step", {**ref, "revision": third["revision"], "keep_open": True,
+    kept = s.tool(pat, "submit_step", {**ref, "revision": third["revision"], "keep_open": True, "summary": "已核对两份回执",
                                       "receipt_ids": [first["receipt"]["receipt_id"], second["receipt"]["receipt_id"]]})
+    peer = s.create("peer")["token"]
+    stage, = s.tool(peer, "search_orders", {"scope": "enterprise"})["items"]
+    assert not stage["can_open"] and "已核对两份回执" in stage["result_summary"]
+    assert stage["result_summary_step"] == "record" and "raw_body" not in stage
     final = s.tool(pat, "app_order_control", {**ref, "op": "complete", "revision": kept["revision"]})
     assert final["goal_met"] and len(s.effect.receipts) == 2
+
+
+def test_mcp_required_skip_is_a_personal_card_decision_and_keeps_reason(site):
+    token = site.create("staff")["token"]
+    tools = {t["name"]: t for t in site.rpc(token, "tools/list", {}).json()["result"]["tools"]}
+    assert tools["pulla_app_order_control"]["_meta"]["ui"]["visibility"] == ["app"]
+    assert "allow_required" not in tools["pulla_submit_step"]["inputSchema"]["properties"]
+    order = site.tool(token, "open_order", {"kind": BODY["kind"], "intent": "无需提交旧材料"})
+    ref = {"order_id": order["order_id"]}
+    skip = {**ref, "step": "file", "op": "skip", "revision": order["revision"]}
+    site.tool(token, "app_order_control", {**skip, "reason": "已另外核对"}, error=True)
+    site.tool(token, "app_order_control", {**skip, "allow_required": True, "reason": "  "}, error=True)
+    args = {**skip, "allow_required": True, "reason": "  已另外核对  "}
+    after = site.tool(token, "app_order_control", args)
+    assert after["current"]["step"] == "record" and "skipped" in after["outcome"]["flags"]
+    site.tool(token, "app_order_control", args, error=True)
+    compact = site.tool(token, "get_order", {**ref, "compact": True})
+    assert compact["progress"]["skipped"] == 1
+    assert compact["steps"][0]["skip_reason"] == "已另外核对"
+    assert not site.effect.receipts
+
+
+@pytest.mark.parametrize("status", [200, 403, 503])
+def test_mcp_archive_reports_transport_facts_without_interpreting_response(site, monkeypatch, status):
+    from pulla.work.sealed_runner import _Reply
+
+    raw = {"ok": False, "status": "failed", "data": []}
+
+    def response(request, status):
+        reply = _Reply(raw=raw, http_status=status, body=json.dumps(raw).encode(), mime="application/json",
+                       filename=None, binary=False, truncated=False, source="http_declarative")
+        return ActionResult("received", request, reply)
+
+    def execute(doc, prepared, request):
+        site.effect.receipts.append(request)
+        return response(request, status)
+
+    monkeypatch.setattr(site.effect, "execute", execute)
+    monkeypatch.setattr(site.effect, "reconcile", lambda doc, request: response(request, 200))
+    token = site.create("staff")["token"]
+    order = site.tool(token, "open_order", {"kind": BODY["kind"], "intent": "核对外部原文"})
+    ref = {"order_id": order["order_id"]}
+    doc = site.tool(token, "submit_step", {**ref, "step": "file",
+                    "files": [{"filename": "brief.md", "content_text": "原文"}]})
+    site.tool(token, "app_order_control", {**ref, "op": "confirm", "step": "file", "revision": doc["revision"]})
+    preview = site.tool(token, "prepare_action", {**ref, "step": "record", "proposal": {}})
+    result = site.tool(token, "app_confirm_action", {
+        **ref, "op": "confirm", "step": "record", "revision": preview["revision"],
+        "preview_digest": preview["preview"]["preview_digest"],
+    })
+    receipt = result["receipt"]
+    assert receipt["raw_body"] == raw and not result["goal_met"]
+    assert site.tool(token, "search_orders")["items"][0]["external_unadopted_count"] == 1
+    if status == 503:
+        result = site.tool(token, "reconcile_action", {**ref, "step": "record", "request_id": receipt["request_id"]})
+        assert site.effect.receipts == [receipt["request_id"]]
+        assert result["receipt"]["http_status"] == 200
+        assert result["receipt"]["receipt_id"] != receipt["receipt_id"]
+        receipt = result["receipt"]
+    done = site.tool(token, "submit_step", {**ref, "step": "record", "revision": result["revision"],
+                     "receipt_ids": [receipt["receipt_id"]], "summary": "保留原文供核对"})
+    peer = site.create("peer")["token"]
+    for item in (done, site.tool(token, "get_order", {**ref, "compact": True}),
+                 site.tool(peer, "search_orders", {"scope": "enterprise", "status": "goal_met"})["items"][0],
+                 site.tool(peer, "search_archive")["items"][0], site.tool(peer, "search_archive", ref)):
+        assert item["external_error_count"] == int(status == 403)
+        assert not item["external_unadopted_count"]
+        assert item["external_adopted_count"] == 1
+        assert ("protocol_error" in item["outcome"]["flags"]) == (status == 403)
+        assert item["result_summary_step"] == "record"
+
+
+def test_mcp_template_warnings_and_file_requirements(site):
+    token = site.create("editor", allow_admin=True)["token"]
+    draft = site.tool(token, "template_draft", {"op": "create", "title": "两份材料"})
+    body = {**BODY, "kind": "two_originals", "title": "两份材料",
+            "slots": [{**BODY["slots"][0], "expected_files": ["brief.md", "*.md"]}],
+            "routes": [{"id": "standard", "label": "双份", "steps": ["file"]}]}
+    saved = site.tool(token, "template_draft", {"op": "save", "template_id": draft["id"],
+                      "draft_no": draft["draft_no"], "draft": body})
+    for item in (saved, site.tool(token, "template_insights", {"template_id": draft["id"]})):
+        assert item["ready"] and any(w["code"] == "expected_files_overlap" for w in item["warnings"])
+    site.tool(token, "app_publish_template", {"op": "publish", "template_id": draft["id"], "draft_no": saved["draft_no"]})
+    kind = {"kind": body["kind"]}
+    template = site.tool(token, "list_templates", kind)["templates"][0]
+    assert template["steps"][0]["optional"] is False
+    order = site.tool(token, "open_order", {**kind, "intent": "两份材料"})
+    args = {"order_id": order["order_id"], "step": "file", "revision": order["revision"],
+            "files": [{"filename": "brief.md", "content_text": "正文"}]}
+    site.tool(token, "submit_step", args, error=True)
+    args["files"].append({"filename": "note.md", "content_text": "附注"})
+    assert site.tool(token, "submit_step", args)["goal_met"]
 
 
 def test_card_controls_keep_revisions_and_lineage(site):
@@ -985,6 +1085,7 @@ def test_connector_migration_owner_credentials_and_one_click_dispatch(site, exte
                     "headers": {"X-Token": "${cred.user_token}", "Authorization": "Bearer ${cred.user_token}"},
                     "body_template": {"application": "${cred.application}"}}}
     detail = s.tool(connector_pat, "connector_manage", {"op": "save", "connector_slug": "kingdee", "capability": cap})
+    assert detail["capabilities"][0]["target"] == "POST record"
     assert detail["personal_credentials"]["test"]["configured"] and "tester-identity" not in str(detail)
     trial = {"op": "test", "connector_id": cid, "name": "kingdee.record", "preview_digest": detail["capabilities"][0]["preview_digest"]}
     checked = s.tool(connector_pat, "app_admin_action", trial)
@@ -1075,6 +1176,8 @@ def test_private_mcp_source_discovery_and_sealed_execution(site, external):
     cap = {"name": "inspect", "kind": "capture", "driver": "mcp_sealed", "default_output_file": "record.json",
            "spec": {"service": "accounting", "capture": "inspect", "mcp_arg_map": {"request_type": "lookup"}}}
     saved = manage("save", connector_id=cid, capability=cap)
+    assert saved["capabilities"][0]["driver"] == "mcp_sealed"
+    assert saved["capabilities"][0]["target"] == "accounting.inspect"
     result = s.tool(pat, "app_admin_action", {"op": "test", "connector_id": cid, "name": "accounts.inspect",
                     "preview_digest": saved["capabilities"][0]["preview_digest"]})
     assert result["trial"]["result"]["structuredContent"]["doc"] == "ok"
@@ -1119,6 +1222,8 @@ def test_mcp_probe_batch_and_bind_use_test_environment_and_current_draft(site, e
     tools = {t["name"]: t for t in cloned["capabilities"]}
     assert tools["reports.lookup"]["verified_at"] and not tools["reports.lookup_v2"]["verified_at"]
     assert "spec" not in tools["reports.lookup_v2"]
+    assert tools["reports.lookup_v2"]["driver"] == "http_declarative"
+    assert tools["reports.lookup_v2"]["target"] == "GET lookup/v2"
     s.tool(pat, "connector_manage", copy, error=True)
     assert [path for path, _, _ in calls] == ["/test/query", "/test/lookup"]
     bound = s.tool(pat, "connector_manage", bind)
@@ -1568,6 +1673,11 @@ def test_web_and_mcp_share_partial_read_results(site):
     done = site.tool(token, "submit_step", {**ref, "revision": filled["revision"],
                      "receipt_ids": filled["current"]["received"], "summary": "ERP 报错，保留三方原件"})
     assert done["goal_met"] and len(done["result_sources"]) == 3 and done["external_attempt_count"] == 0
+    redo = site.tool(token, "app_order_control", {**ref, "op": "redo", "revision": done["revision"]})
+    assert not redo["current"]["received"]
+    assert set(redo["current"]["unread_sources"]) == {r["handler"] for r in reads}
+    assert len(redo["steps"][0]["ready_reads"]) == 3
+    assert all(r["stale_upstream"] for r in redo["steps"][0]["receipts"])
 
 
 def test_failed_read_does_not_trigger_a_second_default_query(site):
