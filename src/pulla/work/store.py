@@ -178,7 +178,9 @@ def _async_dispatch_table(db):
             "ON pulla_async_dispatch(work_kind, closed_at, next_poll_at)"
         )
     else:
-        db.executescript(ASYNC_DISPATCH_SCHEMA)
+        for stmt in ASYNC_DISPATCH_SCHEMA.split(";"):
+            if stmt.strip():
+                db.execute(stmt)
 
 
 class Store(RecordStore):

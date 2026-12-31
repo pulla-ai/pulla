@@ -103,6 +103,8 @@ def initialize_work(db, *, only=None):
         constraints = f", PRIMARY KEY(work_kind,{key})" if key else ""
         if name == "work":
             constraints += ", UNIQUE(work_kind,owner,request)"
+        elif name == "async_dispatch":
+            constraints += ", UNIQUE(work_kind,work_id,request)"
         db.raw.execute(
             f"CREATE TABLE IF NOT EXISTS pulla_{name} ({fields}, work_kind text NOT NULL "
             f"DEFAULT current_setting('pulla.work_kind'){constraints})"

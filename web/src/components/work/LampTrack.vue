@@ -4,7 +4,7 @@ import { keepStepOpen } from "../../utils/workStatus";
 import { missingFiles, describeFiles } from "../../utils/fileContract";
 import EvidenceTime from "./EvidenceTime.vue";
 import { downloadFile } from "../../api";
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { api, formatTime, formatTimeWithZone, request } from "../../api";
 import { t } from "../../i18n";
@@ -34,6 +34,17 @@ import SubOrderCard from "./SubOrderCard.vue";
 import OutcomeNotes from "./OutcomeNotes.vue";
 import StepVerificationCard from "./StepVerificationCard.vue";
 import { delivered } from "../../utils/orderOutcome";
+import {
+  actorLabel,
+  isHollowReceiptSummary,
+  stepAdoptedProtocolError,
+  stepBusinessRef,
+  stepConfirmLabel as formatStepConfirmLabel,
+  stepEndorsementStamp,
+  stepEndorsementText as formatStepEndorsementText,
+  stepHasRisk,
+  stepRiskBadges,
+} from "../../utils/workStepDisplay";
 import {
   buildManualProposalPayload,
   hasStructuredProposalSchema,
@@ -127,30 +138,22 @@ const dismissedCascadeRev = ref<number | null>(null);
 const lastSeenStates = ref<Record<string, string>>({});
 
 const displayOrder = computed(() => snapshot.value || props.order);
-const stageExpanded = ref(false);
 const expandedNotes = ref<Record<string, boolean>>({});
-const stageIsLong = computed(() => {
-  const s = (displayOrder.value.result_summary || "").trim();
-  return s.length > 44 || s.includes("\n");
-});
-watch(() => [displayOrder.value.order_id, displayOrder.value.result_summary], () => {
-  stageExpanded.value = false;
-});
+const auditOpen = ref<Record<string, boolean>>({});
+const reqOpen = ref<Record<string, boolean>>({});
 watch(() => displayOrder.value.order_id, () => {
   expandedNotes.value = {};
+  auditOpen.value = {};
+  reqOpen.value = {};
 });
 function stepSummaryText(s: Lamp): string {
   return String(s.summary || s.receipt_summary || "").trim();
 }
-function isDuplicateStickySummary(s: Lamp): boolean {
-  const stepTxt = stepSummaryText(s);
-  const sticky = (displayOrder.value.result_summary || "").trim();
-  if (!stepTxt || !sticky) return false;
-  if (stepTxt === sticky) return true;
-  if (displayOrder.value.result_summary_step === s.id && !sticky.endsWith("…") && stepTxt.length <= sticky.length + 2) {
-    return true;
-  }
-  return false;
+function isCleanDoneStep(s: Lamp): boolean {
+  return lampState(s) === "done" && s.kind !== "sub_order";
+}
+function stepEndorsementText(s: Lamp): string {
+  return formatStepEndorsementText(s, displayOrder.value.external_attempted);
 }
 function isLongStepNote(text: string): boolean {
   return text.length > 120 || text.split("\n").length > 3;
@@ -188,24 +191,23 @@ function artifactSubBadge(s: Lamp, f: Artifact): string | undefined {
   if (pos > 0) return t("work.track.receiptFollowup");
   return undefined;
 }
-function actorLabel(by?: string): string {
-  if (!by) return t("work.system");
-  if (by === "admin") return t("work.track.actorAdmin");
-  return by;
-}
 const copied = ref("");
+let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 const handoff = computed(() => {
   const order = displayOrder.value;
   return [order.subject || order.intent, order.result_summary,
     order.external_unadopted_count ? t("work.stage.verify") : ""].filter(Boolean).join(" · ");
 });
 async function copyHandoff() {
+  clearTimeout(copiedTimer);
   try {
     await navigator.clipboard.writeText(handoff.value);
     copied.value = t("work.stage.copied");
+    copiedTimer = setTimeout(() => { copied.value = ""; }, 2200);
   } catch { copied.value = t("work.stage.copyManually"); }
 }
-watch(handoff, () => { copied.value = ""; });
+watch(handoff, () => { clearTimeout(copiedTimer); copied.value = ""; });
+onUnmounted(() => clearTimeout(copiedTimer));
 const activeCascade = computed(() => {
   if (relightBanner.value) return relightBanner.value;
   const lc = displayOrder.value.last_cascade;
@@ -240,6 +242,17 @@ const archivedFileNames = computed(() => {
 });
 const unresolvedReceipts = computed(() =>
   (displayOrder.value.unresolved_receipts || []).filter((u) => u.status === "unresolved"),
+);
+const adoptedProtocolErrors = computed(() =>
+  (displayOrder.value.steps || []).some((s) => stepAdoptedProtocolError(s)),
+);
+const hasExternalException = computed(() =>
+  Boolean(
+    (displayOrder.value.external_unadopted_count || 0) > 0 ||
+      displayOrder.value.frozen ||
+      unresolvedReceipts.value.length > 0 ||
+      adoptedProtocolErrors.value,
+  ),
 );
 const stepLabelMap = computed(() => {
   const map: Record<string, string> = {};
@@ -355,13 +368,7 @@ function writeLabels(s: Lamp) {
     .map(c => [c.connector_name, c.title || c.handler].filter(Boolean).join(" · ")).join(t("chat.listSeparator"));
 }
 function stepConfirmLabel(s: Lamp): string {
-  if (s.step_open) return t("work.track.openStep");
-  if (s.kind === "action" && !s.write_count && !s.is_fallback && s.state === "done" && !displayOrder.value.external_attempted)
-    return t("ledger.stepBadge.readOnly");
-  if (s.confirmation_mode === "manual" && s.write_count) return t("ledger.stepBadge.manual", { by: s.confirmed_by || "" });
-  if (s.confirmation_mode === "full_auto") return t("ledger.stepBadge.autoBy", { by: s.confirmed_by || "" });
-  if (s.confirmation_mode === "step_authorized") return t("ledger.stepBadge.stepAuthBy", { by: s.confirmed_by || "" });
-  return t("ledger.stepBadge.confirmedBy", { by: s.confirmed_by || "" });
+  return formatStepConfirmLabel(s, displayOrder.value.external_attempted);
 }
 
 function relayTextFor(op: string, s: Lamp, body: Record<string, unknown>): string | undefined {
@@ -760,23 +767,6 @@ async function focusParent(kind: string, oid: string) {
     </nav>
     <WorkSubject v-if="!trial" class="run-subject" :key="displayOrder.order_id" compact :order="displayOrder" :editable="!isHistorical && displayOrder.can_write !== false"
       @renamed="emit('result', $event); emit('changed')" />
-    <div v-if="displayOrder.result_summary || displayOrder.external_attempted" class="stage-answer">
-      <div class="stage-answer-body">
-        <p v-if="displayOrder.result_summary" class="stage-text" :class="{ clamped: stageIsLong && !stageExpanded }">{{ displayOrder.result_summary }}</p>
-        <strong v-if="displayOrder.external_unadopted_count">{{ t("work.stage.verify") }}</strong>
-        <small v-if="displayOrder.external_attempt_count">{{ t("work.stage.counts", {
-          sent: displayOrder.external_attempt_count, received: displayOrder.external_receipt_count || 0,
-          used: displayOrder.external_adopted_count || 0 }) }}</small>
-      </div>
-      <div v-if="displayOrder.result_summary" class="stage-answer-actions">
-        <button v-if="stageIsLong" class="link-btn" type="button" @click="stageExpanded = !stageExpanded">
-          {{ stageExpanded ? t("work.track.collapseSummary") : t("work.track.expandSummary") }}
-        </button>
-        <button class="link-btn" type="button" @click="copyHandoff">
-          {{ copied || t("work.stage.copy") }}
-        </button>
-      </div>
-    </div>
     <div v-if="isHistorical" class="run-banner historical" role="status">
       <strong>{{ t("work.track.historicalTitle", { rev: displayOrder.revision }) }}</strong>
       <span>{{ t("work.track.historicalHint", { rev: props.order.revision }) }}</span>
@@ -786,7 +776,17 @@ async function focusParent(kind: string, oid: string) {
     </div>
     <div v-else-if="displayOrder.role === 'viewer'" class="run-banner historical" role="status">
       <strong>{{ t("work.track.viewerTitle") }}</strong>
-      <span>{{ t("work.track.viewerDesc", { owner: displayOrder.owner || t("work.track.colleagueFallback") }) }}</span>
+      <span>{{ t("work.track.viewerDesc", { owner: displayOrder.owner ? actorLabel(displayOrder.owner) : t("work.track.colleagueFallback") }) }}</span>
+      <button
+        v-if="displayOrder.result_summary"
+        type="button"
+        class="btn-copy-handoff"
+        style="margin-left: auto"
+        @click="copyHandoff"
+      >
+        <NavIcon name="copy" :size="12" />
+        <span>{{ copied || t("work.stage.copy") }}</span>
+      </button>
     </div>
     <div
       v-else
@@ -795,7 +795,7 @@ async function focusParent(kind: string, oid: string) {
       role="status"
     >
       <strong>
-        {{ displayOrder.frozen ? t("work.track.bannerFrozen") : displayOrder.goal_met
+        <span v-if="displayOrder.goal_met && delivered(displayOrder.outcome)" aria-hidden="true">✓ </span>{{ displayOrder.frozen ? t("work.track.bannerFrozen") : displayOrder.goal_met
           ? t(delivered(displayOrder.outcome) ? "work.track.bannerDone" : "work.outcome.archived") : waitingForUser || (activeLamp && lampState(activeLamp) === "waiting")
           ? t("work.needsDecision") : activeLamp && hasPendingActionReceipt(activeLamp)
           ? t("work.track.state.pendingReview") : running ? t("work.working") : activeLamp?.kind === "delivery"
@@ -813,16 +813,49 @@ async function focusParent(kind: string, oid: string) {
         <span>{{ activeLamp.label }}</span><span aria-hidden="true">↓</span>
       </button>
       <span v-else-if="!displayOrder.goal_met">{{ displayOrder.next || t("work.track.defaultNext") }}</span>
-      <button
-        v-if="showGoalAdjustBtn"
-        type="button"
-        class="btn ghost compact"
-        style="margin-left: auto; flex-shrink: 0"
-        :aria-expanded="goalMenuOpen"
-        @click="goalMenuOpen = !goalMenuOpen"
-      >
-        {{ goalMenuOpen ? t("work.track.hideGoalAdjust") : t("work.track.adjustGoal") }}
-      </button>
+      <div v-if="displayOrder.result_summary || showGoalAdjustBtn" class="run-banner-actions">
+        <button
+          v-if="displayOrder.result_summary"
+          type="button"
+          class="btn-copy-handoff"
+          @click="copyHandoff"
+        >
+          <NavIcon name="copy" :size="12" />
+          <span>{{ copied || t("work.stage.copy") }}</span>
+        </button>
+        <button
+          v-if="showGoalAdjustBtn"
+          type="button"
+          class="btn ghost compact"
+          :aria-expanded="goalMenuOpen"
+          @click="goalMenuOpen = !goalMenuOpen"
+        >
+          {{ goalMenuOpen ? t("work.track.hideGoalAdjust") : t("work.track.adjustGoal") }}
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-if="hasExternalException && ((displayOrder.external_unadopted_count || 0) > 0 || (displayOrder.external_attempt_count || 0) > 0 || adoptedProtocolErrors)"
+      class="external-exception-bar"
+      role="status"
+    >
+      <div class="external-exception-head">
+        <span class="external-exception-title">
+          <NavIcon name="alert" :size="13" />
+          <strong>{{ displayOrder.external_unadopted_count ? t("work.stage.verify") : t("work.track.externalExceptionTitle") }}</strong>
+        </span>
+        <span v-if="displayOrder.external_unadopted_count" class="external-exception-pill">
+          {{ t("work.track.externalPendingCount", { count: displayOrder.external_unadopted_count }) }}
+        </span>
+      </div>
+      <small v-if="displayOrder.external_attempt_count" class="external-exception-counts">
+        {{ t("work.stage.counts", {
+          sent: displayOrder.external_attempt_count,
+          received: displayOrder.external_receipt_count || 0,
+          used: displayOrder.external_adopted_count || 0,
+        }) }}
+      </small>
     </div>
 
     <OutcomeNotes :outcome="displayOrder.outcome" />
@@ -969,6 +1002,9 @@ async function focusParent(kind: string, oid: string) {
                   selected: selected === s.id,
                   'is-current': activeLamp?.id === s.id,
                   compacted: !trial && selected !== s.id && ['done', 'skipped'].includes(lampState(s)),
+                  'done-compact': isCleanDoneStep(s) && selected !== s.id,
+                  'done-expanded': isCleanDoneStep(s) && selected === s.id,
+                  'has-risk': isCleanDoneStep(s) && stepHasRisk(s),
                   cascading: cascade >= 0 && i > cascade,
                 },
               ]"
@@ -982,6 +1018,191 @@ async function focusParent(kind: string, oid: string) {
               </div>
 
               <div class="pod-main">
+                <!-- Clean 3-layer Done Step (Protagonist Originals + Quiet Endorsement + Unified Audit Drawer) -->
+                <template v-if="isCleanDoneStep(s)">
+                  <template v-if="selected !== s.id">
+                    <div class="pod-top done-compact-row">
+                      <div class="pod-title-group">
+                        <button type="button" class="pod-title" :aria-pressed="false" @click.stop="selected = s.id">{{ s.label }}</button>
+                        <span v-if="stepBusinessRef(s)" class="ref-pill">{{ stepBusinessRef(s) }}</span>
+                      </div>
+                      <span class="pod-collapsed-meta">
+                        <span>{{ s.files?.length ? t("work.track.originalsCount", { count: s.files.length }) : t("work.track.state.done") }}</span>
+                        <NavIcon name="chevron-right" :size="13" />
+                      </span>
+                    </div>
+                    <div v-if="stepHasRisk(s)" class="risk-pills">
+                      <span v-for="rb in stepRiskBadges(s)" :key="rb.key" class="risk-pill" :class="'tone-' + rb.tone">{{ rb.label }}</span>
+                    </div>
+                  </template>
+
+                  <template v-else>
+                    <!-- Layer 1: Step Header -->
+                    <div class="pod-top done-expanded-head">
+                      <div class="pod-title-col">
+                        <button type="button" class="pod-title" :aria-pressed="true" @click.stop="selected = ''">{{ s.label }}</button>
+                        <span v-if="stepBusinessRef(s)" class="ref-pill ref-pill-expanded">{{ t("work.track.receiptRefPrefix") }} {{ stepBusinessRef(s) }}</span>
+                      </div>
+                      <button type="button" class="pod-state-toggle" @click.stop="selected = ''">{{ t("work.track.state.done") }} ▴</button>
+                    </div>
+
+                    <!-- Layer 2: Risk Callouts (if any) -> Substantive Conclusion (if non-hollow) -> Deliverable Originals -->
+                    <div class="done-clean-body" @click.stop>
+                      <template v-if="stepHasRisk(s)">
+                        <StepVerificationCard v-if="s.verification?.source === 'manual_verification'" :verification="s.verification" />
+                        <div v-if="s.receipt_modified || s.provenance === 'modified_receipt'" class="done-risk-callout tone-danger" role="note">
+                          <NavIcon name="alert" :size="13" />
+                          <div>
+                            <strong>{{ t("work.receipts.modified") }}</strong>
+                            <div v-if="s.modification_note">{{ s.modification_note }}</div>
+                          </div>
+                        </div>
+                        <div v-if="stepAdoptedProtocolError(s)" class="done-risk-callout tone-danger" role="note">
+                          <NavIcon name="alert" :size="13" />
+                          <div><strong>{{ t("work.track.riskProtocolError") }}</strong></div>
+                        </div>
+                        <div v-if="s.is_fallback" class="done-risk-callout tone-warn" role="note">
+                          <NavIcon name="alert" :size="13" />
+                          <div><strong>{{ t("work.track.provenanceFallback") }}</strong></div>
+                        </div>
+                        <div v-if="s.stale_receipt_adopted" class="done-risk-callout tone-warn" role="note">
+                          <NavIcon name="alert" :size="13" />
+                          <div>
+                            <strong>{{ t("work.receipts.reused") }}</strong>
+                            <div v-if="s.stale_receipt_note">{{ s.stale_receipt_note }}</div>
+                          </div>
+                        </div>
+                        <div v-if="s.confirmation_mode === 'full_auto' || s.confirmation_mode === 'step_authorized'" class="done-risk-callout tone-warn" role="note">
+                          <NavIcon name="zap" :size="13" />
+                          <div><strong>{{ stepConfirmLabel(s) }}</strong></div>
+                        </div>
+                        <div v-if="s.kind === 'delivery' && s.evidence?.provisional === true" class="done-risk-callout tone-warn provisional-text" role="note">
+                          <NavIcon name="alert" :size="13" />
+                          <div>
+                            <strong>{{ t("work.provisional") }}</strong><template v-if="s.evidence.provisional_note"> · {{ s.evidence.provisional_note }}</template>
+                          </div>
+                        </div>
+                      </template>
+
+                      <div v-if="stepSummaryText(s) && !isHollowReceiptSummary(s, stepSummaryText(s))" class="fact-md-wrap">
+                        <div class="fact-md" :class="{ 'fact-md-clamped': isLongStepNote(stepSummaryText(s)) && !expandedNotes[s.id] }">
+                          <MarkdownText :source="stepSummaryText(s)" />
+                        </div>
+                        <button v-if="isLongStepNote(stepSummaryText(s))" type="button" class="link-btn note-toggle" @click="expandedNotes[s.id] = !expandedNotes[s.id]">
+                          {{ expandedNotes[s.id] ? t("work.track.collapseFullNote") : t("work.track.expandFullNote") }}
+                        </button>
+                      </div>
+
+                      <div v-if="s.files?.length" class="done-files-list">
+                        <ArtifactPreview
+                          v-for="f in s.files"
+                          :key="f.sha256 + f.filename"
+                          :root="root"
+                          :file="f"
+                          :sub-badge="artifactSubBadge(s, f)"
+                          :revision="isHistorical ? displayOrder.revision : undefined"
+                        />
+                      </div>
+
+                      <!-- Layer 3: Quiet Single-Line Endorsement + Unified Audit Drawer -->
+                      <div class="done-endorse-wrap">
+                        <div class="done-endorse-bar">
+                          <span
+                            class="endorse-line"
+                            :title="stepEndorsementStamp(s) ? formatTimeWithZone(stepEndorsementStamp(s)) : undefined"
+                          >
+                            <NavIcon name="shield" :size="13" class="endorse-icon" />
+                            <span>{{ stepEndorsementText(s) }}</span>
+                          </span>
+                          <button
+                            type="button"
+                            class="audit-toggle"
+                            :aria-expanded="Boolean(auditOpen[s.id])"
+                            @click="auditOpen[s.id] = !auditOpen[s.id]"
+                          >
+                            <span>{{ s.receipts?.length || s.verification?.source === 'external_api' ? t("work.track.auditAndReceipts") : t("work.track.auditRecord") }}</span>
+                            <NavIcon name="chevron-right" :size="13" class="audit-chevron" :class="{ open: auditOpen[s.id] }" />
+                          </button>
+                        </div>
+
+                        <div v-if="auditOpen[s.id]" class="audit-drawer">
+                          <div v-if="s.confirmed_by && !s.is_fallback" class="audit-meta-row">
+                            <span class="audit-meta-label">{{ t("work.track.auditConfirmMode") }}</span>
+                            <span>{{ stepConfirmLabel(s) }}</span>
+                          </div>
+                          <EvidenceTime :item="s" />
+                          <StepVerificationCard v-if="s.verification?.source === 'external_api'" :verification="s.verification" />
+                          <ReceiptPanel
+                            v-if="s.receipts?.length"
+                            :step="s"
+                            :editable="false"
+                            embedded
+                            :root="trial ? undefined : root"
+                            :revision="isHistorical ? displayOrder.revision : undefined"
+                          />
+                          <div v-if="!trial || s.description" class="audit-actions-row">
+                            <template v-if="!trial && !isHistorical && !readOnly && displayOrder.can_approve !== false">
+                              <button
+                                v-if="!downstreamExecutedActions(s.id).length"
+                                class="relight"
+                                type="button"
+                                :disabled="busy || !!displayOrder.frozen"
+                                @click="
+                                  relightOpen[s.id] = !relightOpen[s.id];
+                                  relightReason = '';
+                                "
+                              >
+                                <NavIcon v-if="!relightOpen[s.id]" name="refresh" :size="12" />{{ relightOpen[s.id] ? t("work.track.cancelRedo") : t("work.track.redoStep") }}
+                              </button>
+                              <span
+                                v-else
+                                class="relight-locked"
+                                :title="t('work.track.redoLockedByAction', { actions: downstreamExecutedActions(s.id).join(t('work.listSep')) })"
+                              >
+                                <NavIcon name="lock" :size="11" />{{ t("work.track.redoLockedByAction", { actions: downstreamExecutedActions(s.id).join(t("work.listSep")) }) }}
+                              </span>
+                            </template>
+                            <button v-if="!trial" class="link-btn" type="button" @click="loadHistory(s.id)">{{ t("work.track.stepHistory") }}</button>
+                            <button
+                              v-if="s.description"
+                              class="link-btn"
+                              type="button"
+                              :aria-expanded="Boolean(reqOpen[s.id])"
+                              @click="reqOpen[s.id] = !reqOpen[s.id]"
+                            >
+                              {{ reqOpen[s.id] ? t("work.track.hideStepRequirements") : t("work.track.viewStepRequirements") }}
+                            </button>
+                          </div>
+                          <p v-if="reqOpen[s.id] && s.description" class="audit-req-box">{{ s.description }}</p>
+
+                          <div v-if="!trial && !isHistorical && !readOnly && relightOpen[s.id] && !downstreamExecutedActions(s.id).length" class="manual-box">
+                            <p class="relight-warn">
+                              {{ t("work.track.redoWarnPrefix", { label: s.label }) }}<template v-if="downstreamLabels(s.id).length"
+                                >{{ t("work.track.redoWarnDownstream") }}<strong>{{ downstreamLabels(s.id).join(t("work.listSep")) }}</strong></template
+                              >{{ t("work.track.redoWarnSuffix") }}
+                            </p>
+                            <label class="field">
+                              {{ t("work.track.redoReasonLabel") }}
+                              <input v-model="relightReason" :placeholder="t('work.track.redoReasonPlaceholder')" />
+                            </label>
+                            <div class="trial-btns" style="flex-wrap: wrap">
+                              <button class="btn danger sm" type="button" :disabled="busy" @click="confirmRelight(s, false)">
+                                {{ t("work.track.returnAndRevise") }}
+                              </button>
+                              <button class="btn sm" type="button" :disabled="busy" @click="confirmRelight(s, true)">
+                                {{ t("work.track.returnManual") }}
+                              </button>
+                              <button class="btn ghost sm" type="button" @click="relightOpen[s.id] = false">{{ t("work.cancel") }}</button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </template>
+                </template>
+
+                <!-- Active / Pending / Waiting / Skipped / Grey / Sub-order Steps (preserved intact) -->
+                <template v-else>
                 <div class="pod-top">
                   <button type="button" class="pod-title" :aria-pressed="selected === s.id"
                     @click.stop="selected = selected === s.id ? '' : s.id">{{ s.label }}</button>
@@ -1005,7 +1226,7 @@ async function focusParent(kind: string, oid: string) {
                   <NavIcon v-if="s.confirmation_mode === 'full_auto' || s.confirmation_mode === 'step_authorized'" name="zap" :size="11" />{{ stepConfirmLabel(s) }}
                 </p>
                 <p v-else-if="displayOrder.frozen?.step === s.id && displayOrder.frozen.confirmation_mode === 'full_auto' && displayOrder.frozen.by" class="pod-provenance auto">
-                  <NavIcon name="zap" :size="11" />{{ t("ledger.stepBadge.autoSent", { by: displayOrder.frozen.by }) }}
+                  <NavIcon name="zap" :size="11" />{{ t("ledger.stepBadge.autoSent", { by: actorLabel(displayOrder.frozen.by) }) }}
                 </p>
                 <div v-if="s.receipt_modified || s.sub_order?.has_fallback || (s.state !== 'done' && !displayOrder.goal_met && (s.kind !== 'delivery' || (s.capabilities?.length || 0) > 1 || (s.needs_confirm && !['action', 'sub_order'].includes(s.kind))))" class="pod-badges">
                   <span v-if="s.receipt_modified" class="badge confirm">{{ t("work.receipts.modified") }}</span>
@@ -1065,7 +1286,7 @@ async function focusParent(kind: string, oid: string) {
                   <div v-else-if="readOnly" class="done-detail">
                     <StepVerificationCard :verification="s.verification" />
                     <p v-if="s.kind === 'delivery' && s.evidence?.provisional === true" class="provisional-text">{{ t("work.provisional") }} · {{ s.evidence.provisional_note }}</p>
-                    <div v-if="stepSummaryText(s) && !isDuplicateStickySummary(s)" class="fact-md-wrap">
+                    <div v-if="stepSummaryText(s)" class="fact-md-wrap">
                       <div class="fact-md" :class="{ 'fact-md-clamped': isLongStepNote(stepSummaryText(s)) && !expandedNotes[s.id] }">
                         <MarkdownText :source="stepSummaryText(s)" />
                       </div>
@@ -1271,7 +1492,7 @@ async function focusParent(kind: string, oid: string) {
                     </div>
 
                     <div v-if="s.step_auto_active && !readOnly && !trial" class="step-auto-bar" role="status">
-                      <span class="inline-icon-text"><NavIcon name="zap" :size="12" />{{ t("work.track.stepAutoActiveBar", { by: s.step_auto_by || "" }) }}</span>
+                      <span class="inline-icon-text"><NavIcon name="zap" :size="12" />{{ t("work.track.stepAutoActiveBar", { by: actorLabel(s.step_auto_by) }) }}</span>
                       <button
                         class="btn ghost compact"
                         type="button"
@@ -1572,7 +1793,7 @@ async function focusParent(kind: string, oid: string) {
                   <div v-else-if="selected === s.id" class="done-detail">
                     <StepVerificationCard :verification="s.verification" />
                     <p v-if="s.kind === 'delivery' && s.evidence?.provisional === true" class="provisional-text">{{ t("work.provisional") }} · {{ s.evidence.provisional_note }}</p>
-                    <div v-if="stepSummaryText(s) && !isDuplicateStickySummary(s)" class="fact-md-wrap">
+                    <div v-if="stepSummaryText(s)" class="fact-md-wrap">
                       <div class="fact-md" :class="{ 'fact-md-clamped': isLongStepNote(stepSummaryText(s)) && !expandedNotes[s.id] }">
                         <MarkdownText :source="stepSummaryText(s)" />
                       </div>
@@ -1639,6 +1860,7 @@ async function focusParent(kind: string, oid: string) {
                     </div>
                   </div>
                 </div>
+                </template>
               </div>
             </article>
           </template>
@@ -1783,22 +2005,75 @@ async function focusParent(kind: string, oid: string) {
   overflow-wrap: anywhere;
   background: var(--card);
 }
-.stage-answer {
-  display: flex; align-items: start; justify-content: space-between; gap: 10px;
-  padding: 7px 16px; border-bottom: 1px solid var(--line); font-size: 12.8px; line-height: 1.5;
+.run-banner-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
-.stage-answer-body { min-width: 0; flex: 1 1 auto; }
-.stage-answer-actions { display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto; white-space: nowrap; }
-.stage-text { margin: 0; white-space: pre-wrap; }
-.stage-text.clamped {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+.btn-copy-handoff {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(30, 27, 24, 0.14);
+  background: rgba(255, 255, 255, 0.86);
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 140ms ease, border-color 140ms ease;
 }
-.stage-answer .link-btn { flex: none; }
-.stage-answer strong, .stage-answer small { display: block; }
-.stage-answer small { font-size: 12px; color: var(--muted); }
+.btn-copy-handoff:hover {
+  background: #ffffff;
+  border-color: rgba(30, 27, 24, 0.24);
+}
+.run-banner.done .btn-copy-handoff {
+  border-color: #b9dec6;
+  color: #1a5c39;
+}
+.external-exception-bar {
+  flex: 0 0 auto;
+  display: grid;
+  gap: 3px;
+  padding: 7px 16px;
+  background: #fbf3e7;
+  border-bottom: 1px solid #e6cfa9;
+  color: #7c4410;
+  font-size: 12px;
+}
+.external-exception-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.external-exception-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #8a4b12;
+}
+.external-exception-pill {
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.86);
+  border: 1px solid #e6cfa9;
+  color: #8a4b12;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.external-exception-counts {
+  color: #7c4410;
+  font-size: 11.5px;
+}
 .run-subject {
   padding: 6px 16px;
   border-bottom: 1px solid var(--line);
@@ -1961,9 +2236,228 @@ async function focusParent(kind: string, oid: string) {
 .run-canvas .pod-title { font-size: 14px; overflow-wrap: anywhere; }
 .pod-state-label { flex-shrink: 0; }
 .lamp-pod.compacted { align-items: center; padding-block: 10px; }
+.lamp-pod.done-compact { align-items: center; padding-block: 10px; }
+.lamp-pod.done-compact.has-risk { align-items: start; }
 .compacted .pod-desc, .compacted .pod-badges:not(:has(.badge.soft)) { display: none; }
 .run-canvas .lamp-pod { scroll-margin-top: 12px; }
-.compacted .pod-title::after { content: ""; flex-shrink: 0; width: 5px; height: 5px; border: solid var(--muted); border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
+.compacted:not(.done-compact) .pod-title::after { content: ""; flex-shrink: 0; width: 5px; height: 5px; border: solid var(--muted); border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
+.pod-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.pod-title-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+.ref-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--good-soft);
+  color: #1a5c39;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pod-collapsed-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pod-state-toggle {
+  border: 0;
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: 5px;
+  color: var(--good);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.pod-state-toggle:hover {
+  background: rgba(37, 108, 66, 0.08);
+}
+.risk-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+.risk-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+.risk-pill.tone-warn {
+  background: #fbf3e7;
+  border: 1px solid #e6cfa9;
+  color: #8a4b12;
+}
+.risk-pill.tone-danger {
+  background: #fef2f2;
+  border: 1px solid #f3c4c4;
+  color: #9e2a2b;
+}
+.done-clean-body {
+  margin-top: 10px;
+  display: grid;
+  gap: 8px;
+}
+.done-risk-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.done-risk-callout > svg {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+.done-risk-callout.tone-warn {
+  background: #fbf3e7;
+  border: 1px solid #e6cfa9;
+  color: #7c4410;
+}
+.done-risk-callout.tone-danger {
+  background: #fef2f2;
+  border: 1px solid #f3c4c4;
+  color: #9e2a2b;
+}
+.done-files-list {
+  display: grid;
+  gap: 6px;
+}
+.done-files-list :deep(.artifact-card) {
+  margin-top: 0;
+}
+.done-endorse-wrap {
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid #efeae0;
+  display: grid;
+  gap: 8px;
+}
+.done-endorse-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.endorse-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #5b554d;
+  min-width: 0;
+}
+.endorse-icon {
+  color: var(--good);
+}
+.audit-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.audit-toggle:hover {
+  color: var(--ink);
+  background: rgba(30, 27, 24, 0.04);
+}
+.audit-chevron {
+  transition: transform 140ms ease;
+}
+.audit-chevron.open {
+  transform: rotate(90deg);
+}
+.audit-drawer {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 8px;
+  font-size: 12px;
+}
+.audit-drawer :deep(.evidence-times) {
+  margin: 0;
+}
+.audit-drawer :deep(.verify-card) {
+  margin: 0;
+}
+.audit-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  color: var(--ink-soft);
+  line-height: 1.5;
+}
+.audit-meta-label {
+  color: var(--muted);
+}
+.audit-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.audit-actions-row .relight {
+  padding: 0;
+}
+.audit-actions-row .relight-locked {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+  flex: 1 1 100%;
+}
+.audit-req-box {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #ffffff;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
 .pod-detail {
   margin-top: 8px;
 }
@@ -1979,7 +2473,8 @@ async function focusParent(kind: string, oid: string) {
 @container (max-width: 420px) {
   .run-canvas .lamp-pod { grid-template-columns: 28px minmax(0, 1fr); gap: 9px; padding: 12px; }
   .run-canvas .bulb { width: 26px; height: 26px; }
-  .run-canvas .pod-detail { margin-inline-start: -37px; overflow-wrap: anywhere; }
+  .run-canvas .pod-detail,
+  .run-canvas .done-clean-body { margin-inline-start: -37px; overflow-wrap: anywhere; }
   .run-canvas .trial-btns button { max-width: 100%; white-space: normal; }
   .run-canvas .manual-box .field { margin: 0; gap: 4px; }
 }

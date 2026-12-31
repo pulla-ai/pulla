@@ -1,11 +1,17 @@
 <script setup lang="ts">
-import { formatTime } from "../../api";
+import { formatTime, formatTimeWithZone } from "../../api";
 import { t } from "../../i18n";
 import type { StepVerification } from "../../workApi";
 
 defineProps<{
   verification?: StepVerification | null;
 }>();
+
+function actorLabel(by?: string): string {
+  if (!by) return "—";
+  if (by === "admin") return t("work.track.actorAdmin");
+  return by;
+}
 </script>
 
 <template>
@@ -16,10 +22,10 @@ defineProps<{
     </div>
     <dl class="verify-kv">
       <dt>{{ t("work.track.verifyBy") }}</dt>
-      <dd>{{ verification.verified_by || "—" }}</dd>
+      <dd>{{ actorLabel(verification.verified_by) }}</dd>
       <template v-if="verification.verified_at">
         <dt>{{ t("work.track.verifyAt") }}</dt>
-        <dd>{{ formatTime(verification.verified_at) }}</dd>
+        <dd :title="formatTimeWithZone(verification.verified_at)">{{ formatTime(verification.verified_at) }}</dd>
       </template>
       <template v-if="verification.note">
         <dt>{{ t("work.track.verifyNote") }}</dt>

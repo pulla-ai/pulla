@@ -8,7 +8,7 @@ import NavIcon from "./NavIcon.vue";
 const data = ref<CloudStatus | null>(null);
 const py = ref<CloudPythonStatus | null>(null);
 const pyQuery = ref("");
-const pyFilter = ref<"all" | "user">("all");
+const techDetailsOpen = ref(false);
 const showPyModal = ref(false);
 const pyInput = ref("");
 const pyBusy = ref(false);
@@ -79,14 +79,13 @@ const statusNote = computed(() => {
   return "";
 });
 
+const userPackages = computed(() => (py.value?.packages || []).filter((pkg) => pkg.user));
+
 const filteredPackages = computed(() => {
   const items = py.value?.packages || [];
   const q = pyQuery.value.trim().toLowerCase();
-  return items.filter((pkg) => {
-    if (pyFilter.value === "user" && !pkg.user) return false;
-    if (q && !pkg.name.toLowerCase().includes(q)) return false;
-    return true;
-  });
+  if (!q) return items;
+  return items.filter((pkg) => pkg.name.toLowerCase().includes(q));
 });
 
 async function loadPython() {
@@ -232,43 +231,21 @@ onUnmounted(() => window.clearInterval(timer));
     <p v-if="hint" class="notice-bar">{{ hint }}</p>
     <p v-if="statusNote" class="hint">{{ statusNote }}</p>
 
-    <dl v-if="localInfo || container || disk" class="cloud-facts">
-      <template v-if="localMode && localInfo">
-        <dt>{{ t("sandbox.localFactRuntime") }}</dt>
-        <dd><code>{{ localInfo.platform }}</code> · Python <code>{{ localInfo.python_version }}</code></dd>
-        <dt>{{ t("sandbox.localFactPython") }}</dt>
-        <dd><code>{{ localInfo.python_executable }}</code></dd>
-        <dt>{{ t("sandbox.localFactDataDir") }}</dt>
-        <dd><code>{{ localInfo.data_dir }}</code></dd>
-      </template>
-      <template v-else-if="containerExists && container">
-        <dt>{{ t("sandbox.factContainer") }}</dt>
-        <dd>
-          <code>{{ container.name }}</code>
-          · {{ t("sandbox.factImage") }} <code>{{ container.image }}</code>
-          <span v-if="container.image_present === false"> {{ t("sandbox.imageNotReady") }}</span>
-        </dd>
-        <dt v-if="container.started_at && container.state === 'running'">{{ t("sandbox.factStartedAt") }}</dt>
-        <dd v-if="container.started_at && container.state === 'running'">{{ formatTime(container.started_at) }}</dd>
-        <dt>{{ t("sandbox.factAutoSleep") }}</dt>
-        <dd>{{ container.idle_seconds ? t("sandbox.idleMinutes", { minutes: Math.round(container.idle_seconds / 60) }) : t("sandbox.noAutoSleep") }}</dd>
-      </template>
-      <template v-if="diskCards.length">
-        <dt>{{ t("sandbox.factDisk") }}</dt>
-        <dd>
-          <ul class="cloud-disk">
-            <li v-for="card in diskCards" :key="card.key"><span class="muted">{{ card.label }}</span> {{ card.value }}</li>
-          </ul>
-        </dd>
-      </template>
+    <dl v-if="diskCards.length" class="cloud-facts">
+      <dt>{{ t("sandbox.factDisk") }}</dt>
+      <dd>
+        <ul class="cloud-disk">
+          <li v-for="card in diskCards" :key="card.key"><span class="muted">{{ card.label }}</span> {{ card.value }}</li>
+        </ul>
+      </dd>
     </dl>
 
     <div class="card-head env-head">
       <div>
-        <h3 class="card-title">{{ t("sandbox.pyTitle") }}</h3>
+        <h3 class="card-title">{{ t("sandbox.pyUserTitle") }}</h3>
         <p class="hint">
           <template v-if="py?.running">
-            {{ localMode ? t("sandbox.pyLocalSummary", { version: py.python_version, total: py.total_count, user: py.user_count }) : t("sandbox.pySummary", { version: py.python_version, total: py.total_count, user: py.user_count }) }}
+            {{ userPackages.length ? t("sandbox.pyUserInstalledCount", { count: userPackages.length }) : t("sandbox.pyNoUserPackages") }}
           </template>
           <template v-else>
             {{ py?.reason || t("sandbox.pyDefaultHint") }}
@@ -288,23 +265,12 @@ onUnmounted(() => window.clearInterval(timer));
         />
       </div>
     </div>
-    <div v-if="py?.running" class="py-box">
-      <div class="py-toolbar">
-        <input v-model="pyQuery" type="search" class="filter-search py-search" :aria-label="t('sandbox.pySearchPlaceholder')" :placeholder="t('sandbox.pySearchPlaceholder')" />
-        <div class="segmented">
-          <button class="seg-btn" :class="{ active: pyFilter === 'all' }" type="button" @click="pyFilter = 'all'">{{ t("sandbox.pyFilterAll", { n: py.total_count }) }}</button>
-          <button class="seg-btn" :class="{ active: pyFilter === 'user' }" type="button" @click="pyFilter = 'user'">{{ t("sandbox.pyFilterUser", { n: py.user_count }) }}</button>
-        </div>
-      </div>
-      <div v-if="!filteredPackages.length" class="muted" style="font-size: 13px; padding: 8px 0">{{ t("sandbox.pyEmptyFilter") }}</div>
-      <ul v-else class="py-list">
-        <li v-for="pkg in filteredPackages" :key="pkg.name" class="py-item">
-          <code :title="pkg.name">{{ pkg.name }}</code>
-          <span class="muted">{{ pkg.version }}</span>
-          <span v-if="pkg.user" class="tag">{{ t("sandbox.pyUserTag") }}</span>
-        </li>
-      </ul>
-    </div>
+    <ul v-if="py?.running && userPackages.length" class="py-list py-list-user">
+      <li v-for="pkg in userPackages" :key="pkg.name" class="py-item">
+        <code :title="pkg.name">{{ pkg.name }}</code>
+        <span class="muted">{{ pkg.version }}</span>
+      </li>
+    </ul>
 
     <div class="card-head env-head">
       <div>
@@ -334,6 +300,61 @@ onUnmounted(() => window.clearInterval(timer));
         />
       </li>
     </ul>
+
+    <div v-if="(localMode && localInfo) || (containerExists && container) || py?.running" class="tech-drawer-wrap">
+      <button
+        type="button"
+        class="tech-drawer-toggle"
+        :aria-expanded="techDetailsOpen"
+        @click="techDetailsOpen = !techDetailsOpen"
+      >
+        <span>{{ t("sandbox.techDetailsToggle") }}</span>
+        <span v-if="py?.running" class="muted tech-drawer-meta">
+          {{ t("sandbox.techDetailsMeta", { version: py.python_version, total: py.total_count }) }}
+        </span>
+        <NavIcon name="chevron-right" :size="14" class="tech-chevron" :class="{ open: techDetailsOpen }" />
+      </button>
+
+      <div v-if="techDetailsOpen" class="tech-drawer-body">
+        <dl v-if="(localMode && localInfo) || (containerExists && container)" class="cloud-facts tech-facts">
+          <template v-if="localMode && localInfo">
+            <dt>{{ t("sandbox.localFactRuntime") }}</dt>
+            <dd><code>{{ localInfo.platform }}</code> · Python <code>{{ localInfo.python_version }}</code></dd>
+            <dt>{{ t("sandbox.localFactPython") }}</dt>
+            <dd><code>{{ localInfo.python_executable }}</code></dd>
+            <dt>{{ t("sandbox.localFactDataDir") }}</dt>
+            <dd><code>{{ localInfo.data_dir }}</code></dd>
+          </template>
+          <template v-else-if="containerExists && container">
+            <dt>{{ t("sandbox.factContainer") }}</dt>
+            <dd>
+              <code>{{ container.name }}</code>
+              · {{ t("sandbox.factImage") }} <code>{{ container.image }}</code>
+              <span v-if="container.image_present === false"> {{ t("sandbox.imageNotReady") }}</span>
+            </dd>
+            <dt v-if="container.started_at && container.state === 'running'">{{ t("sandbox.factStartedAt") }}</dt>
+            <dd v-if="container.started_at && container.state === 'running'">{{ formatTime(container.started_at) }}</dd>
+            <dt>{{ t("sandbox.factAutoSleep") }}</dt>
+            <dd>{{ container.idle_seconds ? t("sandbox.idleMinutes", { minutes: Math.round(container.idle_seconds / 60) }) : t("sandbox.noAutoSleep") }}</dd>
+          </template>
+        </dl>
+
+        <div v-if="py?.running" class="py-box">
+          <div class="py-toolbar">
+            <strong class="py-preinstalled-title">{{ t("sandbox.pyPreinstalledHeading") }}</strong>
+            <input v-model="pyQuery" type="search" class="filter-search py-search" :aria-label="t('sandbox.pySearchPlaceholder')" :placeholder="t('sandbox.pySearchPlaceholder')" />
+          </div>
+          <div v-if="!filteredPackages.length" class="muted" style="font-size: 13px; padding: 8px 0">{{ t("sandbox.pyEmptyFilter") }}</div>
+          <ul v-else class="py-list">
+            <li v-for="pkg in filteredPackages" :key="pkg.name" class="py-item">
+              <code :title="pkg.name">{{ pkg.name }}</code>
+              <span class="muted">{{ pkg.version }}</span>
+              <span v-if="pkg.user" class="tag">{{ t("sandbox.pyUserTag") }}</span>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
 
     <div v-if="showPyModal" class="modal-mask" role="dialog" aria-modal="true" :aria-label="t('sandbox.pyModalTitle')" @click.self="showPyModal = false" @keydown.escape="showPyModal = false">
       <div class="modal-panel">
@@ -382,4 +403,14 @@ onUnmounted(() => window.clearInterval(timer));
 .py-list { list-style: none; margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); max-height: 220px; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); gap: 8px 16px; font-size: 13px; }
 .py-item { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .py-item code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.py-list-user { margin-top: 10px; }
+.tech-drawer-wrap { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line); }
+.tech-drawer-toggle { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; border: 0; background: transparent; padding: 4px 0; font-size: 13px; font-weight: 500; color: var(--muted); cursor: pointer; }
+.tech-drawer-toggle:hover { color: var(--ink); }
+.tech-drawer-meta { font-size: 12px; font-weight: 400; }
+.tech-chevron { transition: transform 140ms ease; }
+.tech-chevron.open { transform: rotate(90deg); }
+.tech-drawer-body { margin-top: 10px; padding: 12px 14px; border-radius: 10px; background: var(--surface-soft, #faf7f2); border: 1px solid var(--line); display: grid; gap: 12px; }
+.tech-facts { margin: 0; }
+.py-preinstalled-title { font-size: 12.5px; color: var(--ink); }
 </style>

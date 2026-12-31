@@ -74,6 +74,7 @@ def connect(path, *, work_kind=""):
 
 
 class DatabaseStore:
+    # Append-only numbered upgrades (version 2, 3, ...). Never insert or reorder.
     schema_upgrades = ()
     postgres_upgrades = ()
 

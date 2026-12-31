@@ -321,6 +321,15 @@ function jobStatusClass(job: JobInfo) {
   return job.enabled ? "st-done" : "st-disabled";
 }
 
+function showNextRun(job: JobInfo): boolean {
+  if (!job.enabled && isOnce(job) && job.last_run_at) return false;
+  return true;
+}
+
+function showLastRun(job: JobInfo): boolean {
+  return Boolean(job.last_run_at);
+}
+
 function nextRunText(job: JobInfo) {
   if (isJobRunning(job) || (job.enabled && isOnce(job) && !job.next_run_at)) {
     return t("jobs.nextRunRunning");
@@ -530,10 +539,10 @@ onMounted(load);
         <p class="card-desc">{{ job.prompt }}</p>
 
         <div class="job-row-foot">
-          <div class="job-times">
-            <span :title="job.next_run_at ? formatTime(job.next_run_at) : undefined">{{ t("jobs.nextRun", { time: nextRunText(job) }) }}</span>
-            <span class="dot-sep">·</span>
-            <span :title="job.last_run_at ? formatTime(job.last_run_at) : undefined">{{ t("jobs.lastRun", { time: formatShortTime(job.last_run_at) }) }}</span>
+          <div v-if="showNextRun(job) || showLastRun(job)" class="job-times">
+            <span v-if="showNextRun(job)" :title="job.next_run_at ? formatTime(job.next_run_at) : undefined">{{ t("jobs.nextRun", { time: nextRunText(job) }) }}</span>
+            <span v-if="showNextRun(job) && showLastRun(job)" class="dot-sep">·</span>
+            <span v-if="showLastRun(job)" :title="job.last_run_at ? formatTime(job.last_run_at) : undefined">{{ t("jobs.lastRun", { time: formatShortTime(job.last_run_at) }) }}</span>
           </div>
           <div class="job-row-actions">
             <ConfirmButton

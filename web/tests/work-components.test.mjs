@@ -8,7 +8,9 @@ import { renderToString } from "vue/server-renderer";
 
 // The attachment preview imports the Markdown renderer, which normally registers a DOM hook.
 DOMPurify.addHook = () => {};
+DOMPurify.sanitize = (html) => html;
 Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null } });
+if (!globalThis.history) Object.defineProperty(globalThis, "history", { configurable: true, value: { state: {}, replaceState() {} } });
 const vite = await createServer({
   configFile: false, plugins: [vue()], appType: "custom",
   server: { middlewareMode: true, hmr: false, ws: false, watch: null },
@@ -372,15 +374,15 @@ test("W16 one-time job status text is never contradictory while running or after
   assert.match(form.runStatusLabel({ status: "running" }), /执行中|Running/);
 });
 
-test("2026-12-30v1 LampTrack: sticky 2-line clamp, same-step deduplication, archived cleanup, and pending-receipt consolidation", async () => {
+test("2026-12-30v1 LampTrack: archived banner handoff, 3-line substantive clamp, and pending-receipt consolidation", async () => {
   const { default: Track } = await vite.ssrLoadModule("/src/components/work/LampTrack.vue");
   const { locale } = await vite.ssrLoadModule("/src/i18n/index.ts");
   const saved = locale.value;
   try {
     locale.value = "zh";
 
-    // 1. Archived order: long sticky summary clamps to 2 lines, hides adjust-goal button, hides execution badges, deduplicates same-step summary, wraps archive chips.
-    const longSummary = "2026-11 财务对账零差额，已生成 12 条明细差异核对表并正式关账归档，回执编号 CLOSE-202611-3142BF，经复核银行流水与发票台账金额一致。";
+    // 1. Archived order: no sticky stage-answer wall, handoff copy in green banner, hides adjust-goal & execution badges, clamps substantive step note, wraps archive chips.
+    const longSummary = "2026-11 财务对账零差额，已生成 12 条明细差异核对表并正式关账归档，回执编号 CLOSE-202611-3142BF，经复核银行流水与发票台账金额一致，相关台账与审批附件已完整归档备查，可供后续审计抽查复核，本期发生额借贷平衡且期初未达账项已逐笔标注核销说明，财务负责人已确认。";
     const archivedOrder = {
       kind: "finance_reconciliation",
       order_id: "ord-arch-1",
@@ -409,16 +411,15 @@ test("2026-12-30v1 LampTrack: sticky 2-line clamp, same-step deduplication, arch
       not_reached_steps: [],
     };
     const archivedHtml = await renderToString(createSSRApp(Track, { order: archivedOrder }));
-    assert.match(archivedHtml, /class="[^"]*(?:stage-text clamped|clamped stage-text)[^"]*"/);
-    assert.match(archivedHtml, /展开/);
-    assert.match(archivedHtml, /复制交接/);
+    assert.doesNotMatch(archivedHtml, /class="stage-answer"/);
+    assert.match(archivedHtml, /btn-copy-handoff[\s\S]*复制交接/);
+    assert.match(archivedHtml, /fact-md-clamped/);
+    assert.match(archivedHtml, /展开全部说明/);
     assert.doesNotMatch(archivedHtml, /提前收尾 \/ 调整范围/);
     assert.doesNotMatch(archivedHtml, /可在此收尾/);
     assert.match(archivedHtml, /archive-chip[^>]*>bank\.csv/);
     assert.match(archivedHtml, /首次回执/);
     assert.match(archivedHtml, /复查回执/);
-    // Same-step conclusion should NOT be duplicated in .fact-md!
-    assert.doesNotMatch(archivedHtml, /class="fact-md"/);
 
     // 2. Pending unadopted action receipt: unified status "回执待核对", dangerous repeat triggers folded into "更多操作", no misleading "还需添加 close_receipt.json".
     const pendingOrder = {
@@ -634,5 +635,582 @@ test("2026-12-30v1 review: auto_step relay splits model_note, SessionPane skip c
     const html = fs.readFileSync(path.join(root, rel), "utf8");
     assert.doesNotMatch(html, /工单/, `${rel} must not contain stale term 工单`);
     assert.match(html, /成果流/, `${rel} must use 成果流`);
+  }
+});
+
+test("2026-12-31v1 quiet normal archive: originals at top, quiet endorsement, unified audit drawer, zero bare admin", async () => {
+  const { default: Track } = await vite.ssrLoadModule("/src/components/work/LampTrack.vue");
+  const { default: ReceiptPanel } = await vite.ssrLoadModule("/src/components/work/ReceiptPanel.vue");
+  const { default: StepVerificationCard } = await vite.ssrLoadModule("/src/components/work/StepVerificationCard.vue");
+  const { locale } = await vite.ssrLoadModule("/src/i18n/index.ts");
+  const saved = locale.value;
+  const renderTrackWithSetup = (props, mutate) => renderToString(createSSRApp({
+    ...Track,
+    setup(p, ctx) {
+      const state = Track.setup(p, ctx);
+      mutate(state);
+      return state;
+    },
+  }, props));
+  try {
+    locale.value = "zh";
+
+    // StepVerificationCard translates bare "admin" to "管理员".
+    const verifyHtml = await renderToString(createSSRApp(StepVerificationCard, {
+      verification: {
+        source: "manual_verification",
+        has_api_receipt: false,
+        verified_by: "admin",
+        verified_at: "2026-12-31T02:13:03Z",
+        note: "已核对后台关账单",
+      },
+    }));
+    assert.match(verifyHtml, /管理员/);
+    assert.doesNotMatch(verifyHtml, />admin</);
+
+    // ReceiptPanel embedded mode omits outer <details><summary> wrapper to prevent double nesting.
+    const rcptStep = {
+      id: "post_close",
+      label: "关账过账",
+      expected_files: [],
+      files: [],
+      receipts: [{
+        receipt_id: "rcpt_9afe5872",
+        request_id: "44862b2b-18c3-4c8b-bf38-d275a5ebac3c",
+        kind: "action",
+        handler: "starters.finance.post_month_close",
+        capability_title: "关账过账",
+        business_ref: "CLOSE-202611-3142BF",
+        adopted: true,
+        http_status: 200,
+        recorded_at: "2026-12-31T02:13:03Z",
+        raw_body: { close_id: "CLOSE-202611-3142BF" },
+        files: [],
+      }],
+    };
+    const embeddedHtml = await renderToString(createSSRApp(ReceiptPanel, { step: rcptStep, editable: false, embedded: true }));
+    assert.match(embeddedHtml, /receipts-embedded/);
+    assert.doesNotMatch(embeddedHtml, /查看系统原始回执/);
+    assert.match(embeddedHtml, /关账过账 · CLOSE-202611-3142BF/);
+    assert.match(embeddedHtml, /rcpt_9afe5872/);
+
+    const archivedOrder = {
+      kind: "finance_reconciliation",
+      order_id: "ord-20261231-clean",
+      title: "财务对账与月结归档",
+      subject: "办理华东智造科技有限公司 2026年11月财务月结对账",
+      intent: "2026年11月财务月结对账",
+      revision: 12,
+      goal_met: true,
+      outcome: { original_count: 2, flags: [], child_flags: [] },
+      result_summary: "试算简报已出：调整后银行余额 2,865,200.50 与对账单一致。",
+      result_summary_step: "trial",
+      external_attempted: true,
+      external_attempt_count: 1,
+      external_receipt_count: 1,
+      external_adopted_count: 1,
+      external_unadopted_count: 0,
+      can_write: true,
+      can_approve: true,
+      owner: "admin",
+      steps: [
+        {
+          id: "baseline",
+          label: "读取上期结转",
+          description: "从财务系统读取上期结转基线数据",
+          state: "done",
+          kind: "capture",
+          confirmed_by: "admin",
+          captured_at: "2026-12-31T02:02:11Z",
+          recorded_at: "2026-12-31T02:02:11Z",
+          recorded_revision: 2,
+          expected_files: [],
+          files: [{ filename: "period_baseline.json", sha256: "base1" }],
+          receipts: [],
+        },
+        {
+          id: "post_close",
+          label: "关账过账",
+          description: "核对关账前后的账期与主体变更摘要，经财务负责人确认后正式写入月结封账回执。",
+          state: "done",
+          kind: "action",
+          confirmed_by: "admin",
+          confirmation_mode: "manual",
+          write_count: 1,
+          summary: "",
+          receipt_summary: "已采纳「关账过账」回执",
+          sent_at: "2026-12-31T02:13:02Z",
+          executed_at: "2026-12-31T02:13:03Z",
+          recorded_at: "2026-12-31T02:13:03Z",
+          recorded_revision: 12,
+          verification: {
+            source: "external_api",
+            has_api_receipt: true,
+            request_id: "44862b2b-18c3-4c8b-bf38-d275a5ebac3c",
+            external_ref: "CLOSE-202611-3142BF",
+          },
+          expected_files: [],
+          files: [{ filename: "close_receipt.json", sha256: "close1" }],
+          receipts: rcptStep.receipts,
+        },
+      ],
+      closed_steps: [],
+      not_reached_steps: [],
+    };
+
+    const html = await renderToString(createSSRApp(Track, { order: archivedOrder }));
+    // Top bar: no sticky .stage-answer, no normal-state 1·1·1 counter, keeps archive toggle + copy handoff.
+    assert.doesNotMatch(html, /class="stage-answer"/);
+    assert.doesNotMatch(html, /external-exception-bar/);
+    assert.doesNotMatch(html, /外部请求 1 · 已收回执 1 · 已采纳 1/);
+    assert.match(html, /留档原件 · 2/);
+    assert.match(html, /复制交接/);
+
+    // Collapsed step 1: shows "1 份原件", hides SOP description & confirmation clutter.
+    assert.match(html, /1 份原件/);
+    assert.doesNotMatch(html, /从财务系统读取上期结转基线数据/);
+
+    // Expanded step 2 (关账过账): protagonist originals + ref pill + quiet endorsement + drawer toggle; no SOP, no hollow summary, no UUID/times above files, no bare "admin".
+    assert.match(html, /回执号 CLOSE-202611-3142BF/);
+    assert.match(html, /close_receipt\.json/);
+    assert.match(html, /管理员确认写入/);
+    assert.match(html, /审计与系统回执/);
+    assert.doesNotMatch(html, /核对关账前后的账期与主体变更摘要/);
+    assert.doesNotMatch(html, /已采纳「关账过账」回执/);
+    assert.doesNotMatch(html, /44862b2b-18c3-4c8b-bf38-d275a5ebac3c/);
+    assert.doesNotMatch(html, /尝试发送|登记修订/);
+    assert.doesNotMatch(html, /\badmin\b/);
+
+    // Expanding "审计与系统回执" reveals UUID, revision, timestamps, embedded receipts (no double details), redo, history, and step requirements toggle.
+    const drawerHtml = await renderTrackWithSetup({ order: archivedOrder }, (s) => {
+      s.auditOpen.value.post_close = true;
+    });
+    assert.match(drawerHtml, /class="audit-drawer"/);
+    assert.match(drawerHtml, /44862b2b-18c3-4c8b-bf38-d275a5ebac3c/);
+    assert.match(drawerHtml, /#12/);
+    assert.match(drawerHtml, /尝试发送/);
+    assert.match(drawerHtml, /原件登记/);
+    assert.match(drawerHtml, /rcpt_9afe5872/);
+    assert.match(drawerHtml, /receipts-embedded/);
+    assert.doesNotMatch(drawerHtml, /查看系统原始回执/);
+    assert.match(drawerHtml, /重新办理/);
+    assert.match(drawerHtml, /步骤历史/);
+    assert.match(drawerHtml, /查看步骤要求/);
+    assert.doesNotMatch(drawerHtml, /\badmin\b/);
+
+    // Toggling "查看步骤要求" inside the audit drawer reveals the template SOP description.
+    const reqHtml = await renderTrackWithSetup({ order: archivedOrder }, (s) => {
+      s.auditOpen.value.post_close = true;
+      s.reqOpen.value.post_close = true;
+    });
+    assert.match(reqHtml, /核对关账前后的账期与主体变更摘要/);
+
+    // Read-only viewer mode keeps the clean 3-layer view and audit drawer, but hides "重新办理".
+    const viewerDrawerHtml = await renderTrackWithSetup(
+      { order: { ...archivedOrder, role: "viewer", can_write: false, can_approve: false } },
+      (s) => { s.auditOpen.value.post_close = true; },
+    );
+    assert.match(viewerDrawerHtml, /44862b2b-18c3-4c8b-bf38-d275a5ebac3c/);
+    assert.doesNotMatch(viewerDrawerHtml, /重新办理/);
+    assert.doesNotMatch(viewerDrawerHtml, /\badmin\b/);
+  } finally {
+    locale.value = saved;
+  }
+});
+
+test("2026-12-31v1 loud on exception: top alert & counters appear on anomalies, risk steps stay visible collapsed and above files", async () => {
+  const { default: Track } = await vite.ssrLoadModule("/src/components/work/LampTrack.vue");
+  const { locale } = await vite.ssrLoadModule("/src/i18n/index.ts");
+  const saved = locale.value;
+  try {
+    locale.value = "zh";
+
+    const riskyOrder = {
+      kind: "finance_reconciliation",
+      order_id: "ord-20261231-risk",
+      title: "财务对账与月结归档",
+      intent: "2026年11月异常测试",
+      revision: 9,
+      goal_met: false,
+      external_attempted: true,
+      external_attempt_count: 2,
+      external_receipt_count: 2,
+      external_adopted_count: 1,
+      external_unadopted_count: 1,
+      can_write: true,
+      can_approve: true,
+      steps: [
+        {
+          id: "s_fallback",
+          label: "试算简报",
+          state: "done",
+          kind: "action",
+          is_fallback: true,
+          expected_files: [],
+          files: [{ filename: "fallback.md", sha256: "f1" }],
+        },
+        {
+          id: "s_provisional",
+          label: "银行流水",
+          state: "done",
+          kind: "delivery",
+          evidence: { provisional: true, provisional_note: "缺少加盖公章扫描件" },
+          expected_files: [],
+          files: [{ filename: "bank.csv", sha256: "f2" }],
+        },
+        {
+          id: "s_auto",
+          label: "自动推送",
+          state: "done",
+          kind: "action",
+          confirmed_by: "admin",
+          confirmation_mode: "full_auto",
+          write_count: 1,
+          expected_files: [],
+          files: [{ filename: "push.json", sha256: "f3" }],
+        },
+        {
+          id: "s_modified_manual",
+          label: "人工核实关账",
+          state: "done",
+          kind: "action",
+          provenance: "manual_verified",
+          receipt_modified: true,
+          modification_note: "人工补录修正金额",
+          verification: {
+            source: "manual_verification",
+            has_api_receipt: false,
+            verified_by: "admin",
+            note: "已登录后台核实",
+          },
+          expected_files: [],
+          files: [{ filename: "manual_close.pdf", sha256: "f4" }],
+        },
+      ],
+      closed_steps: [],
+      not_reached_steps: [],
+    };
+
+    const html = await renderToString(createSSRApp(Track, { order: riskyOrder }));
+    // Top exception bar is loud when external_unadopted_count > 0.
+    assert.match(html, /external-exception-bar/);
+    assert.match(html, /回执待核对/);
+    assert.match(html, /外部请求 2 · 已收回执 2 · 已采纳 1/);
+
+    // Collapsed risk steps still expose their risk pills clearly!
+    assert.match(html, /含自述替代说明/);
+    assert.match(html, /暂用待补/);
+    assert.match(html, /全自动执行/);
+
+    // Expanded last step (s_modified_manual) places manual verification + modified receipt callouts ABOVE deliverable file!
+    assert.match(html, /人工核实结论/);
+    assert.match(html, /回执被修改过/);
+    assert.match(html, /人工补录修正金额/);
+    assert.ok(
+      html.indexOf("人工核实结论") < html.indexOf("manual_close.pdf"),
+      "manual verification risk card must appear above deliverable file",
+    );
+    assert.ok(
+      html.indexOf("回执被修改过") < html.indexOf("manual_close.pdf"),
+      "modified receipt risk callout must appear above deliverable file",
+    );
+    assert.doesNotMatch(html, /\badmin\b/);
+
+    // Frozen order also lights up top external exception bar & translates frozen.by "admin" -> "管理员".
+    const frozenOrder = {
+      ...riskyOrder,
+      order_id: "ord-20261231-frozen",
+      external_unadopted_count: 0,
+      frozen: { step: "s_frozen", request: "req-frozen-1", by: "admin", confirmation_mode: "full_auto", message: "等待外部对账" },
+      steps: [{
+        id: "s_frozen", label: "关账过账", state: "pending", kind: "action",
+        expected_files: [], files: [], receipts: [],
+      }],
+    };
+    const frozenHtml = await renderToString(createSSRApp(Track, { order: frozenOrder }));
+    assert.match(frozenHtml, /external-exception-bar/);
+    assert.match(frozenHtml, /外部请求 2 · 已收回执 2 · 已采纳 1/);
+    assert.match(frozenHtml, /管理员（全自动模式）已尝试发送/);
+    assert.doesNotMatch(frozenHtml, /\badmin\b/);
+  } finally {
+    locale.value = saved;
+  }
+});
+
+test("2026-12-31v2 LedgerPage: quiet list cards + 3-layer archive detail with audit drawer & loud risk callouts", async () => {
+  const { default: LedgerPage } = await vite.ssrLoadModule("/src/components/work/LedgerPage.vue");
+  const { locale } = await vite.ssrLoadModule("/src/i18n/index.ts");
+  const { createMemoryHistory, createRouter } = await import("vue-router");
+  const saved = locale.value;
+  async function renderLedger(mutate) {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: "/:pathMatch(.*)*", component: { render: () => null } }],
+    });
+    await router.push("/ledger?tab=mine");
+    await router.isReady();
+    const app = createSSRApp({
+      ...LedgerPage,
+      setup(p, ctx) {
+        const state = LedgerPage.setup(p, ctx);
+        mutate(state);
+        return state;
+      },
+    });
+    app.use(router);
+    return renderToString(app);
+  }
+  try {
+    locale.value = "zh";
+
+    // 1. Ledger list cards: normal archived card hides 1·1·1 counter; exception card lights up alert!
+    const listHtml = await renderLedger((s) => {
+      s.scope.value = "mine";
+      s.items.value = [
+        {
+          kind: "finance_reconciliation", order_id: "ord-normal-1", version: 1, owner: "admin",
+          title: "财务对账与月结归档", intent: "正常月结", subject: "2026-11 正常月结",
+          domain: "finance", status: "goal_met", updated: "2026-12-31T02:13:03Z",
+          result_summary: "对账无差异已归档",
+          last_source_at: "2026-12-31T02:13:03Z",
+          external_attempt_count: 1, external_receipt_count: 1, external_adopted_count: 1, external_unadopted_count: 0,
+          confirmed_by: "admin", confirmation_mode: "manual",
+          lamps: [{ id: "post_close", label: "关账过账", kind: "action", state: "done" }],
+        },
+        {
+          kind: "finance_reconciliation", order_id: "ord-alert-2", version: 1, owner: "admin",
+          title: "财务对账与月结归档", intent: "异常月结", subject: "2026-11 待核对月结",
+          domain: "finance", status: "in_progress", updated: "2026-12-31T02:20:00Z",
+          external_attempt_count: 2, external_receipt_count: 2, external_adopted_count: 1, external_unadopted_count: 1,
+          lamps: [{ id: "post_close", label: "关账过账", kind: "action", state: "todo" }],
+        },
+      ];
+    });
+    assert.doesNotMatch(listHtml, /外部请求 1 · 已收回执 1 · 已采纳 1/);
+    assert.doesNotMatch(listHtml, /最近采纳的来源时间/);
+    assert.match(listHtml, /card-external-alert/);
+    assert.match(listHtml, /外部请求 2 · 已收回执 2 · 已采纳 1/);
+    assert.doesNotMatch(listHtml, /\badmin\b/);
+
+    // 2. Archive detail modal: clean 3-layer done step, no hollow summary, no repeated step label, UUID inside drawer, risk above files!
+    const detailOrder = {
+      kind: "finance_reconciliation", order_id: "ord-detail-1", title: "财务对账与月结归档",
+      subject: "华东智造 2026-11 月结", intent: "2026-11 月结", owner: "admin",
+      status: "goal_met", revision: 12, template_version: 1, goal_met: true, next: "",
+      result_summary: "2026-11 账期已关账归档",
+      external_attempted: true,
+      steps: [
+        {
+          id: "post_close", label: "关账过账", description: "写入关账回执", state: "done", kind: "action",
+          confirmed_by: "admin", confirmation_mode: "manual", write_count: 1,
+          summary: "", receipt_summary: "已采纳「关账过账」回执",
+          sent_at: "2026-12-31T02:13:02Z", executed_at: "2026-12-31T02:13:03Z",
+          recorded_at: "2026-12-31T02:13:03Z", recorded_revision: 12,
+          verification: {
+            source: "external_api", has_api_receipt: true,
+            request_id: "44862b2b-18c3-4c8b-bf38-d275a5ebac3c",
+            external_ref: "CLOSE-202611-3142BF",
+          },
+          files: [{ filename: "close_receipt.json", sha256: "c1" }],
+          receipts: [{
+            receipt_id: "rcpt_9afe5872", request_id: "44862b2b-18c3-4c8b-bf38-d275a5ebac3c",
+            kind: "action", handler: "starters.finance.post_month_close", capability_title: "关账过账",
+            business_ref: "CLOSE-202611-3142BF", adopted: true, http_status: 200,
+            raw_body: { close_id: "CLOSE-202611-3142BF" }, files: [],
+          }],
+          evidence: {},
+        },
+        {
+          id: "risk_step", label: "人工补录", description: "核实", state: "done", kind: "action",
+          provenance: "manual_verified", receipt_modified: true, modification_note: "人工修正",
+          verification: { source: "manual_verification", has_api_receipt: false, verified_by: "admin", note: "后台已核实" },
+          files: [{ filename: "manual_proof.pdf", sha256: "m1" }],
+          receipts: [], evidence: {},
+        },
+      ],
+      closed_steps: [], not_reached_steps: [],
+    };
+    const detailHtml = await renderLedger((s) => { s.detail.value = detailOrder; });
+    assert.match(detailHtml, /回执号 CLOSE-202611-3142BF/);
+    assert.match(detailHtml, /close_receipt\.json/);
+    assert.match(detailHtml, /管理员确认写入/);
+    assert.match(detailHtml, /审计与系统回执/);
+    assert.doesNotMatch(detailHtml, /已采纳「关账过账」回执/);
+    assert.doesNotMatch(detailHtml, /关账过账 · /);
+    assert.doesNotMatch(detailHtml, /44862b2b-18c3-4c8b-bf38-d275a5ebac3c/);
+    assert.doesNotMatch(detailHtml, /提交时摘要/);
+    assert.doesNotMatch(detailHtml, /\badmin\b/);
+    assert.ok(detailHtml.indexOf("回执被修改过") < detailHtml.indexOf("manual_proof.pdf"));
+    assert.ok(detailHtml.indexOf("人工核实结论") < detailHtml.indexOf("manual_proof.pdf"));
+
+    // Expanding audit drawer on post_close reveals UUID, revision, embedded receipt without double nesting.
+    const drawerHtml = await renderLedger((s) => {
+      s.detail.value = detailOrder;
+      s.detailAuditOpen.value.post_close = true;
+    });
+    assert.match(drawerHtml, /44862b2b-18c3-4c8b-bf38-d275a5ebac3c/);
+    assert.match(drawerHtml, /#12/);
+    assert.match(drawerHtml, /receipts-embedded/);
+    assert.doesNotMatch(drawerHtml, /查看系统原始回执/);
+  } finally {
+    locale.value = saved;
+  }
+});
+
+test("2026-12-31v2 OpeningCard: single visibility note, hides single-route dropdowns & checkpoint disclaimer", async () => {
+  const { default: OpeningCard } = await vite.ssrLoadModule("/src/components/work/OpeningCard.vue");
+  const { locale } = await vite.ssrLoadModule("/src/i18n/index.ts");
+  const saved = locale.value;
+  const renderOpening = (props, mutate = () => {}) => renderToString(createSSRApp({
+    ...OpeningCard,
+    setup(p, ctx) {
+      const state = OpeningCard.setup(p, ctx);
+      mutate(state);
+      return state;
+    },
+  }, props));
+  try {
+    locale.value = "zh";
+    const singleRouteCard = {
+      id: "card-1", type: "opening", kind: "demo", intent: "单路线测试", scope: {},
+      route_type: "default", route_labels: { default: "标准路线" }, routes: { default: ["s1", "s2"] },
+      goal: "default", steps: ["s1", "s2"], labels: { s1: "收集材料", s2: "写入系统" },
+      confirm_steps: ["s1"], action_steps: ["s2"], expected_files: {}, visibility: "enterprise_archive",
+    };
+    const html = await renderOpening(
+      { sid: "s1", card: singleRouteCard, modelConfigured: true },
+      (s) => { s.optionsLoading.value = false; },
+    );
+    // Visibility disclosure appears ONCE (no .opening-disclosure duplicate), detail hidden behind toggle.
+    assert.doesNotMatch(html, /opening-disclosure/);
+    assert.match(html, /企业归档 · 有模板使用权的成员可查看原件和来源对话全文/);
+    assert.match(html, /查看归档说明/);
+    assert.doesNotMatch(html, /删除会话会保留正文快照/);
+    // Single route with no intermediate choices hides route/goal selects and checkpoint disclaimer.
+    assert.doesNotMatch(html, /办理路线/);
+    assert.doesNotMatch(html, /办理终点/);
+    assert.doesNotMatch(html, /实际确认次数取决于执行模式/);
+    // With model configured, uses compact checkbox instead of double radio .assist-toggle.
+    assert.match(html, /发起后手动办理/);
+    assert.doesNotMatch(html, /assist-toggle/);
+
+    // Toggling scopeDetailOpen reveals the full disclosure cleanly.
+    const expandedScopeHtml = await renderOpening(
+      { sid: "s1", card: singleRouteCard, modelConfigured: true },
+      (s) => { s.optionsLoading.value = false; s.scopeDetailOpen.value = true; },
+    );
+    assert.match(expandedScopeHtml, /删除会话会保留正文快照/);
+
+    // Multi-route template with choices still renders both dropdowns.
+    const multiRouteCard = {
+      ...singleRouteCard,
+      route_labels: { default: "完整路线", quick: "快捷路线" },
+      routes: { default: ["s1", "s2"], quick: ["s1"] },
+      choices: [{ value: "s1", label: "仅到收集材料" }],
+    };
+    const multiHtml = await renderOpening(
+      { sid: "s1", card: multiRouteCard, modelConfigured: true },
+      (s) => { s.optionsLoading.value = false; },
+    );
+    assert.match(multiHtml, /办理路线/);
+    assert.match(multiHtml, /办理终点/);
+  } finally {
+    locale.value = saved;
+  }
+});
+
+test("2026-12-31v2 CloudComputer, Jobs, SessionPane, Connectors, TemplateList, EnterprisePool & AppShell", async () => {
+  const { default: CloudComputer } = await vite.ssrLoadModule("/src/components/CloudComputer.vue");
+  const { default: Jobs } = await vite.ssrLoadModule("/src/components/Jobs.vue");
+  const { locale } = await vite.ssrLoadModule("/src/i18n/index.ts");
+  const { readFileSync } = await import("node:fs");
+  const path = await import("node:path");
+  const root = path.resolve(import.meta.dirname, "..");
+  const saved = locale.value;
+  try {
+    locale.value = "zh";
+
+    // CloudComputer: hides developer paths & preinstalled packages by default, reveals them when drawer opens.
+    const seedCloud = (s) => {
+      s.data.value = {
+        mode: "local", enabled: true, env: [],
+        local: {
+          state: "ready", platform: "darwin-arm64", python_version: "3.11.18",
+          python_executable: "/opt/venv/bin/python", data_dir: "/tmp/pulla-data",
+          disk: { total: { bytes: 1048576 }, shared: { files: 2, bytes: 1024 }, sessions_total: { count: 1, bytes: 2048 } },
+        },
+      };
+      s.py.value = {
+        running: true, python_version: "3.11.18", total_count: 2, user_count: 0,
+        packages: [
+          { name: "openpyxl", version: "3.1.5", user: false },
+          { name: "pydantic", version: "2.10.0", user: false },
+        ],
+      };
+    };
+    const cloudDefaultHtml = await renderToString(createSSRApp({
+      ...CloudComputer,
+      setup(p, ctx) { const s = CloudComputer.setup(p, ctx); seedCloud(s); return s; },
+    }));
+    assert.match(cloudDefaultHtml, /我安装的扩展包/);
+    assert.match(cloudDefaultHtml, /暂未额外安装扩展包/);
+    assert.match(cloudDefaultHtml, /查看技术与预装环境详情/);
+    assert.doesNotMatch(cloudDefaultHtml, /\/opt\/venv\/bin\/python/);
+    assert.doesNotMatch(cloudDefaultHtml, /openpyxl/);
+
+    const cloudOpenHtml = await renderToString(createSSRApp({
+      ...CloudComputer,
+      setup(p, ctx) { const s = CloudComputer.setup(p, ctx); seedCloud(s); s.techDetailsOpen.value = true; return s; },
+    }));
+    assert.match(cloudOpenHtml, /\/opt\/venv\/bin\/python/);
+    assert.match(cloudOpenHtml, /\/tmp\/pulla-data/);
+    assert.match(cloudOpenHtml, /openpyxl/);
+
+    // Jobs: hides "下次运行：无后续排期" on completed once job, hides "上次运行：—" on never-run job.
+    const jobsHtml = await renderToString(createSSRApp({
+      ...Jobs,
+      setup(p, ctx) {
+        const s = Jobs.setup(p, ctx);
+        s.jobs.value = [
+          {
+            id: "j-once-done", title: "一次性已完成", schedule: "at 2026-12-30 09:00", prompt: "ok",
+            session_id: null, session_mode: "new", enabled: false, running: false,
+            last_run_at: "2026-12-30T01:00:00Z", next_run_at: null, created_at: "2026-12-29T00:00:00Z",
+          },
+          {
+            id: "j-repeat-fresh", title: "每日待跑", schedule: "0 9 * * *", prompt: "hi",
+            session_id: null, session_mode: "new", enabled: true, running: false,
+            last_run_at: null, next_run_at: "2027-01-01T01:00:00Z", created_at: "2026-12-30T00:00:00Z",
+          },
+        ];
+        return s;
+      },
+    }));
+    assert.doesNotMatch(jobsHtml, /无后续排期/);
+    assert.doesNotMatch(jobsHtml, /上次运行：—/);
+
+    // Source invariants for SessionPane, EnterpriseConnectors, TemplateList, EnterprisePool, AppShell.
+    const sessionPane = readFileSync(path.join(root, "src/components/SessionPane.vue"), "utf8");
+    assert.match(sessionPane, /if \(!badge \|\| badge\.cls === "safe"\) return null;/);
+    assert.match(sessionPane, /const interruptExternalBadge = computed\([\s\S]*externalStateBadge\(/);
+    assert.doesNotMatch(sessionPane, /chat\.permissionScopeHint/);
+    assert.match(sessionPane, /v-if="card\.explicit_confirm"[\s\S]*chat\.explicitConfirmScopeHint/);
+
+    const connectors = readFileSync(path.join(root, "src/components/connectors/EnterpriseConnectors.vue"), "utf8");
+    assert.match(connectors, /v-if="system\.skip_tls_verify"[^>]*class="policy-pill warn"/);
+    assert.doesNotMatch(connectors, /connector\.author\.tlsVerified/);
+
+    const templateList = readFileSync(path.join(root, "src/components/templates/TemplateList.vue"), "utf8");
+    assert.doesNotMatch(templateList, /class="template-structure"/);
+    assert.match(templateList, /<MiniLampStrip :lamps="item\.lamps" :title="structureSummary\(item\)"/);
+
+    const pool = readFileSync(path.join(root, "src/components/EnterprisePool.vue"), "utf8");
+    assert.doesNotMatch(pool, /<div class="entity-meta">\s*<code>\{\{ item\.name \}\}<\/code>/);
+
+    const appShell = readFileSync(path.join(root, "src/components/AppShell.vue"), "utf8");
+    assert.doesNotMatch(appShell, /<span>\{\{ t\("notice\.keepOriginals"\) \}\}<\/span>/);
+    assert.match(appShell, /:title="t\('notice\.keepOriginals'\)"/);
+  } finally {
+    locale.value = saved;
   }
 });

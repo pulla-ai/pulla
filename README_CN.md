@@ -20,7 +20,7 @@
 
 [English](README.md) · **简体中文**
 
-[为什么是 Pulla](#为什么是-pulla) · [真实案例](#真实生产闭环企业内部-srm-的-10-步-resultflow) · [快速开始](#快速开始) · [核心机制](#四大核心机制) · [接入个人 Agent](#用你手头最顺手的-agentmcp) · [文档](#文档导航)
+[为什么是 Pulla](#为什么是-pulla) · [端到端示例](#端到端示例供应商准入与上线的-10-步-resultflow) · [快速开始](#快速开始) · [核心机制](#四大核心机制) · [接入个人 Agent](#用你手头最顺手的-agentmcp) · [文档](#文档导航)
 
 </div>
 
@@ -51,39 +51,90 @@
 
 ---
 
-## 真实生产闭环：企业内部 SRM 的 10 步 Resultflow
+## 端到端示例：供应商准入与上线的 10 步 Resultflow
 
-接入企业内部真实 SRM 系统的一次端到端运行——**Harness 全程自主解题（查重、匹配模板、核对回读），同时沿着 10 步成果流稳稳落地并真实落库**（已移除环境边栏并对后台敏感信息做脱敏）：
+接入采购主数据 / SRM 系统的一次 10 步端到端运行——**Harness 全程自主解题（查重、建档、分级匹配、回读核验），沿着成果流逐盏亮绿灯并沉淀真实原件与系统回执**：
 
-> 7 项 SRM MCP 能力发布前测通 → Harness 自主推进 10 / 10 步（每步以真实原件收口、仅用 24% 上下文）→ 7 份原件自动归档 → 外部 SRM 后台实证落库
+> 发布检查全绿 → Harness 自主推进 10 / 10 步（每步真实原件收口，外部写入经本人确认）→ 11 份原件自动归档并如实暴露缺口 → 采购主数据后台实证落库
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/cases/srm/01_preflight_all_green.png" alt="发布预检全绿" /><br/>
-      <sub><b>① 发布预检全绿</b> · 7 项真实 SRM MCP 能力全测通，测试/生产双凭证槽就绪</sub>
+      <img src="docs/assets/cases/srm/01_preflight_all_green.png" alt="发布检查全绿" /><br/>
+      <sub><b>① 发布检查全绿</b> · 结构、能力绑定与试跑校验全部通过，发布生成不可变版本</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/cases/srm/02_order_running_4of10.png" alt="10步成果流推进至第4步" /><br/>
-      <sub><b>② 长任务成果流自主推进（4/10）</b> · 前 4 步亮绿灯，第 5 步待确认写回（上下文 6.7%）</sub>
+      <sub><b>② 长任务成果流自主推进（4/10）</b> · 前 4 步亮绿灯，对话以轻量事件条与业务动作推进</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <img src="docs/assets/cases/srm/03_order_archived_10of10.png" alt="10/10全绿归档" /><br/>
-      <sub><b>③ 10/10 全部落盘归档</b> · 7 份真实原件收口、主数据全部写入核对一致</sub>
+      <sub><b>③ 10/10 全部落盘归档</b> · 11 份原件自动留档、主数据回读核验一致，待核事项如实披露</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/cases/srm/04_srm_backend_verified.png" alt="外部SRM后台实证落库" /><br/>
-      <sub><b>④ 外部 SRM 后台回验</b> · 真实数据已落库（已移除地址栏并对背景敏感信息脱敏）</sub>
+      <img src="docs/assets/cases/srm/04_srm_backend_verified.png" alt="采购主数据后台实证落库" /><br/>
+      <sub><b>④ 采购主数据后台实证落库</b> · 本地模拟演示后台已写入新供应商 <code>SUP1001</code> 并更新为已上线</sub>
     </td>
   </tr>
 </table>
 
 <details>
-<summary><b>查看模板演进 v2 截图</b>（人工删节点后，设计台 Agent 自动体检并清理 6 处残留引用）</summary>
+<summary><b>展开查看更多界面一览</b>（外部写入确认卡、回执核对、台账归档、宽表搜索、连接器与我的文件）</summary>
 
-![模板迭代 v2 自动清理残留引用](docs/assets/cases/srm/05_template_v2_cleanup.png)
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/action-confirm-preview.png" alt="外部写入确认卡" /><br/>
+      <sub><b>外部写入预览与本人确认</b> · 中文业务参数与变更摘要摆到眼前，确认后引擎代理执行</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/receipt-review.png" alt="外部回执待核对" /><br/>
+      <sub><b>回执待核对与防重写入</b> · 轻量系统事件条 + 业务回执号核对，收起高风险重发入口</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/archived-originals.png" alt="办结归档与留档原件" /><br/>
+      <sub><b>办结归档与留档原件</b> · 原件置顶展示，所有底层审计证据与原始回执收进抽屉按需展开</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/ledger-archive-detail.png" alt="企业台账归档详情" /><br/>
+      <sub><b>企业台账结论与依据</b> · 跨岗位同事按模板权限核对结论、原件与系统审计回执</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/history-revisions.png" alt="办理历史与只读快照" /><br/>
+      <sub><b>办理历史与只读快照</b> · 自动折叠内部状态步进，任意修订号均可切回只读快照复核</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/spreadsheet-search.png" alt="Excel 宽表原表行号与全表搜索" /><br/>
+      <sub><b>宽表原表行号与全表搜索</b> · 搜索翻页始终保留第 1 行表头、标注原表行号并高亮命中词</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/work-order.png" alt="成果流中心" /><br/>
+      <sub><b>成果流中心</b> · 按标签与板块检索企业模板，清晰标注系统读写、人工确认与交付原件节点</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/cases/srm/05_template_v2_cleanup.png" alt="成果流模板管理" /><br/>
+      <sub><b>成果流模板管理</b> · 统一管理版本状态、可见范围、起草下一版与可视化设计台</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/connector-review.png" alt="企业连接器复核" /><br/>
+      <sub><b>企业连接器</b> · 与日常对话物理隔离，默认呈现业务读写属性与测通状态，协议细节按需展开</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/file-manager.png" alt="我的文件与原件预览" /><br/>
+      <sub><b>我的文件与原件预览</b> · 按会话查看真实落盘的交付原件，支持 Markdown / 表格在线预览</sub>
+    </td>
+  </tr>
+</table>
 
 </details>
 

@@ -392,7 +392,7 @@ export const adminEn = {
   "skill.fieldBody": "SKILL.md Content",
   "skill.fieldBodyPlaceholder": "Describe trigger conditions, steps, and output expectations…",
   "skill.mandatoryCheckbox": "Set as mandatory baseline skill (pushed to all members; cannot be disabled or overwritten)",
-  "skill.publishImmutableBtn": "Publish Version",
+  "skill.publishImmutableBtn": "Publish New Version",
   "skill.installFailed": "Failed to install",
   "skill.forkFailed": "Fork failed",
   "skill.importFailed": "Import failed",

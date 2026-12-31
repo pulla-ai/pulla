@@ -41,7 +41,10 @@ export type NavIconName =
   | "refresh"
   | "layers"
   | "circle-dot"
-  | "chevron-right";
+  | "chevron-right"
+  | "shield"
+  | "copy"
+  | "alert";
 
 withDefaults(
   defineProps<{
@@ -220,6 +223,19 @@ withDefaults(
     </template>
     <template v-else-if="name === 'chevron-right'">
       <path d="m7.6 5.2 4.8 4.8-4.8 4.8" />
+    </template>
+    <template v-else-if="name === 'shield'">
+      <path d="M10 17.5s6-2.8 6-7.4V5.2L10 2.8 4 5.2v4.9c0 4.6 6 7.4 6 7.4Z" />
+      <path d="m7.6 10.1 1.6 1.6 3.3-3.4" />
+    </template>
+    <template v-else-if="name === 'copy'">
+      <rect x="7.4" y="7.4" width="9.4" height="9.4" rx="1.6" />
+      <path d="M4.8 12.6H4.2a1.4 1.4 0 0 1-1.4-1.4V4.2a1.4 1.4 0 0 1 1.4-1.4h7a1.4 1.4 0 0 1 1.4 1.4v.6" />
+    </template>
+    <template v-else-if="name === 'alert'">
+      <path d="M8.8 3.9 2.7 14.5a1.4 1.4 0 0 0 1.2 2.1h12.2a1.4 1.4 0 0 0 1.2-2.1L11.2 3.9a1.4 1.4 0 0 0-2.4 0Z" />
+      <path d="M10 8v3.2" />
+      <circle cx="10" cy="13.7" r="0.8" fill="currentColor" stroke="none" />
     </template>
   </svg>
 </template>

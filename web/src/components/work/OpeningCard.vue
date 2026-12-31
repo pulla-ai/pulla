@@ -57,6 +57,9 @@ const ready = computed(() => Boolean(chosen.value && preview.value && !missing.v
 const changes = computed(() => preview.value?.capability_sources?.filter(c =>
   c.kind === "action" && preview.value?.steps?.includes(c.step)) || []);
 const goalOptions = computed(() => buildGoalOptions(preview.value));
+const hasMultipleRoutes = computed(() => Object.keys(preview.value?.route_labels || {}).length > 1);
+const hasGoalChoices = computed(() => goalOptions.value.length > 0);
+const scopeDetailOpen = ref(false);
 const parent = computed(() => props.card?.continues);
 function input(): OpeningInput {
   return {kind: kind.value, intent: intent.value, scope: { ...scope.value },
@@ -286,14 +289,14 @@ async function act(action: "open" | "cancel") {
         {{ t(issue.code === 'prod_address' ? 'studio.board.missingAddress' : 'studio.board.missingCredentials',
           { name: issue.system, count: issue.count }) }}
       </p>
-      <div class="form-grid-2">
-        <label class="field">
+      <div v-if="hasMultipleRoutes || hasGoalChoices" class="form-grid-2">
+        <label v-if="hasMultipleRoutes" class="field">
           {{ t("work.opening.routeLabel") }}
           <select :value="preview.route_type" :class="{ 'opening-filled': highlights.includes('route') }" @change="scope.route = ($event.target as HTMLSelectElement).value; edit('route')">
             <option v-for="(label, id) in preview.route_labels" :key="id" :value="id">{{ routeLabel(String(label), preview.routes?.[id]?.length) }}</option>
           </select>
         </label>
-        <label class="field">
+        <label v-if="hasGoalChoices" class="field">
           {{ t("work.opening.goalLabel") }}
           <select :value="preview.goal" :class="{ 'opening-filled': highlights.includes('goal') }" @change="scope.goal = ($event.target as HTMLSelectElement).value; edit('goal')">
             <option :value="preview.route_type">{{ t("work.opening.fullRoute") }}</option>
@@ -309,10 +312,6 @@ async function act(action: "open" | "cancel") {
       </div>
 
       <p v-if="!preview.steps?.length" class="muted">{{ t("studio.board.openingPreviewNoSteps") }}</p>
-      <small v-if="preview.confirm_steps?.length || preview.action_steps?.length" class="muted">
-        {{ t("work.stage.checkpoints", { confirm: preview.confirm_steps?.filter(id => !preview?.action_steps?.includes(id)).length || 0,
-          writes: preview.action_steps?.length || 0 }) }}
-      </small>
       <div v-if="changes.length" class="opening-impact">
         <strong>{{ t("work.stage.impact") }}</strong>
         <div v-for="c in changes" :key="c.step + c.handler">{{ [c.step_label, c.system, c.title].filter(Boolean).join(" · ") }}</div>
@@ -328,27 +327,37 @@ async function act(action: "open" | "cancel") {
           <span>{{ describeFiles(preview.expected_files?.[stepId] || [], t("work.filesOr"), t("work.listSep"), t("work.anyFileLabel")) }}</span>
         </li>
       </ul>
-      <p class="muted opening-disclosure">
-        {{ t(preview.visibility === 'private' ? "work.opening.privateDialogue" : "work.opening.sharedDialogue") }}
-      </p>
     </section>
 
     <p v-if="error" class="error" role="alert">{{ error }}</p>
 
     </div>
     <div v-if="!draftPreview" class="opening-foot">
-      <p v-if="preview && !optionsLoading" class="opening-scope">
-        {{ t(preview.visibility === 'private' ? 'work.opening.privateScope' : 'work.opening.sharedScope') }}
-      </p>
-      <div class="assist-toggle">
-        <label><input type="radio" name="after-open" v-model="useAssistant" :value="true" :disabled="!hasModel" />{{ t("work.autoContinue") }}</label>
-        <label><input type="radio" name="after-open" v-model="useAssistant" :value="false" />{{ t("work.manualContinue") }}</label>
+      <div v-if="preview && !optionsLoading" class="opening-scope">
+        <div class="opening-scope-row">
+          <span>{{ t(preview.visibility === 'private' ? 'work.opening.privateScope' : 'work.opening.sharedScope') }}</span>
+          <button
+            type="button"
+            class="link-btn opening-scope-more"
+            :aria-expanded="scopeDetailOpen"
+            @click="scopeDetailOpen = !scopeDetailOpen"
+          >
+            {{ scopeDetailOpen ? t("work.opening.hideArchiveNote") : t("work.opening.viewArchiveNote") }}
+          </button>
+        </div>
+        <p v-if="scopeDetailOpen" class="opening-scope-detail">
+          {{ t(preview.visibility === 'private' ? 'work.opening.privateDialogue' : 'work.opening.sharedDialogue') }}
+        </p>
       </div>
       <small v-if="!hasModel" class="opening-missing">
         {{ t("work.opening.noModelManualHint") }}
         <RouterLink to="/me/settings?tab=model">{{ t("work.opening.configureModelLink") }}</RouterLink>
       </small>
       <small v-if="missing.length" class="opening-missing">{{ t("work.opening.stillMissing", { labels: missing.map(f => f.label).join(t("work.listSep")) }) }}</small>
+      <label v-if="hasModel" class="opening-manual-opt">
+        <input type="checkbox" :checked="!useAssistant" @change="useAssistant = !($event.target as HTMLInputElement).checked" />
+        <span>{{ t("work.opening.manualAfterOpen") }}</span>
+      </label>
       <button v-if="queued" class="btn ghost" type="button" @click="cancelQueued">{{ t("work.opening.cancelQueue") }}</button>
       <button v-else class="btn ghost" type="button" :disabled="busy || running" @click="act('cancel')">
         {{ batch ? t("work.dismissOne") : launch ? t("work.opening.cancelEphemeral") : card?.type === "opening" ? t("work.opening.cancelInChat") : t("work.cancel") }}
@@ -362,10 +371,12 @@ async function act(action: "open" | "cancel") {
 
 <style scoped>
 .opening-impact { border-left:3px solid var(--seal); padding:6px 12px; font-size:13px; line-height:1.65; overflow-wrap:anywhere; }
-.assist-toggle { display:flex; flex-wrap:wrap; gap:4px 14px; flex:1 0 100%; font-size:12px; }
-.assist-toggle label { display:flex; gap:5px; align-items:center; cursor:pointer; padding-block:3px; }
-.assist-toggle input { margin:0; accent-color:var(--ink); }
-.opening-scope { flex: 1 0 100%; font-size: 12px; line-height: 1.5; color: var(--muted); margin: 0; }
+.opening-scope { flex: 1 0 100%; font-size: 12px; line-height: 1.5; color: var(--muted); margin: 0 0 2px; }
+.opening-scope-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.opening-scope-more { font-size: 12px; flex-shrink: 0; }
+.opening-scope-detail { margin: 6px 0 0; padding: 7px 10px; border-radius: 7px; background: var(--surface-soft, #faf7f2); border: 1px solid var(--line); font-size: 12px; line-height: 1.6; color: var(--muted); }
+.opening-manual-opt { display: inline-flex; align-items: center; gap: 5px; margin-right: auto; font-size: 12px; color: var(--muted); cursor: pointer; }
+.opening-manual-opt input { margin: 0; accent-color: var(--ink); }
 .opening-foot { flex-wrap:wrap; }
 
 .opening-deliverables { list-style: none; padding: 0; margin: 12px 0 0; }

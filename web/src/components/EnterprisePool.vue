@@ -341,10 +341,8 @@ onMounted(() => { void loadActiveTab(true); });
         >
           <header class="pool-row-head">
             <div class="pool-row-ident">
-              <h2 class="pool-row-title"><button class="resource-title" type="button" @click="viewSkill(item.name)">{{ item.title || item.name }}</button></h2>
+              <h2 class="pool-row-title"><button class="resource-title" type="button" :title="item.name" @click="viewSkill(item.name)">{{ item.title || item.name }}</button></h2>
               <div class="entity-meta">
-                <code>{{ item.name }}</code>
-                <span class="dot-sep">·</span>
                 <span>{{ item.current_version ? `v${item.current_version}` : t("skill.unpublished") }}</span>
                 <template v-if="item.usage_count">
                   <span class="dot-sep">·</span>

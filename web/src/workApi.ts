@@ -412,6 +412,7 @@ export interface LedgerRow {
   external_receipt_count?: number;
   external_attempt_count?: number;
   external_adopted_count?: number;
+  external_unadopted_count?: number;
   confirmed_by?: string | null;
   confirmation_mode?: "manual" | "full_auto" | "step_authorized" | null;
   confirmation_event?: string | null;

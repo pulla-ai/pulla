@@ -2,6 +2,15 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.4.4] - 2026-12-31
+
+### Highlights
+
+- **Session Schema Migration Order Fix & v0.4.3 Repair**: Restored append-only migration ordering in `SessionStore.schema_upgrades` (`src/pulla/sessions/store.py`, `v2`–`v9`), added idempotent `repair_session_schema_v043` (`v10`) for databases upgraded through `0.4.3`, and documented the append-only invariant in `src/pulla/persist.py`. Added regression tests in `tests/test_session_migrations.py`.
+- **Async Dispatch Persistence Hardening**: Added the missing `UNIQUE(work_kind,work_id,request)` constraint on `pulla_async_dispatch` in Postgres (`src/pulla/pg.py`) and replaced `db.executescript(ASYNC_DISPATCH_SCHEMA)` with per-statement `db.execute(stmt)` (`src/pulla/work/store.py`).
+- **Workbench, Lamp Track & Ledger UI Polish**: Refreshed `LampTrack.vue`, `LedgerPage.vue`, `CloudComputer.vue`, `OpeningCard.vue`, `SessionPane.vue`, `Jobs.vue`, `NavIcon.vue`, `ReceiptPanel.vue`, `StepVerificationCard.vue`, `AppShell.vue`, `EnterprisePool.vue`, `EnterpriseConnectors.vue`, and `TemplateList.vue`; added `web/src/utils/workStepDisplay.ts`, updated `admin`/`chat`/`settings`/`work` locales, and expanded `web/tests/work-components.test.mjs`.
+- **Docs & Showcase Assets**: Updated `README.md` / `README_CN.md`, optimized existing screenshots and GIFs under `docs/assets/`, and added six showcase screenshots under `docs/assets/showcase/`.
+
 ## [0.4.3] - 2026-12-31
 
 ### Highlights

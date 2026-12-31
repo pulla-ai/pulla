@@ -11,6 +11,7 @@ const props = defineProps<{
   root?: string;
   revision?: number;
   editable?: boolean;
+  embedded?: boolean;
   rehearsal?: boolean;
   busy?: boolean;
   attachments?: File[];
@@ -91,8 +92,12 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
       <strong>{{ t("work.receipts.reused") }}</strong> · {{ step.stale_receipt_ids?.join("、") }}
       <div v-if="step.stale_receipt_note">{{ step.stale_receipt_note }}</div>
     </div>
-    <details :open="editable">
-      <summary>{{ t(editable ? "work.receipts.title" : "work.receipts.originals") }} · {{ step.receipts.length }}
+    <component
+      :is="embedded ? 'div' : 'details'"
+      :open="embedded ? undefined : editable"
+      :class="{ 'receipts-embedded': embedded }"
+    >
+      <summary v-if="!embedded">{{ t(editable ? "work.receipts.title" : "work.receipts.originals") }} · {{ step.receipts.length }}
         <span v-for="status in adoptedStatuses" :key="status" class="http-warning"> · HTTP {{ status }}</span>
       </summary>
       <div
@@ -195,7 +200,7 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
             ? (chosen.length || step.step_open ? "work.receipts.supplement" : "work.track.submitDelivery")
             : "work.receipts.adopt") }}</button>
       </template>
-    </details>
+    </component>
   </section>
 </template>
 
@@ -203,6 +208,8 @@ const modified = computed(() => props.step.provenance === "modified_receipt" || 
 .http-warning { color: var(--danger, #b42318); font-weight: 700; flex-shrink: 0; }
 .receipts { width: 100%; min-width: 0; text-align: left; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .receipts > details { background: var(--surface-soft, #faf7f2); border: 1px solid #ece5d8; border-radius: 8px; padding: 8px 12px; }
+.receipts-embedded { display: grid; gap: 6px; }
+.receipts-embedded > .entry:first-child { margin-top: 0; border-block-start: none; }
 summary { cursor: pointer; font-weight: 600; }
 .entry { border-block-start: 1px solid var(--line, #dfd8ca); margin-top: 8px; padding-block: 8px 3px; }
 .entry-adopted { background: rgba(32, 116, 72, 0.04); border-radius: 6px; padding: 8px 8px 4px; border-block-start: 1px solid rgba(32, 116, 72, 0.2); }

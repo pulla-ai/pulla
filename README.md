@@ -20,7 +20,7 @@
 
 **English** · [简体中文](README_CN.md)
 
-[Why Pulla](#why-pulla) · [Real-World Run](#real-world-run-10-step-resultflow-on-internal-srm) · [Quick Start](#quick-start) · [Core Mechanisms](#four-core-mechanisms) · [Personal Agent (MCP)](#bring-your-own-agent-via-mcp) · [Docs](#documentation)
+[Why Pulla](#why-pulla) · [End-to-End Run](#end-to-end-run-10-step-supplier-onboarding-resultflow) · [Quick Start](#quick-start) · [Core Mechanisms](#four-core-mechanisms) · [Personal Agent (MCP)](#bring-your-own-agent-via-mcp) · [Docs](#documentation)
 
 </div>
 
@@ -51,39 +51,90 @@ X is enterprise **responsibility** (control, compounding assets, flywheel); Y is
 
 ---
 
-## Real-World Run: 10-Step Resultflow on Internal SRM
+## End-to-End Run: 10-Step Supplier Onboarding Resultflow
 
-An end-to-end run against a live internal enterprise SRM system — **the harness solves freely (dedup checks, template matching, read-back verification) while landing every milestone along a 10-step Resultflow** (chrome removed and backend background data blurred):
+An end-to-end 10-step supplier onboarding run against a procurement master-data / SRM backend — **the harness solves freely (dedup checks, master creation, tier matching, read-back verification) while lighting green lamps and sealing real originals & receipts along the Resultflow**:
 
-> 7 live SRM MCP capabilities verified pre-flight → harness completes 10 / 10 steps autonomously (each closed with a real file, 24% context) → 7 originals archived → persisted in live SRM backend
+> Pre-flight checks green → harness advances 10 / 10 steps autonomously (real originals per step, human-confirmed external writes) → 11 originals archived with honest gap disclosure → persisted & verified in the procurement backend
 
 <table>
   <tr>
     <td width="50%" align="center">
       <img src="docs/assets/cases/srm/01_preflight_all_green.png" alt="Pre-flight checks passed" /><br/>
-      <sub><b>1. Pre-flight green</b> · 7 live SRM MCP capabilities verified; test &amp; prod credential slots ready</sub>
+      <sub><b>1. Pre-flight green</b> · Structure, capability bindings, and trial checks passed before publishing an immutable version</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/cases/srm/02_order_running_4of10.png" alt="Resultflow running step 4 of 10" /><br/>
-      <sub><b>2. Long run in progress (4/10)</b> · First 4 steps lit green; step 5 paused for write confirmation (6.7% context)</sub>
+      <sub><b>2. Long run in progress (4/10)</b> · First 4 steps lit green with lightweight system event bars and plain-language tool steps</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <img src="docs/assets/cases/srm/03_order_archived_10of10.png" alt="10/10 archived" /><br/>
-      <sub><b>3. 10/10 archived</b> · 7 originals sealed on disk; all master records written &amp; verified</sub>
+      <sub><b>3. 10/10 archived</b> · 11 originals sealed on disk, master records read back &amp; verified, open items stated honestly</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/cases/srm/04_srm_backend_verified.png" alt="Live SRM backend verification" /><br/>
-      <sub><b>4. Verified in live SRM</b> · Record persisted in backend (URL removed &amp; surrounding table blurred)</sub>
+      <img src="docs/assets/cases/srm/04_srm_backend_verified.png" alt="Procurement backend verification" /><br/>
+      <sub><b>4. Backend verification</b> · Local simulated procurement portal reflecting newly onboarded supplier <code>SUP1001</code></sub>
     </td>
   </tr>
 </table>
 
 <details>
-<summary><b>View v2 template cleanup screenshot</b> (removing a step triggers automatic cleanup of 6 stale references)</summary>
+<summary><b>More product screenshots</b> (external-write preview, receipt review, archive ledger, spreadsheet search, connectors &amp; files)</summary>
 
-![v2 template cleanup](docs/assets/cases/srm/05_template_v2_cleanup.png)
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/action-confirm-preview.png" alt="External write confirmation preview" /><br/>
+      <sub><b>External write preview &amp; confirmation</b> · Human-readable business parameters reviewed before engine-proxied execution</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/receipt-review.png" alt="External receipt review" /><br/>
+      <sub><b>Receipt review &amp; anti-duplicate guard</b> · System event bar + business receipt ref, tucking risky retry triggers away</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/archived-originals.png" alt="Archived originals and audit drawer" /><br/>
+      <sub><b>Archived originals &amp; audit drawer</b> · Deliverables take center stage while full audit receipts live one click away</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/ledger-archive-detail.png" alt="Enterprise ledger archive detail" /><br/>
+      <sub><b>Enterprise archive ledger</b> · Colleagues inspect conclusions, originals, and system receipts by template access</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/history-revisions.png" alt="Revision history and read-only snapshots" /><br/>
+      <sub><b>Revision history &amp; snapshots</b> · Internal state ticks folded automatically; any business milestone opens as a read-only snapshot</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase/spreadsheet-search.png" alt="Wide spreadsheet preview with row numbers and search highlight" /><br/>
+      <sub><b>Wide spreadsheet preview &amp; search</b> · Preserves header row and original row numbers with highlighted search hits</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/work-order.png" alt="Resultflow Center" /><br/>
+      <sub><b>Resultflow Center</b> · Browse templates by tag &amp; domain with step-type legends for system read/write, confirmation, and deliverables</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/cases/srm/05_template_v2_cleanup.png" alt="Resultflow Templates management" /><br/>
+      <sub><b>Resultflow Templates</b> · Manage published versions, access scopes, next-version drafts, and the visual design board</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/connector-review.png" alt="Enterprise Connectors" /><br/>
+      <sub><b>Enterprise Connectors</b> · Isolated from daily chat; shows verified read/write status cleanly with protocol details collapsed</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/file-manager.png" alt="My Files and inline preview" /><br/>
+      <sub><b>My Files &amp; inline preview</b> · Real deliverables on disk organized by session with live Markdown and spreadsheet previews</sub>
+    </td>
+  </tr>
+</table>
 
 </details>
 

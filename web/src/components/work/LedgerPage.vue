@@ -30,6 +30,16 @@ import {
   type WorkDialogue,
 } from "../../workApi";
 import { historyActionLabel, historyIncludesStage, isBusinessHistory } from "../../utils/evidence";
+import {
+  actorLabel,
+  isHollowReceiptSummary,
+  stepAdoptedProtocolError,
+  stepBusinessRef,
+  stepConfirmLabel,
+  stepEndorsementStamp,
+  stepEndorsementText,
+  stepHasRisk,
+} from "../../utils/workStepDisplay";
 import ConfirmButton from "../ConfirmButton.vue";
 import MarkdownText from "../MarkdownText.vue";
 import NavIcon from "../NavIcon.vue";
@@ -80,6 +90,7 @@ const launchingKind = ref("");
 const previewItem = ref<CatalogueItem | null>(null);
 
 const detail = ref<Order | null>(null);
+const detailAuditOpen = ref<Record<string, boolean>>({});
 const moreActions = ref(false);
 const archiveScroll = ref<HTMLElement>();
 const handoffOpen = ref(false);
@@ -88,6 +99,7 @@ const sending = ref(false);
 const handoffResult = ref("");
 watch(detail, (next, prev) => {
   if (next && prev && next.order_id === prev.order_id && next.revision === prev.revision) return;
+  detailAuditOpen.value = {};
   moreActions.value = false;
   handoffOpen.value = false;
   recipient.value = "";
@@ -188,10 +200,25 @@ const statusFilterLabels = computed<Record<string, string>>(() => ({
 
 
 
-function actorLabel(by?: string): string {
-  if (!by) return t("work.system");
-  if (by === "admin") return t("work.track.actorAdmin");
-  return by;
+function ledgerRowHasExternalAlert(row: LedgerRow): boolean {
+  return Boolean(
+    (row.external_unadopted_count || 0) > 0 ||
+      row.status === "frozen" ||
+      row.status === "pending" ||
+      row.lamps?.some((l) => l.state === "pending"),
+  );
+}
+
+function isCleanDoneLedgerStep(s: Lamp, d: Order): boolean {
+  return s.state === "done" && s.kind !== "sub_order" && d.frozen?.step !== s.id;
+}
+
+function ledgerStepSummaryText(s: Lamp): string {
+  const manual = String(s.summary || "").trim();
+  if (manual) return manual;
+  const rcpt = String(s.receipt_summary || "").trim();
+  if (!rcpt || isHollowReceiptSummary(s, rcpt)) return "";
+  return rcpt;
 }
 
 function lampState(lamp: LedgerLamp): string {
@@ -201,9 +228,10 @@ function lampState(lamp: LedgerLamp): string {
 }
 
 function confirmationLabel(row: LedgerRow) {
-  const by = row.confirmed_by;
+  const rawBy = row.confirmed_by;
   if (row.read_only_completion) return t("ledger.stepBadge.readOnly");
-  if (!by) return t("ledger.ownerMeta", { name: row.owner });
+  if (!rawBy) return t("ledger.ownerMeta", { name: actorLabel(row.owner) });
+  const by = actorLabel(rawBy);
   if (row.confirmation_mode === "full_auto")
     return t(row.confirmation_event === "sent" ? "ledger.stepBadge.autoDispatched" : "ledger.stepBadge.autoBy", { by });
   if (row.confirmation_mode === "step_authorized") return t("ledger.stepBadge.stepAuthBy", { by });
@@ -235,7 +263,7 @@ function sourceLabel(s: Lamp) {
 
 function stepStateBadge(s: Lamp, d: Order): { cls: string; text: string } {
   if (d.frozen?.step === s.id) return { cls: "pending", text: d.frozen.confirmation_mode === "full_auto" && d.frozen.by
-    ? t("ledger.stepBadge.autoSent", { by: d.frozen.by }) : t("ledger.stepBadge.pending") };
+    ? t("ledger.stepBadge.autoSent", { by: actorLabel(d.frozen.by) }) : t("ledger.stepBadge.pending") };
   if (s.state === "skipped") {
     return {
       cls: "skipped",
@@ -258,7 +286,7 @@ function stepStateBadge(s: Lamp, d: Order): { cls: string; text: string } {
               : s.confirmation_mode === "step_authorized"
                 ? "ledger.stepBadge.stepAuthBy"
                 : s.write_count ? "ledger.stepBadge.manual" : "ledger.stepBadge.confirmedBy",
-            { by: s.confirmed_by },
+            { by: actorLabel(s.confirmed_by) },
           )
         : t("ledger.stepBadge.done"),
     };
@@ -922,10 +950,15 @@ function closeDetail() {
 
           <OutcomeNotes :outcome="r.outcome" />
           <p v-if="r.result_summary" class="result-summary" :title="r.result_summary"><b>{{ t(r.status === "goal_met" ? "ledger.submittedSummary" : "work.stage.open") }}</b> · {{ r.result_summary }}</p>
-          <p v-if="r.external_attempt_count || r.last_source_at" class="muted stage-source">
-            <span v-if="r.external_attempt_count">{{ t("work.stage.counts", { sent: r.external_attempt_count, received: r.external_receipt_count || 0, used: r.external_adopted_count || 0 }) }}</span>
-            <span v-if="r.last_source_at">{{ t("work.stage.asOf") }} · {{ formatTime(r.last_source_at) }}</span>
-          </p>
+          <div v-if="ledgerRowHasExternalAlert(r) && ((r.external_unadopted_count || 0) > 0 || (r.external_attempt_count || 0) > 0)" class="card-external-alert" role="status">
+            <span class="card-external-alert-head">
+              <NavIcon name="alert" :size="12" />
+              <strong>{{ r.external_unadopted_count ? t("work.stage.verify") : t("work.track.externalExceptionTitle") }}</strong>
+            </span>
+            <small v-if="r.external_attempt_count">
+              {{ t("work.stage.counts", { sent: r.external_attempt_count, received: r.external_receipt_count || 0, used: r.external_adopted_count || 0 }) }}
+            </small>
+          </div>
           <div v-if="r.continues_summary || r.continued_count" class="lineage-row">
             <span v-if="r.continues_summary" class="lineage-chip" :title="r.continues_summary">{{ t("ledger.continuesFrom", { summary: r.continues_summary }) }}</span>
             <span v-if="r.continued_count" class="lineage-chip">{{ t("ledger.continuedCount", { count: r.continued_count }) }}</span>
@@ -1225,7 +1258,7 @@ function closeDetail() {
             <p v-if="detail.subject && detail.subject !== detail.intent" class="archive-intent">{{ t("work.subject.openingIntent", { intent: detail.intent }) }}</p>
             <p class="muted" style="margin: 4px 0 0; font-size: 12.5px">
               {{ t("ledger.detailMeta", { title: detail.title, version: detail.template_version, rev: detail.revision }) }}
-              <template v-if="detail.owner">{{ t("ledger.detailOwner", { owner: detail.owner }) }}</template>
+              <template v-if="detail.owner">{{ t("ledger.detailOwner", { owner: actorLabel(detail.owner) }) }}</template>
             </p>
             <OutcomeNotes :outcome="detail.outcome" />
             <div v-if="detail.continues || detail.continued_by?.length" class="lineage-row">
@@ -1278,50 +1311,153 @@ function closeDetail() {
                 waiting: s.waiting_confirm || detail.preview?.step === s.id,
               }"
             >
-              <div class="archive-step-head">
-                <span class="archive-bead" :class="stepStateBadge(s, detail).cls">
-                  <template v-if="s.state === 'skipped'">↷</template>
-                  <template v-else-if="s.state === 'done'">✓</template>
-                  <template v-else>{{ idx + 1 }}</template>
-                </span>
-                <strong>{{ idx + 1 }}. {{ s.label }}</strong>
-                <span v-if="s.kind === 'sub_order'" class="tag icon-tag"><NavIcon name="layers" :size="11" />{{ t("work.sub.kind") }}</span>
-                <span v-else-if="s.kind !== 'delivery'" class="tag icon-tag"><NavIcon name="lock" :size="11" />{{ s.kind === "action" ? t("ledger.tagAction") : t("ledger.tagCapture") }}</span>
-                <span v-if="s.is_fallback && s.state !== 'done'" class="tag fallback-tag">{{ t("ledger.stepBadge.fallback") }}</span>
-                <span class="muted archive-step-status" :class="{ fallback: s.state === 'done' && s.is_fallback }">
-                  {{ stepStateBadge(s, detail).text }}
-                </span>
-              </div>
+              <!-- Clean 3-layer Done Step aligned with LampTrack (Originals first + Quiet Endorsement + Single Audit Drawer) -->
+              <template v-if="isCleanDoneLedgerStep(s, detail)">
+                <div class="archive-step-head">
+                  <span class="archive-bead" :class="s.is_fallback ? 'fallback' : 'done'">✓</span>
+                  <strong>{{ idx + 1 }}. {{ s.label }}</strong>
+                  <span v-if="stepBusinessRef(s)" class="ref-pill">{{ t("work.track.receiptRefPrefix") }} {{ stepBusinessRef(s) }}</span>
+                  <span class="muted archive-step-status" :class="{ fallback: s.is_fallback }">
+                    {{ s.is_fallback ? t("ledger.stepBadge.fallback") : t("ledger.stepBadge.done") }}
+                  </span>
+                </div>
 
-              <EvidenceTime :item="s" />
-              <StepVerificationCard :verification="s.verification" />
-              <div v-if="s.summary" class="archive-summary">
-                <small class="muted">{{ t("ledger.submittedSummary") }}</small>
-                <MarkdownText :source="String(s.summary)" />
-              </div>
+                <div class="ledger-clean-body">
+                  <template v-if="stepHasRisk(s)">
+                    <StepVerificationCard v-if="s.verification?.source === 'manual_verification'" :verification="s.verification" />
+                    <div v-if="s.receipt_modified || s.provenance === 'modified_receipt'" class="done-risk-callout tone-danger" role="note">
+                      <NavIcon name="alert" :size="13" />
+                      <div>
+                        <strong>{{ t("work.receipts.modified") }}</strong>
+                        <div v-if="s.modification_note">{{ s.modification_note }}</div>
+                      </div>
+                    </div>
+                    <div v-if="stepAdoptedProtocolError(s)" class="done-risk-callout tone-danger" role="note">
+                      <NavIcon name="alert" :size="13" />
+                      <div><strong>{{ t("work.track.riskProtocolError") }}</strong></div>
+                    </div>
+                    <div v-if="s.is_fallback" class="done-risk-callout tone-warn" role="note">
+                      <NavIcon name="alert" :size="13" />
+                      <div><strong>{{ t("work.track.provenanceFallback") }}</strong></div>
+                    </div>
+                    <div v-if="s.stale_receipt_adopted" class="done-risk-callout tone-warn" role="note">
+                      <NavIcon name="alert" :size="13" />
+                      <div>
+                        <strong>{{ t("work.receipts.reused") }}</strong>
+                        <div v-if="s.stale_receipt_note">{{ s.stale_receipt_note }}</div>
+                      </div>
+                    </div>
+                    <div v-if="s.confirmation_mode === 'full_auto' || s.confirmation_mode === 'step_authorized'" class="done-risk-callout tone-warn" role="note">
+                      <NavIcon name="zap" :size="13" />
+                      <div><strong>{{ stepConfirmLabel(s, detail.external_attempted) }}</strong></div>
+                    </div>
+                    <div v-if="s.kind === 'delivery' && s.evidence?.provisional === true" class="done-risk-callout tone-warn" role="note">
+                      <NavIcon name="alert" :size="13" />
+                      <div>
+                        <strong>{{ t("work.provisional") }}</strong><template v-if="s.evidence.provisional_note"> · {{ s.evidence.provisional_note }}</template>
+                      </div>
+                    </div>
+                  </template>
 
-              <p
-                v-if="!s.summary && !s.files?.length && s.state !== 'done' && s.state !== 'skipped'"
-                class="muted"
-                style="margin: 8px 0 0; font-size: 12.5px"
-              >
-                {{ s.missing || s.description || t("ledger.stepNotSubmitted") }}
-              </p>
+                  <div v-if="ledgerStepSummaryText(s)" class="archive-summary archive-summary-clean">
+                    <MarkdownText :source="ledgerStepSummaryText(s)" />
+                  </div>
 
-              <SubOrderTree v-if="s.sub_order" :child="s.sub_order" />
-              <ReceiptPanel :step="s" :root="orderPath(detail.kind, detail.order_id)"
-                :revision="detail.historical ? detail.revision : undefined" />
-              <p v-if="s.receipt_summary && !s.summary" class="archive-summary">{{ s.receipt_summary }}</p>
-              <p v-if="s.files?.length" class="muted">{{ s.label }} · {{ sourceLabel(s) }}</p>
-              <div v-if="s.files?.length" class="archive-files">
-                <ArtifactPreview
-                  v-for="f in s.files"
-                  :key="f.sha256 + f.filename"
-                  :root="orderPath(detail.kind, detail.order_id)"
-                  :file="f"
-                  :revision="detail.historical ? detail.revision : undefined"
-                />
-              </div>
+                  <div v-if="s.files?.length" class="archive-files">
+                    <ArtifactPreview
+                      v-for="f in s.files"
+                      :key="f.sha256 + f.filename"
+                      :root="orderPath(detail.kind, detail.order_id)"
+                      :file="f"
+                      :revision="detail.historical ? detail.revision : undefined"
+                    />
+                  </div>
+
+                  <div class="done-endorse-wrap">
+                    <div class="done-endorse-bar">
+                      <span
+                        class="endorse-line"
+                        :title="stepEndorsementStamp(s) ? formatTimeWithZone(stepEndorsementStamp(s)) : undefined"
+                      >
+                        <NavIcon name="shield" :size="13" class="endorse-icon" />
+                        <span>{{ stepEndorsementText(s, detail.external_attempted) }}</span>
+                      </span>
+                      <button
+                        type="button"
+                        class="audit-toggle"
+                        :aria-expanded="Boolean(detailAuditOpen[s.id])"
+                        @click="detailAuditOpen[s.id] = !detailAuditOpen[s.id]"
+                      >
+                        <span>{{ s.receipts?.length || s.verification?.source === 'external_api' ? t("work.track.auditAndReceipts") : t("work.track.auditRecord") }}</span>
+                        <NavIcon name="chevron-right" :size="13" class="audit-chevron" :class="{ open: detailAuditOpen[s.id] }" />
+                      </button>
+                    </div>
+
+                    <div v-if="detailAuditOpen[s.id]" class="audit-drawer">
+                      <div v-if="s.confirmed_by && !s.is_fallback" class="audit-meta-row">
+                        <span class="audit-meta-label">{{ t("work.track.auditConfirmMode") }}</span>
+                        <span>{{ stepConfirmLabel(s, detail.external_attempted) }}</span>
+                      </div>
+                      <EvidenceTime :item="s" />
+                      <StepVerificationCard v-if="s.verification?.source === 'external_api'" :verification="s.verification" />
+                      <ReceiptPanel
+                        v-if="s.receipts?.length"
+                        :step="s"
+                        :editable="false"
+                        embedded
+                        :root="orderPath(detail.kind, detail.order_id)"
+                        :revision="detail.historical ? detail.revision : undefined"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </template>
+
+              <!-- Non-done / Sub-order / Frozen Steps -->
+              <template v-else>
+                <div class="archive-step-head">
+                  <span class="archive-bead" :class="stepStateBadge(s, detail).cls">
+                    <template v-if="s.state === 'skipped'">↷</template>
+                    <template v-else-if="s.state === 'done'">✓</template>
+                    <template v-else>{{ idx + 1 }}</template>
+                  </span>
+                  <strong>{{ idx + 1 }}. {{ s.label }}</strong>
+                  <span v-if="s.kind === 'sub_order'" class="tag icon-tag"><NavIcon name="layers" :size="11" />{{ t("work.sub.kind") }}</span>
+                  <span v-else-if="s.kind !== 'delivery'" class="tag icon-tag"><NavIcon name="lock" :size="11" />{{ s.kind === "action" ? t("ledger.tagAction") : t("ledger.tagCapture") }}</span>
+                  <span v-if="s.is_fallback && s.state !== 'done'" class="tag fallback-tag">{{ t("ledger.stepBadge.fallback") }}</span>
+                  <span class="muted archive-step-status" :class="{ fallback: s.state === 'done' && s.is_fallback }">
+                    {{ stepStateBadge(s, detail).text }}
+                  </span>
+                </div>
+
+                <EvidenceTime :item="s" />
+                <StepVerificationCard :verification="s.verification" />
+                <div v-if="s.summary" class="archive-summary archive-summary-clean">
+                  <MarkdownText :source="String(s.summary)" />
+                </div>
+
+                <p
+                  v-if="!s.summary && !s.files?.length && s.state !== 'done' && s.state !== 'skipped'"
+                  class="muted"
+                  style="margin: 8px 0 0; font-size: 12.5px"
+                >
+                  {{ s.missing || s.description || t("ledger.stepNotSubmitted") }}
+                </p>
+
+                <SubOrderTree v-if="s.sub_order" :child="s.sub_order" />
+                <ReceiptPanel :step="s" :root="orderPath(detail.kind, detail.order_id)"
+                  :revision="detail.historical ? detail.revision : undefined" />
+                <p v-if="s.receipt_summary && !s.summary && !isHollowReceiptSummary(s, s.receipt_summary)" class="archive-summary">{{ s.receipt_summary }}</p>
+                <div v-if="s.files?.length" class="archive-files">
+                  <ArtifactPreview
+                    v-for="f in s.files"
+                    :key="f.sha256 + f.filename"
+                    :root="orderPath(detail.kind, detail.order_id)"
+                    :file="f"
+                    :revision="detail.historical ? detail.revision : undefined"
+                  />
+                </div>
+              </template>
             </article>
           </template>
 
@@ -1924,6 +2060,153 @@ function closeDetail() {
   .segmented { display: flex; max-width: 100%; flex-wrap: wrap; }
 }
 .icon-tag { display: inline-flex; align-items: center; gap: 4px; }
+.card-external-alert {
+  display: grid;
+  gap: 2px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: #fbf3e7;
+  border: 1px solid #e6cfa9;
+  color: #7c4410;
+  font-size: 12px;
+}
+.card-external-alert-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #8a4b12;
+}
+.card-external-alert small {
+  font-size: 11.5px;
+  color: #7c4410;
+}
+.ref-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #e6f3eb;
+  color: #1a5c39;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ledger-clean-body {
+  margin-top: 10px;
+  display: grid;
+  gap: 8px;
+}
+.ledger-clean-body .archive-files {
+  margin-top: 0;
+  display: grid;
+  gap: 6px;
+}
+.ledger-clean-body .archive-files :deep(.artifact-card) {
+  margin-top: 0;
+}
+.archive-summary-clean {
+  margin-top: 0;
+}
+.done-risk-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.done-risk-callout > svg {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+.done-risk-callout.tone-warn {
+  background: #fbf3e7;
+  border: 1px solid #e6cfa9;
+  color: #7c4410;
+}
+.done-risk-callout.tone-danger {
+  background: #fef2f2;
+  border: 1px solid #f3c4c4;
+  color: #9e2a2b;
+}
+.done-endorse-wrap {
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid #efeae0;
+  display: grid;
+  gap: 8px;
+}
+.done-endorse-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.endorse-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #5b554d;
+  min-width: 0;
+}
+.endorse-icon {
+  color: #256c42;
+}
+.audit-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.audit-toggle:hover {
+  color: var(--ink);
+  background: rgba(30, 27, 24, 0.04);
+}
+.audit-chevron {
+  transition: transform 140ms ease;
+}
+.audit-chevron.open {
+  transform: rotate(90deg);
+}
+.audit-drawer {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 8px;
+  font-size: 12px;
+}
+.audit-drawer :deep(.evidence-times),
+.audit-drawer :deep(.verify-card) {
+  margin: 0;
+}
+.audit-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  color: var(--ink);
+  line-height: 1.5;
+}
+.audit-meta-label {
+  color: var(--muted);
+}
 .archive-modal .modal-head > .icon-btn { position: absolute; inset: 10px 10px auto auto; }
 @media (max-width: 650px) { .filter-select { max-width: 100%; } .filter-search { flex-basis: 100%; } }
 </style>

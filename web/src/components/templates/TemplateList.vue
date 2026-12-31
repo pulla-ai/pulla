@@ -393,8 +393,7 @@ onUnmounted(() => {
         </div>
 
         <p v-if="item.connector_unverified" class="connector-advisory">{{ t("studio.list.connectorUnverified") }}</p>
-        <MiniLampStrip :lamps="item.lamps" />
-        <div class="template-structure">{{ structureSummary(item) }}</div>
+        <MiniLampStrip :lamps="item.lamps" :title="structureSummary(item)" />
         <footer class="entity-foot" @click.stop>
           <span class="entity-foot-meta" :title="formatTimeWithZone(item.updated_at)">{{ formatShortTime(item.updated_at) }}</span>
           <div class="card-foot-btns">

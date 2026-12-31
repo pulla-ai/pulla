@@ -390,7 +390,7 @@ export const adminZh = {
   "skill.fieldBody": "SKILL.md 正文",
   "skill.fieldBodyPlaceholder": "写清适用条件、执行步骤和输出要求…",
   "skill.mandatoryCheckbox": "设为企业基础技能（全员强制推送，成员不可停用或覆盖）",
-  "skill.publishImmutableBtn": "发布不可变版本",
+  "skill.publishImmutableBtn": "发布新版本",
   "skill.installFailed": "安装失败",
   "skill.forkFailed": "Fork 失败",
   "skill.importFailed": "导入失败",

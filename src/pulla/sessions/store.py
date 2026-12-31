@@ -122,16 +122,28 @@ def add_async_receipt_notifications(db):
     )
 
 
+def repair_session_schema_v043(db):
+    """Idempotently repair DBs upgraded through 0.4.3 while v6 was shifted."""
+    add_work_inbox(db)
+    add_turn_timings(db)
+    add_step_guidance_seen(db)
+    add_async_receipt_notifications(db)
+    add_work_relay_model_note(db)
+
+
 class SessionStore(SqliteStore):
+    # Append-only migration registry (numbered starting at version 2).
+    # Never insert into the middle or reorder existing entries.
     schema_upgrades = (
-        add_connector_studio,
-        add_execution_settings,
-        add_intended_template,
-        add_work_inbox,
-        add_work_relay_model_note,
-        add_turn_timings,
-        add_step_guidance_seen,
-        add_async_receipt_notifications,
+        add_connector_studio,             # v2
+        add_execution_settings,           # v3
+        add_intended_template,            # v4
+        add_work_inbox,                   # v5
+        add_turn_timings,                 # v6
+        add_step_guidance_seen,           # v7
+        add_async_receipt_notifications,  # v8
+        add_work_relay_model_note,        # v9
+        repair_session_schema_v043,       # v10
     )
 
     def __init__(self, path, *, connector_guard=None):

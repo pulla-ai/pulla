@@ -667,8 +667,8 @@ function credentialText(s: System, env: string) {
               <span class="policy-pill" :class="{ warn: system.allow_insecure_http }">
                 {{ system.allow_insecure_http ? t("connector.author.http") : t("connector.author.httpsStrict") }}
               </span>
-              <span class="policy-pill" :class="{ warn: system.skip_tls_verify }">
-                {{ system.skip_tls_verify ? t("connector.author.tls") : t("connector.author.tlsVerified") }}
+              <span v-if="system.skip_tls_verify" class="policy-pill warn">
+                {{ t("connector.author.tls") }}
               </span>
               <span v-if="commonSourceLines" class="policy-pill">
                 {{ t("connector.author.commonLines", { count: commonSourceLines }) }}
@@ -1001,8 +1001,8 @@ function credentialText(s: System, env: string) {
             <span class="policy-pill" :class="{ warn: preview.connector.allow_insecure_http }">
               {{ preview.connector.allow_insecure_http ? t("connector.author.http") : t("connector.author.httpsStrict") }}
             </span>
-            <span class="policy-pill" :class="{ warn: preview.connector.skip_tls_verify }">
-              {{ preview.connector.skip_tls_verify ? t("connector.author.tls") : t("connector.author.tlsVerified") }}
+            <span v-if="preview.connector.skip_tls_verify" class="policy-pill warn">
+              {{ t("connector.author.tls") }}
             </span>
           </div>
           <p v-if="preview.connector.allow_insecure_http || preview.connector.skip_tls_verify" class="review-warn">

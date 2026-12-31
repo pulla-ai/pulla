@@ -426,7 +426,9 @@ const initial = computed(() => (actor.value || "?").slice(0, 1).toUpperCase());
           </div>
         </header>
         <div class="modal-body notice-drawer-body">
-          <div v-if="notifications.length" class="notice-tools"><span>{{ t("notice.keepOriginals") }}</span><button v-if="readNoticeIds.length" class="btn ghost compact" :disabled="noticeBusy" @click="dismissNotices(readNoticeIds)">{{ t("notice.clearRead") }}</button></div>
+          <div v-if="readNoticeIds.length" class="notice-tools">
+            <button class="btn ghost compact" style="margin-left: auto" :disabled="noticeBusy" :title="t('notice.keepOriginals')" @click="dismissNotices(readNoticeIds)">{{ t("notice.clearRead") }}</button>
+          </div>
           <p v-if="noticeError" class="error" role="alert">{{ noticeError }}</p>
           <div v-if="!notifications.length" class="card-block empty-card">
             <strong>{{ t("notice.emptyTitle") }}</strong>

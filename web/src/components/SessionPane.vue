@@ -72,9 +72,17 @@ function clearTurnStarted() {
   turnStartedAt.value = 0;
 }
 
-const activeExternalBadge = computed(() =>
-  externalStateBadge(t, liveProgress.value?.pending_external, detail.value?.work, undefined, liveProgress.value?.started_at),
-);
+const activeExternalBadge = computed(() => {
+  const badge = externalStateBadge(
+    t,
+    liveProgress.value?.pending_external,
+    detail.value?.work,
+    undefined,
+    liveProgress.value?.started_at,
+  );
+  if (!badge || badge.cls === "safe") return null;
+  return badge;
+});
 const interruptExternalBadge = computed(() => interruptSummary.value
   ? externalStateBadge(t, interruptSummary.value.pending_external, detail.value?.work, interruptSummary.value)
   : null);
@@ -2978,12 +2986,12 @@ onUnmounted(() => {
           </div>
           <pre v-if="cardCommand(card)" class="permission-cmd">{{ cardCommand(card) }}</pre>
           <p v-if="cardReason(card)" class="muted">{{ cardReason(card) }}</p>
-          <p class="muted" style="font-size: 11.5px; margin: 4px 0 8px">
-            {{ card.explicit_confirm ? t("chat.explicitConfirmScopeHint") : t("chat.permissionScopeHint") }}
+          <p v-if="card.explicit_confirm" class="muted" style="font-size: 11.5px; margin: 4px 0 8px">
+            {{ t("chat.explicitConfirmScopeHint") }}
           </p>
           <div class="composer-row wrap">
-            <button class="btn primary" type="button" @click="decide(card.request_id, 'allow')">{{ t("chat.allowOnce") }}</button>
-            <button v-if="!card.explicit_confirm" class="btn" type="button" @click="decide(card.request_id, 'allow_session')">{{ t("chat.allowSession") }}</button>
+            <button class="btn primary" type="button" :title="t('chat.allowOnceTitle')" @click="decide(card.request_id, 'allow')">{{ t("chat.allowOnce") }}</button>
+            <button v-if="!card.explicit_confirm" class="btn" type="button" :title="t('chat.allowSessionTitle')" @click="decide(card.request_id, 'allow_session')">{{ t("chat.allowSession") }}</button>
             <button v-if="!card.explicit_confirm" class="btn" type="button" :title="t('chat.allowAlwaysTitle')" @click="decide(card.request_id, 'allow_always')">{{ t("chat.allowAlways") }}</button>
             <button class="btn ghost danger" type="button" @click="decide(card.request_id, 'deny')">{{ t("chat.deny") }}</button>
           </div>
