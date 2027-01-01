@@ -17,7 +17,7 @@ from starlette.testclient import TestClient
 
 from pulla.harness import bindings as harness_bindings
 from pulla.harness.chat import ChatHandler
-from pulla.harness.prompts import format_catalogue, work_context_block
+from pulla.harness.prompts import work_context_block
 from pulla.server.app import create_app
 from pulla.templates.access import Access
 from pulla.work import parameters
@@ -95,11 +95,6 @@ def test_catalogue_surfaces_sealed_capabilities_and_matches_system_or_action_que
     entry = items[0]
     assert entry["connector_names"] == ["SRM 供应商协同"]
     assert set(entry["sealed_capabilities"]) == {"创建供应商", "新建或更新 SKU", "创建询价单"}
-
-    rendered = format_catalogue(items)
-    assert "封印外部能力" in rendered
-    assert "SRM 供应商协同" in rendered
-    assert "创建询价单" in rendered
 
     # Query by action word ("询价") and system word ("SRM") both match
     page_action = svc.catalogue_page(labels, actor="alice", query="询价", summary=True)

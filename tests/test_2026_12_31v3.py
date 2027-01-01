@@ -126,7 +126,8 @@ def test_1_1_protocol_error_archive_honesty_and_wl9104_reconciled_200(tmp_path: 
     assert v1["external_error_count"] == 1
 
     # MCP top-level card surfaces both outcome.flags and external_error_count.
-    fake_ctx = types.SimpleNamespace(base="https://pulla.local")
+    fake_ctx = types.SimpleNamespace(base="https://pulla.local", actor="alice", ledger=None,
+                                     board=types.SimpleNamespace(with_updates=lambda *a, **kw: None))
     mcp_card = order_card(fake_ctx, v1)
     assert "protocol_error" in mcp_card["outcome"]["flags"]
     assert mcp_card["external_error_count"] == 1
@@ -334,7 +335,7 @@ def test_2_and_3_3_prompts_discipline_and_produced_files_filtering(tmp_path: Pat
     assert "正文逐字对齐落盘文件" in COMMON_DISCIPLINE
     assert "结论先行" in COMMON_DISCIPLINE
     assert "禁止自行猜测中文常量" in BUILDER_RESIDENT
-    assert "避免撞 409" in CONNECTOR_MISSION
+    assert "避免重复写入" in CONNECTOR_MISSION and "409" not in CONNECTOR_MISSION
 
     ws = tmp_path / "ws"
     (ws / "uploads").mkdir(parents=True)

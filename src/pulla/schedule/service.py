@@ -1,15 +1,17 @@
-"""Due jobs start or continue a harness session. The server runs tick() in a background thread."""
+"""Due jobs start or continue a harness session. The server polls with a bounded worker pool."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 import inspect
-import threading
+import logging
 
-from pulla.persist import now
 from pulla.schedule.cron import Schedule, parse_schedule
 from pulla.schedule.store import JobStore
-from pulla.work.errors import Missing
+
+log = logging.getLogger(__name__)
+MAX_WORKERS = 4
 
 
 class JobService:
@@ -17,7 +19,6 @@ class JobService:
         self.store = store
         self.clock = clock or (lambda: datetime.now(UTC))
         self.runner = runner
-        self._run_lock = threading.RLock()
         if not getattr(store, "_startup_recovered", False) and hasattr(store, "recover_interrupted_runs"):
             store.recover_interrupted_runs()
 
@@ -26,9 +27,6 @@ class JobService:
         if value.tzinfo is None:
             value = value.replace(tzinfo=UTC)
         return value.astimezone(UTC)
-
-    def _stamp(self) -> str:
-        return self._now().isoformat()
 
     def create(self, actor: str, payload: dict) -> dict:
         prompt = (payload.get("prompt") or payload.get("text") or "").strip()
@@ -89,7 +87,7 @@ class JobService:
             schedule = parse_schedule(payload["schedule"])
             fields["schedule"] = schedule.expression
             effective_enabled = bool(payload["enabled"]) if "enabled" in payload else bool(current.get("enabled", True))
-            nxt = self._next(schedule, last=None, created=self._now()) if effective_enabled else None
+            nxt = self._first_due(schedule) if effective_enabled else None
             fields["next_run_at"] = nxt.isoformat() if nxt else None
         if "enabled" in payload:
             fields["enabled"] = bool(payload["enabled"])
@@ -97,7 +95,7 @@ class JobService:
                 fields["next_run_at"] = None
             elif not payload.get("schedule"):
                 schedule = parse_schedule(current["schedule"])
-                nxt = self._next(schedule, last=None, created=self._now())
+                nxt = self._first_due(schedule)
                 fields["next_run_at"] = nxt.isoformat() if nxt else current.get("next_run_at")
         return self.store.update(actor, job_id, fields)
 
@@ -110,31 +108,54 @@ class JobService:
     def runs(self, actor: str, job_id: str) -> list[dict]:
         return self.store.runs(actor, job_id)
 
+    def _due(self, when=None, actor=None):
+        groups = {}
+        for job in self.store.due(_utc(when or self._now()).isoformat()):
+            if not job["running"] and (actor is None or job["actor"] == actor):
+                groups.setdefault(job["actor"], []).append((job["id"], job["next_run_at"]))
+        return groups
+
+    def _batch(self, actor, candidates, stop=None):
+        runs = []
+        for job_id, due in candidates:
+            if stop and stop.is_set():
+                break
+            try:
+                claim = self.store.claim(actor, job_id, expected_due=due, clock=self._now)
+                if claim:
+                    runs.append(self._execute(*claim))
+            except Exception:
+                log.exception("scheduled job failed job_id=%s", job_id)
+        return runs
+
     def tick(self, when: datetime | None = None, *, actor: str | None = None) -> list[dict]:
-        """Run every due job once. Call this from tests or a manual endpoint. No daemon."""
-        moment = _utc(when or self._now())
-        stamp = moment.isoformat()
-        ran = []
-        for job in self.store.due(stamp):
-            if actor is not None and job["actor"] != actor:
-                continue
-            result = self._run(job, moment)
-            if result is not None: ran.append(result)
-        return ran
+        groups = self._due(when, actor)
+        if len(groups) <= 1:
+            return [run for owner, jobs in groups.items() for run in self._batch(owner, jobs)]
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="pulla-job") as pool:
+            pending = [pool.submit(self._batch, owner, jobs) for owner, jobs in groups.items()]
+            return [run for future in pending for run in future.result()]
+
+    def serve(self, stop, interval):
+        # At most one batch per account, with four workers. Queued candidates
+        # are only IDs and due times; a worker claims them when ready.
+        active = {}
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="pulla-job") as pool:
+            while not stop.is_set():
+                try:
+                    active = {a: f for a, f in active.items() if not f.done()}
+                    for actor, jobs in self._due().items():
+                        if stop.is_set():
+                            break
+                        if actor not in active:
+                            active[actor] = pool.submit(self._batch, actor, jobs, stop)
+                except Exception:
+                    log.exception("scheduled job tick failed")
+                stop.wait(interval)
 
     def run_one(self, actor: str, job_id: str) -> dict:
-        job = self.store.get(actor, job_id)
-        return self._run(job, self._now(), force=True)
-
-    def _run(self, job: dict, moment: datetime, *, force=False) -> dict:
-        with self._run_lock:
-            current = self.store.get(job["actor"], job["id"])
-            if not force and current.get("next_run_at") != job.get("next_run_at"):
-                return None
-            schedule = parse_schedule(job["schedule"])
-            nxt = self._next(schedule, last=moment, created=None) if current.get("enabled") else None
-            self.store.update(job["actor"], job["id"], {"next_run_at": nxt.isoformat() if nxt else None})
-            return self._execute(job, moment, force=force)
+        claim = self.store.claim(actor, job_id, expected_due=None, clock=self._now)
+        return self._execute(*claim)
 
     @staticmethod
     def _runner_accepts_title(runner) -> bool:
@@ -147,23 +168,11 @@ class JobService:
                 return True
         return False
 
-    def _execute(self, job: dict, moment: datetime, *, force=False) -> dict:
-        started = moment.isoformat()
-        session_id = job.get("session_id")
+    def _execute(self, job: dict, run: dict) -> dict:
+        session_id = run["session_id"]
         status = "ok"
         error = None
         text = None
-        pending = self.store.add_run(
-            {
-                "job_id": job["id"],
-                "started_at": started,
-                "finished_at": None,
-                "status": "running",
-                "session_id": session_id,
-                "error": None,
-                "text": None,
-            }
-        )
         try:
             if self.runner is None:
                 raise RuntimeError("还没有接上会话运行器")
@@ -190,48 +199,11 @@ class JobService:
                 session_id = exc.session_id
             if getattr(exc, "text", None) is not None:
                 text = exc.text
-        finished = self._now().isoformat()
-        record = self.store.update_run(
-            pending["id"],
-            {
-                "finished_at": finished,
-                "status": status,
-                "session_id": session_id,
-                "error": error,
-                "text": text,
-            },
-        )
-        schedule = parse_schedule(job["schedule"])
-        enabled = bool(job.get("enabled", True))
-        nxt = self._next(schedule, last=moment, created=None) if enabled else None
-        fields = {"last_run_at": started, "next_run_at": nxt.isoformat() if nxt else None}
-        if job["session_mode"] == "continue" and session_id:
-            fields["session_id"] = session_id
-        if schedule.kind == "at":
-            fields["enabled"] = False
-            fields["next_run_at"] = None
-        self.store.update(job["actor"], job["id"], fields)
-        return record
+        run.update(finished_at=self._now().isoformat(), status=status, session_id=session_id, error=error, text=text)
+        return self.store.finish(job, run)
 
     def _first_due(self, schedule: Schedule) -> datetime | None:
-        now = self._now()
-        if schedule.kind == "every":
-            return schedule.next_after(now)
-        if schedule.kind == "at":
-            return schedule.at
-        return schedule.next_after(now)
-
-    def _next(self, schedule: Schedule, *, last: datetime | None, created: datetime | None) -> datetime | None:
-        if schedule.kind == "every":
-            base = last or created or self._now()
-            return schedule.next_after(base)
-        if schedule.kind == "at":
-            assert schedule.at
-            if last and last >= schedule.at:
-                return None
-            return schedule.at if schedule.at > self._now() else schedule.at
-        after = last or self._now()
-        return schedule.next_after(after)
+        return schedule.at if schedule.kind == "at" else schedule.next_after(self._now())
 
 
 def _utc(value: datetime) -> datetime:

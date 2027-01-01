@@ -1,18 +1,20 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type RFB from "@novnc/novnc";
 import { api, type BrowserFrame, type BrowserInput, type BrowserStatus } from "../api";
+import { browserInputQueue, wheelDelta } from "../utils/browserInput";
 import { t } from "../i18n";
 import NavIcon from "./NavIcon.vue";
 
-// Live VNC stream (container mode, zero CDP polling) with frame-preview fallback
-// for host-local Chrome. Typed text is never shown or stored here.
+// Docker uses VNC. Local Chrome returns the latest frame on change.
 const props = defineProps<{ status?: BrowserStatus | null; embedded?: boolean }>();
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{ close: []; control: [human: boolean] }>();
 
 const status = ref<BrowserStatus | null>(props.status || null);
 const frame = ref<BrowserFrame | null>(null);
 const error = ref("");
+const previewError = ref("");
+const keyboard = ref<HTMLTextAreaElement | null>(null);
 const busy = ref(false);
 const wide = ref(false);
 const address = ref("");
@@ -24,11 +26,11 @@ const vncConnected = ref(false);
 const vncConnecting = ref(false);
 
 const isVnc = computed(() => status.value?.view === "vnc");
-const human = computed(() => (status.value?.control || frame.value?.control) === "human");
-const started = computed(() => Boolean(status.value?.started ?? frame.value?.started));
-const handoffReason = computed(() => frame.value?.reason || status.value?.reason_for_human || "");
+const human = computed(() => status.value?.control === "human");
+const started = computed(() => Boolean(status.value?.started));
+const handoffReason = computed(() => status.value?.reason_for_human || "");
 const src = computed(() => (frame.value?.data ? `data:${frame.value.mime || "image/jpeg"};base64,${frame.value.data}` : ""));
-const tabs = computed(() => frame.value?.tabs || status.value?.tabs || []);
+const tabs = computed(() => status.value?.tabs || []);
 const agentBusy = computed(() => !human.value && Boolean(status.value?.busy));
 const controlLabel = computed(() =>
   human.value
@@ -48,7 +50,8 @@ const controlHint = computed(() =>
 );
 
 let timer: ReturnType<typeof setTimeout> | null = null;
-let inflight = false;
+let preview: AbortController | undefined;
+let resizeObserver: ResizeObserver | undefined;
 let alive = true;
 let rfbClient: RFB | undefined;
 let vncAttempt = 0;
@@ -111,77 +114,94 @@ async function connectVnc(start = false) {
   }
 }
 
-async function refreshStatus() {
-  try {
-    const next = await api.browserStatus();
-    status.value = next;
-    if (frame.value) frame.value = { ...frame.value, control: next.control, reason: next.reason_for_human };
-    const activeTab = (next.tabs || []).find((t) => t.active) || next.tabs?.[0];
-    if (!editingAddress.value && activeTab?.url) address.value = activeTab.url;
-  } catch (err) {
-    status.value = { available: false, reason: err instanceof Error ? err.message : t("browser.statusFailed") };
-  }
+function applyStatus(next: BrowserStatus) {
+  status.value = { ...status.value, ...next };
+  if (!next.started) frame.value = null;
+  const tab = next.tabs?.find(t => t.active) || next.tabs?.[0];
+  if (!editingAddress.value) address.value = tab?.url || "";
 }
 
-async function poll(start = false) {
-  if (isVnc.value) {
-    if (start || status.value?.started) await connectVnc(start);
-    return;
-  }
-  if (inflight || !status.value?.available) return;
-  inflight = true;
-  try {
-    const pane = surface.value;
-    const size = pane?.clientWidth && pane.clientHeight && !document.hidden && !agentBusy.value
-      ? { width: pane.clientWidth, height: pane.clientHeight }
-      : undefined;
-    const next = await api.browserPreview(start, "", size);
-    frame.value = next;
-    if (!editingAddress.value && next.url) address.value = next.url;
-    error.value = "";
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    inflight = false;
-  }
-}
-
-function schedule() {
-  if (!alive) return;
+function pause() {
   if (timer) clearTimeout(timer);
-  const hidden = typeof document !== "undefined" && document.hidden;
-  const delay = isVnc.value ? (hidden ? 6000 : human.value || agentBusy.value ? 1000 : 2000) : hidden ? 5000 : human.value ? 500 : started.value ? 1500 : 4000;
-  timer = setTimeout(async () => {
+  preview?.abort();
+  preview = undefined;
+}
+
+function schedule(delay = 0) {
+  if (timer) clearTimeout(timer);
+  if (alive && !document.hidden && !busy.value) timer = setTimeout(() => void update(), delay);
+}
+
+// One read at a time. A static page waits in Chrome for its next frame.
+// Input is independent, so the last wheel event cannot lose its refresh.
+async function update(start = false) {
+  if (!alive || document.hidden || preview) return;
+  const request = preview = new AbortController();
+  let delay = 1500;
+  try {
+    if (isVnc.value || !status.value?.available || (!started.value && !start) || previewError.value) {
+      const next = await api.browserStatus();
+      if (request.signal.aborted) return;
+      applyStatus(next);
+      previewError.value = "";
+      await nextTick();
+    }
+    if (!status.value?.available) return;
     if (isVnc.value) {
-      await refreshStatus();
-      if (status.value?.started && !vncConnected.value && !vncConnecting.value) {
-        await connectVnc(false);
-      }
-      schedule();
+      if (start || started.value) await connectVnc(start);
+      delay = human.value || agentBusy.value ? 1000 : 2000;
       return;
     }
-    await refreshStatus();
-    if (status.value?.control === "human" && !frame.value?.started) await poll(true);
-    else if (status.value?.started || started.value) await poll();
-    schedule();
-  }, delay);
+    if (!started.value && !start) return;
+    const pane = surface.value;
+    const size = pane?.clientWidth && pane.clientHeight && !agentBusy.value
+      ? { width: pane.clientWidth, height: pane.clientHeight }
+      : undefined;
+    const previous = frame.value;
+    const next = await api.browserPreview(start, "", size, previous?.frame_id || "0", request.signal);
+    if (request.signal.aborted) return;
+    if (next.started) {
+      if (!next.data && next.frame_id && next.frame_id === previous?.frame_id) next.data = previous.data;
+      frame.value = next;
+      delay = next.frame_id ? (human.value ? 16 : 65) : human.value ? 120 : 500;
+    }
+    applyStatus({
+      available: true, started: next.started, busy: next.busy, control: next.control,
+      tabs: next.tabs, active_tab: next.tab, reason_for_human: next.reason,
+    });
+    if (!editingAddress.value && next.url) address.value = next.url;
+    previewError.value = "";
+  } catch (err) {
+    if (!request.signal.aborted) previewError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (preview === request) {
+      preview = undefined;
+      schedule(delay);
+    }
+  }
 }
 
-async function takeover() {
+async function control(action: "open" | "takeover" | "release") {
+  if (busy.value) return;
   busy.value = true;
   error.value = "";
+  clearTimeout(hoverTimer);
+  hoverTimer = undefined;
+  pause();
   try {
-    await api.browserTakeover();
-    await refreshStatus();
-    if (isVnc.value) {
-      await connectVnc(true);
-      if (rfbClient) {
-        rfbClient.viewOnly = false;
-        rfbClient.focus();
+    if (action === "open") {
+      await update(true);
+    } else {
+      if (action === "release") await inputs.flush();
+      if (!alive) return;
+      const next = await (action === "release" ? api.browserRelease() : api.browserTakeover());
+      if (!alive) return;
+      applyStatus({ ...next, reason_for_human: next.reason || "", busy: false });
+      if (isVnc.value && human.value) await connectVnc(true);
+      else if (human.value && !editingAddress.value) {
+        await nextTick();
+        keyboard.value?.focus({ preventScroll: true });
       }
-    } else {
-      await poll(true);
-      surface.value?.focus();
     }
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err);
@@ -191,45 +211,20 @@ async function takeover() {
   }
 }
 
-async function openBrowser() {
-  busy.value = true;
-  error.value = "";
-  try {
-    if (isVnc.value) await connectVnc(true);
-    else await poll(true);
-    await refreshStatus();
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally { busy.value = false; schedule(); }
-}
+const inputs = browserInputQueue(async (input) => {
+  await api.browserInput(input);
+  if (isVnc.value || !frame.value?.frame_id) schedule();
+}, (err) => {
+  error.value = err instanceof Error ? err.message : String(err);
+  schedule();
+});
 
-async function release() {
-  busy.value = true;
-  try {
-    await flushText();
-    await api.browserRelease();
-    await refreshStatus();
-    if (isVnc.value) {
-      if (rfbClient) rfbClient.viewOnly = true;
-    } else {
-      await poll();
-    }
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function send(input: BrowserInput) {
-  if (!human.value) return;
-  try {
-    await api.browserInput(input);
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  }
-  if (isVnc.value) void refreshStatus();
-  else void poll();
+function send(input: BrowserInput) {
+  if (!human.value || busy.value) return;
+  clearTimeout(hoverTimer);
+  hoverTimer = undefined;
+  if (input.kind !== "move") error.value = "";
+  inputs.send({ tab: frame.value?.tab || undefined, ...input });
 }
 
 function point(event: MouseEvent | WheelEvent) {
@@ -237,6 +232,7 @@ function point(event: MouseEvent | WheelEvent) {
   const viewport = frame.value?.viewport;
   if (!img || !viewport) return null;
   const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
   const x = ((event.clientX - rect.left) / rect.width) * viewport.width;
   const y = ((event.clientY - rect.top) / rect.height) * viewport.height;
   return {
@@ -248,77 +244,60 @@ function point(event: MouseEvent | WheelEvent) {
 let dragStart: { x: number; y: number } | null = null;
 let suppressClick = false;
 
-function onMouseDown(event: MouseEvent) {
-  if (!human.value || event.button !== 0) return;
-  surface.value?.focus();
-  dragStart = point(event);
+let hoverTimer: ReturnType<typeof setTimeout> | undefined;
+let hoverPoint: { x: number; y: number } | null = null;
+function onMove(event: PointerEvent) {
+  if (!human.value || dragStart || busy.value) return;
+  hoverPoint = point(event);
+  if (hoverTimer) return;
+  hoverTimer = setTimeout(() => {
+    hoverTimer = undefined;
+    if (hoverPoint && !dragStart) send({ kind: "move", ...hoverPoint });
+  }, 32);
 }
 
-async function onMouseUp(event: MouseEvent) {
+function onMouseDown(event: PointerEvent) {
+  if (!human.value || event.button !== 0) return;
+  clearTimeout(hoverTimer);
+  hoverTimer = undefined;
+  keyboard.value?.focus({ preventScroll: true });
+  suppressClick = false;
+  dragStart = point(event);
+  image.value?.setPointerCapture(event.pointerId);
+}
+
+function onMouseUp(event: PointerEvent) {
   if (!human.value || event.button !== 0 || !dragStart) return;
   const end = point(event);
   const start = dragStart;
   dragStart = null;
-  if (!end) return;
-  const dist = Math.hypot(end.x - start.x, end.y - start.y);
-  if (dist >= 6) {
+  if (end && Math.hypot(end.x - start.x, end.y - start.y) >= 6) {
     suppressClick = true;
-    await flushText();
-    await send({ kind: "drag", x: start.x, y: start.y, x2: end.x, y2: end.y, steps: 14 });
+    send({ kind: "drag", ...start, x2: end.x, y2: end.y, steps: 14 });
   }
 }
 
-async function onContextMenu(event: MouseEvent) {
+function onContextMenu(event: MouseEvent) {
   if (!human.value) return;
   event.preventDefault();
-  surface.value?.focus();
+  keyboard.value?.focus({ preventScroll: true });
   const at = point(event);
-  if (!at) return;
-  await flushText();
-  await send({ kind: "right_click", ...at });
+  if (at) send({ kind: "right_click", ...at });
 }
 
-async function onClick(event: MouseEvent) {
-  if (suppressClick) {
-    suppressClick = false;
-    return;
-  }
-  surface.value?.focus();
+function onClick(event: MouseEvent) {
+  if (suppressClick || !human.value) return;
+  keyboard.value?.focus({ preventScroll: true });
   const at = point(event);
-  if (!at || !human.value) return;
-  await flushText();
-  await send({ kind: event.detail >= 2 ? "double_click" : "click", ...at });
+  if (at) send({ kind: "click", click_count: event.detail === 2 ? 2 : 1, ...at });
 }
 
-let wheelX = 0;
-let wheelY = 0;
-let wheelTimer: ReturnType<typeof setTimeout> | null = null;
 function onWheel(event: WheelEvent) {
   if (!human.value) return;
   event.preventDefault();
-  wheelX += event.deltaX;
-  wheelY += event.deltaY;
   const at = point(event);
-  if (wheelTimer) return;
-  wheelTimer = setTimeout(() => {
-    const dx = wheelX;
-    const dy = wheelY;
-    wheelX = wheelY = 0;
-    wheelTimer = null;
-    void send({ kind: "scroll", dx, dy, ...(at || {}) });
-  }, 120);
-}
-
-// Printable keys are batched into one "type" call; specials go as "press".
-let pending = "";
-let textTimer: ReturnType<typeof setTimeout> | null = null;
-async function flushText() {
-  if (textTimer) clearTimeout(textTimer);
-  textTimer = null;
-  if (!pending) return;
-  const text = pending;
-  pending = "";
-  await send({ kind: "type", text });
+  const viewport = frame.value?.viewport;
+  if (at && viewport) send({ kind: "scroll", ...at, ...wheelDelta(event, viewport.height) });
 }
 
 const SPECIAL: Record<string, string> = {
@@ -327,87 +306,93 @@ const SPECIAL: Record<string, string> = {
   Home: "Home", End: "End", PageUp: "PageUp", PageDown: "PageDown",
 };
 
-async function onKeydown(event: KeyboardEvent) {
+function onKeydown(event: KeyboardEvent) {
   if (!human.value || event.isComposing) return;
   const combo = event.ctrlKey || event.metaKey || event.altKey;
   if (combo && event.key.toLowerCase() === "v") return; // handled by paste
-  if (!combo && event.key.length === 1) {
-    event.preventDefault();
-    pending += event.key;
-    if (textTimer) clearTimeout(textTimer);
-    textTimer = setTimeout(() => void flushText(), 150);
-    return;
-  }
   const base = SPECIAL[event.key] || (combo && event.key.length === 1 ? event.key.toLowerCase() : "");
   if (!base) return;
   event.preventDefault();
-  await flushText();
-  const mods = [event.ctrlKey && "Control", event.metaKey && "Meta", event.altKey && "Alt", event.shiftKey && base.length > 1 && "Shift"].filter(Boolean);
-  await send({ kind: "press", key: [...mods, base].join("+") });
+  const mods = [event.ctrlKey && "Control", event.metaKey && "Meta", event.altKey && "Alt", event.shiftKey && "Shift"].filter(Boolean);
+  send({ kind: "press", key: [...mods, base].join("+") });
 }
 
-function onCompositionEnd(event: CompositionEvent) {
-  // IME (中文输入法) commits whole words.
-  if (!human.value || !event.data) return;
-  pending += event.data;
-  void flushText();
+// A focusable edit surface lets the OS finish IME composition before sending.
+function onText(event: Event) {
+  if ((event as InputEvent).isComposing || !keyboard.value) return;
+  const text = keyboard.value.value;
+  keyboard.value.value = "";
+  if (text) send({ kind: text.length === 1 ? "type" : "insert", text });
 }
 
-async function onPaste(event: ClipboardEvent) {
+function onPaste(event: ClipboardEvent) {
   if (!human.value) return;
   const text = event.clipboardData?.getData("text/plain") || "";
   if (!text) return;
-  if (isVnc.value && rfbClient) {
-    rfbClient.clipboardPasteFrom(text);
-    return;
-  }
   event.preventDefault();
-  pending += text;
-  await flushText();
+  if (isVnc.value && rfbClient) rfbClient.clipboardPasteFrom(text);
+  else send({ kind: "insert", text });
 }
 
 async function go() {
+  const url = address.value.trim();
+  if (!url || busy.value) return;
+  if (!human.value) await control("takeover");
+  if (!human.value || !alive) return;
   editingAddress.value = false;
-  if (!address.value.trim()) return;
-  if (!human.value) await takeover();
-  await send({ kind: "goto", url: address.value.trim() });
-}
-
-async function selectTab(id: string) {
-  if (!human.value) return;
-  await send({ kind: "select_tab", tab: id });
+  keyboard.value?.focus({ preventScroll: true });
+  send({ kind: "goto", url });
 }
 
 watch(human, (isHumanNow) => {
+  emit("control", isHumanNow);
   if (rfbClient) {
     rfbClient.viewOnly = !isHumanNow;
     if (isHumanNow) rfbClient.focus();
   }
-});
+  if (!isHumanNow) {
+    inputs.clear();
+    dragStart = null;
+    clearTimeout(hoverTimer);
+    hoverTimer = undefined;
+  }
+}, { immediate: true });
 
 watch(() => props.status, (next) => {
   if (next && !status.value?.runtime) status.value = { ...status.value, ...next };
 });
 
-onMounted(async () => {
-  await refreshStatus();
-  if (isVnc.value) {
-    if (status.value?.control === "human") await connectVnc(true);
-    else if (status.value?.started) await connectVnc(false);
-  } else if (status.value?.control === "human") {
-    await poll(true);
-  } else if (status.value?.started) {
-    await poll();
-  }
-  schedule();
+function visibilityChanged() {
+  clearTimeout(hoverTimer);
+  hoverTimer = undefined;
+  pause();
+  if (!document.hidden) schedule();
+}
+
+watch(surface, (pane) => {
+  resizeObserver?.disconnect();
+  if (!pane) return;
+  resizeObserver = new ResizeObserver(() => {
+    if (!frame.value || busy.value || agentBusy.value) return;
+    pause();
+    schedule(80);
+  });
+  resizeObserver.observe(pane);
+}, { flush: "post" });
+
+onMounted(() => {
+  document.addEventListener("visibilitychange", visibilityChanged);
+  void update();
 });
 
 onBeforeUnmount(() => {
   alive = false;
+  document.removeEventListener("visibilitychange", visibilityChanged);
+  resizeObserver?.disconnect();
+  pause();
   disconnectVnc();
-  if (timer) clearTimeout(timer);
-  if (textTimer) clearTimeout(textTimer);
-  if (wheelTimer) clearTimeout(wheelTimer);
+  clearTimeout(hoverTimer);
+  inputs.clear();
 });
 </script>
 
@@ -462,7 +447,7 @@ onBeforeUnmount(() => {
           :class="{ active: tab.active }"
           :disabled="!human"
           :title="tab.url"
-          @click="selectTab(tab.id)"
+          @click="send({ kind: 'select_tab', tab: tab.id })"
         >{{ tab.title || tab.url }}</button>
       </div>
 
@@ -486,19 +471,30 @@ onBeforeUnmount(() => {
         ref="surface"
         class="browser-surface"
         :class="{ human, 'agent-active': agentBusy }"
-        tabindex="0"
-        @keydown="onKeydown"
-        @compositionend="onCompositionEnd"
-        @paste="onPaste"
       >
+        <textarea
+          v-if="human"
+          ref="keyboard"
+          class="browser-keyboard"
+          :aria-label="t('browser.frameAlt')"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          @keydown="onKeydown"
+          @input="onText"
+          @compositionend="onText"
+          @paste="onPaste"
+        ></textarea>
         <img
           v-if="src"
           ref="image"
           :src="src"
           :alt="t('browser.frameAlt')"
           draggable="false"
-          @mousedown="onMouseDown"
-          @mouseup="onMouseUp"
+          @pointerdown="onMouseDown"
+          @pointerup="onMouseUp"
+          @pointermove="onMove"
+          @pointercancel="dragStart = null"
           @click="onClick"
           @contextmenu="onContextMenu"
           @wheel="onWheel"
@@ -513,12 +509,12 @@ onBeforeUnmount(() => {
         <span class="muted">{{ human ? t("browser.footHuman") : started ? t("browser.footViewOnly") : t("browser.footSavedLogin") }}</span>
         <span class="browser-foot-actions">
           <button v-if="isVnc && started && !vncConnected && !vncConnecting" class="btn ghost" type="button" @click="connectVnc(false)">{{ t("browser.reconnectLive") }}</button>
-          <button v-if="!started" class="btn" type="button" :disabled="busy" @click="openBrowser">{{ t("browser.openBrowser") }}</button>
-          <button v-else-if="!human" class="btn" type="button" :disabled="busy || agentBusy" @click="takeover">{{ t("browser.takeover") }}</button>
-          <button v-else class="btn" type="button" :disabled="busy" @click="release">{{ t("browser.release") }}</button>
+          <button v-if="!started" class="btn" type="button" :disabled="busy" @click="control('open')">{{ t("browser.openBrowser") }}</button>
+          <button v-else-if="!human" class="btn" type="button" :disabled="busy || agentBusy" @click="control('takeover')">{{ t("browser.takeover") }}</button>
+          <button v-else class="btn" type="button" :disabled="busy" @click="control('release')">{{ t("browser.release") }}</button>
         </span>
       </footer>
-      <p v-if="error" class="browser-error">{{ error }}</p>
+      <p v-if="error || previewError" class="browser-error" role="alert">{{ error || previewError }}</p>
     </template>
   </section>
 </template>
@@ -549,12 +545,13 @@ onBeforeUnmount(() => {
 .browser-tabs { display: flex; gap: 4px; padding: 0 16px 6px; overflow-x: auto; }
 .browser-tab { flex: 0 0 auto; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; background: #faf7f0; cursor: pointer; }
 .browser-tab.active { background: #fff; border-color: #bdb4a2; }
-.browser-surface { flex: 1; min-height: 0; margin: 0 16px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #f4f1ea; outline: none; display: flex; align-items: center; justify-content: center; }
+.browser-keyboard { position: absolute; inset: 0 auto auto 0; width: 1px; height: 1px; min-height: 0; padding: 0; opacity: 0; pointer-events: none; }
+.browser-surface { position: relative; flex: 1; min-height: 0; margin: 0 16px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #f4f1ea; outline: none; display: flex; align-items: center; justify-content: center; }
 .browser-surface.vnc-surface { align-items: stretch; justify-content: stretch; }
 .browser-vnc-screen { width: 100%; height: 100%; min-height: 0; display: flex; align-items: center; justify-content: center; }
 .browser-vnc-screen > div { width: 100% !important; height: 100% !important; }
 .browser-surface.human { border-color: #d39b2a; box-shadow: 0 0 0 2px rgba(211, 155, 42, 0.18); }
-.browser-surface.human img { cursor: pointer; }
+.browser-surface.human img { cursor: pointer; touch-action: none; }
 .browser-surface img { flex: none; max-width: 100%; max-height: 100%; width: auto; height: auto; display: block; user-select: none; }
 .browser-empty { color: #9a958c; padding: 32px 20px; text-align: center; font-size: 14px; align-self: center; }
 .browser-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 16px 14px; }

@@ -416,7 +416,7 @@ export const settingsZh = {
   "jobs.lastRun": "最近：{time}",
   "jobs.noRuns": "还没有运行记录。",
   "jobs.runningNow": "任务正在执行中，请稍候刷新查看结果。",
-  "jobs.runOk": "成功",
+  "jobs.runOk": "本次运行已结束",
   "jobs.runRunning": "执行中",
   "jobs.runFail": "失败",
   "jobs.openChat": "打开对话",

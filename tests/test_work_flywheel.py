@@ -64,6 +64,10 @@ def test_confirmed_open_frozen_reconciliation_and_immutable_evidence(tmp_path):
     view = post(alice, "/api/work/open", session_id=sid, card_id=card["id"])
     oid = view["order_id"]
     root = f"/api/work/issue_triage/{oid}"
+    from receipt_support import capture_web
+    assert not view["steps"][0]["receipts"]
+    assert not checked(alice.get(root))["steps"][0]["receipts"]
+    view = capture_web(alice, view)
     assert view["steps"][0]["state"] == "todo" and view["steps"][0]["receipts"]
     view = adopt_web(alice, view)
     assert [s["state"] for s in view["steps"]] == ["done", "todo", "grey", "grey", "grey"]
@@ -131,7 +135,9 @@ def test_published_skill_reused_on_second_order(tmp_path):
     )
     post(alice, root + "/confirm", step="report", revision=v["revision"])
     skill = post(alice, root + "/distill-skill")
-    assert skill["source_order_id"] == v["order_id"] and "先核对报告中的原始记录" in skill["body"]
+    assert skill["source_order_id"] == v["order_id"] and "先核对报告中的原始记录" not in skill["body"]
+    assert skill["warning"]
+    skill["body"] += "\n由用户整理的核对方法。"
     post(alice, "/api/skills", name=skill["name"], body=skill["body"])
     sub = post(alice, "/api/skills/" + skill["name"] + "/submit")
     post(admin, "/api/enterprise/skill-submissions/" + sub["id"] + "/approve")

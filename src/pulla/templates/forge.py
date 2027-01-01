@@ -11,7 +11,7 @@ from pulla.work.file_contract import alternatives, sample_names, missing_files, 
 from pulla.work.declaration import load_pack, slot_capabilities
 from pulla.work.errors import Conflict, Missing
 from pulla.work.hashing import fingerprint, pack
-from pulla.work.sealed_runner import SealedHandler
+from pulla.work.sealed_runner import SealedHandler, _redact
 from pulla.templates.schema import draft_issues, sub_order_audit
 from pulla.templates.store import now
 
@@ -172,19 +172,31 @@ class Forge:
             register(name, handler)
         return registry
 
+    def trial_snapshots(self, spec, actor, resource, name, parameters):
+        """Source validation can fail before a sample has a handler or a reply."""
+        try:
+            return self.snapshots(spec)
+        except Conflict as exc:
+            if actor:
+                handler = self._handler(spec, environment="test", secrets=self.secrets, mcp=self.mcp)
+                record = {"ok": False, "passed": False, "parameters": parameters, "message": f"未发出请求。{exc}",
+                          "transport_status": "not_dispatched", "request_preview": []}
+                self.store.record_trial(actor, resource, name, _redact(record, handler.credentials(actor=actor)))
+            raise
+
     def test(self, tid, name, sample, *, requests=None, actor=""):
         with self.store.tx(False) as db:
             body = self.store.current_draft(db, tid)["body"]
         spec = (body.get("forged_handlers") or {}).get(name)
         if not spec:
             raise ValueError("请先保存封印配置")
-        snapshots = self.snapshots(spec)
+        snapshots = self.trial_snapshots(spec, actor, tid, name, sample.get("proposal", {}))
         requests = [] if requests is None else requests
         diagnostics = {}
         digest = self.test_digest(body, name, spec, snapshots)
         try:
             result = self.run_sample(self.output_spec(body, name, spec), sample, snapshots,
-                                     request_log=requests, diagnostics=diagnostics, actor=actor)
+                                     request_log=requests, diagnostics=diagnostics, actor=actor, trial=(tid, name, digest))
         except (Conflict, ValueError):
             self._record_trial(tid, name, spec, snapshots, digest, passed=False)
             raise
@@ -217,7 +229,7 @@ class Forge:
                                (tid, name, digest, now()))
         return True
 
-    def run_sample(self, spec, sample, snapshots, *, request_log=None, diagnostics=None, actor=""):
+    def run_sample(self, spec, sample, snapshots, *, request_log=None, diagnostics=None, actor="", trial=None):
         handler = self._handler(
             spec,
             environment="test",
@@ -227,6 +239,30 @@ class Forge:
         )
         handler.request_log = request_log
         handler.diagnostics = diagnostics
+        if not trial or not actor:
+            return self._execute_sample(handler, spec, sample, diagnostics, actor)
+
+        # This private record is for inspection only. Publication still checks the live digest.
+        resource, name, digest = trial
+        credentials = handler.credentials(actor=actor)
+        source_ref = ((snapshots.get("test") or {}).get("config") or {}).get("source_credential_ref")
+        if source_ref:
+            credentials = {**self.secrets.get_json(source_ref), **credentials}
+        record = {"tested_digest": digest, "parameters": sample.get("proposal", {}), "request_preview": request_log}
+        try:
+            result = self._execute_sample(handler, spec, sample, diagnostics, actor)
+        except ValueError as exc:
+            record.update(ok=False, passed=False, message=str(exc))
+            raise
+        else:
+            record.update(ok=True, passed=trial_passed(spec, result, diagnostics), result=result)
+            return result
+        finally:
+            record.update(diagnostics or {})
+            self.store.record_trial(actor, resource, name, _redact(record, credentials))
+
+    @staticmethod
+    def _execute_sample(handler, spec, sample, diagnostics, actor):
         cases = spec.get("contract_cases", [])
         if spec["driver"] == "python_isolated":
             from pulla.work.sealed_runner import _fn_arg_count

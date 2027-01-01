@@ -25,6 +25,7 @@ import ActionComparison from "./ActionComparison.vue";
 import ParameterInput from "../connectors/ParameterInput.vue";
 import { historyActionLabel, historyIncludesStage, isBusinessHistory } from "../../utils/evidence";
 import MarkdownText from "../MarkdownText.vue";
+import ArchiveUpdates from "./ArchiveUpdates.vue";
 import ConfirmButton from "../ConfirmButton.vue";
 import NavIcon from "../NavIcon.vue";
 import ArtifactPreview from "./ArtifactPreview.vue";
@@ -94,13 +95,12 @@ function addFiles(event: Event) {
 }
 const editActionOpen = ref(false);
 const editPreviewToken = ref("");
-const editComment = ref("");
+const editJson = ref("");
 const editedParameters = ref<Record<string, any>>({});
 const editableFields = computed(() => {
   const p = displayOrder.value.preview?.prepared;
   return p?.parameters?.filter((f: { name: string }) => p.editable?.includes(f.name)) || [];
 });
-const editStatus = ref("");
 const manualOpen = ref<Record<string, boolean>>({});
 const manualProposal = ref<Record<string, Record<string, Record<string, any>>>>({});
 const selectedHandler = ref<Record<string, string>>({});
@@ -108,11 +108,11 @@ function activeCapability(s: Lamp, kind: "capture" | "action" | undefined = s.ki
   const caps = (s.capabilities || []).filter((c) => !kind || c.kind === kind);
   if (!caps.length) return null;
   const picked = selectedHandler.value[s.id];
-  return caps.find((c) => c.handler === picked) || caps[0];
+  return caps.find((c) => c.handler === picked) || (caps.length === 1 ? caps[0] : null);
 }
 function activeParamsFor(s: Lamp, kind?: "capture" | "action") {
   const cap = activeCapability(s, kind);
-  return (cap ? cap.action_params : s.action_params) || null;
+  return (s.capabilities?.length ? cap?.action_params : s.action_params) || null;
 }
 function selectCapability(s: Lamp, handler: string) {
   selectedHandler.value[s.id] = handler;
@@ -336,8 +336,7 @@ watch(
     files.value = [];
     deliveryError.value = "";
     editActionOpen.value = false;
-    editComment.value = "";
-    editStatus.value = "";
+    editJson.value = "";
     manualOpen.value = {};
     manualProposal.value = retainManualProposalDrafts(
       manualProposal.value,
@@ -375,23 +374,10 @@ function downstreamExecutedActions(stepId: string): string[] {
 function openActionEdit() {
   editPreviewToken.value = displayOrder.value.preview?.token || "";
   const prepared = (displayOrder.value.preview?.prepared || {}) as Record<string, any>;
-  const change = prepared.change && typeof prepared.change === "object" ? prepared.change : prepared;
-  editedParameters.value = Object.fromEntries(editableFields.value.map((f: {name:string}) => [f.name, prepared.after?.[f.name]]));
-  editComment.value = String(change.comment || prepared.summary || "");
-  editStatus.value = change.status ? String(change.status) : "";
+  const values = prepared.proposal ?? prepared.after ?? prepared.change ?? {};
+  editedParameters.value = Object.fromEntries(editableFields.value.map((f: {name:string}) => [f.name, values[f.name]]));
+  editJson.value = JSON.stringify(values, null, 2);
   editActionOpen.value = !editActionOpen.value;
-}
-
-function editedActionProposal() {
-  const prepared = (displayOrder.value.preview?.prepared || {}) as Record<string, any>;
-  if (prepared.parameters) return editedParameters.value;
-  const change = prepared.change && typeof prepared.change === "object" ? { ...prepared.change } : {};
-  const next: Record<string, unknown> = {
-    ...change,
-    comment: editComment.value.trim(),
-  };
-  if (editStatus.value.trim()) next.status = editStatus.value.trim();
-  return next;
 }
 
 function writeLabels(s: Lamp) {
@@ -774,7 +760,23 @@ function toggleManualPreview(s: Lamp) {
 }
 
 function proposalFor(s: Lamp) {
-  return buildManualProposalPayload({ id: s.id, action_params: activeParamsFor(s) }, ensureManualProposal(s), summary.value);
+  const draft = ensureManualProposal(s);
+  return buildManualProposalPayload({ id: s.id, action_params: activeParamsFor(s) }, draft, draft.jsonText);
+}
+
+function submitProposal(s: Lamp, op: "capture" | "prepare" | "submit", keepOpen?: boolean) {
+  try {
+    if (op === "submit") {
+      const preview = displayOrder.value.preview;
+      const proposal = preview?.prepared?.parameters ? editedParameters.value
+        : buildManualProposalPayload({ id: s.id }, null, editJson.value).proposal;
+      return perform(op, s, { proposal, token: editPreviewToken.value, keep_open: keepStepOpen(s, preview) });
+    }
+    const handler = activeCapability(s)?.handler;
+    return perform(op, s, { ...proposalFor(s), ...(handler ? { handler } : {}), keep_open: keepOpen });
+  } catch {
+    error.value = t("work.track.invalidProposal");
+  }
 }
 
 async function focusParent(kind: string, oid: string) {
@@ -867,7 +869,9 @@ async function focusParent(kind: string, oid: string) {
     </div>
 
     <p v-if="displayOrder.result_summary" class="run-conclusion" :title="displayOrder.result_summary">
-      <strong>{{ t("work.track.conclusionLabel") }}</strong> · {{ displayOrder.result_summary }}
+      <strong v-if="displayOrder.result_conclusion">{{ t("work.track.conclusionLabel") }} · </strong>
+      {{ displayOrder.result_conclusion || displayOrder.result_summary }}
+      <small v-if="displayOrder.result_conclusion && displayOrder.transport_summary">{{ displayOrder.transport_summary }}</small>
     </p>
 
     <div
@@ -894,6 +898,7 @@ async function focusParent(kind: string, oid: string) {
     </div>
 
     <OutcomeNotes :outcome="displayOrder.outcome" />
+    <ArchiveUpdates v-if="displayOrder.post_archive_updates && !isHistorical" :order="displayOrder" :key="displayOrder.order_id + displayOrder.post_archive_updates.latest_at" />
     <div v-if="goalMenuOpen && !trial && !readOnly" class="goal-adjust-bar">
       <p class="muted" style="margin: 0 0 6px; font-size: 12px">
         {{ t("work.track.goalAdjustDesc") }}
@@ -1444,19 +1449,15 @@ async function focusParent(kind: string, oid: string) {
                             <ParameterInput v-model="editedParameters[f.name]" :field="f" />
                           </label>
                         </template>
-                        <template v-else><label class="field">
-                          {{ t("work.track.editCommentLabel") }}
-                          <textarea v-model="editComment" rows="3" :placeholder="t('work.track.editCommentPlaceholder')" />
+                        <label v-else class="field">
+                          {{ t("work.track.proposalLabel") }}
+                          <textarea v-model="editJson" rows="5" :placeholder="t('work.track.proposalPlaceholder')" />
                         </label>
-                        <label class="field">
-                          {{ t("work.track.editStatusLabel") }}
-                          <input v-model="editStatus" :placeholder="t('work.track.editStatusPlaceholder')" />
-                        </label></template>
                         <button
                           class="btn primary sm"
                           type="button"
-                          :disabled="busy || (!displayOrder.preview?.prepared?.parameters && !editComment.trim() && !editStatus.trim())"
-                          @click="perform('submit', s, { proposal: editedActionProposal(), token: editPreviewToken, keep_open: keepStepOpen(s, displayOrder.preview) })"
+                          :disabled="busy || (!displayOrder.preview?.prepared?.parameters && !editJson.trim())"
+                          @click="submitProposal(s, 'submit')"
                         >
                           {{ t("work.track.editAndExecute") }}
                         </button>
@@ -1574,6 +1575,7 @@ async function focusParent(kind: string, oid: string) {
                       <label v-if="(s.capabilities?.length || 0) > 1" class="field" style="margin-bottom: 8px">
                         {{ t("work.track.selectCapability") }}
                         <select :value="activeCapability(s, 'capture')?.handler || ''" @change="selectCapability(s, ($event.target as HTMLSelectElement).value)">
+                          <option value="" disabled>{{ t("work.opening.select") }}</option>
                           <option v-for="c in (s.capabilities || []).filter(x => x.kind === 'capture')" :key="c.handler" :value="c.handler">
                             {{ c.connector_name ? `${c.connector_name} · ` : '' }}{{ c.title || c.handler }}
                           </option>
@@ -1600,11 +1602,15 @@ async function focusParent(kind: string, oid: string) {
                           <ParameterInput :key="activeCapability(s)?.handler" v-model="ensureManualProposal(s)[f.name]" :field="f" />
                         </label>
                       </div>
+                      <label v-else-if="!activeParamsFor(s)?.proposal_schema && activeParamsFor(s)?.proposal_keys?.length" class="field">
+                        {{ t("work.track.proposalLabel") }} {{ activeParamsFor(s)?.proposal_keys?.join(", ") }}
+                        <textarea v-model="ensureManualProposal(s).jsonText" rows="3" :placeholder="t('work.track.proposalPlaceholder')" />
+                      </label>
                       <div class="trial-btns" style="flex-wrap: wrap">
                         <button
                           class="btn warm sm"
-                          :disabled="busy"
-                          @click="perform('capture', s, { ...(activeParamsFor(s, 'capture')?.proposal_schema?.length ? proposalFor(s) : {}), ...(activeCapability(s, 'capture') ? { handler: activeCapability(s, 'capture')!.handler } : {}), keep_open: false })"
+                          :disabled="busy || (!!s.capabilities?.length && !activeCapability(s, 'capture'))"
+                          @click="submitProposal(s, 'capture', false)"
                         >
                           {{ t("work.track.captureNow") }}
                         </button>
@@ -1698,6 +1704,7 @@ async function focusParent(kind: string, oid: string) {
                         <label v-if="(s.capabilities?.length || 0) > 1" class="field" style="margin-bottom: 8px">
                           {{ t("work.track.selectCapability") }}
                           <select :value="activeCapability(s)?.handler || ''" @change="selectCapability(s, ($event.target as HTMLSelectElement).value)">
+                            <option value="" disabled>{{ t("work.opening.select") }}</option>
                             <option v-for="c in s.capabilities" :key="c.handler" :value="c.handler">
                               [{{ c.kind === 'action' ? kindLabels.action : kindLabels.capture }}] {{ c.connector_name ? `${c.connector_name} · ` : '' }}{{ c.title || c.handler }}
                             </option>
@@ -1728,10 +1735,10 @@ async function focusParent(kind: string, oid: string) {
                             {{ t("work.track.allParamsBoundHint") }}
                           </p>
                         </template>
-                        <label v-else class="field">
-                          {{ t("work.track.proposalLabel") }}
+                        <label v-else-if="!s.capabilities?.length || activeCapability(s)" class="field">
+                          {{ t("work.track.proposalLabel") }} {{ activeParamsFor(s)?.proposal_keys?.join(", ") }}
                           <textarea
-                            v-model="summary"
+                            v-model="ensureManualProposal(s).jsonText"
                             rows="3"
                             :placeholder="t('work.track.proposalPlaceholder')"
                           />
@@ -1740,15 +1747,15 @@ async function focusParent(kind: string, oid: string) {
                           v-if="activeCapability(s)?.kind === 'capture'"
                           class="btn warm sm"
                           :disabled="busy"
-                          @click="perform('capture', s, { ...(activeParamsFor(s)?.proposal_schema?.length ? proposalFor(s) : {}), handler: activeCapability(s)!.handler, keep_open: true })"
+                          @click="submitProposal(s, 'capture', true)"
                         >
                           {{ t("work.track.captureAndKeepOpen") }}
                         </button>
                         <button
                           v-else
                           class="btn warm sm"
-                          :disabled="busy"
-                          @click="perform('prepare', s, { ...proposalFor(s), ...(activeCapability(s) ? { handler: activeCapability(s)!.handler } : {}) })"
+                          :disabled="busy || (!!s.capabilities?.length && !activeCapability(s))"
+                          @click="submitProposal(s, 'prepare')"
                         >
                           {{ t("work.track.generatePreview") }}
                         </button>
@@ -1874,11 +1881,11 @@ async function focusParent(kind: string, oid: string) {
                       {{ skipOpen[s.id] ? t("work.cancel") : t("work.track.skipRequiredBtn") }}
                     </button>
                     <ConfirmButton
-                      v-if="s.state !== 'done' && s.state !== 'skipped' && !s.sub_order?.frozen && displayOrder.can_write !== false"
-                      :label="t('work.track.removeStepAndAfter')"
-                      btn-class="link-btn"
-                      :confirm-text="t('work.track.confirmRemove')"
-                      :message="t('work.track.removeStepMsg', { label: s.label })"
+                      v-if="!readOnly && s.state !== 'done' && s.state !== 'skipped' && !s.sub_order?.frozen && displayOrder.can_write !== false"
+                      :label="t(s.can_close_without_write ? 'work.track.finishWithoutWrite' : 'work.track.removeStepAndAfter')"
+                      :btn-class="s.can_close_without_write ? 'btn ghost compact' : 'link-btn'"
+                      :confirm-text="t(s.can_close_without_write ? 'chat.confirm' : 'work.track.confirmRemove')"
+                      :message="t(s.can_close_without_write ? 'work.track.finishWithoutWriteMsg' : 'work.track.removeStepMsg', { label: s.label })"
                       @confirm="closeFrom(s)"
                     />
                   </div>

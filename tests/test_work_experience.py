@@ -21,7 +21,7 @@ def _client(tmp_path):
     return app, client
 
 
-def test_chat_request_injects_mission_resident_and_clean_catalogue(tmp_path):
+def test_chat_request_offers_templates_on_demand(tmp_path):
     app = create_app(tmp_path, access=Access(admins=frozenset({"admin"})))
     harness = app.state.harness
     session = harness.sessions.create("admin", title="排查问题")
@@ -40,9 +40,13 @@ def test_chat_request_injects_mission_resident_and_clean_catalogue(tmp_path):
     assert PULLA_MISSION in req.system_prompt
     assert RESIDENT in req.system_prompt
     assert BUILDER_RESIDENT not in req.system_prompt
-    assert "为什么诚实在这里比“看起来圆满”更重要" in req.system_prompt
-    assert "issue_triage" in req.system_prompt
-    assert "问题排查与回执" in req.system_prompt
+    assert "issue_triage" not in req.system_prompt and "问题排查与回执" not in req.system_prompt
+    load = next(t.handler for t in req.tools if t.name == "ListWorkTemplates")
+    items = load({"query": "问题排查"})["templates"]
+    assert any(i["kind"] == "issue_triage" for i in items)
+    assert all("lamps" not in i and "default_route_label" not in i for i in items)
+    detail, = load({"kind": "issue_triage"})["templates"]
+    assert {r["id"] for r in detail["routes"]} == set(detail["route_lengths"])
 
 
 def test_builder_session_injects_builder_resident_prompt(tmp_path):
@@ -181,7 +185,7 @@ async def test_inline_edited_action_proposal_submits_and_explicitly_adopts(tmp_p
         ).json()
         assert not final_view["goal_met"] and final_view["receipt"]["kind"] == "action"
         adopt(app.state.work, "admin", final_view)
-        final_view = adopt(app.state.work, "admin", app.state.work.advance_captures("admin", "issue_triage", oid))
+        final_view = adopt(app.state.work, "admin", app.state.work.read("admin", "issue_triage", oid))
         assert final_view["goal_met"] is True
         wb = next(s for s in final_view["steps"] if s["id"] == "writeback")
         assert wb["state"] == "done"

@@ -42,7 +42,7 @@ BROWSER_TOOLS = (
             "内置 Chrome 浏览器（账号登录态与标签页跨轮保留，最多 8 个标签页）。"
             "open(params.url) 默认复用当前页（new_tab=true 另开）并返回观察结果；"
             "act 支持按 ref/role+name/label/selector 批量传 params.actions 并在末尾 observe 一次，等待元素/网址/load（勿等 networkidle）。"
-            "下载后调 downloads({wait:true})（落在 download/）；遇登录/验证码/人工确认调 handoff(params.reason) 后停手等待。"
+            "下载文件在 download/，可用 downloads({wait:true}) 查看。需本人操作时用 handoff(params.reason) 交接并等待。"
             "不能代替工单写回或关单。细节查 Browser(help) 或 browser 技能；timeout_s 默认 120（上限 900）。"
         ),
         "input_schema": {
@@ -63,7 +63,7 @@ BROWSER_TOOLS = (
         "description": (
             "在内置浏览器执行 JS（顶层 await，var 变量跨调用保留；最后一个表达式即返回值，勿写顶层 return）。"
             "全局：browser、page（Playwright Page）、workspace（本会话目录）。"
-            "勿等 networkidle；page.evaluate 上限 15 秒；页面 fetch 须带 AbortSignal.timeout(5000)。辅助方法先查 Browser(help)。"
+            "page.evaluate 上限 15 秒。页面 fetch 可用 AbortSignal.timeout(ms) 限时。辅助方法见 Browser(help)。"
         ),
         "input_schema": {
             "type": "object",

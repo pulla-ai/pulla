@@ -344,7 +344,7 @@ class SkillStore(SqliteStore):
         return ({r['name']: _account(r) for r in account}, {r['name']: dict(r) for r in versions})
 
     def work_versions(self, kind, requested, *, bodies=True):
-        """Only hydrate versions referenced by the template, history, or indexed front matter."""
+        """Only hydrate versions referenced by the template or indexed front matter."""
         with self.tx(False) as db:
             linked = [row[0] for row in db.execute(
                 "SELECT k.name FROM current_skill_kind k JOIN enterprise_skill_meta m ON k.name=m.name "

@@ -255,7 +255,7 @@ def test_bound_turn_dispatch_and_archive(app, monkeypatch, scenario):
         ok(alice.post(root + "/actions/writeback/reconcile", json={}))
     assert work.read(*scope)["external_unadopted_count"] == 1
     adopt(work, "alice", work.read(*scope))
-    completed = adopt(work, "alice", work.advance_captures(*scope))
+    completed = adopt(work, "alice", work.read(*scope))
     assert len(calls) == 1 and completed["goal_met"]
     step = next(s for s in completed["steps"] if s["id"] == "writeback")
     assert step["confirmed_by"] == "alice" and step["confirmation_mode"] == mode

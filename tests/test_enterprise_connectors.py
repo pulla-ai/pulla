@@ -240,7 +240,7 @@ def test_python_connector_host_proxy_and_capture_proposal(external, tmp_path, mo
     work = client.app.state.work
     oid = work.open("owner", "lookup", "取数", {"goal": "full"}, approved_goal="full")["order_id"]
     args = ("owner", "lookup", oid)
-    assert "CaptureWorkSlot" in work.advance_captures(*args)["actions"] and len(calls) == 4
+    assert "CaptureWorkSlot" in work.read(*args)["actions"] and len(calls) == 4
     assert adopt(work, args[0], work.capture(*args, "proof", {"entries": []}))["goal_met"]
     assert calls[-1] == ("/prod/lookup", {"entries": []}, "fixture-secret-prod")
 

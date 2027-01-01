@@ -22,6 +22,21 @@ from pulla.work.errors import Conflict, Missing
 SCRIPT_SUFFIXES = {".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".ts", ".exe", ".bin", ".ps1"}
 
 
+def skill_name_for_read(value, visible):
+    """Only read tools may resolve a unique, exact display title in their own catalogue."""
+    names = set()
+    for item in visible:
+        if value == item["name"]:
+            return value
+        if value == item.get("title"):
+            names.add(item["name"])
+    if not names:
+        return value
+    if len(names) > 1:
+        raise Conflict("技能标题重名，请指定 name：" + "、".join(sorted(names)))
+    return names.pop()
+
+
 class SkillService:
     def __init__(self, store: SkillStore, access: Access, *, files_root=None):
         self.store = store
@@ -550,14 +565,14 @@ class SkillService:
     def _files_of(self, actor: str, item: dict, *, path=None) -> dict[str, bytes]:
         if item.get("source") == "personal":
             return self.store.files("account", actor, item["name"], path=path)
-        if item.get("version"):
+        if item.get("version") and item.get("source") != "template":
             return self.store.files("enterprise", "", item["name"], item["version"], path=path)
         return {}
 
     def _file_index(self, actor: str, item: dict) -> list[dict]:
         if item.get("source") == "personal":
             return self.store.file_index("account", actor, item["name"])
-        if item.get("version"):
+        if item.get("version") and item.get("source") != "template":
             return self.store.file_index("enterprise", "", item["name"], item["version"])
         return []
 
@@ -617,7 +632,10 @@ class SkillService:
         inline = view.get("starter_skill_draft") or {}
         if inline.get("name") and inline.get("body"):
             available.setdefault(inline["name"], dict(inline, source="template", title=inline["name"], version=view.get("template_version")))
-        names = list(view.get("starter_skills") or []) + self.store.ranked_for(view["kind"])
+            if not bodies:
+                available[inline["name"]] = {k: v for k, v in available[inline["name"]].items() if k != "body"}
+        names = list(view.get("starter_skills") or [])
+        names.extend(s["skill"] for s in view.get("steps", ()) if s.get("state") == "todo" and s.get("skill"))
         linked, versions = self.store.work_versions(view["kind"], names, bodies=bodies)
         names.extend(linked)
         for item in versions:

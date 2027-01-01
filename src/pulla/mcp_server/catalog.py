@@ -69,8 +69,8 @@ FILE = obj(
 )
 OPEN = {
     "kind": desc(S, "必填：模板标识 kind（来自 pulla_list_templates，不是中文标题）。"),
-    "intent": desc(S, "必填：本次办理的中文业务意图描述。"),
-    "scope": desc(O, "可选：按模板 opening_fields[].name 填写的开单字段对象（可含 route / goal）。"),
+    "intent": desc(S, "必填：本次办理的业务意图。"),
+    "scope": desc(O, "可选：按模板 opening_fields[].name 填写的开单字段对象（可含 route / goal，多条路线无指定规则时需选 route）。"),
     "continues": desc(S, "可选：承接的已归档前序工单 order_id。"),
     "continues_kind": desc(S, "可选：前序归档工单的模板标识 kind。"),
     "request_id": desc(S, "可选：幂等开单请求号；网络重试务必沿用同一值。"),
@@ -79,10 +79,10 @@ OC, AC, TC, AD = "order-card", "confirm-action", "template-card", "admin-card"
 TOOLS = {
     t.name: t
     for t in [
-        Tool("whoami", "检查当前接入凭证对应的账号、管理权限与可见工单模板数量。", obj({})),
+        Tool("whoami", "查看接入账号、管理权限、可见模板数量和已启用技能目录首页。", obj({})),
         Tool(
             "list_templates",
-            "按短关键词 query 分页查可用模板。传 kind 查看 opening_fields、路线、能力来源、步骤是否可选及各项必交文件。",
+            "按短关键词 query 分页查可用模板。传 kind 查看 opening_fields、路线、可直接查询的 read_sources、各项必交文件。",
             obj({
                 "query": desc(S, "可选：业务短关键词、标签、领域或 kind。"),
                 "kind": desc(S, "可选：指定模板标识以获取完整开单字段、路线与必交原件要求。"),
@@ -105,17 +105,17 @@ TOOLS = {
         ),
         Tool(
             "read_skill",
-            "读取当前账号技能池中指定技能的正文（保留来源与版本号）；技能只是方法提醒，不代表已交件或已授权。可传 file 读配套参考文件。",
+            "读取账号技能正文及版本。传 order_id 也可读取该成果流关联的方法，传 file 读取配套文件。方法不代表已交件或已授权。",
             obj({
-                "name": desc(S, "必填：技能标识（来自 pulla_list_skills）。"),
+                "name": desc(S, "必填：技能 name 或可见目录内唯一的完整标题。"),
                 "file": desc(S, "可选：配套文本参考文件相对路径。"),
-                "order_id": desc(S, "可选：关联的当前工单 ID（用于记录引用来源）。"),
+                "order_id": desc(S, "可选：关联的当前工单 ID，用于读取绑定方法并记录引用来源。"),
                 "kind": desc(S, "可选：关联工单的模板标识 kind。"),
             }, ["name"]),
         ),
         Tool(
             "open_order",
-            "正式留档、跨岗交接或受控写入的新业务命中模板时，简短说明拟用模板并征得用户同意后开单；续办旧单请先用 pulla_search_orders。",
+            "经用户同意发起新成果流，查看或续办在办记录可用 pulla_search_orders。",
             obj(OPEN, ["kind", "intent"]),
             OC,
         ),
@@ -125,7 +125,8 @@ TOOLS = {
             obj({
                 **ORDER,
                 "filename": desc(S, "可选：读取留档或尚未采纳的回执原件。"),
-                "offset": desc(I, "与 filename 和 sha256 一起使用，首段传 0，之后沿用 file.next_offset 读取 file.text。"),
+                "step": desc(S, "可选：限定原件所在的步骤 ID。"),
+                "offset": desc(I, "与 filename 一起使用，首段传 0，之后沿用 file.next_offset 读取 file.text。"),
                 **TABLE_FIELDS,
                 "sha256": desc(S, "可选：同名文件多份时用于精确指定原件。"),
                 "revision": desc(I, "可选：指定历史修订号（只读快照）。"),
@@ -154,10 +155,10 @@ TOOLS = {
                     "revision": desc(I, "当前核对的工单修订号；修改已交原件必填。"),
                     "compact": desc(B, "长单默认只返回本次收件、进度与当前待办；false 展开全部步骤。"),
                     "files": desc({"type": "array", "items": FILE}, "每项 expected_files 各需一份独立原件，同项内 | 表示任选。每份用 content_text 或 content_base64。"),
-                    "summary": desc(S, "可选：写给业务同事一眼看懂的 1 句业务结论（建议 ≤ 60–80 字），严禁堆入 UUID/rcpt_*/SHA-256/调试字段；正文与明细必须写在文件里。"),
-                    "proposal": desc(O, "调用本步读取能力时传入参数，无参数传 {}。"),
+                    "summary": desc(S, "可选：适合接手同事阅读的结果摘要，包括影响判断的依据和缺口。"),
+                    "proposal": desc(O, "调用本步读取能力时传入参数，无参数传 {}。多份来源按 proposal_schema 选对应的字段名.receipt_id。"),
                     "reads": READS_FIELD,
-                    "handler": desc(S, "本步的读取能力名。"),
+                    "handler": desc(S, "本步的读取能力名，多项可选时必填。"),
                     "receipt_ids": desc({"type": "array", "items": S}, "选择本步骤的有效原始回执。"),
                     "keep_open": desc(B, "采纳后保持本步骤开放。"),
                     "confirm_modified_receipt": desc(B, "确认已了解交付文件与原始回执不同。"),
@@ -202,9 +203,24 @@ TOOLS = {
                 "q": desc(S, "可选：业务短关键词。"),
                 "kind": desc(S, "可选：限定模板标识 kind。"),
                 "offset": desc(I, "可选：分页偏移，默认 0。"),
-                "limit": desc(I, "可选：每页条数，默认 20。"),
+                "limit": desc(I, "可选：台账每页 1–100 条，默认 30。"),
+                "detail": desc(B, "列表是否展开完整结论与结果字段，单条命中默认展开。"),
             }),
             OC,
+        ),
+        Tool(
+            "query_source",
+            "按需查询已发布模板选定路线的首步读取能力，返回原文和取证时间，不开单、不归档。多路线传 scope.route，多来源指定 handler。",
+            obj({"kind": desc(S, "已发布模板标识"), "step": desc(S, "所选路线的首步标识"),
+                 "scope": desc(O, "模板的开单字段与路线"), "handler": desc(S, "read_sources 中的读取能力名"),
+                 "proposal": desc(O, "read_sources 声明的可填写参数")}, ["kind", "step"]),
+        ),
+        Tool(
+            "refresh_snapshot",
+            "用本人已完成的系统读取步骤只读复查当前原始响应。仅限可重放的读取，不改归档、修订和预览。",
+            obj({**ORDER, "step": desc(S, "已完成的读取步骤标识。"),
+                 "handler": desc(S, "多能力步骤可指定要复查的读取能力。"),
+                 "receipt_id": desc(S, "多份查询回执时指定复查哪份已采纳原件。")}, ["order_id", "step"]),
         ),
         Tool(
             "search_archive",
@@ -212,9 +228,12 @@ TOOLS = {
             obj({
                 **ORDER,
                 "q": desc(S, "可选：业务短关键词。"),
+                "view": desc(enum("detail", "process", "updates"), "指定 order_id 后默认读详情。updates 只看归档后本单新增对话。process 按时间查可见对话、操作摘要、修订与原件引用，用 next_offset 翻页。"),
+                "step": desc(S, "可选：按步骤 ID 限定原件或过程记录。"),
                 "filename": desc(S, "可选：读取详情时一并获取该文件名原件。"),
                 "sha256": desc(S, "可选：同名文件多份时指定原件摘要。"),
-                "limit": desc(I, "可选：每页条数，默认 20。"),
+                "limit": desc(I, "可选：台账每页 1–100 条，默认 30。"),
+                "detail": desc(B, "列表是否展开完整结论与结果字段，单条命中默认展开。"),
                 "offset": desc(I, "可选：分页偏移，默认 0。"),
             }),
             OC,
@@ -239,11 +258,16 @@ TOOLS = {
             "按客观事实坍缩点创建、修订或保存模板草稿。按交付物设计，禁编排过程式 Workflow。issues 阻止发布，warnings 提醒核对文件要求等。",
             obj(
                 {
-                    "op": desc(enum("create", "revise", "save"), "必填：create 新建、revise 基于版本修订、save 覆盖保存草稿。"),
-                    "template_id": desc(S, "revise / save 时必填：模板 ID。"),
+                    "op": desc(enum("create", "revise", "save", "upsert_step", "remove_step", "reorder"), "create 新建、revise 基于版本修订、save 保存完整草稿、upsert_step 增补一个步骤、remove_step 移除、reorder 调整路线。"),
+                    "template_id": desc(S, "除 create 外必填，模板 ID。"),
                     "title": desc(S, "create 时可选：模板中文标题。"),
                     "draft": desc(O, "save 时必填：完整模板草稿对象（含 kind、title、slots、routes、goals 等）。"),
-                    "draft_no": desc(I, "save 时必填：当前草稿修订号（防止并发覆盖）。"),
+                    "draft_no": desc(I, "修改时必填，当前草稿修订号。"),
+                    "lamp": desc(O, "upsert_step 传 id 及变更字段，如 label、description、expected_files。"),
+                    "step": desc(S, "remove_step 要移除的步骤 ID。"),
+                    "confirm": desc(B, "upsert_step 可设置人工确认。"),
+                    "route": desc(S, "指定步骤所属路线，reorder 必填。"),
+                    "steps": desc({"type": "array", "items": S}, "reorder 传本路线的完整步骤 ID 顺序。"),
                     "from_version": desc(I, "revise 时可选：基于哪个已发布版本号起草。"),
                 },
                 ["op"],
@@ -257,6 +281,7 @@ TOOLS = {
             obj({
                 "template_id": desc(S, "可选：省略时列出全部模板；传入时返回该模板详情与摩擦统计。"),
                 "version": desc(I, "可选：查看指定已发布版本的统计。"),
+                "trial_handler": desc(S, "指定模板及处理器名，仅读本人最近一次试跑记录，需连接器管理权限。"),
             }),
             TC,
             "template_admin",
@@ -267,7 +292,10 @@ TOOLS = {
             obj(
                 {
                     "op": desc(enum("list", "get", "create_connector", "update_connector", "register_mcp_source",
-                                    "inspect_mcp_source", "probe", "save", "batch_save", "bind"), "默认 list。"),
+                                    "inspect_mcp_source", "probe", "save", "batch_save", "bind", "last_trial"), "默认 list。last_trial 指定系统和 capability_name，仅读本人最近的试跑参数和可见原文。"),
+                    "query": desc(S, "按系统或能力查找。"),
+                    "limit": desc(I, "目录页长度，默认 40。"),
+                    "offset": desc(I, "目录起点，默认 0。"),
                     "connector_id": desc(S, "可选：连接器 ID。"),
                     "connector_slug": desc(S, "可选：连接器标识 slug。"),
                     "connector": desc(O, "创建或更新时传入 slug, name, description, base_url_test/prod, allowed_hosts, credential_fields, personal_credential_fields, common_source 等。凭证仅声明字段名，例如 [\"token\"]，在网页录入值。更新可传 expected_updated_at 校验版本。"),

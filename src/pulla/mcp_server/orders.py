@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 from pulla.tabular import table_options
 from pulla.work.errors import Conflict, Missing
 from pulla.work.uploads import FILE_LIMIT, uploads
-from pulla.work.view import agent_receipts, current_receipts
+from pulla.work.view import agent_page, agent_receipts, current_receipts, ledger_brief, original_digest, read_sources, template_brief
 
 LEDGER_FACTS = (
     "external_attempt_count external_receipt_count external_adopted_count external_error_count "
@@ -24,19 +24,19 @@ def catalogue(ctx, args):
     page = ctx.board.templates.catalogue_page(
         ctx.actor, access=ctx.access, query=args.get("query", ""), kind=args.get("kind"), offset=offset, limit=limit,
     )
-    if page["more"]:
-        page["next_offset"] = offset + limit
-    detailed = args.get("detail", bool(args.get("kind")) or page["total"] <= limit)
+    agent_page(page, args, offset, limit)
+    detailed = page["detail"]
     result = []
     for row in page["templates"]:
         if not detailed:
-            result.append(select(row, "kind title domain trigger_hint tags version visibility connector_names connector_unverified sealed_capabilities capability_sources"))
+            result.append(template_brief(row))
             continue
         pack = ctx.work.registry.get(row["kind"], version=row["version"])
         item = select(
             row,
             "kind title domain trigger_hint tags version opening_fields visibility connector_names connector_unverified sealed_capabilities capability_sources",
         )
+        item["read_sources"] = read_sources(pack)
         item["routes"] = [
             {
                 "id": r.id,
@@ -52,6 +52,8 @@ def catalogue(ctx, args):
                 "label": s.label,
                 "kind": s.kind,
                 "optional": s.optional,
+                "description": s.description,
+                **({"skill": s.skill} if s.skill else {}),
                 "expected_files": list(s.expected_files),
                 **({"sub_kind": s.sub_kind} if s.kind == "sub_order" else {}),
             }
@@ -93,10 +95,11 @@ def order_card(ctx, view, *, revision=None, receipt=None):
         view,
         "kind order_id intent title subject revision current_revision template_version visibility historical status goal_met "
         "outcome steps closed_steps not_reached_steps next frozen last_cascade unresolved_receipts can_write can_approve "
-        "result_summary_step result_summary result_sources external_requests parent_chain parent_lit "
+        "result_summary_step result_summary result_conclusion transport_summary result_sources external_requests parent_chain parent_lit "
         "external_attempt_count external_adopted_count external_write_count external_error_count "
         "external_receipt_count external_unadopted_count external_attempted",
     )
+    ctx.board.with_updates(ctx.actor, result, ledger=ctx.ledger)
     result["delivery_state"] = delivery_state(view)
     current = next((s for s in result["steps"] if s["state"] == "todo"), None)
     if current:
@@ -107,13 +110,15 @@ def order_card(ctx, view, *, revision=None, receipt=None):
         if not view.get("frozen") and revision is None and view.get("can_write") is not False:
             seen = {r["handler"] for r in receipts if r["kind"] == "capture"}
             card = result["current"]
+            linked = ctx.board.app.skills.work_skills(ctx.actor, view, bodies=False)
+            if linked:
+                card["linked_skills"] = [s["name"] for s in linked]
             card["unread_sources"] = [c["handler"] for c in current.get("capabilities", ())
                                       if c["kind"] == "capture" and c["handler"] not in seen]
             card["can_pause"] = True
             card["can_close_from_here"] = current is not result["steps"][0]
-            card["guidance"] = "可保留当前进度。先核对已有原件，缺资料时再查。后续步骤超出用户目标时可由本人在工单卡收尾。"
-    if view.get("capture_notice"):
-        result["capture_notice"] = view["capture_notice"]
+            card["guidance"] = ("本人可选择不执行这笔，保留此前交付并结束本单。" if current.get("can_close_without_write")
+                                else "可保留当前进度，按需补查。本人可在工单卡调整办理范围。")
     if result.get("visibility"):
         result["archive_notice"] = ("私密归档：仅办理人和有权查看的总管理员可查阅原件。" if result["visibility"] == "private"
                                     else "企业归档：有模板使用权的成员可查阅原件。") + "如有来源会话，可见人也能查阅全部用户与助手正文。"
@@ -203,24 +208,33 @@ def open_order(ctx, a):
     return order_card(ctx, ctx.board.refresh(ctx.actor, kind, view["order_id"]))
 
 
+def _ledger_page(ctx, args, **filters):
+    offset = max(0, args.get("offset", 0))
+    limit = min(100, max(1, args.get("limit", 30)))
+    page = ctx.ledger.search(ctx.actor, **filters, offset=offset, limit=limit, **select(args, "q kind"))
+    if offset or page["more"]:
+        page["filters"] = select(args, "q kind scope status domain tag detail")
+    return agent_page(page, args, offset, limit)
+
+
 def search_orders(ctx, a):
     scope, status = a.get("scope", "mine"), a.get("status", "active")
-    page = ctx.ledger.search(ctx.actor, scope=scope, status="" if status == "all" else status,
-                             authorized_only=True, **select(a, "q kind domain tag offset limit"))
+    page = _ledger_page(ctx, a, scope=scope, status="" if status == "all" else status,
+                        authorized_only=True, **select(a, "domain tag"))
     url = ctx.base + "/ledger?tab=" + scope
     result = []
     for row in page["items"]:
-        item = select(row, "kind order_id title subject intent owner domain tags status revision next updated done_count total_count")
+        item = select(row, "kind order_id title subject intent owner domain tags status revision version next updated done_count total_count matches")
         item["step"] = next((s for s in row["lamps"] if s["state"] in {"todo", "pending"}), None)
         # Other people's active work is discoverable, but its drafts remain private.
         item["can_open"] = row["role"] == "owner" or row["status"] == "goal_met"
         item.update(select(row, LEDGER_FACTS))
         if item["can_open"] or row.get("result_summary"):
-            item.update(select(row, "result_summary result_summary_step"))
+            item.update(select(row, "result_summary result_summary_step result_conclusion transport_summary"))
         if item["can_open"]:
             item.update(select(row, "outcome confirmed_by confirmation_mode continues continued_count"))
             item["web_url"] = url + "&" + urlencode({"kind": row["kind"], "order": row["order_id"], "in_progress": "1"})
-        result.append(item)
+        result.append(item if page["detail"] else ledger_brief(item))
     payload = {**page, "items": result, "scope": scope, "status": status, "web_url": url}
     if not result and status == "active":
         payload["hint"] = '当前默认仅搜索在办工单（status="active"）；如需查找已归档工单，请传 status="all" 或调用 pulla_search_archive。'
@@ -228,23 +242,21 @@ def search_orders(ctx, a):
 
 
 def archive(ctx, a):
+    if a.get("view") in {"process", "updates"}:
+        if not a.get("order_id"):
+            raise ValueError("请指定要查阅的 order_id")
+        return ctx.board.process_page(ctx.actor, order_kind(ctx, a), a["order_id"], ledger=ctx.ledger, updates=a["view"] == "updates", **select(a, "offset limit step"))
     if not a.get("order_id"):
         if a.get("kind"):
             ctx.access.require_template_use(ctx.actor, a["kind"])
-        result = ctx.ledger.search(
-            ctx.actor, status="goal_met", **select(a, "q kind offset limit")
-        )
-        return {
-            "items": [
-                select(
-                    row,
-                    "order_id kind title subject intent owner updated revision status outcome result_summary result_summary_step " + LEDGER_FACTS,
-                )
-                for row in result["items"]
-            ],
-            "total": result["total"], "more": result["more"],
-            "web_url": ctx.base + "/ledger",
-        }
+        page = _ledger_page(ctx, a, status="goal_met")
+        items = []
+        for row in page["items"]:
+            item = select(row, "order_id kind title subject intent owner updated revision version matches status "
+                          "domain tags continues continued_count outcome result_summary result_summary_step "
+                          "result_conclusion transport_summary " + LEDGER_FACTS)
+            items.append(item if page["detail"] else ledger_brief(item))
+        return {**page, "items": items, "web_url": ctx.base + "/ledger"}
     kind = order_kind(ctx, a)
     oid = a["order_id"]
     view = ctx.ledger.archived(ctx.actor, kind, oid)
@@ -258,64 +270,15 @@ def with_file(ctx, result, args, *, archived=False, paged=False):
     filename = args.get("filename")
     if not filename:
         return result
-    candidates: dict[str, dict] = {}
-    for s in [*result["steps"], *result.get("closed_steps", [])]:
-        step_id = s.get("id") or ""
-        step_label = s.get("label") or step_id
-        for f in s.get("files", []):
-            if f.get("filename") == filename and f.get("sha256"):
-                candidates.setdefault(
-                    f["sha256"],
-                    {
-                        "sha256": f["sha256"],
-                        "step": step_id,
-                        "step_label": step_label,
-                        "receipt_id": f.get("receipt_id"),
-                        "revision": f.get("recorded_revision") or s.get("recorded_revision") or result.get("revision"),
-                        "adopted": True,
-                    },
-                )
-        for r in s.get("receipts", []):
-            for f in r.get("files", []):
-                if f.get("filename") == filename and f.get("sha256"):
-                    candidates.setdefault(
-                        f["sha256"],
-                        {
-                            "sha256": f["sha256"],
-                            "step": step_id,
-                            "step_label": step_label,
-                            "receipt_id": r.get("receipt_id"),
-                            "revision": r.get("recorded_revision"),
-                            "adopted": bool(r.get("adopted")),
-                        },
-                    )
-    hashes = set(candidates)
-    if args.get("sha256"):
-        hashes &= {args["sha256"]}
-    if not hashes:
-        raise Missing("没有找到这份原件")
-    if len(hashes) != 1:
-        lines = []
-        for sha, info in candidates.items():
-            parts = [f"sha256={sha}（前12位 {sha[:12]}）", f"步骤 {info['step']}（{info['step_label']}）"]
-            if info.get("receipt_id"):
-                parts.append(f"回执 {info['receipt_id']}")
-            if info.get("revision") is not None:
-                parts.append(f"修订 r{info['revision']}")
-            parts.append("已采纳" if info.get("adopted") else "未采纳")
-            lines.append("- " + " · ".join(parts))
-        raise ValueError(
-            f"有多份同名原件「{filename}」，请提供文件摘要 sha256（或在工单网页查看）：\n" + "\n".join(lines)
-        )
+    sha = original_digest(result, filename=filename, step=args.get("step"), sha256=args.get("sha256"))
     if paged and ("offset" in args or table_options(args)):
         page = ctx.ledger.artifact_text if archived else ctx.work.read_artifact_text
-        result["file"] = {"filename": filename, "sha256": next(iter(hashes)), "representation": "preview", "offset": args.get("offset", 0), **page(
-            ctx.actor, result["kind"], result["order_id"], hashes.pop(),
+        result["file"] = {"filename": filename, "sha256": sha, "representation": "preview", "offset": args.get("offset", 0), **page(
+            ctx.actor, result["kind"], result["order_id"], sha,
             offset=args.get("offset", 0), revision=args.get("revision"), **table_options(args),
         )}
         return result
     read = ctx.ledger.artifact if archived else ctx.work.get_artifact
-    sha = hashes.pop()
     body = read(ctx.actor, result["kind"], result["order_id"], sha,
                 **({"revision": args.get("revision")} if archived else {}))
     if len(body) > FILE_LIMIT:
@@ -349,6 +312,8 @@ def handle_order(ctx, name, a):
         ctx.ledger.archived(actor, child_kind, a["child_order_id"])
         ctx.work.attach_sub_order(actor, kind, oid, step, child_kind, a["child_order_id"])
         return order_card(ctx, ctx.board.refresh(actor, kind, oid))
+    if name == "refresh_snapshot":
+        return ctx.work.refresh_snapshot(actor, kind, oid, step, handler_name=a.get("handler"), receipt_id=a.get("receipt_id"))
     if name == "get_order":
         archived = False
         try:

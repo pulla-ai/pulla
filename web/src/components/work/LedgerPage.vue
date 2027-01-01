@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ArchiveUpdates from "./ArchiveUpdates.vue";
 import ReceiptPanel from "./ReceiptPanel.vue";
 import EvidenceTime from "./EvidenceTime.vue";
 import SubOrderTree from "./SubOrderTree.vue";
@@ -11,7 +12,7 @@ import StepVerificationCard from "./StepVerificationCard.vue";
 import { delivered, hasProtocolError } from "../../utils/orderOutcome";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
-import { api, formatShortTime, formatTime, formatTimeWithZone, getActor, request } from "../../api";
+import { api, formatShortTime, formatTime, formatTimeWithZone, getActor, request, toolTitle } from "../../api";
 import {
   del,
   exportPath,
@@ -74,10 +75,11 @@ const saved = previous?.actor === getActor() && (!route.query.tab || previous.ta
   ? previous : undefined;
 const root = ref<HTMLElement>();
 const scope = ref<TabScope>(saved?.tab ?? initialTab());
-const kind = ref(saved?.kind ?? "");
+const historyKind = initialTab() === "enterprise" && typeof route.query.history === "string" ? route.query.history : "";
+const kind = ref(saved?.kind ?? historyKind);
 const domain = ref(saved?.domain ?? "");
 const q = ref(saved?.q ?? String(history.state?.orderSearch || ""));
-const status = ref(saved?.status ?? "");
+const status = ref(saved?.status ?? (historyKind ? "goal_met" : ""));
 const tplDomain = ref(saved?.tplDomain ?? "");
 const tplQuery = ref(saved?.tplQuery ?? "");
 const page = ref(saved?.page ?? 0);
@@ -120,10 +122,31 @@ async function handoff() {
     sending.value = false;
   }
 }
-const detailTab = ref<"content" | "history" | "dialogue">("content");
+const detailTab = ref<"content" | "history" | "dialogue" | "process">("content");
 const detailHistory = ref<Record<string, any>[]>([]);
 const historyLoading = ref(false);
 const dialogue = ref<WorkDialogue | null>(null);
+type ProcessPage = { items: Record<string, any>[]; next_offset: number | null; dialogue: string; tool_records: string };
+const process = ref<ProcessPage | null>(null);
+let processGeneration = 0;
+
+async function loadProcess(offset = 0) {
+  const current = detail.value;
+  if (!current) return;
+  const generation = ++processGeneration;
+  dialogueLoading.value = true;
+  dialogueError.value = "";
+  try {
+    const page = await request<ProcessPage>(ledgerDialoguePath(current.kind, current.order_id) + "?view=process&offset=" + offset);
+    if (generation !== processGeneration || current.order_id !== detail.value?.order_id) return;
+    if (offset && process.value) page.items = [...process.value.items, ...page.items];
+    process.value = page;
+  } catch (e) {
+    if (generation === processGeneration) dialogueError.value = e instanceof Error ? e.message : t("work.operationFailed");
+  } finally {
+    if (generation === processGeneration) dialogueLoading.value = false;
+  }
+}
 const dialogueLoading = ref(false);
 const dialogueError = ref("");
 const shareError = ref("");
@@ -322,6 +345,9 @@ watch(
     detail.value = null;
     detailTab.value = "content";
     detailHistory.value = [];
+    processGeneration++;
+    process.value = null;
+    dialogueLoading.value = false;
     dialogue.value = null;
     dialogueError.value = "";
     detailNotice.value = "";
@@ -358,17 +384,21 @@ watch(
   },
 );
 
-async function selectDetailTab(tab: "content" | "history" | "dialogue") {
+async function selectDetailTab(tab: "content" | "history" | "dialogue" | "process") {
   detailTab.value = tab;
   archiveScroll.value?.scrollTo(0, 0);
   if (!detail.value) return;
+  if (tab === "process" && !process.value) return loadProcess();
+  const generation = ++processGeneration;
+  dialogueLoading.value = false;
+  dialogueError.value = "";
   if (tab === "history" && !detailHistory.value.length) {
     historyLoading.value = true;
     try {
       const res = await request<{ events: Record<string, any>[] }>(
         ledgerHistoryPath(detail.value.kind, detail.value.order_id),
       );
-      detailHistory.value = res.events || [];
+      if (generation === processGeneration) detailHistory.value = res.events || [];
     } catch (e) {
       shareError.value = e instanceof Error ? e.message : t("work.operationFailed");
     } finally {
@@ -379,13 +409,14 @@ async function selectDetailTab(tab: "content" | "history" | "dialogue") {
     dialogueLoading.value = true;
     dialogueError.value = "";
     try {
-      dialogue.value = await request<WorkDialogue>(
+      const source = await request<WorkDialogue>(
         ledgerDialoguePath(detail.value.kind, detail.value.order_id),
       );
+      if (generation === processGeneration) dialogue.value = source;
     } catch (e) {
-      dialogueError.value = e instanceof Error ? e.message : t("work.operationFailed");
+      if (generation === processGeneration) dialogueError.value = e instanceof Error ? e.message : t("work.operationFailed");
     } finally {
-      dialogueLoading.value = false;
+      if (generation === processGeneration) dialogueLoading.value = false;
     }
   }
 }
@@ -606,9 +637,12 @@ function onWindowFocus() {
   if (nowTs - lastFocusRefresh < 3000) return;
   lastFocusRefresh = nowTs;
   if (detail.value && !detail.value.historical) {
-    void loadDetail(detail.value.kind, detail.value.order_id, undefined, !detail.value.goal_met)
+    const selected = detail.value;
+    void loadDetail(selected.kind, selected.order_id, undefined, !selected.goal_met)
       .then((fresh) => {
+        if (detail.value !== selected) return;
         detail.value = fresh;
+        if (detailTab.value === "process" && fresh.revision !== selected.revision) void loadProcess();
       })
       .catch(() => {});
   }
@@ -943,7 +977,7 @@ function closeDetail() {
           </header>
           <div class="toolbar" v-if="visibleTemplateTags(r.domain, r.tags).length"><span v-for="tagItem in visibleTemplateTags(r.domain, r.tags)" :key="tagItem" class="pill">{{ tagItem }}</span></div>
 
-          <p v-if="r.result_summary" class="result-summary" :title="r.result_summary"><b>{{ t("work.track.conclusionLabel") }}</b> · {{ r.result_summary }}</p>
+          <p v-if="r.result_summary" class="result-summary" :title="r.result_summary"><b v-if="r.result_conclusion">{{ t("work.track.conclusionLabel") }} · </b>{{ r.result_conclusion || r.result_summary }} <small v-if="r.result_conclusion && r.transport_summary">{{ r.transport_summary }}</small></p>
           <OutcomeNotes :outcome="r.outcome" />
           <div v-if="ledgerRowHasExternalAlert(r) && ((r.external_unadopted_count || 0) > 0 || (r.external_attempt_count || 0) > 0 || hasProtocolError(r.outcome))" class="card-external-alert" role="status">
             <span class="card-external-alert-head">
@@ -1080,7 +1114,7 @@ function closeDetail() {
               <span v-else-if="detail.can_write" class="pill">{{ t("ledger.badge.todo") }}</span>
               <span v-else class="pill">{{ t("ledger.inProgressReadOnly") }}</span>
             </div>
-            <p v-if="detail.result_summary" class="result-summary handoff-summary">{{ detail.result_summary }}</p>
+            <p v-if="detail.result_summary" class="result-summary handoff-summary">{{ detail.result_conclusion || detail.result_summary }} <small v-if="detail.result_conclusion && detail.transport_summary">{{ detail.transport_summary }}</small></p>
             <div class="toolbar" v-if="detail.goal_met">
               <span class="tag" v-for="source in new Set(detail.steps.map(sourceLabel).filter(Boolean))" :key="source">{{ source }}</span>
             </div>
@@ -1113,6 +1147,10 @@ function closeDetail() {
           >
             {{ t("ledger.tabHistory") }}
           </button>
+          <button
+            v-if="detail.goal_met && !detail.historical"
+            type="button" class="tab-btn" :class="{ active: detailTab === 'process' }" @click="selectDetailTab('process')"
+          >{{ t("ledger.process") }}</button>
           <button
             v-if="detail.has_dialogue"
             type="button"
@@ -1248,6 +1286,7 @@ function closeDetail() {
         </section>
 
         <div class="modal-body archive-body">
+          <ArchiveUpdates v-if="detailTab === 'content' && detail.post_archive_updates" :order="detail" :key="detail.order_id + detail.post_archive_updates.latest_at" />
           <section v-if="detailTab === 'content'" class="archive-info">
             <strong v-if="detail.last_confirmed_at">{{ t("ledger.confirmedAt", { time: formatTime(detail.last_confirmed_at) }) }}</strong>
             <p v-if="detail.subject && detail.subject !== detail.intent" class="archive-intent">{{ t("work.subject.openingIntent", { intent: detail.intent }) }}</p>
@@ -1470,7 +1509,27 @@ function closeDetail() {
             </template>
           </template>
 
-          <!-- Tab 3: Sanitized Source Dialogue -->
+          <template v-else-if="detailTab === 'process'">
+            <p v-if="process?.dialogue === 'unavailable'" class="muted">{{ t("ledger.noSource") }}</p>
+            <p v-if="process?.tool_records === 'unavailable'" class="muted">{{ t("ledger.noTrace") }}</p>
+            <article v-for="(m, i) in process?.items" :key="i" class="dialogue-msg" :class="m.role">
+              <div class="dialogue-role">
+                <strong v-if="m.role === 'event'">{{ historyActionLabel(m, detailStepLabels) }}</strong>
+                <strong v-else-if="m.role === 'tool'">{{ t("ledger.toolSummary") }} · {{ toolTitle(m.name) }}</strong>
+                <strong v-else-if="m.role === 'receipt'">{{ m.handler }} · {{ m.receipt_id }}</strong>
+                <strong v-else>{{ m.name || t(m.role === "user" ? "ledger.dialogueUser" : "ledger.dialogueAssistant") }}</strong>
+                <span class="muted">{{ m.step ? detailStepLabels[m.step] || m.step : "" }} {{ m.revision != null ? "#" + m.revision : "" }} {{ m.created_at ? formatTime(m.created_at) : "" }}</span>
+              </div>
+              <div v-if="m.text" class="dialogue-text"><p>{{ m.text }}</p></div>
+              <details v-if="['receipt', 'tool', 'event', 'requirement'].includes(m.role)">
+                <summary>{{ t("ledger.record") }}</summary><pre class="record-json">{{ JSON.stringify(m, null, 2) }}</pre>
+              </details>
+            </article>
+            <p v-if="dialogueError" class="error">{{ dialogueError }}</p>
+            <p v-if="dialogueLoading" class="muted">{{ t("ledger.loadingDialogue") }}</p>
+            <button v-else-if="process?.next_offset != null" class="btn" @click="loadProcess(process.next_offset)">{{ t("ledger.moreRecords") }}</button>
+          </template>
+          <!-- Source dialogue -->
           <template v-else-if="detailTab === 'dialogue'">
             <p v-if="dialogueLoading" class="muted">{{ t("ledger.loadingDialogue") }}</p>
             <p v-else-if="dialogueError" class="error">{{ dialogueError }}</p>
@@ -1538,7 +1597,10 @@ function closeDetail() {
 .handoff p { flex-basis: 100%; margin: 0; }
 .handoff input { width: min(100%, 240px); }
 .tpl-files, .result-summary { margin: 0 0 14px; font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
-.result-summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.result-summary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.record-json { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.dialogue-msg { overflow-wrap: anywhere; }
+.dialogue-role { flex-wrap: wrap; }
 .route-labels { display: flex; flex-wrap: wrap; gap: 6px; min-height: 22px; }
 
 .seg-count {

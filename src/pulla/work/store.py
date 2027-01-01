@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from pulla import blobs
 from pulla.persist import parse_time, table_columns
-from pulla.work import archive, connector_files, line, preview, view as policy
+from pulla.work import archive, connector_files, line, parameters, preview, view as policy
 from pulla.work.outcome import archive_label
 from pulla.work.errors import Conflict, Missing, OpeningConfirmationRequired, ModifiedReceipt, NotDispatched, StaleReceipt
 from pulla.work.hashing import fingerprint, pack
@@ -91,6 +91,19 @@ def _iso_after(seconds: int, *, base: datetime | None = None) -> str:
 def _next_poll_interval(current: int | None) -> int:
     cur = max(ASYNC_INITIAL_POLL_SECONDS, int(current or ASYNC_INITIAL_POLL_SECONDS))
     return min(ASYNC_MAX_POLL_SECONDS, cur * 2 if cur < 60 else cur + 30)
+
+
+def read_source(pack, doc, step, handler, proposal, *, blob_reader=None):
+    """Capture without adopting a receipt or changing the order."""
+    output = (step, pack.slot(step).expected_files)
+    ctx = handler.blob_context(blob_reader, output=output) if hasattr(handler, "blob_context") else nullcontext()
+    with ctx:
+        data = handler.capture(doc, proposal) if proposal else handler.capture(doc)
+    return {"captured_at": now(), "http_status": getattr(data, "http_status", None),
+            **({"truncated": True, "stored_bytes": len(data.body)} if getattr(data, "truncated", False) else {}),
+            **({"raw_encoding": "base64"} if getattr(data, "binary", False) else {}),
+            **({"effective_inputs": data.effective_inputs} if hasattr(data, "effective_inputs") else {}),
+            "evidence": getattr(data, "raw", data), "archived": False}
 
 
 def _is_async_action_handler(handler) -> bool:
@@ -713,16 +726,15 @@ class Store(RecordStore):
             if r["kind"] == "action":
                 self.remember_success(db, doc, step, r["request_id"], receipt_id=r["receipt_id"],
                                       capability_title=r["capability_title"])
-        # Keep the single-source projection in recording order. Downstream bindings
-        # consult the actual adopted receipts, not the order of the selection.
+        # A scalar preview is meaningful only for a single original.
         adopted = [r for r in doc["receipts"][step] if r["receipt_id"] in ids]
-        last = adopted[-1]
-        raw = last["raw_body"]
-        data = {}
-        if len({r["handler"] for r in adopted}) == 1:
+        data, metadata = {}, {}
+        if len(adopted) == 1:
+            raw = adopted[0]["raw_body"]
             data = dict(raw) if isinstance(raw, dict) else {"result": raw}
+            metadata = policy.evidence_metadata(adopted[0])
         value = {**markers, "data": data, "summary": str(summary if summary is not None else prior.get("summary", "")).strip(), "receipt_ids": ids, "files": files, "executions": executions,
-                 **policy.evidence_metadata(last), "recorded_revision": doc["revision"] + 1,
+                 **metadata, "recorded_revision": doc["revision"] + 1,
                  "provenance": "manual_verified" if any(e.get("provenance") == "manual_verified"
                                                         for e in executions) else "system_issued",
                  "receipt_modified": False,
@@ -1418,27 +1430,31 @@ class Store(RecordStore):
                   "handler_name": handler_name, "by": receipt["by"], "status": "received"})
         return self.render(doc) | {"receipt": policy.receipt_view(doc, step, receipt)}
 
-    def refresh_snapshot(self, actor, order_id, step, *, handler_name: str | None = None):
+    def refresh_snapshot(self, actor, order_id, step, *, handler_name=None, receipt_id=None):
         """Re-read a bound source for comparison, without reopening or editing the order."""
         with self.tx(False) as db:
             doc = self.load(db, actor, order_id)
             pack_obj = self.pack_for(doc)
-            _, handler = pack_obj.resolve_capture(step, handler_name)
             slot = doc["slots"].get(step) or {}
-            if (not handler or slot.get("provenance") != "system_issued"
-                    or line.states(doc).get(step) != line.DONE):
+            if slot.get("provenance") != "system_issued" or line.states(doc).get(step) != line.DONE:
                 raise Conflict("只能复查本单已完成的系统读取步骤，请用 ReadWork 核对 step")
+            if handler_name:
+                handler_name, _ = pack_obj.resolve_capture(step, handler_name)
+            sources = [r for r in parameters.adopted_replies(doc, step, handler_name)
+                       if r["kind"] == "capture" and (not receipt_id or r["receipt_id"] == receipt_id)]
+            if len(sources) > 1:
+                raise Conflict("多份已采纳查询，请传 receipt_id 指定复查原件：" + "、".join(r["receipt_id"] for r in sources))
+            if not sources and (slot.get("receipt_ids") or receipt_id):
+                raise Conflict("找不到匹配的已采纳查询回执")
+            original = sources[0] if sources else slot
+            _, handler = pack_obj.resolve_capture(step, original.get("handler") or handler_name)
+            if not handler:
+                raise Conflict("本步骤没有可复查的读取能力")
             spec = getattr(handler, "spec", {})
-            if "param_schema" in spec and any(not f.get("default_from_scope") for f in policy.proposal_fields(spec)):
-                raise Conflict("该读取依赖手填参数，无法自动重现原查询。请另用授权只读来源核实。")
-            ctx = handler.blob_context(lambda sha: self.blob(db, doc, sha),
-                                       output=(step, pack_obj.slot(step).expected_files)) if hasattr(handler, "blob_context") else nullcontext()
-            with ctx:
-                data = handler.capture(doc)
-        return {"step": step, "captured_at": now(), "http_status": getattr(data, "http_status", None),
-                **({"truncated": True, "stored_bytes": len(data.body)} if getattr(data, "truncated", False) else {}),
-                **({"raw_encoding": "base64"} if getattr(data, "binary", False) else {}),
-                "evidence": getattr(data, "raw", data), "archived": False, "original": policy.evidence_metadata(slot),
+            proposal = parameters.replay_proposal(spec, original)
+            fresh = read_source(pack_obj, doc, step, handler, proposal, blob_reader=lambda sha: self.blob(db, doc, sha))
+        return {**fresh, "step": step, "receipt_id": original.get("receipt_id"),
+                "original": policy.evidence_metadata(original),
                 "notice": "仅本次只读复查，原件和预览未变。若依据改变，先核实再办理。"}
 
     def current_snapshot(self, doc, step, *, handler_name: str | None = None):

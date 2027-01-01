@@ -77,7 +77,7 @@ def draft_issues(data: dict | None, handlers: HandlerRegistry | None = None, *, 
         if kind_name == "sub_order" and slot.get("confirm"):
             issues.append({"code": f"slot:{slot_id}:confirm", "message": f"子工单节点「{slot_id}」不支持额外人工确认，请在子模板内部设置确认边界"})
         if kind_name not in {"delivery", "capture", "action", "sub_order"}:
-            issues.append({"code": f"slot:{slot_id}", "message": f"「{slot_id}」的类型只能是由人提交、自动读取或自动执行"})
+            issues.append({"code": f"slot:{slot_id}", "message": f"「{slot_id}」的类型只能是文件交付、系统读取或外部写入"})
         if kind_name in {"delivery", "sub_order"} and (slot.get("handler") or slot.get("capabilities")):
             issues.append({"code": f"slot:{slot_id}", "message": f"「{slot_id}」由人提交，不需要对接系统"})
         if issue := capture_binding_issue(slot_id, kind_name, slot_capabilities(slot)):

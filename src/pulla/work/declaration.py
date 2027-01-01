@@ -375,7 +375,7 @@ def _compile_select(rules):
 
 def capture_binding_issue(slot_id, kind, capabilities):
     if kind == "capture" and any(c["kind"] == "action" for c in capabilities):
-        return f"槽位「{slot_id}」类型为自动读取，不能绑定外部写入能力"
+        return f"槽位「{slot_id}」类型为读取，不能绑定外部写入能力"
 
 
 def _slot(raw, *, published=False) -> SlotSpec:

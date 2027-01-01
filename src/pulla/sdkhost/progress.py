@@ -22,7 +22,7 @@ def write_progress(workspace: Path, *, text: str = "", work: dict | None = None)
     parts = [
         f"# 会话进度（{stamp}）",
         "",
-        "压缩后请先阅读本文件，再继续未完成的事项。如果本会话绑定了工单，先调用 ReadWork。",
+        "以下为压缩时的历史快照。",
         "",
     ]
     if work:
@@ -35,18 +35,3 @@ def write_progress(workspace: Path, *, text: str = "", work: dict | None = None)
     parts.append("")
     path.write_text("\n".join(parts), encoding="utf-8")
     return path
-
-
-def after_compact_hint(workspace: Path, *, has_work: bool) -> str:
-    path = progress_path(workspace)
-    hint = f"上下文刚刚压缩，请先阅读 {PROGRESS_REL.as_posix()}。"
-    if has_work:
-        hint += " 本会话已绑定工单，继续前先调 ReadWork 对齐当前修订与待办。"
-    if path.is_file():
-        try:
-            excerpt = path.read_text(encoding="utf-8")[:2000]
-        except OSError:
-            excerpt = ""
-        if excerpt:
-            hint += "\n\n" + excerpt
-    return hint

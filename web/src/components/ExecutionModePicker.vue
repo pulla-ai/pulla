@@ -18,8 +18,6 @@ const trigger = ref<HTMLButtonElement>();
 const panel = ref<HTMLDivElement>();
 const open = ref(false);
 const consent = ref(false);
-const selected = ref<ExecutionMode>("default");
-const makeDefault = ref(false);
 const current = computed(() => props.state?.effective_permission_level || "default");
 const position = ref({ left: "0px", bottom: "0px" });
 
@@ -39,22 +37,21 @@ function close(focus = true) {
 async function toggle() {
   if (open.value) return close();
   emit("refresh");
-  selected.value = current.value;
-  makeDefault.value = false;
   open.value = true;
   await nextTick();
   place();
   panel.value?.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus();
 }
 function select(mode: ExecutionMode) {
-  selected.value = mode;
-  if (mode === "full_auto") {
-    makeDefault.value = false;
-    if (current.value !== mode && props.state?.allow_full_auto) consent.value = true;
+  if (props.saving || !props.state) return;
+  if (mode !== "full_auto") {
+    return apply(mode);
   }
+  if (current.value === mode) close();
+  else if (props.state.allow_full_auto) consent.value = true;
 }
-async function apply(mode: ExecutionMode | "", ack?: FullAutoConsent) {
-  if (await props.save(mode, mode !== "" && mode !== "full_auto" && makeDefault.value, ack)) close();
+async function apply(mode: ExecutionMode | "", ack?: FullAutoConsent, makeDefault = false) {
+  if (await props.save(mode, mode !== "" && mode !== "full_auto" && makeDefault, ack)) close();
 }
 function outside(e: PointerEvent) {
   if (open.value && !consent.value && !panel.value?.contains(e.target as Node) && !trigger.value?.contains(e.target as Node)) close(false);
@@ -108,7 +105,7 @@ onUnmounted(() => {
           type="button"
           class="mode-choice"
           :class="{ 'is-auto': mode === 'full_auto' }"
-          :aria-pressed="selected === mode"
+          :aria-pressed="current === mode"
           :disabled="saving || !state || (mode === 'full_auto' && !state.allow_full_auto)"
           @click="select(mode)"
         >
@@ -120,28 +117,19 @@ onUnmounted(() => {
             </span>
             <small>{{ t(mode === "full_auto" && state && !state.allow_full_auto ? "chat.mode.disabled" : `chat.mode.hint.${mode}`) }}</small>
           </span>
-          <span class="mode-check" aria-hidden="true">{{ mode === selected ? "✓" : "" }}</span>
+          <span class="mode-check" aria-hidden="true">{{ mode === current ? "✓" : "" }}</span>
         </button>
       </div>
 
-      <label class="mode-make-default" :class="{ muted: selected === 'full_auto' }">
-        <input v-model="makeDefault" type="checkbox" :disabled="saving || selected === 'full_auto'" />
-        <span>{{ t(selected === "full_auto" ? "chat.mode.onlyHere" : "chat.mode.makeDefault") }}</span>
-      </label>
-
       <p v-if="error" role="alert" class="error mode-err">{{ error }}</p>
 
-      <footer>
-        <button v-if="state?.permission_level" class="btn ghost compact" type="button" :disabled="saving" @click="apply('')">
-          {{ t("chat.mode.follow") }}
+      <footer v-if="state">
+        <button v-if="current !== 'full_auto' && state.default_permission_level !== current" class="btn ghost compact"
+          type="button" :disabled="saving" @click="apply(current, undefined, true)">
+          {{ t("chat.mode.makeDefault", { mode: t(`chat.mode.${current}`) }) }}
         </button>
-        <button
-          class="btn primary compact"
-          type="button"
-          :disabled="!state || saving"
-          @click="selected === 'full_auto' ? close() : apply(selected)"
-        >
-          {{ t("chat.confirm") }}
+        <button v-if="state.permission_level" class="btn ghost compact" type="button" :disabled="saving" @click="apply('')">
+          {{ t("chat.mode.follow") }}
         </button>
       </footer>
     </div>
@@ -277,31 +265,13 @@ onUnmounted(() => {
   font-size: 13px;
   flex: 0 0 auto;
 }
-.mode-make-default {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  border-top: 1px solid var(--line);
-  margin-top: 10px;
-  padding: 10px 4px 8px;
-  font-size: 12.5px;
-  cursor: pointer;
-}
-.mode-make-default.muted {
-  color: var(--muted);
-  cursor: default;
-}
-.mode-make-default input {
-  width: 15px;
-  height: 15px;
-  accent-color: var(--brand, #8a4b12);
-}
 .mode-err {
   margin: 4px 0 8px;
   font-size: 12px;
 }
 .mode-menu footer {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px;
   padding-top: 2px;

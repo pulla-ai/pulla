@@ -19,7 +19,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def redact_material(text):
-    """Mask common credential forms before appending an uploaded excerpt to the user message."""
+    """Mask common credential forms before returning uploaded reference material."""
     text = TOKEN.sub("[已隐藏]", text)
     return re.sub(
         rf"""(?i)(?<![\w.-])(["']?(?:{AUTH_FIELD.pattern}|{AUTH_HEADER.pattern})["']?\s*[:=]\s*)"""

@@ -388,6 +388,8 @@ def test_shannon_snr_raw_friction_readonly_trail_and_action_params(tmp_path):
     _ok(alice.post(r1 + "/confirm", json={"step": "delivery", "revision": d1["revision"]}))
 
     fric = board.ledger.friction("general_delivery", 1)
+    assert fric["steps"]["delivery"]["redo"] == 2
+    assert fric["steps"]["delivery"]["redo_rate"] == 1
     assert fric["redo_reasons"]
     top = fric["redo_reasons"][0]
     assert "缺少税率拆分表且金额未对齐" in top["reason"]
@@ -401,7 +403,7 @@ def test_shannon_snr_raw_friction_readonly_trail_and_action_params(tmp_path):
     brief = _format_friction_brief(full_tpl, 1, fric)
     assert "缺少税率拆分表且金额未对齐" in brief
     assert "2 次" in brief
-    assert "不要对未查阅原件的工单凭空编造" in brief
+    assert "请区分已知问题与猜想" in brief and "优先考虑合并" not in brief
 
     # 2. Objective read-only reference trail recorded on ReadArchivedWork & ReadSkill -> <work_context> & export <details>.
     _ok(admin.post("/api/enterprise/skills", json={"name": "audit-checklist", "title": "审计核验法", "body": "## 检查\n- 核对原件"}))
@@ -647,4 +649,3 @@ def test_browser_docker_never_mkdirs_virtual_pulla_on_host_and_cascade_visibilit
         container_envelope=True,
     )
     assert loopback_after.action == "deny"
-

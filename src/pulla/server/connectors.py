@@ -128,6 +128,8 @@ def connector_routes(board):
         return Response(status_code=204)
 
     async def trial(req, actor):
+        if req.method == "GET":
+            return JSONResponse(directory.last_trial(actor, **req.path_params))
         body = await req.json()
         requests, diagnostics = [], {}
         try:
@@ -195,6 +197,6 @@ def connector_routes(board):
         route("/{cid}/capabilities/batch", batch_save, ["POST"]),
         route("/{cid}/probe", probe, ["POST"]),
         route("/{cid}/capabilities/{name}", remove, ["DELETE"]),
-        route("/{cid}/capabilities/{name}/test", trial, ["POST"]),
+        route("/{cid}/capabilities/{name}/test", trial, ["GET", "POST"]),
         route("/{cid}/capabilities/{name}/binding", binding, ["POST"]),
     ]

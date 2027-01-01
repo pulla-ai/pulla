@@ -22,6 +22,7 @@ from pulla.harness.adapter import TOOL_SPECS
 from pulla.harness.runtime import (
     ModelCredential,
     PermissionDecision,
+    PermissionRefusal,
     TurnController,
     WorkQuestionClosed,
     TurnInputClosed,
@@ -31,7 +32,7 @@ from pulla.harness.runtime import (
 from pulla.sdkhost.env import redact
 from pulla.sdkhost.native_session import NativeSession, TASK_SUBTYPES
 from pulla.sdkhost.options import build_options, workspace_roots
-from pulla.sdkhost.progress import after_compact_hint, write_progress
+from pulla.sdkhost.progress import write_progress
 from pulla.harness.stream import update_text
 from pulla.sdkhost.sandbox import decide_tool
 from pulla.sdkhost.tools import build_mcp_servers
@@ -48,6 +49,7 @@ _PULLA_READONLY = frozenset({
     "ListWorkspace",
     "ReadSpreadsheet", "ReadWorkspaceFile", "ReadWorkFile",
     "ReadWork",
+    "QueryWorkSource",
     "ListWorkTemplates",
     "ListAvailableActions",
     "SearchWorkLedger",
@@ -185,8 +187,8 @@ class SdkRuntime:
             if request.allow_bash and not self.container_envelope:
                 from pulla.container.local_sandbox import run_shell
                 from pulla.harness.runtime import InProcessTool
-                shell = InProcessTool("Bash", "在本人账号内执行 Bash 命令，默认在当前会话目录。访问公网或企业内网优先使用支持 HTTP/HTTPS 代理的工具。超时单位为毫秒。",
-                    {"type": "object", "properties": {"command": {"type": "string"},
+                shell = InProcessTool("Bash", "mcp__pulla__Bash 在本人账号内执行命令，默认在当前会话目录。超时单位为毫秒。",
+                    {"type": "object", "properties": {"command": {"type": "string", "description": "在账号沙箱运行的命令"},
                      "timeout": {"type": "integer"}}, "required": ["command"]},
                     lambda args: run_shell(access, args))
                 request = replace(request, tools=[*request.tools, shell])
@@ -335,6 +337,7 @@ class SdkRuntime:
                     request_id=request_id,
                     tool=name,
                     questions=questions,
+                    work_target=args_dict.get("work_target"),
                     arguments=_public_args(args_dict, name),
                     reason=ask_title(questions),
                 )
@@ -351,18 +354,13 @@ class SdkRuntime:
                         emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error="用户选择直接文字回复")
                     return (
                         "deny",
-                        "用户关闭了提问卡，准备直接在对话框用自然语言提供信息。请简短回应一句「好的，请直接发给我」并立即结束本轮等待用户输入，不要再次弹出提问卡。",
+                        "用户已关闭卡片，选择稍后在对话框回复。等待用户输入。",
                         None,
                     )
                 if isinstance(answers, dict) and answers.get("_mode") == "free_text":
                     free_reply = str(answers.get("free_text") or "").strip()
-                    mapped = {
-                        q["question"]: (
-                            "[用户选择不逐项勾选，直接以自由文本回复；请据此自行提取信息继续推进，不要再弹出同一张提问卡]\n"
-                            + free_reply
-                        )[:2000]
-                        for q in questions
-                    }
+                    # The SDK maps answers by question. This is one reply to the entire card.
+                    mapped = {questions[0]["question"]: "[用户对整张卡片的原话]\n" + free_reply}
                     updated = {"questions": args_dict["questions"], "answers": mapped}
                     for key in ("annotations", "metadata"):
                         if isinstance(args_dict.get(key), dict):
@@ -416,7 +414,7 @@ class SdkRuntime:
                         emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error="用户选择直接发文字")
                     return (
                         "deny",
-                        "用户关闭了表单，准备直接在对话框用自然语言提供信息。请简短回应一句「好的，请直接发给我」并立即结束本轮等待用户输入，不要再次弹出表单。",
+                        "用户已关闭卡片，选择稍后在对话框回复。等待用户输入。",
                         None,
                     )
                 if isinstance(values, dict) and values.get("_mode") == "free_text":
@@ -491,9 +489,14 @@ class SdkRuntime:
                             request.remember_allow(name)
                     choice = PermissionDecision.ALLOW
                 if choice != PermissionDecision.ALLOW:
+                    if controller.stopped():
+                        return "deny", "确认已结束，本次操作未执行。", None
+                    message = "用户已拒绝本次操作。请尊重拒绝范围，不要换工具绕行或再次索要同一授权。"
+                    if isinstance(choice, PermissionRefusal):
+                        message += "\n用户补充要求：" + choice.instruction
                     if emit_denial:
-                        emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error="已拒绝")
-                    return "deny", "该操作尚未获准", None
+                        emit_safe("tool", name=name, arguments=_public_args(args_dict, name), ok=False, error="用户已拒绝")
+                    return "deny", message, None
             return "allow", decision.reason, updated_file_input
 
         async def pre_tool_hook(input_data, tool_use_id=None, context=None):
@@ -545,11 +548,9 @@ class SdkRuntime:
 
         prompt = request.text
         prelude = ""
-        if not request.sdk_session_id and request.history:
-            prelude = history_prelude(request.history)
-        if (request.workspace / ".pulla" / "progress.md").is_file() and request.sdk_session_id:
-            prelude = "\n\n".join(filter(None, [prelude, after_compact_hint(request.workspace, has_work=bool(request.work))]))
-        if prelude and request.text.strip().split(' ', 1)[0] != '/compact':
+        if not request.sdk_session_id and request.text.strip().split(' ', 1)[0] != '/compact':
+            prelude = history_prelude(request.load_history() if request.load_history else request.history)
+        if prelude:
             prompt = f"{prelude}\n\n用户的新消息：\n{request.text}"
 
         emit_safe("status", phase="running", runtime=self.name)
@@ -898,7 +899,7 @@ def _summarize_tool_output(name: str, value, *, ok: bool = True) -> str:
             return _strip_host_paths(str(parsed.get("message") or parsed.get("error") or raw))[:240]
         if short in TOOL_SPECS and parsed.get("rejected") is True:
             return _strip_host_paths(str(parsed.get("message") or parsed.get("error") or "未采纳"))[:240]
-        if short in {"CaptureWorkSlot", "PrepareWorkAction", "ReconcileWorkEffect", "RefreshWorkSnapshot",
+        if short in {"QueryWorkSource", "CaptureWorkSlot", "PrepareWorkAction", "ReconcileWorkEffect", "RefreshWorkSnapshot",
                      "ProbeConnector", "TestConnectorCapability"}:
             if parsed.get("frozen"):
                 return "外部写入未收到回执，待核对"

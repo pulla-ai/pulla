@@ -133,7 +133,7 @@ def test_rename_http_search_summary_progress_and_permissions(tmp_path):
     catalogue = ok(alice.get('/api/work/templates'))['templates']
     tpl = next(t for t in catalogue if t['kind'] == 'issue_triage')
     assert tpl['route_labels'] and any(l['expected_files'] for l in tpl['lamps'])
-    assert '口述' in PULLA_MISSION and '不主动扫描端口' in PULLA_MISSION
+    assert '口述' in PULLA_MISSION and '扫描端口' not in PULLA_MISSION
 
 
 def test_sealed_action_uses_actual_payload_and_unknown_receipt_stays_pending(tmp_path):

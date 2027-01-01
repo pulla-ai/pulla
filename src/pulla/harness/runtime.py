@@ -83,6 +83,8 @@ class TurnRequest:
     compact_before: bool = False
     # Optional deadline for bounded operations such as explicit compaction.
     max_seconds: float | None = None
+    # The SDK owns normal continuation. Read the saved dialogue only on a fresh start.
+    load_history: Callable[[], list[dict]] | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -113,6 +115,11 @@ class PermissionDecision:
     DENY = "deny"
 
 
+@dataclass(frozen=True)
+class PermissionRefusal:
+    instruction: str
+
+
 class PermissionRequired(Exception):
     def __init__(self, request_id: str, tool: str, arguments: dict, reason: str = ""):
         self.request_id = request_id
@@ -137,7 +144,7 @@ class TurnController:
         self,
         *,
         emit: Callable[[TurnEvent], None],
-        decide: Callable[[str, str, dict], str] | None = None,
+        decide: Callable[[str, str, dict], str | PermissionRefusal] | None = None,
         ask: Callable[[str, list[dict], dict], dict | WorkQuestionClosed | None] | None = None,
         interact: Callable[[str, dict, dict], dict | WorkQuestionClosed | None] | None = None,
         should_stop: Callable[[], bool] | None = None,
@@ -154,7 +161,7 @@ class TurnController:
     def stopped(self) -> bool:
         return bool(self._should_stop())
 
-    def decide(self, request_id: str, tool: str, arguments: dict) -> str:
+    def decide(self, request_id: str, tool: str, arguments: dict) -> str | PermissionRefusal:
         if self._decide is None:
             return PermissionDecision.DENY
         return self._decide(request_id, tool, arguments)

@@ -372,12 +372,43 @@ function result(r: Result) {
     throw new Error(r.content?.map((c) => c.text).join("\n") || L("操作未完成", "Operation did not complete"));
   return r.structuredContent ?? {};
 }
-async function call(name: string, args: Data, label: string, mutating = false) {
+let refreshing: Promise<void> | undefined;
+// Re-read only the live order. A failed or out-of-date confirmation is never replayed.
+async function refreshOrder() {
+  const current = data;
+  if (busy || document.hidden || !current.order_id || !current.steps || current.view === "process"
+    || current.snapshot_revision != null || current.historical || current.file || current.goal_met) return;
+  try {
+    const fresh = result(await host.callServerTool("get_order", orderRef()));
+    if (data !== current || fresh.order_id !== current.order_id) return;
+    if (fresh.revision === current.revision && fresh.preview?.preview_digest === current.preview?.preview_digest) return;
+    data = fresh;
+    render();
+    status.textContent = L("已同步最新进度", "Progress updated");
+  } catch (e) { if (data === current) showError(e); }
+}
+// Focusing a button must not consume the host's single tool-call slot.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !busy && !refreshing)
+    refreshing = refreshOrder().finally(() => { refreshing = undefined; });
+});
+
+async function call(name: string, args: Data, label: string, mutating = false, trigger?: HTMLButtonElement) {
   if (busy) return;
   busy = true;
+  const current = data;
+  const buttons = main.querySelectorAll<HTMLButtonElement>("button:enabled");
+  buttons.forEach(b => { b.disabled = true; });
+  if (trigger) trigger.textContent = mutating ? L("正在提交…", "Submitting…") : L("正在读取…", "Loading…");
+  main.before(status);
   status.textContent = L("正在办理…", "Working…");
   main.setAttribute("aria-busy", "true");
   try {
+    if (refreshing) await refreshing;
+    if (data !== current) {
+      status.textContent = L("进度已变，请核对最新内容。", "Progress changed. Review the latest details.");
+      return;
+    }
     const next = result(
       await host.callServerTool(
         name,
@@ -404,7 +435,7 @@ async function call(name: string, args: Data, label: string, mutating = false) {
       const revText = next.order_id
         ? " · " + next.order_id + (isCardEn() ? " · Rev " : " · 修订 ") + next.revision
         : "";
-      const text = [doneText + revText, ...outcomeLabels(next.outcome)].join(" · ") + (receipt && !receipt.adopted && !next.frozen
+      const text = [next.result_conclusion, doneText + revText, ...outcomeLabels(next.outcome)].filter(Boolean).join(" · ") + (receipt && !receipt.adopted && !next.frozen
         ? L("。请用 pulla_get_order 查阅回执原文，决定是否用 pulla_submit_step 的 receipt_ids 采纳。",
             ". Inspect the original with pulla_get_order before deciding whether to adopt via pulla_submit_step receipt_ids.")
         : "");
@@ -415,7 +446,24 @@ async function call(name: string, args: Data, label: string, mutating = false) {
     }
   } catch (e) {
     showError(e);
+    if (mutating && current.order_id && current.steps && data === current) {
+      const error = status.textContent;
+      status.textContent = L("正在核对最新进度…", "Checking current progress…");
+      try {
+        const fresh = result(await host.callServerTool("get_order", orderRef()));
+        if (fresh.order_id !== current.order_id || !fresh.steps) throw new Error();
+        data = fresh;
+        render();
+        status.textContent = [error, L("已重新查单，请核对下方进度。", "Order reloaded. Check the latest progress below.")].join(" ");
+      } catch {
+        main.replaceChildren();
+        status.textContent = [error, L("暂时无法核对结果，请勿重发。", "Could not verify the result. Do not resend.")].join(" ");
+        action(main, L("重新查单", "Reload order"), "get_order", orderRef, false, false);
+      }
+    }
   } finally {
+    if (trigger) trigger.textContent = label;
+    buttons.forEach(b => { b.disabled = false; });
     busy = false;
     main.removeAttribute("aria-busy");
   }
@@ -428,12 +476,12 @@ function action(
   primary = false,
   mutation = true,
 ) {
-  button(
+  const trigger = button(
     parent,
     label,
     () => {
       try {
-        void call(name, args(), label, mutation);
+        void call(name, args(), label, mutation, trigger);
       } catch (e) {
         showError(e);
       }
@@ -622,7 +670,7 @@ function confirmCard() {
     if (!editable || editable.length) {
       const d = el("details", sec);
       el("summary", d, L("调整业务参数", "Adjust Parameters"));
-      const values = prepared.proposal ?? prepared.after ?? {};
+      const values = prepared.proposal ?? prepared.after ?? prepared.change ?? {};
       const proposal = editable
         ? Object.fromEntries(
             editable.filter((k) => k in values).map((k) => [k, values[k]]),
@@ -781,6 +829,24 @@ function filePreview(file: Data) {
 }
 function order() {
   const sep = L("、", ", ");
+  if (data.view === "process" || data.view === "updates") {
+    el("h1", main, data.subject || data.title);
+    el("small", main, data.view === "updates" ? L("归档后补充 · 只读", "Follow-up · Read only") : L("办理过程 · 只读", "Activity · Read only"));
+    if (data.dialogue === "unavailable") el("p", main, L("未留存来源对话", "No source chat available"));
+    if (data.view === "process" && data.tool_records === "unavailable") el("p", main, L("没有可共享的工具记录", "No shareable tool records"));
+    for (const entry of data.items) {
+      const item = el("article", main);
+      el("small", item, [entry.created_at, entry.step, entry.name || entry.action || entry.role,
+        entry.representation === "summary" && L("摘要", "Summary")].filter(Boolean).join(" · "));
+      if (entry.text) el("p", item, entry.text);
+      if (entry.role !== "user" && entry.role !== "assistant") details(item, L("查看记录", "View record"), entry);
+    }
+    const page = (offset: number) => ({ ...orderRef(), view: data.view, offset, limit: data.limit, ...(data.step ? { step: data.step } : {}) });
+    if (data.previous_offset != null) action(main, L("上一页", "Previous page"), "search_archive", () => page(data.previous_offset), false, false);
+    if (data.next_offset != null) action(main, L("下一页", "Next page"), "search_archive", () => page(data.next_offset), false, false);
+    action(main, L("返回归档", "Back to archive"), "search_archive", orderRef, false, false);
+    return;
+  }
   if (data.items) {
     if (!data.items.length) el("p", main, L("没有找到符合条件的成果流。", "No matching resultflows."));
     for (const row of data.items) {
@@ -799,10 +865,24 @@ function order() {
       if (row.result_summary) el("p", item, row.result_summary);
       showOutcome(item, row);
     }
+    const search = data.scope ? "search_orders" : "search_archive";
+    const page = (offset: number) => ({ ...data.filters, offset, limit: data.limit });
+    if (data.previous_offset != null) action(main, L("上一页", "Previous page"), search, () => page(data.previous_offset), false, false);
+    if (data.next_offset != null) action(main, L("下一页", "Next page"), search, () => page(data.next_offset), false, false);
     return;
   }
   el("h1", main, data.subject || data.intent || L("成果流进度", "Resultflow Progress"));
-  if (data.result_summary) el("strong", main, data.result_summary);
+  if (data.post_archive_updates) {
+    const { message_count, latest_at } = data.post_archive_updates;
+    action(main, L(`归档后有 ${message_count} 条补充`, `${message_count} follow-up messages`) + " · " + latest_at,
+      "search_archive", () => ({ ...orderRef(), view: "updates" }), false, false);
+  }
+  if (data.result_conclusion) {
+    el("strong", main, data.result_conclusion);
+    if (data.transport_summary) el("small", main, data.transport_summary);
+  } else if (data.result_summary) el("p", main, data.result_summary);
+  if (data.goal_met && data.snapshot_revision == null) action(main, L("查看办理过程", "View activity"),
+    "search_archive", () => ({ ...orderRef(), view: "process" }), false, false);
   if (data.external_attempt_count) el("p", main, [
     L("外部请求 ", "Requests ") + data.external_attempt_count, L("收到回执 ", "Replies ") + data.external_receipt_count,
     L("采纳 ", "Adopted ") + data.external_adopted_count,
@@ -899,7 +979,24 @@ function order() {
     if (s.step_auto_active)
       orderControl(row, L("撤销本步批量授权", "Revoke authorization for this step"), "revoke_auto", s.id);
     if (s.state === "todo" && !s.waiting_confirm && !data.preview) {
-      if (s.ready_reads?.length) {
+      const caps: Data[] = s.capabilities?.length ? s.capabilities : [s];
+      for (const cap of caps.filter(c => c.kind === "capture")) {
+        const { proposal_schema: fields, proposal_keys: keys } = cap.action_params ?? {};
+        const title = cap.title || cap.handler || s.label;
+        const label = L("查询 ", "Query ") + title;
+        const group = el("details", row);
+        el("summary", group, label);
+        if (fields?.some((f: Data) => f.type === "file" && f.required)) {
+          el("p", group, L("需要文件参数，请在网页中选择文件或交给助手。", "Provide the required file in Pulla or via your agent."));
+          continue;
+        }
+        if (!fields && keys?.length) el("small", group, keys.join(", "));
+        const read = fields?.length || keys?.length ? parameterEditor(group, { parameters: fields }, {}) : () => ({});
+        action(group, L("发起查询", "Run query"), "submit_step", () => ({
+          ...orderRef(), revision: data.revision, step: s.id, ...(cap.handler ? { handler: cap.handler } : {}), proposal: read(),
+        }));
+      }
+      if (s.ready_reads?.length > 1) {
         const n = s.ready_reads.length;
         action(row, L(`一并读取 ${n} 个未查来源`, `Read ${n} remaining sources together`), "submit_step",
           () => ({ ...orderRef(), revision: data.revision, step: s.id, reads: s.ready_reads }));
@@ -933,8 +1030,14 @@ function order() {
         });
       }
     }
-    if (s.state === "todo" && !data.goal_met && data.current?.can_close_from_here)
-      orderControl(more, L("从此步截断收尾", "Close from Here"), "close", s.id);
+    if (s.state === "todo" && !data.goal_met && data.current?.can_close_from_here) {
+      if (s.can_close_without_write) {
+        const stop = el("details", row);
+        el("summary", stop, L("不执行这笔，保留已核结果", "Finish without sending this request"));
+        el("p", stop, L("保留此前交付，移除此步及后续步骤并归档。", "Keep prior deliverables and archive without this and later steps."));
+        orderControl(stop, L("确认收尾", "Confirm and close"), "close", s.id);
+      } else orderControl(more, L("从此步截断收尾", "Close from Here"), "close", s.id);
+    }
     if (more.childElementCount === 1) more.remove();
   }
   if (data.can_write !== false) {
@@ -997,6 +1100,7 @@ function template() {
   const args = () => ({ template_id: data.id, draft_no: data.draft_no });
   if (data.draft?.routes?.length) {
     const route = el("select", el("label", sec, L("预演路线", "Rehearsal Route")));
+    if (data.draft.routes.length > 1) el("option", route, L("选择路线", "Choose a route")).value = "";
     for (const r of data.draft.routes)
       el("option", route, r.label || r.id).value = r.id;
     if (data.rehearsal) route.value = data.rehearsal.route;
@@ -1135,6 +1239,9 @@ function admin() {
       el("small", sec, [protocol || c.driver, c.target, trial, c.http_status && "HTTP " + c.http_status].filter(Boolean).join(" · "));
       el("p", sec, c.description || c.name);
       if (c.param_schema?.length) details(sec, L("参数说明", "Parameters Schema"), c.param_schema);
+      action(sec, L("查看我上次的试跑", "My last test run"), "connector_manage", () => ({
+        op: "last_trial", connector_id: data.id, capability_name: c.name,
+      }), false, false);
       const typed = c.param_schema?.length && !c.param_schema.some((f: Data) => f.type === "file");
       const values = Object.fromEntries((c.param_schema || []).filter((f: Data) => f.default != null)
         .map((f: Data) => [f.name, f.default]));
@@ -1160,7 +1267,8 @@ function render() {
     if (!data.templates.length) el("p", main, L("暂无可见模板。", "No templates available."));
     for (const t of data.templates)
       action(main, t.title || t.kind, "template_insights", () => ({ template_id: t.id }), false, false);
-  } else if (data.mode || data.connector_only) admin();
+  } else if (data.trial && !data.mode && !data.draft) details(main, L("试跑请求与回执", "Trial Request & Receipt"), data.trial).open = true;
+  else if (data.mode || data.connector_only) admin();
   else if (data.draft) template();
   else order();
   if (data.web_url) {

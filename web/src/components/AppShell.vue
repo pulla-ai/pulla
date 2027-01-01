@@ -51,7 +51,7 @@ function noticeBody(item: NotificationItem): string {
   const body = item.body || "";
   if (body === "\u52a9\u624b\u53d1\u6765\u4e00\u4efd\u4ea4\u4e92\u8868\u5355") return t("notice.sysFormBody");
   if (body === "\u52a9\u624b\u6709\u51e0\u4e2a\u95ee\u9898\u9700\u8981\u4f60\u786e\u8ba4") return t("notice.sysQuestionBody");
-  if (body === "\u5b9a\u65f6\u4efb\u52a1\u5df2\u5b8c\u6210\uff0c\u70b9\u51fb\u67e5\u770b\u7ed3\u679c") return t("notice.sysJobDoneBody");
+  if (body === "本次运行已结束，点击查看结果" || body === "\u5b9a\u65f6\u4efb\u52a1\u5df2\u5b8c\u6210\uff0c\u70b9\u51fb\u67e5\u770b\u7ed3\u679c") return t("notice.sysJobDoneBody");
   if (body === "\u5b9a\u65f6\u4efb\u52a1\u6267\u884c\u5931\u8d25\uff0c\u70b9\u51fb\u67e5\u770b\u8be6\u60c5") return t("notice.sysJobErrorBody");
   if (body === "\u540e\u53f0\u56de\u590d\u51fa\u9519\uff0c\u70b9\u51fb\u91cd\u8bd5\u6216\u67e5\u770b") return t("notice.sysTurnErrorBody");
   const toolMatch = body.match(/^\u52a9\u624b\u8bf7\u6c42\u4f7f\u7528\u300c(.+)\u300d$/);

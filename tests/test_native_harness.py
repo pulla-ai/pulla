@@ -53,6 +53,22 @@ def test_no_local_model_quota(tmp_path, monkeypatch, profile):
     assert opts.max_budget_usd is None
 
 
+def test_sdk_can_receive_browser_image_and_tool_result_on_one_line(tmp_path):
+    import json
+
+    pytest.importorskip("claude_agent_sdk")
+    from pulla.sdkhost.tools import IMAGE_MAX_BYTES, _as_result
+
+    req = _chat_request(tmp_path)
+    options = build_options(req, credential=ModelCredential(api_key="fixture-key-test", model="claude-sonnet-5-5"))
+    shot = req.workspace / "browser.png"
+    shot.write_bytes(b"x" * IMAGE_MAX_BYTES)
+    result = _as_result({"path": str(shot), "mime": "image/png"}, workspace=req.workspace)
+    assert result["content"][-1]["type"] == "image"
+    line = json.dumps({"type": "user", "message": {"content": result["content"]}, "tool_use_result": result})
+    assert 1024 * 1024 < len(line) < options.max_buffer_size
+
+
 def test_build_options_uses_claude_code_preset_and_enables_tasks_for_chat(tmp_path, monkeypatch):
     pytest.importorskip("claude_agent_sdk")
     monkeypatch.delenv("PULLA_MODEL_BETAS", raising=False)
@@ -967,7 +983,7 @@ def test_builder_phased_sandbox_and_error_taxonomy_and_tool_result_capture(tmp_p
     assert classify("No conversation found for id") == "session"
 
     # 2. Builder spoken SOP stays in pure template-drafting mode even when text says "不用云电脑探路";
-    #    only explicit builder_sandbox=True or uploaded code artifacts unlock sandbox tools.
+    #    only explicit builder_sandbox=True unlocks sandbox tools.
     skills = SkillService(SkillStore(tmp_path / "skills.sqlite"), Access(admins=frozenset({"admin"})))
     ws = Workspace(tmp_path / "ws")
     spoken = chat_request(
@@ -1101,6 +1117,12 @@ def test_sdk_resume_failure_auto_rotates_to_fresh_session(tmp_path):
     pytest.importorskip("claude_agent_sdk")
     cred = ModelCredential(api_key="k", base_url="https://example.invalid", model="m")
     seen_options = []
+    loaded = []
+
+    def load_history():
+        loaded.append(len(seen_options))
+        return [{"role": "user", "body": {"text": "上一轮消息"}}]
+
 
     class _FlakyResumeClient:
         def __init__(self, options):
@@ -1131,12 +1153,13 @@ def test_sdk_resume_failure_auto_rotates_to_fresh_session(tmp_path):
         profile="chat",
         system_prompt="",
         sdk_session_id="stale-id",
-        history=[{"role": "user", "text": "上一轮消息"}],
+        load_history=load_history,
     )
     res = runtime.run(req, TurnController(emit=events.append))
     assert res["status"] == "done"
     assert "已自动恢复继续办理" in res["text"]
     assert res["sdk_session_id"] == "fresh-sid-123"
+    assert loaded == [1]
     assert len(seen_options) == 2
     assert getattr(seen_options[0], "resume", None) == "stale-id"
     assert getattr(seen_options[1], "resume", None) is None

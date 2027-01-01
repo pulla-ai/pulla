@@ -67,7 +67,7 @@ def test_authoring_roles_sessions_and_binding(site, external, backend):
         expected = CONNECTOR_TOOLS.keys() - {"BindConnectorCapability"} | {"CheckCredentialSlot", "RequestCredentialSlot"}
         actual = set(mounted(h, actor, own, connector_studio=True))
         assert expected <= actual
-        assert actual - expected <= {"SearchWeb", "FetchWeb"}
+        assert actual - expected <= {"SearchWeb", "FetchWeb", "ReadConnectorMaterial"}
     # New studio sessions enable builder_sandbox by default so engineering files/browser work out of the box.
     assert good(c.get(ROOT + "/studio/" + sid))["builder_sandbox"] is True
     tools = mounted(h, "connector", sid, connector_studio=True)
@@ -92,6 +92,17 @@ def test_authoring_roles_sessions_and_binding(site, external, backend):
     result = tools["TestConnectorCapability"]({"connector_slug": "demo", "name": "lookup", "parameters": {"record": "one"}})
     assert result["verified_at"] and result["result"]["structuredContent"]["auth"] == secret
     assert observed[-1][1]["params"]["arguments"]["record"] == "one" and observed[-1][2] == secret
+    count = len(observed)
+    trial = tools["ReadConnectorTrial"]({"connector_slug": "demo", "name": "lookup"})
+    assert trial["parameters"] == {"record": "one"} and "structuredContent" in trial["result"]
+    assert secret not in str(trial)
+    path = ROOT + "/" + system["id"] + "/capabilities/lookup/test"
+    assert good(c.get(path)) == trial
+    assert clients["chief"].get(path).status_code == 404
+    assert len(observed) == count
+    # The next turn receives the selected system only, and can recover trial inputs without another call.
+    followup = mounted(h, "connector", sid, connector_studio=True, connector_id=system["id"])
+    assert followup["ReadConnectorTrial"]({"connector_slug": "demo", "name": "lookup"}) == trial
     assert good(c.get(ROOT + "/studio/" + sid))["connector_id"] == system["id"]
     assert secret not in str(tools["ListEnterpriseConnectors"]({"slug": "demo"}))
     for spec in (
@@ -216,6 +227,10 @@ def test_connector_studio_p0_p1_mcp_inspect_prefix_probe_batch_and_pool(site, ex
     })
     ro_err = tools["TestConnectorCapability"]({"connector_slug": "srm", "name": "ro_check", "parameters": {"record": "1"}})
     assert ro_err["ok"] is False and "readonly_tools" in ro_err["error"]
+    attempt = tools["ReadConnectorTrial"]({"connector_slug": "srm", "name": "ro_check"})
+    assert attempt["parameters"] == {"record": "1"} and not attempt["passed"]
+    assert "readonly_tools" in attempt["message"]
+    assert attempt["transport_status"] == "not_dispatched" and not attempt["request_preview"]
 
     marked_ro = tools["RegisterConnectorMcpSource"]({"name": "srm-mcp", "readonly_tools": ["inspect"], "sync": False})
     assert marked_ro["tools"][0]["readonly"] is True
@@ -291,9 +306,10 @@ def test_connector_studio_p0_p1_mcp_inspect_prefix_probe_batch_and_pool(site, ex
             browser=FakeBrowser(),
             builder_id=tid,
         )
-        assert "srm-audit-guide" in req.system_prompt
-        assert "srm-mcp-chat" in req.system_prompt
-        assert "srm" in req.system_prompt
+        # Enterprise catalogues are available on demand, not copied into each turn.
+        assert "srm-audit-guide" not in req.system_prompt
+        assert "srm-mcp-chat" not in req.system_prompt
+        assert "srm.cap_one" not in req.system_prompt
         assert raw_token not in req.system_prompt
         btools = {t.name: t.handler for t in req.tools}
         # 1. Enterprise Skills visible even without personal installation

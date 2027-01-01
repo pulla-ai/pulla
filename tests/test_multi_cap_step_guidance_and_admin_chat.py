@@ -206,7 +206,7 @@ def test_single_action_step_supports_keep_open_multi_run_and_protects_upstream(t
     assert len(act.calls) == 2
 
 
-def test_step_skill_and_prompt_auto_injected_once_and_on_transition_and_redo(tmp_path):
+def test_step_prompt_once_and_skill_on_demand_on_transition_and_redo(tmp_path):
     cap_read = _EchoCapture("read")
     act_sku = _EchoAction("sku")
     act_notify = _EchoAction("notify")
@@ -227,7 +227,7 @@ def test_step_skill_and_prompt_auto_injected_once_and_on_transition_and_redo(tmp
     h.sessions.workbench.focus_session_order("alice", sid, "srm_batch_sync", oid)
     ws = h.sessions.workspace("alice", sid)
 
-    # Turn 1 entering step 1 (`sync`): system_prompt automatically contains step_prompt + full step_skill body!
+    # Turn 1 entering step 1 (`sync`): template prompt is present and the skill is available on demand.
     req1 = chat_request(
         session_id=sid, actor="alice", text="开始办理", workspace=ws, skills=h.skills,
         frozen_mcp={}, mcp_service=h.mcp, work_service=h.work, board=h.sessions.workbench,
@@ -235,8 +235,10 @@ def test_step_skill_and_prompt_auto_injected_once_and_on_transition_and_redo(tmp
     )
     assert "<step_prompt>" in req1.system_prompt
     assert "请逐条核对 SKU 编码" in req1.system_prompt
-    assert '<step_skill name="srm-checklist"' in req1.system_prompt
-    assert "务必校验供应商编码与税率字段" in req1.system_prompt
+    assert "srm-checklist" in req1.system_prompt
+    assert "务必校验供应商编码与税率字段" not in req1.system_prompt
+    read = next(t.handler for t in req1.tools if t.name == "ReadSkill")
+    assert "务必校验供应商编码与税率字段" in read({"name": "srm-checklist"})["body"]
 
     # Turn 2 STILL on step 1 (`sync`): NOT repeated!
     req2 = chat_request(

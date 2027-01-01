@@ -22,8 +22,8 @@ function shortcutLabel(s?: { path: string; name: string } | null): string {
 import FilePreview from './FilePreview.vue';
 import NavIcon from '../NavIcon.vue';
 
-const props = defineProps<{ sessionId?: string; compact?: boolean; initialPath?: string; producingFiles?: string[] }>();
-const emit = defineEmits<{ changed: []; close: []; reference: [path: string] }>();
+const props = defineProps<{ sessionId?: string; previewPath?: string; compact?: boolean; initialPath?: string; producingFiles?: string[] }>();
+const emit = defineEmits<{ previewed: []; changed: []; close: []; reference: [path: string] }>();
 const producingSet = computed(() => new Set((props.producingFiles || []).map(f => f.split('/').pop()!.toLowerCase())));
 function isProducingFile(file: FileEntry): boolean {
   return file.kind !== 'dir' && producingSet.value.has((file.name || '').toLowerCase());
@@ -267,6 +267,20 @@ function modalKey(e: KeyboardEvent) {
 }
 watch(dialog, async value => { if (value) { await nextTick(); const input = document.querySelector<HTMLInputElement>('.fm-dialog input'); if (input) { input.focus(); input.select(); } else document.querySelector<HTMLButtonElement>('.fm-dialog button')?.focus(); } });
 watch(() => [props.sessionId, props.initialPath], initialize, { immediate: true });
+watch(() => [context.value?.session_path, props.previewPath], async ([base, rel], _, cleanup) => {
+  if (!base || !rel) return;
+  let stale = false;
+  cleanup(() => { stale = true; });
+  try {
+    const target = joinPath(base, rel);
+    const file = rows.value.find(f => f.path === target) ||
+      (await fileApi.list(parentPath(target), { query: rel.split('/').pop()! })).files.find(f => f.path === target);
+    if (stale) return;
+    if (file?.kind === 'file') choose(file);
+    else error.value = t('chat.fileMoved');
+  } catch (e) { if (!stale) fail(e); }
+  finally { if (!stale) emit('previewed'); }
+});
 watch([hidden, sort, order], () => void refresh());
 watch(query, () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => void refresh(), 250); });
 onMounted(() => { window.addEventListener('keydown', modalKey); timer = setInterval(() => { if (!document.hidden && !working.value && !uploading.value && !busy.value && view.value === 'files' && nextOffset.value == null) void refresh(false, true); }, 6000); });

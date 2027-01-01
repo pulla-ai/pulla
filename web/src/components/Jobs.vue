@@ -346,7 +346,7 @@ function runStatusLabel(run: JobRun) {
 }
 
 function runStatusClass(run: JobRun) {
-  if (run.status === "ok") return "published";
+  if (run.status === "ok") return "draft";
   if (run.status === "running") return "draft";
   return "disabled";
 }
@@ -603,6 +603,7 @@ onMounted(load);
               <span class="pill" :class="runStatusClass(run)">
                 {{ runStatusLabel(run) }}
               </span>
+              <span v-if="run.text" class="run-excerpt">{{ run.text }}</span>
               <span v-if="run.error" class="muted">{{ run.error }}</span>
               <RouterLink v-if="run.session_id" class="link-btn" :to="`/chat/${run.session_id}`">{{ t("jobs.openChat") }}</RouterLink>
             </li>
@@ -614,6 +615,7 @@ onMounted(load);
 </template>
 
 <style scoped>
+.run-excerpt { min-width: 0; flex: 1; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .jobs-list {
   overflow: visible;
 }

@@ -351,8 +351,9 @@ class TemplateService:
         self.require_designer(actor)
         draft_body = normalize_draft(body)
         with self.store.tx() as db:
-            if base_revision is not None and self.store.current_draft_no(db, template_id) != base_revision:
-                raise Conflict("草稿已由其他编辑者更新，请载入新修订")
+            current = self.store.current_draft_no(db, template_id)
+            if base_revision is not None and current != base_revision:
+                raise Conflict(f"草稿已由其他编辑者更新，当前 draft_no={current}。请载入新修订后再修改。")
             if "visibility" not in body:
                 previous = self.store.current_draft(db, template_id)["body"]
                 draft_body["visibility"] = previous.get("visibility", "enterprise_archive")

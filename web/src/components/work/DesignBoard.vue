@@ -195,7 +195,9 @@ function showChange(data: Config, explicit: string[] = []) {
 let refreshing = false;
 let refreshGeneration = 0;
 let lastFullRefresh = 0;
-async function refresh(force = false) {
+// A refresh requested by testing or uploading may finish while the designer is typing.
+async function refresh(force = false, discard = false) {
+  const atStart = revision;
   const expected = detail.value.draft?.draft_no;
   if (!force && (refreshing || busy.value || saving.value || trial.value)) return;
   const generation = ++refreshGeneration;
@@ -214,7 +216,7 @@ async function refresh(force = false) {
       return;
     }
     lastFullRefresh = Date.now();
-    if (force) {
+    if (force && (!dirty.value || (discard && revision === atStart))) {
       apply(data);
       error.value = "";
       return;
@@ -238,6 +240,14 @@ async function refresh(force = false) {
   }
 }
 
+function keepLocalCopy() {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(draft.value, null, 2)], { type: "application/json" }));
+  link.download = (draft.value.title || "Pulla") + ".json";
+  link.click();
+  URL.revokeObjectURL(link.href);
+}
+
 const saveToast = ref(false);
 let toastTimer: ReturnType<typeof setTimeout>;
 async function drain() {
@@ -252,6 +262,7 @@ async function drain() {
       saveToast.value = true;
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => saveToast.value = false, 2200);
+      error.value = "";
       if (change === revision) apply(data);
       else detail.value = data;
     }
@@ -937,9 +948,10 @@ const switchOptions = computed<Record<string, string>>(() => ({
       }}</span>
     </div>
 
-    <div v-if="error && !drawer" class="notice error" role="alert">
-      {{ error }}
-      <button v-if="!trial" class="link-btn" type="button" @click="refresh(true)">{{ t("studio.board.reloadBtn") }}</button>
+    <div v-if="(error || conflict) && !drawer" class="notice error" role="alert">
+      {{ error || t("studio.board.conflictError") }}
+      <button v-if="dirty" class="link-btn" type="button" @click="keepLocalCopy">{{ t("studio.board.keepLocalCopy") }}</button>
+      <button v-if="!trial" class="link-btn" type="button" @click="refresh(true, true)">{{ t(dirty ? "studio.board.discardReload" : "studio.board.reloadBtn") }}</button>
       <button v-if="dirty && !conflict" class="link-btn" type="button" @click="save">{{ t("studio.board.retrySaveBtn") }}</button>
       <button class="link-btn" type="button" :aria-label="t('studio.board.closeNoticeAria')" @click="error = ''">×</button>
     </div>

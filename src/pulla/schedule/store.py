@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from uuid import uuid4
 
 from pulla.persist import SqliteStore, now, row_dict
-from pulla.work.errors import Missing
+from pulla.schedule.cron import parse_schedule
+from pulla.work.errors import Conflict, Missing
 
 
 class JobStore(SqliteStore):
-    def __init__(self, path):
+    def __init__(self, path, *, session_busy=None):
         super().__init__(path)
+        self.session_busy = session_busy
         self._startup_recovered = False
         from pulla.persist import postgres_enabled
 
@@ -171,7 +174,7 @@ class JobStore(SqliteStore):
                        EXISTS(SELECT 1 FROM job_run WHERE job_id = scheduled_job.id AND status = 'running') AS running
                 FROM scheduled_job
                 WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?
-                ORDER BY next_run_at
+                ORDER BY next_run_at, created_at, id
                 """,
                 (when,),
             ).fetchall()
@@ -211,45 +214,77 @@ class JobStore(SqliteStore):
                 raise Missing("没有这个定时任务")
         return self.get(actor, job_id)
 
-    def add_run(self, record: dict) -> dict:
-        item = {
-            "id": record.get("id") or str(uuid4()),
-            "job_id": record["job_id"],
-            "started_at": record.get("started_at") or now(),
-            "finished_at": record.get("finished_at"),
-            "status": record["status"],
-            "session_id": record.get("session_id"),
-            "error": record.get("error"),
-            "text": record.get("text"),
-        }
+    def claim(self, actor, job_id, *, expected_due, clock):
+        """A due scan is only a hint. Reread and reserve in the same short write transaction."""
+        manual = expected_due is None
         with self.tx() as db:
+            row = db.execute("SELECT * FROM scheduled_job WHERE id=? AND actor=?", (job_id, actor)).fetchone()
+            if not row:
+                if manual:
+                    raise Missing("没有这个定时任务")
+                return None
+            job = _job(row)
+            if not manual and (not job["enabled"] or job["next_run_at"] != expected_due):
+                return None
+            sid = job["session_id"] if job["session_mode"] == "continue" else None
+            busy = db.execute(
+                "SELECT 1 FROM job_run r JOIN scheduled_job j ON j.id=r.job_id "
+                "WHERE j.actor=? AND r.status='running' AND (r.job_id=? OR r.session_id=?) LIMIT 1",
+                (actor, job_id, sid),
+            ).fetchone()
+            if busy or (sid and self.session_busy and self.session_busy(db, actor, sid)):
+                if manual:
+                    raise Conflict("该任务或续聊会话正在执行")
+                return None
+            started = clock()
+            schedule = parse_schedule(job["schedule"])
+            enabled = job["enabled"] and schedule.kind != "at"
+            base = max(started, datetime.fromisoformat(expected_due)) if expected_due else started
+            nxt = schedule.next_after(base) if enabled else None
             db.execute(
-                """
-                INSERT INTO job_run(id, job_id, started_at, finished_at, status, session_id, error, text)
-                VALUES (:id, :job_id, :started_at, :finished_at, :status, :session_id, :error, :text)
-                """,
-                item,
+                "UPDATE scheduled_job SET enabled=?, next_run_at=?, updated_at=? WHERE id=?",
+                (int(enabled), nxt.isoformat() if nxt else None, now(), job_id),
             )
+            run = self._insert_run(db, {"job_id": job_id, "started_at": started.isoformat(),
+                                        "status": "running", "session_id": sid})
+            return job, run
+
+    def add_run(self, record: dict) -> dict:
+        with self.tx() as db:
+            return self._insert_run(db, record)
+
+    @staticmethod
+    def _insert_run(db, record):
+        item = {"id": str(uuid4()), "started_at": now(), "finished_at": None, "session_id": None,
+                "error": None, "text": None, **record}
+        db.execute(
+            """
+            INSERT INTO job_run(id, job_id, started_at, finished_at, status, session_id, error, text)
+            VALUES (:id, :job_id, :started_at, :finished_at, :status, :session_id, :error, :text)
+            """,
+            item,
+        )
         return item
 
-    def update_run(self, run_id: str, fields: dict) -> dict:
-        allowed = {"finished_at", "status", "session_id", "error", "text"}
-        sets = []
-        values = []
-        for key, value in fields.items():
-            if key not in allowed:
-                continue
-            sets.append(f"{key} = ?")
-            values.append(value)
-        if not sets:
-            with self.tx(write=False) as db:
-                row = db.execute("SELECT * FROM job_run WHERE id = ?", (run_id,)).fetchone()
-            return row_dict(row)
-        values.append(run_id)
+    def finish(self, job, run):
         with self.tx() as db:
-            db.execute(f"UPDATE job_run SET {', '.join(sets)} WHERE id = ?", values)
-            row = db.execute("SELECT * FROM job_run WHERE id = ?", (run_id,)).fetchone()
-        return row_dict(row)
+            updated = db.execute(
+                "UPDATE job_run SET finished_at=?,status=?,session_id=?,error=?,text=? "
+                "WHERE id=? AND job_id=? AND status='running'",
+                (run["finished_at"], run["status"], run["session_id"], run["error"], run["text"],
+                 run["id"], job["id"]),
+            )
+            if updated.rowcount:
+                db.execute("UPDATE scheduled_job SET last_run_at=?, updated_at=? WHERE id=?",
+                           (run["started_at"], now(), job["id"]))
+                sid = run["session_id"]
+                if job["session_mode"] == "continue" and sid and sid != job["session_id"]:
+                    db.execute(
+                        "UPDATE scheduled_job SET session_id=? WHERE id=? AND session_mode='continue' "
+                        "AND COALESCE(session_id,'')=?",
+                        (sid, job["id"], job["session_id"] or ""),
+                    )
+        return run
 
     def runs(self, actor: str, job_id: str, *, limit: int = 50) -> list[dict]:
         self.get(actor, job_id)

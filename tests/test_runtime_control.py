@@ -127,7 +127,7 @@ def test_template_request_uses_a_uuid_session_id(tmp_path):
     )
     uuid.UUID(request.session_id)
     assert request.sdk_session_id is None
-    assert "槽位" in request.system_prompt  # internal words are only in the assistant prompt
+    assert "不能发布、开单或执行外部能力" in request.system_prompt
     assert "不要出现 kind" in request.system_prompt
 
 
@@ -253,3 +253,28 @@ def test_prompts_ask_for_direct_answers_in_the_users_language(tmp_path):
     for prompt in (CHAT_PROMPT, TEMPLATE_USER_LANGUAGE):
         assert "直接回答" in prompt
         assert "不要叙述" in prompt
+
+
+def test_sdk_pre_tool_hook_returns_an_explicit_denial_and_redirect(tmp_path):
+    from pulla.harness.runtime import PermissionRefusal
+    seen = []
+
+    class Client(_Client):
+        async def query(self, prompt):
+            hook = self.options.hooks["PreToolUse"][0].hooks[0]
+            response = await hook({"tool_name": "Bash", "tool_input": {"command": "python3 script.py"}})
+            seen.append(response["hookSpecificOutput"])
+
+    def factory(options):
+        client = Client([{"type": "result", "subtype": "success", "result": "查完了"}])
+        client.options = options
+        return client
+
+    ctrl = TurnController(emit=lambda e: None, decide=lambda *_: PermissionRefusal("只查现有文件"))
+    req = _request(tmp_path)
+    req.data_root = None  # Only exercise the injected client hook, no local runner.
+    req.allow_bash = True
+    SdkRuntime(credential=CRED, client_factory=factory).run(req, ctrl)
+    assert seen[0]["permissionDecision"] == "deny"
+    message = seen[0]["permissionDecisionReason"]
+    assert "用户已拒绝" in message and message.count("只查现有文件") == 1

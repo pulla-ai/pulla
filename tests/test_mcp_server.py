@@ -156,6 +156,46 @@ def site(tmp_path, backend):
     return Site(tmp_path)
 
 
+def test_reading_order_card_never_issues_an_external_query(site):
+    from test_multi_cap_step_guidance_and_admin_chat import _EchoCapture
+
+    source = _EchoCapture("erp")
+    handlers = HandlerRegistry().register_capture("lookup", source)
+    body = {"kind": "explicit_lookup", "title": "查账", "goals": {"full": "完成"},
+            "slots": [{"id": "check", "label": "核对", "description": "按需查账", "kind": "capture",
+                       "expected_files": ["check.json"], "handler": "lookup"}],
+            "routes": [{"id": "full", "label": "全部", "steps": ["check"]}]}
+    site.app.state.work.registry.register(load_pack(body, handlers=handlers))
+    pat = site.create("staff")["token"]
+    opened = site.tool(pat, "open_order", {"kind": body["kind"], "intent": "查账", "request_id": "read-only-card"})
+    ref = {"kind": body["kind"], "order_id": opened["order_id"]}
+    card = site.tool(pat, "get_order", ref)
+    assert not source.calls and not card["current"]["received"]
+    site.tool(pat, "submit_step", {**ref, "revision": card["revision"], "step": "check", "handler": "lookup", "proposal": {}})
+    refreshed = site.tool(pat, "get_order", ref)
+    assert len(source.calls) == 1 and len(refreshed["current"]["received"]) == 1
+    assert not refreshed["steps"][0]["receipts"][0]["adopted"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_route_ambiguity_not_resolved_by_order_or_same_named_scope_field(reverse):
+    from pulla.work.errors import Conflict
+    from pulla.work.service import WorkService
+
+    routes = [{"id": "basic", "label": "简单", "steps": ["a"]},
+              {"id": "expanded", "label": "扩展", "steps": ["a", "b"]}]
+    pack = load_pack({"kind": "choose_route", "title": "多路线",
+                      "goals": {"basic": "简单", "expanded": "扩展"},
+                      "slots": [{**BODY["slots"][0], "id": sid} for sid in ("a", "b")],
+                      "routes": routes[::-1] if reverse else routes})
+    for scope in ({}, {"basic": True}, {"goal": "a"}):
+        with pytest.raises(Conflict, match="route"):
+            pack.variant(scope)
+        assert WorkService.preview_pack(pack, "办理", scope)["route_type"] is None
+    assert pack.variant({"goal": "b"}) == "expanded"
+    assert pack.variant({"route": "basic", "goal": "a"}) == "basic"
+
+
 def test_upgrade_existing_accounts_for_mcp(site):
     from pulla.auth import AccountStore
 
@@ -622,6 +662,11 @@ def test_physical_files_single_dispatch_reconciliation_and_archive(site, delayed
     peer = s.create("peer")["token"]
     archive = s.tool(peer, "search_archive", ref)
     assert archive["goal_met"] and archive["outcome"]["original_count"] > 0
+    process = s.tool(peer, "search_archive", {**ref, "view": "process", "limit": 1})
+    assert process["next_offset"] == 1 and process["read_only"] and process["dialogue"] == "unavailable"
+    more = s.tool(peer, "search_archive", {**ref, "view": "process", "offset": 1, "limit": 50})
+    assert any(row["role"] == "event" for row in more["items"])
+    assert len(s.effect.receipts) == 1
     assert s.tool(peer, "search_archive", {"q": "交付"})["items"][0]["outcome"] == archive["outcome"]
     s.accounts.save_policy(
         BODY["kind"],
@@ -632,6 +677,7 @@ def test_physical_files_single_dispatch_reconciliation_and_archive(site, delayed
     for tool, params in [
         ("get_order", ref),
         ("search_archive", {"order_id": w["order_id"]}),
+        ("search_archive", {**ref, "view": "process"}),
         ("open_order", {"kind": w["kind"], "intent": "x"}),
     ]:
         s.tool(peer, tool, params, error=True)
@@ -644,6 +690,28 @@ def test_physical_files_single_dispatch_reconciliation_and_archive(site, delayed
     assert s.tool(peer, "search_archive", ref)["goal_met"]
     s.accounts.update_member("peer", {"groups": []})
     assert not s.tool(peer, "search_archive", {"q": "交付"})["items"]
+
+
+def test_mcp_list_pages_match_workbench_and_preserve_summary_access(site):
+    staff, peer = (site.create(actor)["token"] for actor in ("staff", "peer"))
+    for i in range(3):
+        site.tool(staff, "open_order", {"kind": BODY["kind"], "intent": f"资料登记 {i}", "request_id": f"list-{i}"})
+    filters = {"scope": "enterprise", "q": "资料登记", "kind": BODY["kind"]}
+    first = site.tool(peer, "search_orders", {**filters, "limit": 2})
+    assert first["total"] == 3 and not first["detail"] and first["next_offset"] == 2
+    assert first["filters"] == filters
+    tail = site.tool(peer, "search_orders", {**first["filters"], "offset": first["next_offset"], "limit": 2})
+    assert tail["previous_offset"] == 0 and "next_offset" not in tail
+    rows = first["items"] + tail["items"]
+    assert all(not row["can_open"] and "web_url" not in row for row in rows)
+    board = site.app.state.harness.sessions.workbench
+    expected = board.card("peer", "", "SearchWorkLedger", {"query": "资料登记", "kind": BODY["kind"], "status": "active"})
+    assert [r["order_id"] for r in rows] == [r["order_id"] for r in expected["items"]]
+    expanded = site.tool(staff, "search_orders", {**filters, "detail": True})
+    assert expanded["detail"] and all("result_conclusion" in r for r in expanded["items"])
+    brief = site.tool(staff, "list_templates", {"detail": False, "kind": BODY["kind"]})
+    assert "route_labels" in brief["templates"][0] and "opening_fields" not in brief["templates"][0]
+    assert "opening_fields" in site.tool(staff, "list_templates", {"kind": BODY["kind"]})["templates"][0]
 
 
 def test_mcp_enterprise_search_respects_active_order_visibility(site):
@@ -662,6 +730,7 @@ def test_mcp_enterprise_search_respects_active_order_visibility(site):
     assert s.tool(peer, "search_orders", {**search, "q": "内部草稿内容"})["total"] == 0
     file = {**ref, "filename": "brief.md", "sha256": submitted["steps"][0]["files"][0]["sha256"], "offset": 0}
     s.tool(peer, "get_order", file, error=True)
+    assert s.tool(staff, "get_order", {**file, "step": "record"}, error=True)
     snapshot = s.tool(staff, "get_order", {**file, "revision": submitted["revision"], "compact": True})
     assert snapshot["snapshot_revision"] == submitted["revision"]
     assert not snapshot["can_write"] and not snapshot["can_approve"]
@@ -784,6 +853,29 @@ def test_mcp_archive_reports_transport_facts_without_interpreting_response(site,
         assert item["external_adopted_count"] == 1
         assert ("protocol_error" in item["outcome"]["flags"]) == (status == 403)
         assert item["result_summary_step"] == "record"
+        assert item["result_conclusion"] == "保留原文供核对"
+        assert ("HTTP 403" in item["transport_summary"]) == (status == 403)
+
+
+def test_partial_draft_can_resume_after_stale_mcp_edit(site):
+    pat = site.create("editor", allow_admin=True)["token"]
+    draft = site.tool(pat, "template_draft", {"op": "create", "title": "对账"})
+    tid = draft["id"]
+    def edit(card, op, **fields):
+        return site.tool(pat, "template_draft", {"template_id": tid, "draft_no": card["draft_no"], "op": op, **fields})
+    first = edit(draft, "upsert_step", lamp={"id": "bill", "label": "清单"})
+    assert not first["ready"] and first["draft_no"] > draft["draft_no"]
+    stale = {"template_id": tid, "draft_no": draft["draft_no"], "op": "remove_step", "step": "bill"}
+    site.tool(pat, "template_draft", stale, error=True)
+    current = site.tool(pat, "template_insights", {"template_id": tid})
+    assert current["draft"] == first["draft"]
+    corrected = edit(current, "upsert_step", lamp={"id": "bill", "description": "提交账单", "expected_files": ["bill.csv"]})
+    assert corrected["draft"]["slots"][0]["label"] == "清单"
+    second = edit(corrected, "upsert_step", lamp={"id": "brief", "label": "简报"})
+    moved = edit(second, "reorder", route=second["draft"]["routes"][0]["id"], steps=["brief", "bill"])
+    assert moved["draft"]["routes"][0]["steps"] == ["brief", "bill"]
+    reduced = edit(moved, "remove_step", step="brief")
+    assert reduced["draft"]["routes"][0]["steps"] == ["bill"]
 
 
 def test_mcp_template_warnings_and_file_requirements(site):
@@ -1091,6 +1183,13 @@ def test_connector_migration_owner_credentials_and_one_click_dispatch(site, exte
     checked = s.tool(connector_pat, "app_admin_action", trial)
     assert "tester-identity" in str(checked["trial"]["result"]) and "literal-option" not in str(checked)
     assert calls[-1] == ("/test/record?api_key=shared-test", {"application": "shared-test"}, "tester-identity")
+    count = len(calls)
+    read = {"op": "last_trial", "connector_id": cid, "capability_name": "kingdee.record"}
+    record = s.tool(connector_pat, "connector_manage", read)["trial"]
+    assert record["environment"] == "test" and record["tested_at"] and record["passed"]
+    assert "tester-identity" not in str(record) and "shared-test" not in str(record)
+    s.tool(manager, "connector_manage", read, error=True)
+    assert len(calls) == count
     assert me("editor", "delete", "/" + cid + "?environment=test").json()["credentials"]["test"]["keys"] == []
     assert "系统凭证" in s.tool(connector_pat, "app_admin_action", {**trial, "preview_digest": checked["capabilities"][0]["preview_digest"]}, error=True)
 
@@ -1294,6 +1393,24 @@ def test_mcp_nested_order_spawn_attach_and_parent_lit(site):
     assert f"rev={revision}" in snapshot["web_url"]
 
 
+def test_mcp_order_skill_is_discovered_by_name_and_read_only_in_scope(site):
+    skill = "bound-only"
+    site.app.state.harness.skills.publish("editor", name=skill, title="本步参考", description="可按需读取",
+                                          body="# 本步参考\n只有主动读取才能看到方法细节")
+    kind = "linked_method"
+    body = {**BODY, "kind": kind, "slots": [{**BODY["slots"][0], "skill": skill}, BODY["slots"][1]]}
+    site.app.state.work.registry.register(load_pack(body, handlers=HandlerRegistry().register_action("record", site.effect)))
+    staff, peer = [site.create(actor)["token"] for actor in ("staff", "peer")]
+    card = site.tool(staff, "open_order", {"kind": kind, "intent": "办理", "request_id": "bound-method"})
+    assert skill in card["current"]["linked_skills"]
+    assert "只有主动读取" not in str(card)
+    args = {"name": skill, "order_id": card["order_id"], "kind": kind}
+    assert "只有主动读取" in site.tool(staff, "read_skill", args)["body"]
+    assert site.tool(staff, "read_skill", {"name": skill}, error=True)
+    assert site.tool(peer, "read_skill", args, error=True)
+    assert skill not in [s["name"] for s in site.tool(staff, "list_skills")["items"]]
+
+
 def test_mcp_account_skills_tools_and_boundaries(site):
     s = site
     skills = s.app.state.harness.skills
@@ -1404,6 +1521,20 @@ def test_mcp_account_skills_tools_and_boundaries(site):
     for forbidden in ("uninstalled-corp", "disabled-corp", "my-disabled", "editor-only"):
         err = s.tool(staff, "read_skill", {"name": forbidden}, error=True)
         assert "找不到本账号技能池中的该技能" in err
+
+    from pulla.harness.chat import ChatHandler
+    sid = s.app.state.harness.sessions.create("staff")["id"]
+    handler = ChatHandler(actor="staff", skills=skills, workspace=s.app.state.harness.sessions.workspace("staff", sid))
+    assert handler.handle("ReadSkill", {"name": "对账口径"})["name"] == "installed-corp"
+    assert s.tool(staff, "read_skill", {"name": "对账口径", "file": "references/rules.md"}) == helper
+    for hidden in ("未安装企业技能", "已停用企业技能", "他人个人技能"):
+        assert s.tool(staff, "read_skill", {"name": hidden}, error=True)
+        assert "error" in handler.handle("ReadSkill", {"name": hidden})
+    skills.save_personal("staff", name="my-other", title="对账口径", description="同名", body="# 对账口径\n另一个。")
+    for error in (s.tool(staff, "read_skill", {"name": "对账口径"}, error=True),
+                  handler.handle("ReadSkill", {"name": "对账口径"})["error"]):
+        assert "my-other" in error and "installed-corp" in error
+    assert s.tool(staff, "read_skill", {"name": "installed-corp"})["body"] == read["body"]
 
 
 def test_mcp_delivery_receipt_and_delivery_states(site):

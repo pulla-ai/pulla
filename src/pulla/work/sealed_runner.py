@@ -679,11 +679,11 @@ class SealedHandler:
                 allowed.add(str(rule["slot"]))
         return allowed
 
-    def _read_slot_data(self, doc: dict, slot_id: str, handler=None) -> Any:
+    def _read_slot_data(self, doc: dict, slot_id: str, handler=None, receipt_id=None) -> Any:
         allowed = self._allowed_slot_set()
         if allowed and slot_id not in allowed:
             raise Conflict(f"未授权读取前序步骤「{slot_id}」的数据")
-        return parameters.slot_data(doc, slot_id, handler)
+        return parameters.slot_data(doc, slot_id, handler, receipt_id)
 
     def _list_slot_file_names(self, doc: dict, slot_id: str) -> list[str]:
         allowed = self._allowed_slot_set()
@@ -971,13 +971,13 @@ class SealedHandler:
                 raise Conflict(f"未在白名单 allowed_mcp_tools 中声明 {svc}.{tool}")
             return self._call_mcp_tool(svc, tool, req.get("arguments") or {}, phase=phase, credentials=credentials, for_script=True)
         if op == "slot_data":
-            return self._read_slot_data(doc, str(req.get("slot") or ""), req.get("handler"))
+            return self._read_slot_data(doc, str(req.get("slot") or ""), req.get("handler"), req.get("receipt_id"))
         if op == "slot_files":
             return {"files": self._list_slot_file_names(doc, str(req.get("slot") or ""))}
         if op == "read_slot_file":
             slot_id = str(req.get("slot") or "")
             entry, = parameters.slot_files(doc, slot_id, req.get("filename"), req.get("handler"),
-                                           inline=(_INLINE_SLOT_FILES.get() or {}).get(slot_id))
+                                           receipt_id=req.get("receipt_id"), inline=(_INLINE_SLOT_FILES.get() or {}).get(slot_id))
             return self._read_slot_file_text(doc, slot_id, entry["filename"])
         raise ValueError(f"未知的受控代理操作：{op}")
 
@@ -1274,10 +1274,11 @@ class SealedHandler:
             raise Conflict(trace if self.diagnostics is not None and trace else "隔离 Python 处理器执行失败")
         return msg["__pulla_result__"]
 
-    def _allowed_proposal_keys(self) -> set[str]:
+    def _allowed_proposal_keys(self, doc) -> set[str]:
         bindings = self.spec.get("input_bindings") or {}
+        choices = {field["name"] for field in parameters.source_choices(doc, self.spec)}
         if "param_schema" in self.spec:
-            keys: set[str] = set()
+            keys = choices
             for field in parameters.proposal_fields(self.spec):
                 name = field["name"]
                 keys.add(name)
@@ -1285,7 +1286,7 @@ class SealedHandler:
                 if isinstance(rule, dict) and rule.get("from") in {"proposal", "scope"}:
                     keys.add(str(rule.get("key") or name))
             return keys
-        keys = set(self.spec.get("parameters", []))
+        keys = choices | set(self.spec.get("parameters", []))
         for param_name, rule in bindings.items():
             if not isinstance(rule, dict):
                 continue
@@ -1318,7 +1319,7 @@ class SealedHandler:
         rules = self.spec.get("input_bindings") or {}
         raw_sources: dict[str, dict[str, Any]] = {}
         if "param_schema" in self.spec:
-            allowed = self._allowed_proposal_keys()
+            allowed = self._allowed_proposal_keys(doc)
             extra = set(prop) - allowed
             if extra:
                 raise ValueError(f"以下参数未声明或已锁定不可修改：{', '.join(sorted(extra))}")
@@ -1379,7 +1380,8 @@ class SealedHandler:
                     raw_sources[param_name] = {"origin": "proposal"}
                     continue
                 slot_id = str(rule.get("slot") or "")
-                sdata = self._read_slot_data(doc, slot_id, rule.get("handler"))
+                receipt_id = prop.get(f"{param_name}.receipt_id")
+                sdata = self._read_slot_data(doc, slot_id, rule.get("handler"), receipt_id)
                 key = rule.get("key") or rule.get("path")
                 if key:
                     cur: Any = sdata
@@ -1394,6 +1396,8 @@ class SealedHandler:
                     resolved[param_name] = sdata
                 field_ref = str(rule.get("field") or key or "")
                 raw_sources[param_name] = {"origin": "slot_data", "step": slot_id, "field": field_ref}
+                if receipt_id:
+                    raw_sources[param_name]["receipt_id"] = receipt_id
             elif src == "slot_files":
                 if not parameters.is_locked_binding(rule) and self._has_explicit_value(prop, param_name):
                     resolved[param_name] = prop[param_name]
@@ -1401,9 +1405,10 @@ class SealedHandler:
                     continue
                 slot_id = str(rule.get("slot") or "")
                 filename = rule.get("filename")
-                entries = parameters.slot_files(doc, slot_id, filename, rule.get("handler"),
+                receipt_id = prop.get(f"{param_name}.receipt_id")
+                entries = parameters.slot_files(doc, slot_id, filename, rule.get("handler"), receipt_id=receipt_id,
                                                 inline=(_INLINE_SLOT_FILES.get() or {}).get(slot_id))
-                if filename or rule.get("handler"):
+                if filename or rule.get("handler") or receipt_id is not None:
                     filename = entries[0]["filename"]
                 resolved_filename = str(filename or "")
                 if param_name in fields:
@@ -1435,6 +1440,7 @@ class SealedHandler:
                     "origin": "slot_files",
                     "step": slot_id,
                     "filename": resolved_filename,
+                    **({"receipt_id": receipt_id} if receipt_id else {}),
                 }
             elif src == "const":
                 resolved[param_name] = rule.get("value")
@@ -1473,17 +1479,21 @@ class SealedHandler:
         return reply
 
     def prepare(self, doc, proposal):
-        extra = set(proposal) - self._allowed_proposal_keys()
+        extra = set(proposal) - self._allowed_proposal_keys(doc)
         if extra:
             raise ValueError(f"以下参数未声明或已锁定不可修改：{', '.join(sorted(extra))}")
         field_sources: dict[str, dict[str, Any]] = {}
         data = self.resolve_inputs(doc, proposal, sources_out=field_sources)
         if "param_schema" in self.spec:
+            choices = parameters.source_choices(doc, self.spec)
+            editable = [f["name"] for f in parameters.proposal_fields(self.spec) + choices]
+            selected = {f["name"]: proposal[f["name"]] for f in choices if f["name"] in proposal}
             return {"summary": self.spec.get("connector_tool") or self.spec.get("service") or "确认执行",
                     "target": self.spec.get("connector_tool") or self.spec.get("service"),
-                    "after": data, "parameters": self.spec["param_schema"],
+                    "after": data, "parameters": self.spec["param_schema"] + choices,
+                    **({"proposal": {**{k: v for k, v in data.items() if k in editable}, **selected}} if selected else {}),
                     "field_sources": field_sources,
-                    "editable": [f["name"] for f in parameters.proposal_fields(self.spec)]}
+                    "editable": editable}
         if self.spec["driver"] == "python_isolated":
             return self.invoke("prepare", data, doc=doc)
         tpl = self.spec.get("preview_template", "")
@@ -1500,6 +1510,8 @@ class SealedHandler:
             "target": self.spec.get("service")
             or (self.spec.get(self.environment) or {}).get("execute"),
             "after": data,
+            # Legacy JSON editors need the submitted fields, not locked inputs.
+            "proposal": dict(proposal),
             "field_sources": field_sources,
         }
 

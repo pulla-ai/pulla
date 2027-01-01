@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { PreviewStream } from './preview.mjs'
 import { fileAccess } from './file_access.mjs'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
@@ -18,12 +19,12 @@ import {
 
 // Read-only page metadata must not hold up error delivery or control requests.
 // Playwright page.evaluate/title have no timeout while navigation is pending.
-async function boundedRead(read, ms = 2000) {
+async function boundedRead(read, ms = 2000, label = 'Page metadata') {
   let timer
   try {
     return await Promise.race([
       Promise.resolve().then(read),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Page metadata timed out')), ms) }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label + ' timed out')), ms) }),
     ])
   } finally { clearTimeout(timer) }
 }
@@ -104,6 +105,7 @@ export class BrowserRuntime {
     this.config = config
     this.context = undefined
     this.tabs = new Map()
+    this.previewStream = new PreviewStream()
     this.active = null
     this.control = 'agent'
     this.reason = ''
@@ -134,16 +136,12 @@ export class BrowserRuntime {
   assertAgentControl() {
     if (this.control === 'human') throw new Error('Browser is controlled by the user. Wait for them to return control; other file/code work is still available.')
   }
-  async ensure() {
-    if (this.context) return this.context
+  async ensure({ restore = true } = {}) {
     if (this._ensuring) return this._ensuring
-    this._ensuring = this._launch()
-    try {
-      return await this._ensuring
-    } catch (error) {
-      this._ensuring = undefined
-      throw error
-    }
+    if (this.context) return this.context
+    this._ensuring = this._launch(restore)
+    try { return await this._ensuring }
+    finally { this._ensuring = undefined }
   }
   async _stopChrome() {
     const browser = this.browser
@@ -179,7 +177,7 @@ export class BrowserRuntime {
       this.push(this.logs, { type: 'warning', text: `Active URL recovery failed: ${error.message}` })
     }
   }
-  async _launch() {
+  async _launch(restore) {
     await fs.mkdir(this.stateDir, { recursive: true })
     await fs.mkdir(path.join(this.workspace, 'download'), { recursive: true })
     let saved = []
@@ -253,9 +251,21 @@ export class BrowserRuntime {
       await this.restoreStorage()
       this.context.on('page', (page) => this.attach(page))
       for (const page of this.context.pages()) this.attach(page)
-      this.context.on('close', () => { this.context = undefined; this.tabs.clear(); this.active = null })
-      this.browser.on('disconnected', () => { this.context = undefined; this.browser = undefined; this.tabs.clear(); this.active = null })
-      await this.restoreActiveTab(activeSaved)
+      const launchedContext = this.context
+      const disconnected = () => {
+        if (this.context !== launchedContext) return
+        this.previewStream.stop()
+        this.context = this.browser = undefined
+        this.tabs.clear()
+        this.active = null
+        this.control = 'agent'
+        this.reason = ''
+      }
+      this.context.on('close', disconnected)
+      this.browser.on('disconnected', disconnected)
+      this.initialBlank = this.tabs.size === 1 && this.tabs.get(this.active)?.url() === 'about:blank' ? this.active : null
+      if (restore) await this.restoreActiveTab(activeSaved)
+      else if (activeSaved) this.unrestoredTabs.push(activeSaved)
       this.restoring = false
       await this.saveTabs()
       return this.context
@@ -268,6 +278,7 @@ export class BrowserRuntime {
   attach(page) {
     if ([...this.tabs.values()].includes(page)) return
     const id = `tab-${randomUUID().slice(0, 8)}`
+    this.previewStream.stop()
     this.tabs.set(id, page)
     this.active = id
     const updateTitle = () => { void page.title().then((title) => this.titles.set(id, title)).catch(() => {}) }
@@ -276,11 +287,19 @@ export class BrowserRuntime {
       this.tabs.delete(id); this.refs.delete(id); this.dialogs.delete(id); this.titles.delete(id)
       this.pendingChoosers.delete(id); this.chooserWaiters.delete(id)
       this.requests = this.requests.filter((r) => r.tab !== id)
-      if (this.active === id) this.active = [...this.tabs.keys()].at(-1) || null
+      if (this.active === id) {
+        this.previewStream.stop()
+        this.active = [...this.tabs.keys()].at(-1) || null
+        if (!this.active) { this.control = 'agent'; this.reason = '' }
+      }
       void this.saveTabs()
     })
     page.on('framenavigated', (frame) => {
-      if (frame === page.mainFrame()) { this.refs.delete(id); void this.saveTabs() }
+      if (frame === page.mainFrame()) {
+        if (id === this.initialBlank) this.initialBlank = null
+        this.refs.delete(id)
+        void this.saveTabs()
+      }
     })
     // Return the promise so Playwright waits for accept/dismiss and the page is never left frozen.
     page.on('dialog', (dialog) => this.handleDialog(id, dialog))
@@ -422,6 +441,8 @@ export class BrowserRuntime {
   }
   async page(tab) {
     await this.ensure()
+    // Once handed to a user or a script it can hold content even at about:blank.
+    this.initialBlank = null
     if (tab && !this.tabs.has(tab)) throw new Error('Tab no longer exists; use status/tabs to get current IDs.')
     let page = this.tabs.get(tab || this.active)
     if (!page) { page = await this.context.newPage(); this.attach(page) }
@@ -431,15 +452,19 @@ export class BrowserRuntime {
   async open(url, { new_tab = false } = {}) {
     this.assertAgentControl()
     if (String(url).startsWith('file:')) fileAccess(this).check(fileURLToPath(url))
-    const context = await this.ensure()
+    const context = await this.ensure({ restore: new_tab })
     if (new_tab && this.tabs.size >= 8) {
       const tabs = [...this.tabs].map(([id, p]) => ({ id, url: p.url(), title: this.titles.get(id) || '' }))
       throw new Error(`open(new_tab) is limited to 8 tabs; close an existing tab first: ${JSON.stringify(tabs)}`)
     }
-    const page = new_tab ? await context.newPage() : await this.page()
+    // Reuse only Chrome's untouched launch tab. User-created blank tabs may contain work.
+    const reuse = this.initialBlank && this.initialBlank === this.active && this.tabs.size === 1
+    this.initialBlank = null
+    const page = new_tab && !reuse ? await context.newPage() : await this.page()
     this.attach(page)
     this.active = this.idOf(page)
-    await page.goto(url, { waitUntil: 'domcontentloaded' })
+    try { await page.goto(url, { waitUntil: 'domcontentloaded' }) }
+    catch (error) { throw this.fail(error, page) }
     this.unrestoredTabs = this.unrestoredTabs.filter((tab) => tab.url !== url)
     await page.bringToFront()
     await this.saveTabs()
@@ -452,7 +477,7 @@ export class BrowserRuntime {
     })))
     // This path also delivers navigation errors, status and human takeover.
     // It must never evaluate JavaScript in a loading/unresponsive renderer.
-    return { unrestored_tabs: this.unrestoredTabs, available: true, started: !!this.context, control: this.control, reason: this.reason,
+    return { unrestored_tabs: this.unrestoredTabs, available: true, started: tabs.length > 0, control: this.control, reason: this.reason,
       tabs, active_tab: this.active, restored: this.restored, downloads: this.downloadItems,
       dialog_policy: this.dialogPolicy, ...this.dialogExtras(),
       ...(this.launchInfo ? { launch: this.launchInfo } : {}),
@@ -550,8 +575,15 @@ export class BrowserRuntime {
     try {
       if (params.scope || params.frame !== undefined) {
         await (await this.scopedLocator(page, params, params.scope || 'body')).screenshot({ path: file })
+      } else if (params.full_page) {
+        await page.screenshot({ path: file, fullPage: true })
       } else {
-        await page.screenshot({ path: file, fullPage: !!params.full_page })
+        const cdp = await this.sessionCdp(page)
+        const { data } = await boundedRead(() => cdp.send('Page.captureScreenshot', {
+          format: 'png', captureBeyondViewport: false,
+        }), 15000, 'Screenshot')
+        await fs.mkdir(path.dirname(file), { recursive: true })
+        await fs.writeFile(file, Buffer.from(data, 'base64'))
       }
       return { path: file, mime: 'image/png', tab: this.idOf(page), viewport: page.viewportSize(), full_page: !!params.full_page, ...this.dialogExtras(this.idOf(page)) }
     } catch (error) { throw this.fail(error, page) }
@@ -914,7 +946,7 @@ export class BrowserRuntime {
         this.active = this.idOf(replacement)
       }
       await page.close({ runBeforeUnload: false })
-      throw new Error(`页面脚本超过 ${timeout / 1000} 秒，已关闭该标签页以停止执行；浏览器仍可用，但此页未保存的表单已丢失。请重新打开所需页面。网络诊断优先用 pulla-netcheck；页面内 fetch 必须加 AbortSignal.timeout(5000)，不要串行探测多个站点。`)
+      throw new Error(`页面脚本超过 ${timeout / 1000} 秒，已关闭该标签页以停止执行；浏览器仍可用，但此页未保存的表单已丢失。页面内 fetch 可用 AbortSignal.timeout(ms) 限时。`)
     } finally { clearTimeout(timer) }
   }
   async applyPip(page, target, params) {
@@ -1054,14 +1086,15 @@ export class BrowserRuntime {
   // and keyboard input here. Nothing typed is logged or echoed back.
   async viewport(page) {
     try {
-      return await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio }))
+      return await boundedRead(() => page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio })))
     } catch { return page.viewportSize() || { width: 1280, height: 720 } }
   }
   async preview(params = {}) {
-    if (!this.context && !params.start) return { started: false, control: this.control, reason: this.reason }
-    const page = await this.page(params.tab)
+    if (this.context && params.tab && !this.tabs.has(params.tab)) throw new Error('Tab no longer exists.')
+    const page = params.start ? await this.page(params.tab) : this.tabs.get(params.tab || this.active)
+    if (!page || page.isClosed()) return { started: false, control: 'agent', tabs: [], active_tab: null, reason: '' }
     // Fit the pane without stretching the frame. Keep desktop layouts readable
-    // on a narrow split and cap the number of pixels encoded on each poll.
+    // on a narrow split and cap the viewport's CSS dimensions.
     const w = Number(params.width), h = Number(params.height)
     if (Number.isFinite(w) && Number.isFinite(h) && w >= 1 && h >= 1) {
       const scale = Math.min(Math.max(1, 960 / w), 1600 / Math.max(w, h))
@@ -1073,19 +1106,42 @@ export class BrowserRuntime {
       }
     }
     const quality = Math.min(Math.max(Number(params.quality) || 60, 20), 90)
-    const image = await page.screenshot({ type: 'jpeg', quality, scale: 'css', timeout: 8000, animations: 'disabled', caret: 'initial' })
     const tab = this.idOf(page)
-    let title = this.titles.get(tab) || ''
-    try { title = await page.title() } catch { /* Navigating. */ }
-    return { started: true, tab, url: page.url(), title, control: this.control, reason: this.reason,
-      viewport: await this.viewport(page), mime: 'image/jpeg', data: image.toString('base64'),
-      tabs: (await this.state()).tabs }
+    const viewport = page.viewportSize() || await this.viewport(page)
+    const cdp = await this.sessionCdp(page)
+    const frame = params.after && tab === this.active
+      ? await this.previewStream.read(cdp, viewport, quality, params.after) : null
+    if (page.isClosed() || (!params.tab && tab !== this.active)) {
+      return this.preview({ ...params, start: false })
+    }
+    // Single shots and Chrome without a live frame use the visible surface.
+    // A document clip can become stale as soon as the mouse wheel moves.
+    const pixels = frame || await boundedRead(() => cdp.send('Page.captureScreenshot', {
+      format: 'jpeg', quality, captureBeyondViewport: false,
+    }), 8000, 'Browser preview')
+    return { started: true, tab, url: page.url(), title: this.titles.get(tab) || '',
+      control: this.control, reason: this.reason, active_tab: this.active,
+      viewport, mime: 'image/jpeg', ...pixels, tabs: (await this.state()).tabs }
+  }
+  async selectTab(page) {
+    await page.bringToFront()
+    this.active = this.idOf(page)
+    this.previewStream.stop()
+    await this.saveTabs()
   }
   async human(params = {}) {
     if (this.control !== 'human') throw new Error('请先接管浏览器再操作。')
-    const page = await this.page(params.tab)
     const kind = params.kind
-    if (kind === 'click' || kind === 'double_click') {
+    const page = this.tabs.get(params.tab || this.active)
+    if (!page || page.isClosed() || (kind !== 'select_tab' && params.tab && params.tab !== this.active)) {
+      throw new Error('浏览器标签页已切换或关闭，请在当前画面操作。')
+    }
+    if (kind === 'click' && params.click_count === 2) {
+      // The first DOM click already went through. Send only the second pair.
+      await page.mouse.move(params.x, params.y)
+      await page.mouse.down({ clickCount: 2 })
+      await page.mouse.up({ clickCount: 2 })
+    } else if (kind === 'click' || kind === 'double_click') {
       await page.mouse.click(Number(params.x) || 0, Number(params.y) || 0, { clickCount: kind === 'double_click' ? 2 : 1 })
     } else if (kind === 'right_click') {
       await page.mouse.click(Number(params.x) || 0, Number(params.y) || 0, { button: 'right' })
@@ -1097,15 +1153,20 @@ export class BrowserRuntime {
       const steps = Math.min(Math.max(Number(params.steps) || 12, 2), 40)
       await page.mouse.move(x1, y1)
       await page.mouse.down()
-      await page.mouse.move(x2, y2, { steps })
-      await page.mouse.up()
+      try { await page.mouse.move(x2, y2, { steps }) }
+      finally { await page.mouse.up() }
     } else if (kind === 'move') {
       await page.mouse.move(Number(params.x) || 0, Number(params.y) || 0)
     } else if (kind === 'scroll') {
-      if (params.x !== undefined) await page.mouse.move(Number(params.x) || 0, Number(params.y) || 0)
-      await page.mouse.wheel(Number(params.dx) || 0, Number(params.dy) || 0)
+      const deltaX = Number(params.dx) || 0, deltaY = Number(params.dy) || 0
+      if (params.x === undefined) await page.mouse.wheel(deltaX, deltaY)
+      else await (await this.sessionCdp(page)).send('Input.dispatchMouseEvent', {
+        type: 'mouseWheel', x: Number(params.x), y: Number(params.y), deltaX, deltaY,
+      })
     } else if (kind === 'type') {
       await page.keyboard.type(String(params.text ?? ''))
+    } else if (kind === 'insert') {
+      await page.keyboard.insertText(String(params.text ?? ''))
     } else if (kind === 'press') {
       await page.keyboard.press(String(params.key || 'Enter'))
     } else if (kind === 'goto') {
@@ -1113,19 +1174,18 @@ export class BrowserRuntime {
       if (!url) throw new Error('缺少网址。')
       if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = `https://${url}`
       if (!/^https?:/i.test(url)) throw new Error('只能打开 http/https 网址。')
-      await page.goto(url, { waitUntil: 'domcontentloaded' })
+      await page.goto(url, { waitUntil: 'commit' })
     } else if (kind === 'back') {
-      await page.goBack({ waitUntil: 'domcontentloaded' }).catch(() => null)
+      await page.goBack({ waitUntil: 'commit' })
     } else if (kind === 'forward') {
-      await page.goForward({ waitUntil: 'domcontentloaded' }).catch(() => null)
+      await page.goForward({ waitUntil: 'commit' })
     } else if (kind === 'reload') {
-      await page.reload({ waitUntil: 'domcontentloaded' })
+      await page.reload({ waitUntil: 'commit' })
     } else if (kind === 'select_tab') {
-      this.active = this.idOf(page); await page.bringToFront()
+      await this.selectTab(page)
     } else {
       throw new Error(`Unknown input kind: ${kind}`)
     }
-    await this.saveTabs()
     return { ok: true, url: page.url(), tab: this.idOf(page) }
   }
   facade() {
@@ -1164,10 +1224,17 @@ export class BrowserRuntime {
       }
       return { url: item.url, status: item.status, ...(await this.limit(await boundedRead(() => item.response.text(), 5000), p.limit, 'network-response')) }
     }
-    if (op === 'handoff') { this.control = 'human'; this.reason = p.reason || '请在浏览器中完成操作'; return { ...(await this.state()), waiting_for_user: true, note: '已交给用户，本次调用立即返回，不要循环等待。可 observe/read 查看页面；用户说明完成或页面明确显示所需操作已完成后，下一次操作会自动接回。' } }
+    if (op === 'handoff') {
+      await this.page()
+      this.control = 'human'
+      this.reason = p.reason || '请在浏览器中完成操作'
+      return { ...(await this.state()), waiting_for_user: true,
+        note: '已交给用户，本次调用立即返回，不要循环等待。可 observe/read 查看页面；用户说明完成或页面明确显示所需操作已完成后，下一次操作会自动接回。' }
+    }
     this.assertAgentControl()
+    if (op === 'close_tab' && !this.active && !p.tab) return this.state()
     const page = await this.page(p.tab)
-    if (op === 'select') { this.active = this.idOf(page); await page.bringToFront(); await this.saveTabs(); return this.state() }
+    if (op === 'select') { await this.selectTab(page); return this.state() }
     if (op === 'close_tab') { await page.close(); return this.state() }
     if (op === 'dialog') {
       this.dialogPolicy = {
@@ -1182,6 +1249,7 @@ export class BrowserRuntime {
     throw new Error(`Unknown browser operation: ${op}; use help.`)
   }
   async close() {
+    this.previewStream.stop()
     if (this.context) await this.saveTabs()
     this.closing = true
     if (this.context) {

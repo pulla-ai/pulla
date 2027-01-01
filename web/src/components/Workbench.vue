@@ -25,8 +25,8 @@ const panelWidth = ref(Number(localStorage.getItem("pulla.workbench.width")) || 
 const browserSeen = ref(false);
 const workSeen = ref(false);
 const admin = ref(false);
-const modelConfigured = ref(false);
-const hasModel = computed(() => (session.value ? session.value.model_configured !== false : modelConfigured.value));
+const modelConfigured = ref<boolean>();
+const hasModel = computed(() => session.value?.model_configured ?? modelConfigured.value);
 const opening = ref(false);
 const preselectedTemplate = ref("");
 const launchKind = computed(() => !props.sessionId && typeof route.query.template === "string" ? route.query.template : "");
@@ -415,7 +415,7 @@ let timer: ReturnType<typeof setInterval>;
 let lastFocusSync = 0;
 async function pollBrowserStatus() {
   if (document.hidden || !session.value?.browser?.available) return;
-  if (active.value !== "browser" && !browserSeen.value) return;
+  if (active.value === "browser" || !browserSeen.value) return;
   try {
     const result = await api.browserStatus();
     if (result.control === "human" && !handoff.value) show("browser");
@@ -436,7 +436,7 @@ onMounted(() => {
     .me()
     .then((r) => {
       admin.value = r.can_design_templates;
-      modelConfigured.value = r.model_configured !== false;
+      modelConfigured.value = r.model_configured;
     })
     .catch(() => {});
   window.addEventListener("focus", onWindowFocus);
@@ -467,8 +467,8 @@ onUnmounted(() => {
       @changed="emit('changed')"
       @deleted="emit('deleted')"
       @created="emit('created', $event)"
-      @browser="show('browser'); void pollBrowserStatus()"
-      @handoff="show('browser'); void pollBrowserStatus()"
+      @browser="show('browser')"
+      @handoff="show('browser')"
       @workbench="openWorkbench"
       @launch-template="launchTemplate"
       @files-open="onFilesOpen"
@@ -514,22 +514,15 @@ onUnmounted(() => {
           <details v-if="active === 'work' && work?.steps" :key="work.order_id" class="wb-info">
             <summary :title="work.title" :aria-label="t('work.track.details') + ' · ' + work.title">
               <span>{{ work.title }}</span>
-              <small v-if="work.related_cases?.length">{{ t("work.workbench.caseCount", { count: work.related_cases.length }) }}</small>
             </summary>
             <div class="wb-extra">
               <strong>{{ work.title }}</strong>
               <p class="muted"><template v-if="work.template_version">v{{ work.template_version }} · </template>{{ work.order_id }}</p>
               <p v-if="work.subject && work.subject !== work.intent">{{ work.subject }}</p>
               <p>{{ t("work.subject.openingIntent", { intent: work.intent }) }}</p>
-              <p v-if="work.related_cases?.length">{{ t("work.workbench.relatedCases", { count: work.related_cases.length }) }}</p>
-              <ul v-if="work?.related_cases?.length" class="wb-related-list">
-                <li v-for="rc in work.related_cases" :key="rc.order_id">
-                  <RouterLink :to="{ path: '/ledger', query: { kind: rc.kind, order: rc.order_id } }">
-                    <strong>{{ rc.intent }}</strong>
-                    <span class="muted"> · {{ rc.owner }}</span>
-                  </RouterLink>
-                </li>
-              </ul>
+              <RouterLink class="wb-history" :to="{ path: '/ledger', query: { tab: 'enterprise', history: work.kind } }">
+                {{ t("work.workbench.templateHistory") }}
+              </RouterLink>
               <p v-if="work?.recommended_skills?.length" class="muted" style="margin: 6px 0 0; font-size: 11.5px">
                 {{ t("work.workbench.recommendedMethods", { skills: work.recommended_skills.join(t("work.listSep")) }) }}
               </p>
@@ -558,7 +551,7 @@ onUnmounted(() => {
         </div>
       </header>
 
-      <BrowserPane embedded v-if="active === 'browser'" :status="session?.browser" @close="show('')" />
+      <BrowserPane embedded v-if="active === 'browser'" :status="session?.browser" @control="handoff = $event" @close="show('')" />
 
       <div v-show="active !== 'browser'" class="wb-body" :class="{ 'wb-run-body': Boolean(work?.steps), 'wb-opening-body': !work?.steps && (opening || session?.work_card?.type === 'opening') }">
         <div class="work-queue" v-if="queue.length > 1 || (queue.length && !selectedId)">
@@ -755,22 +748,8 @@ onUnmounted(() => {
   color: #246134;
   font-size: 12px;
 }
-.wb-related-list {
-  list-style: none;
-  margin: 6px 0 0;
-  padding: 0;
-  display: grid;
-  gap: 5px;
-}
-.wb-related-list a {
-  color: var(--ink);
-  text-decoration: none;
-  display: block;
-}
-.wb-related-list a:hover strong {
-  color: #8a4b12;
-  text-decoration: underline;
-}
+.wb-history { color: var(--accent, #874510); }
+.wb-history:hover { text-decoration: underline; }
 .work-in-chat { flex:none; width:100%; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:9px 14px; border:0; border-bottom:1px solid var(--line); text-align:left;
   background:var(--surface-soft, #faf7f2); color:var(--accent, #874510); font-size:13px; font-weight:600; cursor:pointer; }
 .work-in-chat:hover { text-decoration:underline; }

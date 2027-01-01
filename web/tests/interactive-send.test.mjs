@@ -100,3 +100,17 @@ test("dispatchInteractiveFreeText resolves permission with free_text, removes ca
     { id: "req-form-42", text: "供应商全称：昆山童悦婴童用品有限公司，联系人张三" },
   ]);
 });
+
+test("denying a permission with new instructions sends just one refusal", async () => {
+  const calls = [], messages = [], removed = [];
+  await dispatchInteractiveFreeText({
+    sessionId: "s", card: { request_id: "req", tool: "Bash" },
+    message: "只看现有文件", deny: true,
+    resolvePermission: async (...args) => calls.push(args),
+    removeCard: id => removed.push(id),
+    appendLiveUserMessage: entry => messages.push(entry),
+  });
+  assert.deepEqual(calls, [["s", "req", "deny", undefined, { free_text: "只看现有文件" }]]);
+  assert.deepEqual(removed, ["req"]);
+  assert.deepEqual(messages, [{ id: "req", text: "只看现有文件" }]);
+});

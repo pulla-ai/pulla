@@ -40,14 +40,15 @@ def evidence_context(view: dict) -> str:
     for row in [*view.get("steps", []), *view.get("closed_steps", [])]:
         if row.get("provenance") != "system_issued":
             continue
-        if row.get("kind") == "capture":
+        if len(row.get("receipt_ids", ())) > 1:
+            notes.append(f"{row['id']} 有多份原件，来源和时间见各回执。")
+        elif row.get("kind") == "capture":
             notes.append(f"{row['id']} 快照取得于 {row.get('captured_at') or '未知时间'}。")
         elif row.get("kind") == "action":
             notes.append(f"{row['id']} 外部写入时间 {row.get('executed_at') or '未知'}，"
                          f"回查时间 {row.get('reconciled_at') or '未记录'}。")
     if notes:
-        notes.append("引用快照须带取得时间。交接或建议当前无申请、可发起写入前，先用 RefreshWorkSnapshot 或授权只读查询核实。"
-                     "查不到则说明所据时点和待核项。提交用的预期版本不能当作写入后的版本，回查时间不能当作登记时间。")
+        notes.append("取得时间与业务截至时间、写入时间与回查时间可能不同。需要新证据时可用 RefreshWorkSnapshot 或授权只读查询。")
     return "".join(notes)
 
 
@@ -107,9 +108,6 @@ def _focus(view: dict) -> str:
             extra.append(f"本步骤推荐技能：{current['skill']}（需要时用 ReadSkill 读取）")
         if current.get("optional"):
             extra.append("此步骤允许跳过")
-        cap_notice = view.get("capture_notice")
-        if isinstance(cap_notice, dict) and cap_notice.get("step") == current.get("id") and cap_notice.get("message"):
-            extra.append(f"外部接口提示：{cap_notice['message']}（可自行解决并用 PutWorkSlot 提交对应文件）")
         available = [r["receipt_id"] for r in current.get("receipts", ())
                      if r["transport_status"] == "received" and not r["adopted"]]
         if available and not current.get("waiting_confirm"):

@@ -197,7 +197,9 @@ class BrowserWorker:
     async def request(self, op: str, params: dict | None = None, *, workspace: str, timeout: float = 120) -> dict:
         self.last_used = time.monotonic()
         if op in {"status", "preview"} and not self.running and not (params or {}).get("start"):
-            return {**self.state, "started": False}
+            return self._empty_state()
+        if op == "human" and not self.running:
+            raise BrowserRuntimeError("请先接管浏览器再操作。")
         await self._start(workspace)
         try:
             result = await self._exchange(op, params or {}, workspace=workspace, timeout=timeout)
@@ -217,11 +219,14 @@ class BrowserWorker:
             )
             raise BrowserRuntimeError(f"浏览器操作 {op} 超过 {timeout:g} 秒。{recovery}{hint}") from exc
         if isinstance(result, dict):
-            state = result.get("state") or (result if "tabs" in result and "data" not in result else None)
-            if isinstance(state, dict):
-                self.state = state
-            elif "control" in result:
-                self.state.update({key: result[key] for key in ("control", "started", "reason") if key in result})
+            if op == "preview":
+                # Refresh the status cache without retaining any image data.
+                keys = ("started", "control", "reason", "tabs", "active_tab")
+                self.state.update({key: result[key] for key in keys if key in result})
+            else:
+                state = result.get("state") or (result if "tabs" in result else None)
+                if isinstance(state, dict):
+                    self.state = state
             if self._recovery_note:
                 result["recovered"] = True
                 result["recovery_note"] = self._recovery_note

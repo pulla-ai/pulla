@@ -89,25 +89,31 @@ def normalize(fields, values, *, defaulted: set[str] | None = None):
     return result
 
 
-def slot_data(doc, slot_id, handler=None):
-    """Use the most recently recorded adopted reply from one source."""
+def adopted_replies(doc, slot_id, handler=None):
+    ids = set(doc.get("slots", {}).get(slot_id, {}).get("receipt_ids", ()))
+    return [r for r in doc.get("receipts", {}).get(slot_id, ())
+            if r["receipt_id"] in ids and (not handler or r["handler"] == handler)]
+
+
+def slot_data(doc, slot_id, handler=None, receipt_id=None):
+    """A binding must identify one adopted original, independent of arrival order."""
     slot = doc.get("slots", {}).get(slot_id) or {}
-    ids = set(slot.get("receipt_ids", ()))
-    if not ids and not handler:
+    if not slot.get("receipt_ids") and not handler and not receipt_id:
         return slot.get("data") or {}
-    receipts = [r for r in doc.get("receipts", {}).get(slot_id, ())
-                if r["receipt_id"] in ids and (not handler or r["handler"] == handler)]
+    receipts = adopted_replies(doc, slot_id, handler)
+    if receipt_id is not None:
+        receipts = [r for r in receipts if r["receipt_id"] == receipt_id]
     if not receipts:
-        raise ValueError(f"前序步骤「{slot_id}」没有采纳来源能力「{handler}」的回执")
-    if len({r["handler"] for r in receipts}) > 1:
-        raise ValueError(f"前序步骤「{slot_id}」已采纳多个能力的回执，请在 slot_data 绑定中指定 handler")
-    raw = receipts[-1]["raw_body"]
+        raise ValueError(f"前序步骤「{slot_id}」没有匹配的已采纳回执（handler={handler}）")
+    if len(receipts) > 1:
+        raise ValueError(f"前序步骤「{slot_id}」有多份已采纳回执，请用 handler 限定来源或按参数表指定 receipt_id")
+    raw = receipts[0]["raw_body"]
     # An explicit source addresses the actual response, including arrays and scalars.
     # Older unqualified bindings use the slot's "result" wrapper for these values.
     return raw if handler or isinstance(raw, dict) else {"result": raw}
 
 
-def slot_files(doc, slot_id, filename=None, handler=None, *, inline=()):
+def slot_files(doc, slot_id, filename=None, handler=None, *, receipt_id=None, inline=()):
     """Match original names only. A collision suffix is never a source ID."""
     files = list((doc.get("slots", {}).get(slot_id) or {}).get("files", ()))
     if not files and inline:
@@ -115,6 +121,11 @@ def slot_files(doc, slot_id, filename=None, handler=None, *, inline=()):
         files = [{"filename": name, "handler": handler} for name in inline]
     if handler:
         files = [f for f in files if f.get("handler") == handler]
+
+    if receipt_id is not None:
+        files = [f for f in files if f.get("receipt_id") == receipt_id]
+        if not files or not any(r["receipt_id"] == receipt_id for r in adopted_replies(doc, slot_id, handler)):
+            raise ValueError(f"前序步骤「{slot_id}」没有匹配的已采纳文件回执")
 
     def original(f):
         return f.get("original_filename", f["filename"])
@@ -127,7 +138,7 @@ def slot_files(doc, slot_id, filename=None, handler=None, *, inline=()):
         files = matches
     if any(counts[original(f)] > 1 for f in files):
         raise ValueError(f"前序步骤「{slot_id}」有同名原件，请确保 handler 和原始文件名能唯一确定一份文件")
-    if handler and len(files) > 1:
+    if (handler or receipt_id is not None) and len(files) > 1:
         raise ValueError(f"前序步骤「{slot_id}」的能力「{handler}」包含多份文件，请指定 filename")
     if not files and (filename or handler):
         raise ValueError(f"前序步骤「{slot_id}」中找不到来源「{handler or '全部'}」的文件「{filename or ''}」")
@@ -147,6 +158,51 @@ def is_locked_binding(rule: dict | None) -> bool:
     if src in {"slot_data", "slot_files"}:
         return rule.get("locked") is not False
     return True
+
+
+def source_choices(doc, spec):
+    """Offer original IDs, never let a selector supply or override locked content."""
+    choices = []
+    for name, rule in (spec.get("input_bindings") or {}).items():
+        if not isinstance(rule, dict) or rule.get("from") not in {"slot_data", "slot_files"}:
+            continue
+        replies = adopted_replies(doc, rule.get("slot"), rule.get("handler"))
+        if rule["from"] == "slot_files":
+            # Preserve explicit bulk bindings to distinct files. Disambiguate
+            # duplicate originals or a binding to a single file.
+            files = doc.get("slots", {}).get(rule.get("slot"), {}).get("files", ())
+            matches = [f for f in files if (not rule.get("handler") or f.get("handler") == rule["handler"])
+                       and (not rule.get("filename") or f.get("original_filename", f["filename"]) == rule["filename"])]
+            if not rule.get("handler") and "param_schema" not in spec and len(matches) == len({
+                    f.get("original_filename", f["filename"]) for f in matches}):
+                continue
+            ids = {f.get("receipt_id") for f in matches}
+            replies = [r for r in replies if r["receipt_id"] in ids]
+        if len(replies) > 1:
+            choices.append({"name": f"{name}.receipt_id", "type": "string", "required": is_locked_binding(rule),
+                            "label": f"{name} 来源回执（{rule['slot']}）",
+                            "options": [r["receipt_id"] for r in replies]})
+    return choices
+
+
+def replay_proposal(spec, original):
+    """Reapply only the recorded choices. Fixed fields still resolve from the order."""
+    inputs = original.get("effective_inputs")
+    sources = original.get("field_sources") or {}
+    file_fields = {f["name"] for f in spec.get("param_schema", ()) if f["type"] == "file"}
+    if inputs is None and (proposal_fields(spec) or spec.get("parameters")):
+        raise ValueError("原回执未记录查询条件，无法复查")
+    proposal = {}
+    for name, source in sources.items():
+        if source.get("receipt_id"):
+            proposal[f"{name}.receipt_id"] = source["receipt_id"]
+        if source.get("origin") == "proposal":
+            if name in file_fields or name not in (inputs or {}):
+                raise ValueError(f"原回执未保留参数 {name} 的完整内容，无法复查")
+            rule = (spec.get("input_bindings") or {}).get(name, {})
+            key = rule.get("key") if rule.get("from") == "proposal" else None
+            proposal[key or name] = inputs[name]
+    return proposal
 
 
 def proposal_fields(spec):

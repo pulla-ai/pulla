@@ -167,6 +167,9 @@ def build_options(
         can_use_tool=can_use_tool,
         setting_sources=[],
         strict_mcp_config=True,
+        # A tool image (up to 5 MB) can be echoed as base64 in both the
+        # tool result and its metadata on a single CLI JSON line.
+        max_buffer_size=16 * 1024 * 1024,
         include_partial_messages=True,
         skills=[],
         hooks=hooks or {},

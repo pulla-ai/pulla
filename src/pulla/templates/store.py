@@ -62,8 +62,28 @@ def add_trial_diagnostics(db):
                   PRIMARY KEY(template_id,name,digest))""")
 
 
+def add_latest_trial(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS latest_trial(
+        actor TEXT, resource_id TEXT, name TEXT, body TEXT NOT NULL,
+        PRIMARY KEY(actor,resource_id,name))""")
+
+
 class TemplateStore(DatabaseStore):
-    schema_upgrades = (add_personal_credential_fields, add_connector_runtime_options, add_trial_diagnostics)
+    schema_upgrades = (add_personal_credential_fields, add_connector_runtime_options, add_trial_diagnostics, add_latest_trial)
+
+    def record_trial(self, actor, resource_id, name, record):
+        record = {**record, "name": name, "environment": "test", "tested_at": now()}
+        with self.tx() as db:
+            db.execute("""INSERT INTO latest_trial VALUES(?,?,?,?) ON CONFLICT(actor,resource_id,name)
+                          DO UPDATE SET body=excluded.body""", (actor, resource_id, name, pack(record)))
+
+    def last_trial(self, actor, resource_id, name):
+        with self.tx(False) as db:
+            row = db.execute("SELECT body FROM latest_trial WHERE actor=? AND resource_id=? AND name=?",
+                             (actor, resource_id, name)).fetchone()
+            if not row:
+                raise Missing("当前账号还没有这项试跑记录")
+            return json.loads(row[0])
 
     def initialize(self, db):
         if self._ready:
@@ -497,6 +517,7 @@ class TemplateStore(DatabaseStore):
         db.execute("DELETE FROM draft_cursor WHERE template_id = ?", (template_id,))
         db.execute("DELETE FROM handler_test WHERE template_id = ?", (template_id,))
         db.execute("DELETE FROM handler_trial_failure WHERE template_id = ?", (template_id,))
+        db.execute("DELETE FROM latest_trial WHERE resource_id=?", (template_id,))
         if include_versions:
             db.execute("DELETE FROM template_version WHERE template_id = ?", (template_id,))
         shas = [row["sha"] for row in db.execute(

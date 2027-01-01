@@ -603,6 +603,16 @@ def test_read_only_refresh_preserves_original_preview_and_revision(work, monkeyp
     assert "snapshot_version" not in fresh and not fresh["original"].get("snapshot_version")
     assert fresh["original"]["captured_at"] == source["captured_at"]
     assert fresh["captured_at"] >= source["captured_at"] and not fresh["archived"]
+    from types import SimpleNamespace
+    from pulla.mcp_server.orders import handle_order
+    from pulla.work.errors import Missing
+    args = {"kind": KIND, "order_id": oid, "step": "snapshot"}
+    ctx = SimpleNamespace(actor=ACTOR, access=service.access, work=service)
+    current = handle_order(ctx, "refresh_snapshot", args)
+    assert current["evidence"] == fresh["evidence"] and current["original"] == fresh["original"]
+    ctx.actor = "not_the_owner"
+    with pytest.raises(Missing):
+        handle_order(ctx, "refresh_snapshot", args)
     assert stored(service, oid) == initial and ticket.calls == 0
     with pytest.raises(Conflict):
         store.refresh_snapshot(ACTOR, oid, "writeback")

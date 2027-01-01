@@ -59,7 +59,7 @@ export const coreEn = {
   "notice.sysToolBody": "Assistant requested to use \"{tool}\"",
   "notice.sysSkillReviewTitle": "Skill review pending · {target}",
   "notice.sysSkillReviewBody": "{actor} submitted skill \"{name}\" for the enterprise skills pool",
-  "notice.sysJobDoneBody": "Scheduled job completed. Click to view results.",
+  "notice.sysJobDoneBody": "Run ended. Click to view the result.",
   "notice.sysJobErrorBody": "Scheduled job failed. Click to view details.",
   "notice.sysTurnErrorBody": "Background reply failed. Click to retry or inspect.",
   "notice.defaultChatTitle": "Chat",

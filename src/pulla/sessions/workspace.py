@@ -141,11 +141,16 @@ class Workspace:
                 continue
             else:
                 rel = self._rel(path)
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
             item = {
                 "path": rel,
                 "name": path.name,
                 "kind": "dir" if path.is_dir() else "file",
-                "size": path.stat().st_size if path.is_file() else 0,
+                "size": stat.st_size if path.is_file() else 0,
+                "modified": stat.st_mtime,
             }
             if self.shared is not None and (rel == SHARED_MOUNT or rel.startswith(SHARED_MOUNT + "/")):
                 item["shared"] = True

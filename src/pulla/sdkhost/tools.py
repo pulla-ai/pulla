@@ -22,7 +22,7 @@ from pulla.browser.session import BrowserRuntimeError
 
 # Browser and web tools can take minutes; run them off the turn loop so the
 # interrupt watcher and streaming stay live.
-OFFLOAD_TOOLS = frozenset({"Browser", "BrowserExecute", "SearchWeb", "FetchWeb", "TestSealedHandler", "CaptureWorkSlot", "RefreshWorkSnapshot", "PrepareWorkAction", "ReconcileWorkEffect"})
+OFFLOAD_TOOLS = frozenset({"Browser", "BrowserExecute", "SearchWeb", "FetchWeb", "TestSealedHandler", "QueryWorkSource", "CaptureWorkSlot", "RefreshWorkSnapshot", "PrepareWorkAction", "ReconcileWorkEffect"})
 IMAGE_MAX_BYTES = 5_000_000
 
 
@@ -47,7 +47,7 @@ def _image_block(value: Any, workspace) -> dict | None:
 def _as_result(value: Any, credential: ModelCredential | None = None, *, workspace=None) -> dict:
     image = _image_block(value, workspace)
     public_value = {k: v for k, v in value.items() if k != "_host_path"} if workspace and isinstance(value, dict) and "_host_path" in value else value
-    text = public_value if isinstance(public_value, str) else json.dumps(public_value, ensure_ascii=False, default=str)
+    text = public_value if isinstance(public_value, str) else json.dumps(public_value, ensure_ascii=False, default=str, separators=(",", ":"))
     text = redact(text, credential)
     # Large work receipts have a byte-addressed reference in the agent view.
     # Other tool results must remain valid payloads for the SDK's result handling.

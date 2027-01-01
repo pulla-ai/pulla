@@ -2,6 +2,15 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.4.7] - 2027-01-01
+
+### Highlights
+
+- **Agent Autonomy & Runtime Discipline**: Completed the agent autonomy audit and tightened runtime defaults, evidence provenance, permission handling, stop/recovery behavior, bounded skill indexing, and non-interactive/unbound job verification (`docs/AGENT_AUTONOMY_AUDIT.md`, `src/pulla/harness/`, `src/pulla/sdkhost/`, `src/pulla/skills/`, `src/pulla/schedule/`, `tests/test_agent_autonomy.py`, `tests/test_2027_01_01v1.py`).
+- **On-Demand Archive Projection & Follow-Ups**: Added on-demand archive process projection (`src/pulla/work/process.py`), archive follow-up updates (`web/src/components/work/ArchiveUpdates.vue`), and reply file utilities (`web/src/utils/replyFiles.ts`), alongside cleaner work-order, connector, template, and sub-order handling (`src/pulla/work/`, `src/pulla/templates/`, `src/pulla/mcp/`).
+- **Browser Worker Preview & Input Ordering**: Added browser worker preview (`src/pulla/browser/worker/preview.mjs`) and ordered/safe browser input handling with wheel delta normalization (`web/src/utils/browserInput.ts`, `web/tests/browser-input.test.mjs`, `src/pulla/browser/`).
+- **MCP Server, Cards & Workbench Polish**: Synced MCP server catalog, management, orders, protocol, skill docs, and bundled MCP App cards (`src/pulla/mcp_server/`, `web/mcp-apps/`) plus workbench UI/i18n refinements (`web/src/`).
+
 ## [0.4.6] - 2026-12-31
 
 ### Highlights

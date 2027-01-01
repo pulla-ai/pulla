@@ -180,11 +180,9 @@ def test_offline_capture_does_not_block_advance_or_redo_relay(tmp_path):
     pack.captures["snapshot"].capture = failing_capture
     try:
         svc.redo("alice", "issue_triage", oid, "snapshot", "重新整理")
-        # advance_captures must return a valid view with capture_notice instead of raising Conflict.
-        advanced = svc.advance_captures("alice", "issue_triage", oid)
-        assert advanced["steps"][0]["state"] == "todo"
-        assert advanced["capture_notice"]["step"] == "snapshot"
-        assert "超时" in advanced["capture_notice"]["message"]
+        with pytest.raises(Conflict, match="超时"):
+            svc.capture("alice", "issue_triage", oid, "snapshot")
+        assert svc.read("alice", "issue_triage", oid)["steps"][0]["state"] == "todo"
     finally:
         pack.captures["snapshot"].capture = orig_capture
 
@@ -203,4 +201,3 @@ def test_offline_capture_does_not_block_advance_or_redo_relay(tmp_path):
     body = res.json()
     assert body["steps"][0]["state"] == "todo"
     assert "snapshot" in body.get("cleared", [])
-

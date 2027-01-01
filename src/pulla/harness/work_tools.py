@@ -5,20 +5,24 @@ from pulla.harness.runtime import InProcessTool
 from pulla.templates.board import operate
 
 DISCOVERY = {
-    "ListWorkTemplates": ("按业务关键词、标签、领域或 kind 查可用模板，每页20条", {"query": "string", "offset": "integer"}),
-    "ListAvailableActions": ("查询当前工单可操作步骤及本对话的开办清单，目标变化或遇到阻塞时先调用", {}),
+    "ListWorkTemplates": ("查可用模板。传 kind 或 detail=true 展开开单字段、路线和 read_sources。", {
+        "query": "string", "kind": "string", "offset": "integer", "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+        "detail": "boolean"}),
+    "QueryWorkSource": ("按需读取已发布模板首步的一个只读来源，不开单、不归档。scope 同开单字段，多路线指定 scope.route，多来源指定 handler。返回本次原文和取证时间。",
+                        {"kind": "string", "step": "string", "handler": "string", "scope": "object", "proposal": "object"}),
+    "ListAvailableActions": ("查询当前工单可操作步骤及本对话的开办清单", {}),
     "ProposeWorkAction": ("仅提议，必须等本人点击。只需当前成果时用 finish + after_step；给已有查看权限的同事发送本人归档链接用 handoff + recipient 账号、kind 和 order_id。",
                           {"action": "string", "reason": "string", "after_step": "string", "recipient": "string",
                            "kind": "string", "order_id": "string", "revision": "integer"}),
     "OpenWork": (
-        "每笔新业务独立排队开单，补充旧草稿必须带该笔最新 card_id。用返回的 queue 核对有效草稿和已开单编号，未确认开单不能称已提交。kind 必须填 ListWorkTemplates 返回的 kind 标识（不是中文标题）；route 与 goal 均为可选标识 ID，留空即默认完整路线，切勿填自然语言。信息不全也可随时调用，根据 missing_fields 追问，ready 后请本人确认开单。",
+        "按模板 kind 发起一笔业务。补充草稿带最新 card_id，缺项见 missing_fields，多条路线无指定规则时需选 route。全自动授权下信息齐备会直接开单，普通模式生成确认卡。",
         {
             "card_id": "string",
             "workspace_files": {"type": "array", "description": "本笔关联的本会话文件相对路径，须有明确对应依据，不会自动归档"},
             "kind": {"type": "string", "description": "模板标识 kind（来自 ListWorkTemplates 的 kind 字段，如 general，不是中文标题）"},
-            "intent": {"type": "string", "description": "本次办理的中文业务意图描述"},
+            "intent": {"type": "string", "description": "本次办理的业务意图"},
             "scope": {"type": "object", "description": "开单表单字段对象（按模板 opening_fields 的 name 填写）"},
-            "route": {"type": "string", "description": "可选，路线 ID（留空默认第一条路线）"},
+            "route": {"type": "string", "description": "路线 ID（有多条可用路线且无明确规则时必填）"},
             "goal": {"type": "string", "description": "可选，终点路线 ID 或可停靠步骤 ID（留空默认走完整路线；切勿填自然语言）"},
             "continues": {"type": "string", "description": "仅用于另开关联新单。续办进行中的原单请用 SearchWorkLedger(scope=mine)"},
             "continues_kind": "string",
@@ -28,6 +32,8 @@ DISCOVERY = {
     "SearchWorkLedger": (
         "续办本人的工单用 scope=mine 获取在办摘要和直达链接。scope=enterprise（默认）按权限查在办和归档工单，可按业务号查找。仅 goal_met 可读取归档。",
         {"query": "string", "domain": "string", "kind": "string", "scope": "string", "offset": "integer",
+         "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+         "detail": {"type": "boolean", "description": "展开灯轨和完整结论，企业台账单条命中默认展开"},
          "status": {"type": "string", "description": "企业台账可筛选 in_progress、pending、active（全部在办）或 goal_met（归档）"}},
     ),
     "ImportArchivedFiles": (
@@ -44,6 +50,9 @@ DISCOVERY = {
             "order_id": "string",
             "step": "string",
             "revision": "integer",
+            "view": {"type": "string", "enum": ["detail", "process", "updates"], "description": "默认详情。updates 只看归档后本单新增对话。process 按时间查可见对话、操作摘要、修订和原件引用。按 next_offset 翻页，可选 step。"},
+            "offset": "integer",
+            "limit": "integer",
             "copy_files": {"type": "boolean", "description": "传 true 时单次调用直接将该归档有效线上（或指定 step）的留档原件复制到本会话 imports/，并返回 imported_files"},
             "copy_sha256": "string",
         },
@@ -56,7 +65,7 @@ ADMIN_DISCOVERY = {
     ),
 }
 BUILDER = {
-    "ReadLampBoard": ("读取最新草稿、draft_no、材料地址与体检结果", {}),
+    "ReadLampBoard": ("读取最新草稿、draft_no、材料地址与体检结果。管理员可传 trial_handler 仅读本人上次处理器试跑", {"trial_handler": "string"}),
     "ReadBoardMaterial": ("按 SHA 读取导入的原始材料", {"sha256": "string"}),
     "ApplyLampBoard": (
         '原子级一次性声明或更新整块工单模板草稿（首次设计或整体重构首选）。board 含 title,kind,domain,trigger_hint,opening_fields,slots(每个步骤含id,label,description,kind,optional,stoppable,expected_files(delivery/capture/action 必填；sub_order 不填。接收任意原始材料时填 ["any_file"]，不要硬编 ["materials"]；需限定格式或文件名时每项必交、项内用 | 任选其一，如["*.xlsx|*.csv","说明.md"]，不使用泛匹配*),handler,capabilities(可选：同一步骤封印多个外部能力时的列表，每项含 handler,kind,connector_tool,input_bindings,title),skill(可选：绑定技能名，执行到该步时自动展示一次),prompt(可选：步骤预设提示词，执行到该步时自动展示一次),sub_kind(已发布子模板),sub_route,sub_scope_map(子字段到本单字段或intent的映射)),routes(每条含id,label,steps,confirm),goals',
@@ -86,7 +95,7 @@ BUILDER = {
     "RunTemplateContractCheck": ("检查草稿和封印预演清单", {}),
     "DraftStarterSkill": ("起草当前模板配套的 SKILL.md", {"name": "string", "body": "string"}),
     "ListSealedLibrary": ("查看企业连接器里已沉淀的可复用工具（扁平列表）", {"kind": "string"}),
-    "ListConnectorDirectory": ("只读查看全部企业连接器系统目录及各系统下已封装能力（不含密钥），传 slug 可展开单个系统全部能力参数与验证状态", {"query": "string", "slug": "string"}),
+    "ListConnectorDirectory": ("只读查看全部企业连接器系统目录及各系统下已封装能力（不含密钥），传 slug 可展开单个系统全部能力参数与验证状态", {"query": "string", "slug": "string", "offset": "integer", "limit": "integer"}),
     "ListEnterpriseMcpCatalog": ("只读查看全部已发布企业 MCP 池服务与工具（含只读/封印标记，不含密钥）；传 service 可检索并查看该服务下全部工具", {"query": "string", "service": "string", "offset": "integer", "limit": "integer"}),
     "SaveToSealedLibrary": (
         "把当前模板中已配置/测通的连接器能力保存到企业连接器，供其他模板复用",
@@ -123,6 +132,7 @@ CONNECTOR_TOOLS = {
         "driver": "string", "default_output_file": "string", "param_schema": "array", "spec": "object", "timeout_seconds": "integer", "clone_from": "string"}),
     "BatchSaveConnectorCapabilities": ("一次性批量保存最多 30 项正式能力；可选 test_readonly=true 自动试跑无必填参数的只读能力", {
         "connector_slug": "string", "capabilities": "array", "test_readonly": "boolean"}),
+    "ReadConnectorTrial": ("只读取本人最近一次该能力在测试环境的入参、请求和可见返回，不再次试跑。", {"connector_slug": "string", "name": "string"}),
     "TestConnectorCapability": ("使用测试凭证和样例参数真实运行。查看已脱敏的请求预览与脚本日志，以及未经改写的原始回执。passed 只表示传输与协议检查是否通过。", {
         "connector_slug": "string", "name": "string", "parameters": "object"}),
     "BindConnectorCapability": ("把已试跑能力绑定到当前模板步骤（支持同一步骤追加封印多个能力，传 replace=true 可替换原有全部绑定），需提供刚读取的草稿版本。input_bindings 按参数名映射，from 取 scope、proposal、slot_files、slot_data 或 const。前序步骤填 slot，文件填 filename，数据填 key，多能力时指定来源 handler", {
@@ -142,6 +152,7 @@ CREDENTIAL_TOOLS = {
 
 
 REQUIRED_TOOL_ARGS = {
+    "QueryWorkSource": ["kind", "step"],
     "OpenWork": ["kind", "intent"],
     "ProposeWorkAction": ["action"],
     "ReadArchivedWork": ["kind", "order_id"],
@@ -164,6 +175,7 @@ REQUIRED_TOOL_ARGS = {
     "ProbeConnector": ["connector_slug", "mode"],
     "SaveConnectorCapability": ["connector_slug", "name", "kind", "driver", "spec"],
     "BatchSaveConnectorCapabilities": ["connector_slug", "capabilities"],
+    "ReadConnectorTrial": ["connector_slug", "name"],
     "TestConnectorCapability": ["connector_slug", "name"],
     "BindConnectorCapability": ["connector_slug", "capability_name", "step", "draft_no"],
 }
@@ -190,8 +202,11 @@ def _tool(name, title, fields, call):
         if prop["type"] == "array" and "items" not in prop:
             prop["items"] = {"type": "object" if key in {"auth_schema", "param_schema", "capabilities", "tools"} else "string"}
     schema = {"type": "object", "properties": properties}
-    if name in REQUIRED_TOOL_ARGS:
-        schema["required"] = REQUIRED_TOOL_ARGS[name]
+    required = list(REQUIRED_TOOL_ARGS.get(name, ()))
+    if name in DRAFT_MUTATING_TOOLS:
+        required.append("draft_no")
+    if required:
+        schema["required"] = required
     return InProcessTool(name, title, schema, call, auto_allow=True)
 
 
@@ -222,24 +237,7 @@ def builder_tools(board, actor, sid, tid):
         if slug:
             cid = directory.resolve(slug=slug)
             return directory.design_catalogue(cid)
-        rows = directory.design_catalogue()["connectors"]
-        matched = [r for r in rows if not q or q in (r.get("name", "") + " " + r.get("slug", "")).casefold()]
-        items = []
-        include_caps = len(matched) <= 8
-        for row in matched[:40]:
-            detail = directory.design_catalogue(row["id"])
-            caps = detail.get("capabilities") or []
-            entry = {
-                "id": detail["id"],
-                "slug": detail["slug"],
-                "name": detail["name"],
-                "capability_count": len(caps),
-                "verified_count": sum(1 for c in caps if c.get("verified_at")),
-            }
-            if include_caps:
-                entry["capabilities"] = caps
-            items.append(entry)
-        return {"total": len(matched), "connectors": items}
+        return directory.design_page(q, args.get("offset", 0), args.get("limit", 40))
 
     def _list_enterprise_mcp_catalog(args):
         mcp = getattr(board.app, "mcp", None)
@@ -335,7 +333,7 @@ def builder_tools(board, actor, sid, tid):
         _tool(
             name,
             title,
-            (dict(fields, draft_no={"type": "integer", "description": "可选：刚读取的草稿修订号，防止覆盖他人并发修改"})
+            (dict(fields, draft_no={"type": "integer", "description": "当前草稿的 draft_no。冲突时读取最新草稿再局部修改。"})
              if name in DRAFT_MUTATING_TOOLS else fields),
             lambda args, n=name: _dispatch_builder(n, args),
         )
@@ -440,6 +438,8 @@ def connector_tools(board, actor, sid, tid=None, *, turn_id=None):
                 args.get("capabilities") or [],
                 test_readonly=args.get("test_readonly") is True,
             )
+        elif name == "ReadConnectorTrial":
+            return directory.last_trial(actor, cid, args["name"])
         elif name == "TestConnectorCapability":
             requests, diagnostics = [], {}
             try:

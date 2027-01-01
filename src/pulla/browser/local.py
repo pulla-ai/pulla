@@ -269,7 +269,7 @@ class LocalBrowser:
             return base
         if actor:
             worker = self._workers.get(actor)
-            state = dict(worker.state) if worker else {"started": False, "tabs": [], "control": "agent"}
+            state = dict(worker.state) if worker and worker.running else {"started": False, "tabs": [], "control": "agent"}
             state.pop("downloads", None)
             if worker is not None:
                 base["runtime"] = getattr(worker, "runtime_kind", base["runtime"])
@@ -347,9 +347,6 @@ class LocalBrowser:
         if worker and worker.running:
             self._submit(worker.abort())
 
-    def _ensure_started(self, actor: str, workspace: str):
-        return self._run(actor, "preview", {"start": True}, workspace, 60)
-
     def for_session(self, *, actor: str, workspace) -> "BoundBrowser":
         return BoundBrowser(self, actor, workspace)
 
@@ -360,11 +357,13 @@ class LocalBrowser:
         params = dict(params or {})
         workspace = str(workspace or self._scratch(actor))
         if op == "preview":
-            return self._run(actor, "preview", params, workspace, 15)
+            return self._run(actor, "preview", params, workspace, 60 if params.get("start") else 15)
         if op == "ensure_view":
             return self._run(actor, "ensure_view", {}, workspace, 60)
         if op == "takeover":
-            self._ensure_started(actor, workspace)
+            ready = self._run(actor, "ensure_view", {}, workspace, 60)
+            if ready.get("error"):
+                return ready
             return self._run(actor, "takeover", {}, workspace, 10)
         if op == "release":
             result = self._run(actor, "release", {}, workspace, 10)
@@ -555,11 +554,6 @@ class DockerBrowser(LocalBrowser):
         out["runtime"] = "docker"
         out["view"] = "vnc"
         return out
-
-    def _ensure_started(self, actor: str, workspace: str):
-        # Container mode uses x11vnc live display; ensure Chrome + page exist
-        # without invoking CDP page.screenshot() or page.evaluate().
-        return self._run(actor, "ensure_view", {}, workspace, 60)
 
     def vnc_command(self, actor: str) -> list[str] | None:
         if not self._can_use_container(actor):

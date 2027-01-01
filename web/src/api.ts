@@ -517,14 +517,15 @@ export const api = {
   saveModel: (payload: { api_key?: string; model?: string; base_url?: string }) =>
     request<ModelSettings>("/api/settings/model", { method: "PUT", body: JSON.stringify(payload) }),
   browserStatus: () => request<BrowserStatus>("/api/browser/status"),
-  browserPreview: (start = false, tab = "", size?: { width: number; height: number }) => {
+  browserPreview: (start = false, tab = "", size?: { width: number; height: number }, after?: string, signal?: AbortSignal) => {
     const query = new URLSearchParams({ start: start ? "1" : "0" });
     if (tab) query.set("tab", tab);
     if (size) {
       query.set("width", String(size.width));
       query.set("height", String(size.height));
     }
-    return request<BrowserFrame>("/api/browser/preview?" + query);
+    if (after) query.set("after", after);
+    return request<BrowserFrame>("/api/browser/preview?" + query, { signal });
   },
   browserViewTicket: (start = false) =>
     request<{ ticket: string }>("/api/browser/view-ticket", {
@@ -771,7 +772,7 @@ export type ChatTurn = {
   created_at: string;
 };
 
-export type WorkspaceFile = { path: string; name?: string; kind?: string; size?: number };
+export type WorkspaceFile = { path: string; name?: string; kind?: string; size?: number; modified?: number; shared?: boolean };
 
 export type WorkspaceFileContent = WorkspaceFile & { text?: string; binary?: boolean };
 
@@ -786,6 +787,7 @@ export type SkillOrigin = {
 };
 
 export type WorkSummary = {
+  result_conclusion?: string;
   external_write_count?: number;
   external_adopted_count?: number;
   external_error_count?: number;
@@ -1106,6 +1108,8 @@ export type BrowserStatus = {
 
 export type BrowserFrame = {
   started: boolean;
+  busy?: boolean;
+  frame_id?: string;
   tab?: string;
   url?: string;
   title?: string;
@@ -1118,7 +1122,8 @@ export type BrowserFrame = {
 };
 
 export type BrowserInput = {
-  kind: "click" | "double_click" | "right_click" | "drag" | "move" | "scroll" | "type" | "press" | "goto" | "back" | "forward" | "reload" | "select_tab";
+  kind: "click" | "double_click" | "right_click" | "drag" | "move" | "scroll" | "type" | "insert" | "press" | "goto" | "back" | "forward" | "reload" | "select_tab";
+  click_count?: number;
   x?: number;
   y?: number;
   x2?: number;

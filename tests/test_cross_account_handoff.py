@@ -173,20 +173,20 @@ def test_owner_confirms_delivery_lamp_directly(tmp_path, monkeypatch, card_kind)
     assert chen.post(root + "/confirm", json={"step": "final_report", "revision": delivered["revision"]}).status_code == 404
     from pulla.harness.runtime import WorkQuestionClosed
     sessions = app.state.harness.sessions
-    assert sessions._question_target("alice", sid, [{"header": "金额确认"}]) is None
+    assert sessions._question_target("alice", sid, {"header": "交接确认"}) is None
     answers = []
     class Waiting:
         name = "waiting"
         def run(self, request, controller):
+            target = {"order_id": view["order_id"], "revision": delivered["revision"], "step": "final_report"}
             if card_kind == "form":
-                target = {"order_id": view["order_id"], "revision": delivered["revision"], "step": "final_report"}
                 form = {"title": "交接", "fields": [{"name": "note", "type": "text", "label": "备注"}]}
                 controller.emit("permission", kind="form", request_id="q1", tool="RequestUserInteraction", **form)
                 answers.append(controller.ask_form("q1", form, {"work_target": target}))
             else:
                 questions = [{"header": "交接确认", "question": "是否交接？"}]
-                controller.emit("permission", kind="question", questions=questions, request_id="q1", tool="AskUserQuestion")
-                answers.append(controller.ask_question("q1", questions, {}))
+                controller.emit("permission", kind="question", questions=questions, work_target=target, request_id="q1", tool="AskUserQuestion")
+                answers.append(controller.ask_question("q1", questions, {"work_target": target}))
             return {"text": "已读取最新进度"}
     monkeypatch.setattr(sessions, "_runtime", lambda *_: Waiting())
     turn = sessions.start_turn("alice", sid, "查看交接", include_session=False)["turn_id"]
@@ -219,13 +219,15 @@ def test_related_archives_remain_available_but_out_of_current_agent_context(tmp_
     if not rep_a["goal_met"]:
         _ok(alice.post(root_a + "/confirm", json={"step": "report", "revision": rep_a["revision"]}))
 
-    # Bob opens a fresh order of the same kind; related_cases should surface alice's benchmark automatically.
+    # The archive is available on demand. Opening the order does not rank previous cases.
     sid_b = _session(bob)
     root_b, v_b = _open(bob, sid_b, intent="客户退款异常排查", goal="report", ticket_id="INC-302")
     oid_b = v_b["order_id"]
 
     fetched = _ok(bob.get(root_b))
-    assert any(rc["order_id"] == oid_a for rc in fetched.get("related_cases") or [])
+    assert "related_cases" not in fetched
+    visible = _ok(bob.get("/api/ledger?scope=enterprise&status=goal_met&kind=issue_triage"))
+    assert any(rc["order_id"] == oid_a for rc in visible["items"])
 
     # The owner can discover past cases without seeding this turn with another order’s facts.
     harness = app.state.harness

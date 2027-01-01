@@ -13,7 +13,7 @@ const emit = defineEmits<{ tested: []; busy: [value: boolean]; close: []; finish
 const systems = ref<System[]>([]), active = ref(""), tools = ref<Capability[]>([]), chosen = ref<Capability>();
 const mappings = ref<Record<string, Config>>({}), samples = ref<Config>({});
 const error = ref(""), note = ref(""), busy = ref(false);
-const failedTrial = ref<Config>();
+const trialRecord = ref<Config>();
 watch(busy, v => emit("busy", v), {flush:"sync"});
 const loading = ref(false);
 const before = computed(() => new Map(props.priorSlots.map(s => [s.id, s])));
@@ -23,7 +23,7 @@ function sources(id: string): Config[] {
     .filter((item: Config) => item.handler);
 }
 async function loadSystem(cid: string) {
-  active.value = cid; chosen.value = undefined; tools.value = []; error.value = ""; note.value = ""; failedTrial.value = undefined;
+  active.value = cid; chosen.value = undefined; tools.value = []; error.value = ""; note.value = ""; trialRecord.value = undefined;
   loading.value = !!cid;
   if (!cid) return;
   try {
@@ -37,7 +37,7 @@ async function loadSystem(cid: string) {
   finally { if (active.value === cid) loading.value = false; }
 }
 function choose(t: Capability) {
-  chosen.value = t; error.value = ""; note.value = ""; failedTrial.value = undefined;
+  chosen.value = t; error.value = ""; note.value = ""; trialRecord.value = undefined;
   const saved = props.editingCap?.connector_tool === t.name ? props.editingCap.input_bindings || {} : {};
   mappings.value = Object.fromEntries(t.param_schema.map(f => [f.name, { ...(saved[f.name] || { from: "proposal" }) }]));
   samples.value = defaultValues(t.param_schema);
@@ -96,9 +96,16 @@ function trialSample() {
   }
   return { scope, proposal, slot_files, slots, receipts };
 }
+async function readTrial(handler: string) {
+  busy.value = true;
+  error.value = "";
+  try {
+    trialRecord.value = await request<Config>("/api/templates/" + props.tid + "/handlers/" + encodeURIComponent(handler) + "/test");
+  } catch (e) { error.value = String(e); } finally { busy.value = false; }
+}
 async function bind(test: boolean) {
   if (busy.value || !chosen.value) return;
-  error.value = ""; note.value = ""; failedTrial.value = undefined; busy.value = true;
+  error.value = ""; note.value = ""; trialRecord.value = undefined; busy.value = true;
   try {
     const cap = chosen.value;
     const compiled = await post<Config>(path(active.value, cap.name) + "/binding", { input_bindings: mappings.value });
@@ -116,7 +123,7 @@ async function bind(test: boolean) {
       if (res.truncated) message += " · " + t("work.receipts.partial", { bytes: res.stored_bytes });
       emit("tested");
       if (!res.passed) {
-        failedTrial.value = res;
+        trialRecord.value = res;
         error.value = message;
         return;
       }
@@ -169,10 +176,13 @@ async function bind(test: boolean) {
     <datalist id="opening-source-names"><option v-for="f in openingFields" :key="f.name" :value="f.name">{{ f.label }}</option></datalist>
   </template>
   <p v-if="error" class="error" role="alert">{{ error }}</p><p v-if="note" class="notice-bar">{{ note }}</p>
-  <details v-if="failedTrial" open>
+  <button v-if="manage && editingCap?.handler" type="button" class="link-btn" :disabled="busy" @click="readTrial(editingCap.handler)">{{ t("connector.myLastTrial") }}</button>
+  <details v-if="trialRecord" open>
     <summary>{{ t("connector.testReceiptTitle") }}</summary>
-    <pre>{{ JSON.stringify(failedTrial.result, null, 2) }}</pre>
-    <RequestPreview :requests="failedTrial.request_preview" :logs="failedTrial.debug_logs" :trace="failedTrial.traceback" />
+    <p>{{ trialRecord.tested_at }} {{ trialRecord.message }}</p>
+    <pre>{{ JSON.stringify(trialRecord.mapping_input ?? trialRecord.parameters, null, 2) }}</pre>
+    <pre>{{ JSON.stringify(trialRecord.result, null, 2) }}</pre>
+    <RequestPreview :requests="trialRecord.request_preview" :logs="trialRecord.debug_logs" :trace="trialRecord.traceback" />
   </details>
 </div>
   <footer class="modal-foot binding-foot">

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import copy_context
+from dataclasses import dataclass, field
 import re
 import time
+from threading import Lock
 from uuid import uuid4
 
-from pulla.mcp.client import ConnectorHub, McpError, probe
+from pulla.execution import CURRENT, check_active
+from pulla.mcp.client import ConnectorHub, McpConnection, McpError, probe
 from pulla.mcp.store import McpStore
 from pulla.persist import require_name
 from pulla.secrets import SecretBox
@@ -27,6 +30,15 @@ def parse_tool_name(name: str) -> tuple[str, str] | None:
     if len(parts) < 3:
         return None
     return parts[1], "__".join(parts[2:])
+
+
+@dataclass
+class _TurnService:
+    subscribed: bool
+    catalogued: bool
+    connection: McpConnection | None = None
+    live_names: set[str] | None = None
+    lock: Lock = field(default_factory=Lock)
 
 
 class McpService:
@@ -497,88 +509,92 @@ class McpService:
         return {"ok": True, "service": name}
 
     def freeze(self, actor: str, *, work_tools=(), readonly_only=False) -> dict:
-        """Open enabled subscriptions for this turn. Failures degrade instead of aborting the session."""
-        frozen = {"services": [], "tools": [], "degraded": [], "readonly_only":readonly_only}
-        from pulla.execution import CURRENT, check_active
-
-        connections = {}
+        """Freeze authorized declarations. Only services without a catalogue need live discovery."""
+        frozen = {"services": [], "tools": [], "degraded": [], "readonly_only": readonly_only,
+                  "_actor": actor, "_connections": {}}
         subscriptions = self.store.list_subscriptions(actor)
         subscribed = {s["service"] for s in subscriptions}
         requested = {}
         for name in work_tools:
             if parsed := parse_tool_name(name):
                 requested.setdefault(parsed[0], []).append(parsed[1])
-        subscriptions += [{"service":name, "enabled":True, "tools":tools} for name,tools in requested.items() if name not in subscribed]
+        subscriptions += [{"service": name, "enabled": True, "tools": tools}
+                          for name, tools in requested.items() if name not in subscribed]
         subscriptions = [sub for sub in subscriptions if sub["enabled"]]
-        frozen["_connections"] = connections
         if not subscriptions:
             return frozen
-
-        def prepare(sub):
-            check_active()
-            service = self.store.get_enterprise(sub["service"])
-            if service["status"] != "published":
-                raise McpError("企业服务已停用")
-            credentials = self.secrets.get_mcp(actor, sub["service"])
-            connection = self.hub.open({**service, "_actor": actor}, credentials)
-            try:
-                live = connection.list_tools()
-                check_active()
-                specs = self._subscribed_tools(sub, service, live, readonly_only)
-                self._note_health(sub["service"], "ok", "", tool_count=len(live))
-                return connection, service["title"], specs
-            except Exception:
-                connection.close()
-                raise
+        check_active()
+        services = self.store.pool_services([sub["service"] for sub in subscriptions])
 
         def discard(future):
             if not future.cancelled() and future.exception() is None:
-                self.close_freeze({"_connections": {"late": future.result()[0]}})
+                future.result()[0].close()
 
         # Propagate the turn's cancellation scope to each opener. Don't let one slow
         # service consume the outer run_blocking deadline and lose all ready tools.
         scope = CURRENT.get()
         budget = max(0.0, scope.deadline - time.monotonic()) if scope else 25.0
         pool = ThreadPoolExecutor(max_workers=min(4, len(subscriptions)), thread_name_prefix="pulla-mcp")
-        futures = []
         try:
-            for sub in subscriptions:
-                futures.append(pool.submit(copy_context().run, prepare, sub))
-            ready, pending = wait(futures, timeout=max(0, budget - min(.25, budget / 4)))
+            # No worker, network, credential lookup or child process for a synced catalogue.
+            futures = {name: pool.submit(copy_context().run, self._connect, actor, service)
+                       for name, service in services.items() if service["status"] == "published" and not service["tools"]}
+            ready, pending = wait(futures.values(), timeout=max(0, budget - min(.25, budget / 4)))
             for future in pending:
                 future.add_done_callback(discard)
                 future.cancel()
             # Preserve catalogue order irrespective of connection completion order.
-            for sub, future in zip(subscriptions, futures):
+            for sub in subscriptions:
                 name = sub["service"]
-                if future not in ready:
-                    frozen["degraded"].append({"service": name, "reason": "连接超时"})
-                    continue
-                try:
-                    connection, title, specs = future.result()
-                except Exception as exc:
-                    reason = ("企业池里已经没有这个服务" if isinstance(exc, Missing) else
-                              str(exc) if isinstance(exc, McpError) else "连接失败")
+                service = services.get(name)
+                if not service or service["status"] != "published":
+                    reason = "企业服务已停用" if service else "企业池里已经没有这个服务"
                     frozen["degraded"].append({"service": name, "reason": reason})
-                    self._note_health(name, "down", reason)
                     continue
-                connections[name] = connection
-                frozen["services"].append({"name": name, "title": title, "tools": [s["tool"] for s in specs]})
+                connection, live = None, []
+                if name in futures:
+                    if futures[name] not in ready:
+                        frozen["degraded"].append({"service": name, "reason": "连接超时"})
+                        continue
+                    try:
+                        connection, live = futures[name].result()
+                    except Exception as exc:
+                        reason = str(exc) if isinstance(exc, McpError) else "连接失败"
+                        frozen["degraded"].append({"service": name, "reason": reason})
+                        self._note_health(name, "down", reason)
+                        continue
+                frozen["_connections"][name] = _TurnService(name in subscribed, bool(service["tools"]), connection)
+                specs = self._subscribed_tools(sub, service, live, readonly_only)
+                frozen["services"].append({"name": name, "title": service["title"], "tools": [s["tool"] for s in specs]})
                 frozen["tools"].extend(specs)
+        except Exception:
+            self.close_freeze(frozen)
+            raise
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
         return frozen
 
+    def _connect(self, actor, service):
+        check_active()
+        credentials = self.secrets.get_mcp(actor, service["name"])
+        connection = self.hub.open({**service, "_actor": actor}, credentials)
+        try:
+            check_active()
+            tools = connection.list_tools()
+            check_active()
+            self._note_health(service["name"], "ok", "", tool_count=len(tools))
+            return connection, tools
+        except Exception:
+            connection.close()
+            raise
+
     @staticmethod
     def _subscribed_tools(sub, service, live_tools, readonly_only):
-        catalog = {item["name"]: item for item in _normalize_tools(service["tools"] or live_tools)}
-        # Restrict the live list to the enterprise catalogue and selected subscription.
         selected = set(sub["tools"]) if sub["tools"] is not None else None
-        names = [item["name"] for item in live_tools if item.get("name")] or list(catalog)
         specs = []
-        for name in names:
-            meta = catalog.get(name)
-            if not meta or (selected is not None and name not in selected):
+        for meta in _normalize_tools(service["tools"] or live_tools):
+            name = meta["name"]
+            if selected is not None and name not in selected:
                 continue
             if meta.get("seal_for_work") or (readonly_only and not meta.get("readonly")):
                 continue
@@ -596,35 +612,83 @@ class McpService:
         except Exception:
             pass
 
+    def _check_access(self, actor, mount, spec):
+        service, tool = spec["service"], spec["tool"]
+        changed = "工具权限已更新，请刷新本轮可用工具"
+        try:
+            live = self.store.get_enterprise(service)
+            if mount.subscribed:
+                sub = self.store.get_subscription(actor, service)
+                if not sub["enabled"] or (sub["tools"] is not None and tool not in sub["tools"]):
+                    raise McpError(changed)
+        except Missing:
+            raise McpError(changed) from None
+        if live["status"] != "published":
+            raise McpError(changed)
+        if live["tools"] or mount.catalogued:
+            meta = next((t for t in live["tools"] if t["name"] == tool), None)
+            if not meta or (spec["readonly"] and not meta.get("readonly")):
+                raise McpError(changed)
+            if meta.get("seal_for_work"):
+                raise McpError("此工具已封印，仅由工单执行")
+        return live
+
     def call(self, frozen: dict, name: str, arguments: dict | None = None):
         parsed = parse_tool_name(name)
         if not parsed:
             raise ValueError("这不是一个 MCP 工具")
         service, tool = parsed
-        connections = frozen.get("_connections") or {}
-        if service not in connections:
-            raise McpError(f"本轮没有挂上服务「{service}」")
-        allowed = {item["name"] for item in frozen.get("tools") or []}
-        if name not in allowed:
+        spec = next((s for s in frozen.get("tools", ()) if s["name"] == name), None)
+        if not spec:
             raise McpError(f"本轮未启用工具「{name}」")
-        live = self.store.get_enterprise(service)
-        live_tool = next((t for t in live["tools"] if t["name"]==tool),{})
-        if live["status"]!="published" or (frozen.get("readonly_only") and live["tools"] and not live_tool.get("readonly")):
-            raise McpError("工具权限已更新，请刷新本轮可用工具")
-        if live_tool.get("seal_for_work"):
-            raise McpError("此工具已封印，仅由工单执行")
+        actor = frozen["_actor"]
+        mount = frozen["_connections"][service]
+        with mount.lock:
+            check_active()
+            if frozen.get("_closed"):
+                raise McpError("本轮 MCP 已结束")
+            live = self._check_access(actor, mount, spec)
+            if mount.connection is None:
+                try:
+                    connection, tools = self._connect(actor, live)
+                except (InterruptedError, TimeoutError):
+                    raise
+                except Exception as exc:
+                    reason = str(exc) if isinstance(exc, McpError) else "连接失败"
+                    self._note_health(service, "down", reason)
+                    raise McpError(reason) from exc
+                mount.connection = connection
+                if frozen.get("_closed"):
+                    mount.connection = None
+                    connection.close()
+                    raise McpError("本轮 MCP 已结束")
+                mount.live_names = {t["name"] for t in _normalize_tools(tools)}
+                self._check_access(actor, mount, spec)
+            if mount.live_names is not None and tool not in mount.live_names:
+                raise McpError(f"服务未提供「{tool}」，请同步工具目录")
+            connection = mount.connection
         from pulla.network import HttpReply
-        result = connections[service].call(tool, arguments or {})
+        check_active()
+        if frozen.get("_closed"):
+            raise McpError("本轮 MCP 已结束")
+        result = connection.call(tool, arguments or {})
         if isinstance(result, HttpReply):
             return result.raw if getattr(result, "rpc_result", False) else result.as_dict()
         return result
 
     def close_freeze(self, frozen: dict):
-        for connection in (frozen.get("_connections") or {}).values():
-            try:
-                connection.close()
-            except Exception:
+        frozen["_closed"] = True
+        for mount in frozen.get("_connections", {}).values():
+            # An opener still in flight observes _closed and releases its own connection.
+            if mount.connection is None:
                 continue
+            with mount.lock:
+                connection, mount.connection = mount.connection, None
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    continue
 
     def public_freeze(self, frozen: dict) -> dict:
         return {

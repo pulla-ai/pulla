@@ -203,7 +203,7 @@ const testSummary = computed(() => {
   return id ? label + " · " + id : label;
 });
 const testHandoff = computed(() => {
-  if (!result.value?.passed || !edit.value) return "";
+  if (!result.value?.passed || result.value.tested_at || !edit.value) return "";
   const matches = (result.value.visible_bindings || []).map((b: { title: string; step: string }) => b.title + " / " + b.step);
   return [system.value?.name, edit.value.title || edit.value.name, t("work.stage.testOnly"),
     matches.length ? matches.join(" · ") : t("work.stage.notBound")].filter(Boolean).join(" · ");
@@ -450,6 +450,12 @@ async function afterSave(cap: Capability, test: boolean) {
     if (cap.warning) recheckNotice.value = cap.warning;
     if (test) trial(cap);
   }, false);
+}
+function previousTrial() {
+  return run(async () => {
+    const previous = await request<Record<string, any>>(path(selected.value, edit.value!.name) + "/test");
+    result.value = previous;
+  });
 }
 function doTrial() {
   return run(async () => {
@@ -967,13 +973,19 @@ function credentialText(s: System, env: string) {
         <ParameterInput v-model="sample[f.name]" :field="f" />
       </label>
       <p v-if="!edit.param_schema.length" class="muted">{{ t("connector.noParamsHint") }}</p>
+      <button type="button" class="link-btn" :disabled="busy" @click="previousTrial">{{ t("connector.myLastTrial") }}</button>
       <div v-if="result" ref="receipt">
+        <template v-if="result.tested_at">
+          <p>{{ t("connector.myLastTrial") }} · {{ result.tested_at }}</p>
+          <pre class="code-preview">{{ JSON.stringify(result.parameters, null, 2) }}</pre>
+          <button v-if="edit.param_schema.length" type="button" class="link-btn" @click="sample = { ...result.parameters }">{{ t("connector.reuseParameters") }}</button>
+        </template>
         <strong>{{ testSummary }}</strong>
         <p v-if="testHandoff" class="muted">{{ testHandoff }}
           <button type="button" class="link-btn" @click="copyTestHandoff">{{ copyStatus || t("work.stage.copy") }}</button>
         </p>
         <p v-if="result.truncated">{{ t("work.receipts.partial", { bytes: result.stored_bytes }) }}</p>
-        <details>
+        <details :open="!result.ok">
           <summary>{{ t("connector.diagnostic") }}</summary>
           <p v-if="!result.ok">{{ result.message }}</p>
           <p v-if="result.expected_schema_keys">{{ t("connector.fieldsDeclared") }} · {{ result.expected_schema_keys.join(", ") || "—" }}</p>

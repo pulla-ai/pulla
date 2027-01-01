@@ -14,12 +14,12 @@ import { api, request } from "../../api";
 import { t } from "../../i18n";
 import { post, routeLabel, type CatalogueItem, type WorkCard, type OpeningInput } from "../../workApi";
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   draftPreview?: {template: CatalogueItem; url: string; revision: number};
   running?: boolean;
   sid: string; batch?: boolean; card?: WorkCard | null; initialKind?: string; launch?: boolean; parentId?: string;
   parentKind?: string; ensureSession?: () => Promise<string>; modelConfigured?: boolean;
-}>();
+}>(), { modelConfigured: undefined });
 const emit = defineEmits<{
   changed: [relay?: string, sid?: string]; cancel: [relay?: string]; draft: [value: OpeningInput]; metadata: [value: CatalogueItem];
 }>();
@@ -31,9 +31,7 @@ const preview = ref<WorkCard | null>(null);
 const error = ref("");
 const optionsLoading = ref(false);
 const busy = ref(false);
-// The second card can arrive after the first has mounted during a streamed reply.
-const fetchedModelConfigured = ref(false);
-const hasModel = computed(() => (props.modelConfigured !== undefined ? props.modelConfigured : fetchedModelConfigured.value));
+const hasModel = computed(() => props.modelConfigured !== false);
 const chosenMode = ref<boolean>();
 const useAssistant = computed({
   get: () => hasModel.value && (chosenMode.value ?? true),
@@ -57,8 +55,8 @@ const ready = computed(() => Boolean(chosen.value && preview.value && !missing.v
 const changes = computed(() => preview.value?.capability_sources?.filter(c =>
   c.kind === "action" && preview.value?.steps?.includes(c.step)) || []);
 const goalOptions = computed(() => buildGoalOptions(preview.value));
-const hasMultipleRoutes = computed(() => Object.keys(preview.value?.route_labels || {}).length > 1);
-const hasGoalChoices = computed(() => goalOptions.value.length > 0);
+const hasMultipleRoutes = computed(() => Object.keys(preview.value?.route_labels || {}).length > 1 || missing.value.some(f => f.name === "route"));
+const hasGoalChoices = computed(() => !!preview.value?.route_type && goalOptions.value.length > 0);
 const scopeDetailOpen = ref(false);
 const parent = computed(() => props.card?.continues);
 function input(): OpeningInput {
@@ -105,22 +103,19 @@ function restore(card?: WorkCard | null) {
 }
 watch(() => props.card, restore, { immediate: true });
 onMounted(async () => {
-  if (!props.draftPreview && props.modelConfigured === undefined) {
-    api.me().then(r => { fetchedModelConfigured.value = r.model_configured !== false; }).catch(() => {});
-  }
   try {
     const kindFilter = props.launch && props.initialKind ? `&kind=${encodeURIComponent(props.initialKind)}` : "";
     items.value = props.draftPreview ? [props.draftPreview.template] :
       (await request<{ templates: CatalogueItem[] }>(`/api/work/templates?summary=1${kindFilter}`)).templates;
-    kind.value ||= props.initialKind || items.value[0]?.kind || "";
+    kind.value ||= props.initialKind || (items.value.length === 1 ? items.value[0].kind : "");
     if (kind.value && !chosen.value) error.value = t("work.opening.unavailable");
   } catch (e) { error.value = e instanceof Error ? e.message : t("work.operationFailed"); }
 });
 function edit(name: string) {
   edited.add(name);
-  if (name !== "intent" && name !== "goal") {
+  if (name === "route") {
     delete scope.value.goal;
-    if (name !== "route") delete scope.value.route;
+    edited.add("goal");
   }
   emit("draft", input());
 }
@@ -252,8 +247,9 @@ async function act(action: "open" | "cancel") {
         {{ t("work.opening.templateLabel") }}
         <select
           v-model="kind"
-          :disabled="launch || !!card?.id" @change="changeTemplate"
+          :disabled="(launch && !!initialKind) || !!card?.id" @change="changeTemplate"
         >
+          <option value="" disabled>{{ t("work.opening.select") }}</option>
           <optgroup v-for="domain in domains" :key="domain" :label="domainText(domain)">
             <option v-for="tpl in items.filter((item) => item.domain === domain)" :key="tpl.kind" :value="tpl.kind">
               {{ tpl.title }}
@@ -292,7 +288,8 @@ async function act(action: "open" | "cancel") {
       <div v-if="hasMultipleRoutes || hasGoalChoices" class="form-grid-2">
         <label v-if="hasMultipleRoutes" class="field">
           {{ t("work.opening.routeLabel") }}
-          <select :value="preview.route_type" :class="{ 'opening-filled': highlights.includes('route') }" @change="scope.route = ($event.target as HTMLSelectElement).value; edit('route')">
+          <select :value="preview.route_type || ''" :class="{ 'opening-filled': highlights.includes('route') }" @change="scope.route = ($event.target as HTMLSelectElement).value; edit('route')">
+            <option value="" disabled>{{ t("work.opening.select") }}</option>
             <option v-for="(label, id) in preview.route_labels" :key="id" :value="id">{{ routeLabel(String(label), preview.routes?.[id]?.length) }}</option>
           </select>
         </label>

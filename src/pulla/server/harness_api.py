@@ -66,7 +66,8 @@ class HarnessApp:
             work=work,
             data_dir=data_dir,
         )
-        self.jobs = JobService(JobStore(db), clock=clock, runner=self.sessions.run_job)
+        self.jobs = JobService(JobStore(db, session_busy=self.sessions.job_session_busy),
+                               clock=clock, runner=self.sessions.run_job)
         _migrate_accounts(data_dir, db)
         self._scheduler = None
         self._async_poller = None
@@ -146,20 +147,8 @@ class HarnessApp:
         import threading
 
         if self._scheduler is None:
-            log = logging.getLogger("pulla.schedule")
             stop = threading.Event()
-
-            def loop():
-                while not stop.is_set():
-                    try:
-                        runs = self.jobs.tick()
-                        if runs:
-                            log.info("scheduled jobs ran: %d", len(runs))
-                    except Exception:  # noqa: BLE001 — keep the loop alive
-                        log.exception("scheduled job tick failed")
-                    stop.wait(interval)
-
-            thread = threading.Thread(target=loop, name="pulla-scheduler", daemon=True)
+            thread = threading.Thread(target=self.jobs.serve, args=(stop, interval), name="pulla-scheduler", daemon=True)
             thread.start()
             self._scheduler = (thread, stop)
 

@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from pulla.harness.prompts import format_catalogue, work_context_block
+from pulla.harness.prompts import work_context_block
 from pulla.work.declaration import load_pack
 from pulla.work.file_contract import missing_files, sample_names, valid_declaration
 from pulla.work.outcome import skill_completion
@@ -177,10 +177,7 @@ def test_redo_relay_only_once_after_missing_ack(tmp_path, backend, monkeypatch):
     assert timing["manual_relay_retry"] and timing["sdk_reported_api_ms"] == 23 and reason not in str(timing)
 
 
-def test_catalogue_threshold_and_file_declarations():
-    items = [{"kind": f"supply_{i}", "domain": "finance"} for i in range(500)]
-    assert "supply_19" in format_catalogue(items[:20])
-    assert len(format_catalogue(items)) < 500 and "ListWorkTemplates" in format_catalogue(items)
+def test_file_declarations():
     expected = ["*.xlsx|*.csv", "说明.md"]
     assert valid_declaration(expected[0]) and not valid_declaration("*.xlsx||*.csv")
     assert len(sample_names(expected, "s")) == 2
@@ -217,7 +214,7 @@ def test_real_receiving_either_file_and_provisional_declared_only(tmp_path, back
             app.state.work.put(*args, data={"provisional": True}, uploads={filename: b"v1"})
         done = app.state.work.put(*args, uploads={filename: b"v1"})
         assert done["goal_met"] and "provisional" not in done["outcome"]["flags"]
-    assert not app.state.harness.sessions.workbench.related_cases("alice", "single_sheet", "new", "周报")
+    assert "related_cases" not in _ok(alice.get(f"/api/work/single_sheet/{order['order_id']}"))
 
 
 def test_draft_has_its_own_materials_but_no_previous_order_tools(tmp_path, backend, monkeypatch):
@@ -269,6 +266,9 @@ def test_skill_counts_only_real_originals_and_successful_usage(tmp_path, backend
                            order_id=str(i), order_completed=skill_completion(view))
     assert store.usage_summary()["audit-report"]["completed_orders"] == 1
     assert store.ranked_for("audit") == ["audit-report"]
+    # A usage counter is not a binding. The agent can still choose the skill from its catalogue.
+    available = [{"name": "audit-report", "source": "enterprise"}]
+    assert app.state.harness.skills.work_skills("alice", {"kind": "audit"}, effective=available) == []
     store.set_order_completed("audit", "0", 0)
     assert store.ranked_for("audit") == []
     assert store.usage_summary()["audit-report"]["completed_orders"] == 0
@@ -681,6 +681,19 @@ def test_runtime_mode_enterprise_search_offset_and_job_error_semantics(tmp_path,
     page2 = board.card("alice", sid, "SearchWorkLedger", {"scope": "enterprise", "q": "分页归档", "offset": 2})
     assert len(page0["items"]) == 4 and len(page2["items"]) == 2
     assert {r["order_id"] for r in page2["items"]}.isdisjoint({r["order_id"] for r in page0["items"][:2]})
+
+    web = board.search_ledger("alice", q="分页归档")["items"]
+    query = {"query": "分页归档", "limit": 2}
+    first = board.card("alice", sid, "SearchWorkLedger", query)
+    second = board.card("alice", sid, "SearchWorkLedger", {**query, "offset": first["next_offset"]})
+    assert first["total"] == 4 and first["more"] and first["next_offset"] == 2
+    assert not second["more"] and "next_offset" not in second
+    assert [r["order_id"] for r in first["items"] + second["items"]] == [r["order_id"] for r in web]
+    assert "lamps" not in first["items"][0] and "result_summary" in first["items"][0]
+    expanded = board.card("alice", sid, "SearchWorkLedger", {**query, "detail": True})
+    assert expanded["items"] == web[:2]
+    empty = board.card("alice", sid, "SearchWorkLedger", {**query, "offset": 4})
+    assert empty["items"] == [] and "next_offset" not in empty
 
     # JobService: turn returning error status is recorded as error (never ok), and TypeError is not retried twice.
     sessions = app.state.harness.sessions

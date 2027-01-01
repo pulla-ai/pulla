@@ -380,6 +380,8 @@ def test_e2e_work_order_flow_on_upgraded_db(tmp_path: Path, monkeypatch, max_ver
     root = f"/api/work/finance_reconciliation/{oid}"
 
     # Adopt source_snapshot, deliver reconciliation, skip optional adjustments, deliver close_report (needs confirm).
+    from receipt_support import capture_web
+    opened = capture_web(alice, opened)
     snap_receipt = opened["steps"][0]["receipts"][-1]["receipt_id"]
     adopt_snap = alice.post(
         f"{root}/steps/source_snapshot/complete",

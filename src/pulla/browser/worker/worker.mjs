@@ -55,17 +55,19 @@ async function dispatch(message) {
     return { initialized: true }
   }
   if (!runtime) throw new Error('Browser runtime has not been initialized')
+  // The account shares a browser. A preview must never redirect an in-flight
+  // download or a script's workspace to the viewer's scratch directory.
   if (message.params?._file_policy) {
     if (kernel && kernel.workspace !== message.workspace) { kernel.close(); kernel = undefined }
     runtime.filePolicy = message.params._file_policy
+    if (message.workspace) runtime.workspace = message.workspace
   }
-  // One worker per account; each call says which conversation folder owns
-  // downloads, screenshots and uploads.
-  if (!busy && message.workspace && message.workspace !== runtime.workspace) {
-    runtime.workspace = message.workspace
-    if (kernel?.context) kernel.context.workspace = message.workspace
+  if (message.op === 'preview') {
+    const params = message.params || {}
+    // Don't change the page layout under an in-progress Agent action.
+    const frame = await runtime.preview(busy ? { ...params, width: 0, height: 0 } : params)
+    return { ...frame, busy }
   }
-  if (message.op === 'preview') return runtime.preview(message.params || {})
   if (message.op === 'human') return runtime.human(message.params || {})
   if (message.op === 'status') return { ...(await runtime.state()), busy }
   if (message.op === 'takeover') {
@@ -83,19 +85,20 @@ async function dispatch(message) {
   }
   if (message.op === 'ui_select') {
     const page = await runtime.page(message.params.tab)
-    runtime.active = runtime.idOf(page)
-    await page.bringToFront()
-    await runtime.saveTabs()
+    await runtime.selectTab(page)
     return runtime.state()
   }
   if (message.op === 'ensure_view') {
+    if (busy) return { busy: true, error: '当前浏览器操作尚未结束，请稍后接管。' }
     await runtime.page()
     return runtime.state()
   }
   busy = true
   try {
     if (!['help', 'tabs', 'downloads', 'network', 'console', 'response', 'close'].includes(message.op)) {
-      await runtime.ensure()
+      // An explicit same-tab open supersedes the saved URL. Don't first
+      // navigate to a recovered page that can redirect over the new request.
+      await runtime.ensure({ restore: message.op !== 'open' || message.params?.new_tab === true })
       if (message.op !== 'handoff' && !readOnly.has(message.op)) {
         runtime.control = 'agent'
         runtime.reason = ''
@@ -126,7 +129,7 @@ input.on('line', (line) => {
     catch (error) {
       output({ id: message.id, error: String(error.message || error),
         state: runtime ? await runtime.state().catch(() => ({})) : {},
-        guidance: 'Inspect the current page. A timeout is not proof that an action failed; do not blindly resubmit. Browser.execute uses real Playwright APIs; browser helpers are listed by help.' })
+        guidance: ['human', 'preview', 'ensure_view'].includes(message.op) ? undefined : 'Inspect the current page. A timeout is not proof that an action failed; do not blindly resubmit. Browser.execute uses real Playwright APIs; browser helpers are listed by help.' })
     }
   }
   if (['status', 'takeover', 'release', 'ui_select', 'preview', 'human'].includes(message.op) || (message.op === 'ensure_view' && runtime?.context)) void run()

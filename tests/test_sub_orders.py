@@ -534,6 +534,8 @@ def test_http_spawn_capture_child_returns_parent_focus(nested_site):
     assert payload["child"]["order_id"] != parent
     focus = payload["focus"]
     assert focus["order_id"] == payload["child"]["order_id"] and not focus["goal_met"]
+    from receipt_support import capture_web
+    focus = capture_web(c, focus)
     done = c.post(f"/api/work/leaf/{focus['order_id']}/steps/file/complete", json={
         "session_id": sid, "receipt_ids": [focus["steps"][0]["receipts"][0]["receipt_id"]], "revision": focus["revision"],
     })

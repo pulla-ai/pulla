@@ -49,7 +49,7 @@ def snapshot_slot(pack, doc, step, handler_name=None):
     if pack.slot(explicit).kind != "capture" or line.states(doc)[explicit] != line.DONE:
         return None
     value = doc["slots"].get(explicit)
-    if value and value.get("provenance") != "self_reported":
+    if value and len(value.get("receipt_ids", ())) <= 1 and value.get("provenance") != "self_reported":
         return value
     return None
 

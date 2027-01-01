@@ -34,8 +34,8 @@ def _format_friction_brief(detail: dict, version: int, record: dict) -> str:
         for sid, stat in steps.items():
             label = slots.get(sid, sid)
             parts = []
-            if stat.get("redo_rate"):
-                parts.append(f"重做率 {round(stat['redo_rate'] * 100, 1)}%")
+            if stat.get("redo"):
+                parts.append(f"重做 {stat['redo']} 次")
             if stat.get("skip_rate"):
                 parts.append(f"跳过率 {round(stat['skip_rate'] * 100, 1)}%")
             if stat.get("step_closed"):
@@ -49,7 +49,7 @@ def _format_friction_brief(detail: dict, version: int, record: dict) -> str:
             if parts:
                 lines.append(f"- 「{label}」：{'，'.join(parts)}")
     else:
-        lines.append("- 暂无各步骤的办理统计，请结合现有步骤给出简化建议。")
+        lines.append("- 暂无各步骤的办理统计。")
     reasons = record.get("redo_reasons") or []
     if reasons:
         formatted_reasons = []
@@ -58,12 +58,8 @@ def _format_friction_brief(detail: dict, version: int, record: dict) -> str:
             cnt = int(r.get("count") or 1)
             suffix = f"（{cnt} 次）" if cnt > 1 else ""
             formatted_reasons.append(f"「{lbl}」{r['reason']}{suffix}")
-        lines.append("历史真实退回原因（脱敏原文与频次）：" + "；".join(formatted_reasons) + "。")
-    lines.append(
-        "请严格区分以上客观统计事实与改进猜想，不要对未查阅原件的工单凭空编造内容缺陷；"
-        "若频繁跳过或退回集中在分支判断，优先考虑合并为单一决策交付物或改用必交说明文件。"
-        "先用简洁的业务语言总结最突出的 1–3 个摩擦点，确认后再调整右侧工单模板。"
-    )
+        lines.append("历史退回理由摘录与次数：" + "；".join(formatted_reasons) + "。")
+    lines.append("统计只反映已记录的操作。请区分已知问题与猜想，本次仅讨论建议。")
     return "\n".join(lines)
 
 
@@ -131,9 +127,7 @@ def run_trial(board, actor, tid, data):
             svc.reconcile(actor, pack.kind, oid, step, request_id=data.get("request") or data.get("request_id"))
         else:
             raise ValueError("未知预演操作")
-    if visual:
-        return svc.read(actor, pack.kind, oid)
-    return svc.advance_captures(actor, pack.kind, oid)
+    return svc.read(actor, pack.kind, oid)
 
 
 def builder_routes(board):
@@ -169,7 +163,7 @@ def builder_routes(board):
                 body["domain"] = str(data.get("domain") or "general").strip() or "general"
                 body["slots"] = []
                 body["routes"] = [{"id": "default", "label": "默认路线", "steps": [], "confirm": []}]
-                body["goals"] = {"default": "已达到本单目标。"}
+                body["goals"] = {"default": "完整路线"}
                 detail = templates.save_draft(actor, tid, body, base_revision=detail["draft"]["draft_no"])
         sid = await run_in_threadpool(app.sessions.builder_session, actor, tid)
         await attach_draft(actor, sid, detail, data, origin)
@@ -210,13 +204,9 @@ def builder_routes(board):
         imported = await run_in_threadpool(import_files, templates, actor, tid, uploads()) if paths else []
         brief = str(data.get("brief") or "").strip()
         if brief:
-            prompt = (
-                f"管理员需求：{brief}\n\n"
-                + (prompt + "\n" if prompt else "")
-                + ("请结合已导入材料与上述需求起草工单模板与交付约束。" if imported else "请基于上述需求整理关键交付步骤，需求清晰时直接用 ApplyLampBoard 铺到右侧工单模板；若有关键歧义，先提 1-2 个业务问题确认。")
-            )
-        elif imported:
-            prompt += " 请读取已导入材料，依据原件起草交付步骤和封印配置，标注来源并提炼配套技能。"
+            prompt = "\n\n".join(filter(None, (brief, prompt)))
+        elif imported and not prompt:
+            prompt = "请根据已导入的材料协助设计成果流模板。"
         app.sessions.store.set_builder(actor, sid, tid)
         if prompt:
             await run_in_threadpool(app.sessions.start_turn, actor, sid, prompt, include_session=False)
@@ -231,6 +221,9 @@ def builder_routes(board):
             return JSONResponse(data)
         if request.url.path.endswith("/verify"):
             return JSONResponse(detail["audit"])
+        if request.method == "GET" and request.path_params.get("name"):
+            templates.access.require_connector_admin(actor)
+            return JSONResponse(templates.store.last_trial(actor, tid, request.path_params["name"]))
         args = await request.json()
         if request.path_params.get("name"):
             templates.access.require_connector_admin(actor)
@@ -469,6 +462,7 @@ def builder_routes(board):
         ("/api/templates/{tid}/verify", check, "POST"),
         ("/api/templates/{tid}/friction", check, "GET"),
         ("/api/templates/{tid}/handlers/{name}/test", check, "POST"),
+        ("/api/templates/{tid}/handlers/{name}/test", check, "GET"),
         ("/api/templates/{tid}/board", check, "POST"),
         ("/api/templates/{tid}/opening-options", opening_options, "POST"),
         ("/api/templates/{tid}/trial", trial, "POST"),

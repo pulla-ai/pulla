@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { externalStateBadge } from "../utils/workStatus";
-import { streamTurn } from "../api";
+import { streamTurn, formatTime } from "../api";
+import { sizeLabel } from "../fileApi";
+import { replyFiles } from "../utils/replyFiles";
 import {relativeName, droppedFiles} from "../droppedFiles";
 import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import WorkLinks from "./work/WorkLinks.vue";
@@ -326,8 +328,19 @@ async function resolveSuggestion(confirm: boolean) {
     if (sid === props.sessionId) await syncWork();
   }
 }
+const previewPath = ref("");
+function previewReplyFile(path: string) {
+  if (fileManager.value && !fileManager.value.canLeave()) return;
+  previewPath.value = path;
+  if (!showFiles.value) toggleFiles();
+}
+async function downloadReplyFile(file: WorkspaceFile) {
+  try { await api.downloadFile(props.sessionId, file.path); }
+  catch (e) { error.value = e instanceof Error ? e.message : String(e); }
+}
 function closeFiles() {
   if (fileManager.value && !fileManager.value.canLeave()) return;
+  previewPath.value = "";
   showFiles.value = false;
 }
 function toggleFiles() {
@@ -438,6 +451,10 @@ function clearWorkSyncTimer() {
     clearTimeout(syncWorkTimer);
     syncWorkTimer = null;
   }
+}
+
+function refreshVisibleWork() {
+  if (!document.hidden && (detail.value?.work || detail.value?.work_card)) scheduleWorkSync();
 }
 
 function scheduleWorkSync() {
@@ -659,36 +676,8 @@ function toolLabel(name: string) {
   return toolTitle(name);
 }
 
-const LEGACY_RELAY_RE =
-  /^(?:(?:我)?已确认(?:执行|完成|发起|开单)|(?:我)?已跳过「|(?:我)?已授权本步|(?:我)?已完成「.+」数据读取|步骤「.+」收到新的外部回执|(?:成果流)?步骤「.+」的外部请求 .+ 收到新回执|I (?:have )?confirmed (?:execution|completion|opening)|Completed reading data for |Skipped |Authorized automatic actions for )/;
-
 function isWorkRelayMessage(item: ChatTurn): boolean {
-  if (item.role !== "user") return false;
-  if (item.body?.source === "work_relay" || item.body?.work_relay_id) return true;
-  const txt = (item.body?.text || "").trim();
-  return Boolean(
-    txt &&
-      (LEGACY_RELAY_RE.test(txt) ||
-        /receipt_id=rcpt_|请阅读原始返回，判断是否采纳|的外部请求 .+ 收到新回执|请先读取最新回执原文/.test(txt)),
-  );
-}
-
-function cleanRelayDisplayText(raw: string): string {
-  let s = (raw || "").trim();
-  const legacyAsync = /^(?:成果流)?步骤「([^」]+)」的外部请求 .+ 收到新回执/.exec(s);
-  if (legacyAsync) return `步骤「${legacyAsync[1]}」收到新的外部回执`;
-  // Strip legacy model-facing instructions accidentally persisted in older turns.
-  s = s.replace(/\s*receipt_id=rcpt_[A-Za-z0-9_-]+\.?/g, "");
-  s = s.replace(/\s*请阅读原始返回，判断是否采纳。[^\n]*/g, "");
-  s = s.replace(/\s*请核对回执，按本单目标继续办理[^\n]*/g, "");
-  s = s.replace(/\s*请根据目标和已有回执继续办理[^\n]*/g, "");
-  s = s.replace(/\s*本次查询[^\n]*/g, "");
-  s = s.replace(/\s*Please read the raw response[^\n]*/gi, "");
-  s = s.replace(/\s*Review the receipt[^\n]*/gi, "");
-  s = s.replace(/\s*Continue based on the goal and receipts[^\n]*/gi, "");
-  s = s.replace(/^我(已确认|已跳过|已完成|已授权)/, "$1");
-  s = s.replace(/[。.]+\s*$/, "").trim();
-  return s || raw.trim();
+  return item.role === "user" && (item.body?.source === "work_relay" || !!item.body?.work_relay_id);
 }
 
 const workStepLabelMap = computed<Record<string, string>>(() => {
@@ -1187,7 +1176,7 @@ async function finishPreviousTurn(sid: string, id: string, generation: number) {
   return false;
 }
 
-async function send() {
+async function send(redirect?: PermissionCard) {
   if (modeSaving.value || supplementing.value || !composerKey.value || props.switchingWork) return;
   const epoch = draftEpoch;
   await readingDrop;
@@ -1196,13 +1185,14 @@ async function send() {
   let message = typed.trim();
   if (!message && !pendingFiles.value.length && !uploadedDraftPaths.value.length) return;
   if (!message) message = t("chat.defaultAttachmentMsg");
+  const replyTo = redirect ?? activeInteractiveCard.value;
   const sendMode = resolveComposerSendMode({
     busy: busy.value,
-    activeInteractiveCard: activeInteractiveCard.value,
+    activeInteractiveCard: replyTo,
   });
-  if (sendMode === "interactive_free_text" && activeInteractiveCard.value && props.sessionId) {
+  if (sendMode === "interactive_free_text" && replyTo && props.sessionId) {
     const sid = props.sessionId;
-    const card = activeInteractiveCard.value;
+    const card = replyTo;
     let payload = message;
     error.value = "";
     supplementing.value = true;
@@ -1218,19 +1208,23 @@ async function send() {
         sessionId: sid,
         card,
         message: payload,
+        deny: !!redirect,
         resolvePermission: api.resolvePermission,
         removeCard: (rid) => {
+          if (props.sessionId !== sid || epoch !== draftEpoch) return;
           permissions.value = permissions.value.filter((item) => item.request_id !== rid);
           delete questionDrafts.value[rid];
           delete questionOthers.value[rid];
           delete formDrafts.value[rid];
         },
         appendLiveUserMessage: (entry) => {
+          if (props.sessionId !== sid || epoch !== draftEpoch) return;
           if (!liveTurnUserMessages.value.some((m) => m.id === entry.id)) {
             liveTurnUserMessages.value = [...liveTurnUserMessages.value, entry];
           }
         },
       });
+      if (props.sessionId !== sid || epoch !== draftEpoch) return;
       if (text.value === typed) text.value = "";
       uploadedDraftPaths.value = [];
       follow.value = true;
@@ -1905,6 +1899,34 @@ const visibleTurns = computed(() =>
     return true;
   }),
 );
+// Resolve qualified subpaths only when a completed reply mentions that directory.
+const replyTexts = computed(() => visibleTurns.value.filter(item =>
+  item.role === "assistant" && !item.body.error_code && item.body.text && (!item.body.status || item.body.status === "done")
+));
+const nestedFiles = ref<WorkspaceFile[]>([]);
+watch([files, replyTexts, busy], async (_, __, cleanup) => {
+  nestedFiles.value = [];
+  if (busy.value || !props.sessionId) return;
+  const sid = props.sessionId;
+  const text = replyTexts.value.map(m => m.body.text).join("\n").replaceAll("\\", "/");
+  let stale = false;
+  cleanup(() => { stale = true; });
+  const queue = [...files.value];
+  for (const dir of queue) {
+    if (dir.kind !== "dir" || dir.shared || !text.includes(dir.path + "/") || ["shared", "uploads", "imports"].includes(dir.name || "")) continue;
+    const page = await api.listFiles(sid, dir.path).catch(() => null);
+    if (stale) return;
+    if (page) queue.push(...page.files);
+  }
+  nestedFiles.value = queue.slice(files.value.length);
+}, { immediate: true });
+const linkedFiles = computed(() => {
+  const result = new Map<number, WorkspaceFile[]>();
+  if (busy.value || detail.value?.active_turn_id || detail.value?.id !== props.sessionId) return result;
+  const list = [...files.value, ...nestedFiles.value];
+  for (const m of replyTexts.value) result.set(m.seq, replyFiles(m.body.text!, list, props.sessionId));
+  return result;
+});
 const usage = computed(() => detail.value?.usage || null);
 const usageKnown = computed(() => usage.value?.context_tokens != null);
 const usagePercent = computed(() => Math.round(((usage.value?.ratio as number) || 0) * 1000) / 10);
@@ -2438,6 +2460,7 @@ watch(
     if (!promoted) executionMode.value = null;
     void refreshMode();
     detail.value = null;
+    previewPath.value = "";
     showFiles.value = false;
     showBind.value = false;
     streamBuffer.reset();
@@ -2472,6 +2495,8 @@ watch(
 onMounted(() => {
   void refreshMode();
   window.addEventListener("focus", refreshMode);
+  window.addEventListener("focus", refreshVisibleWork);
+  document.addEventListener("visibilitychange", refreshVisibleWork);
   window.addEventListener("storage", executionStorage);
   modeRefreshTimer = setInterval(() => {
     if (!document.hidden && executionMode.value?.effective_permission_level === "full_auto") void refreshMode();
@@ -2488,6 +2513,8 @@ onUnmounted(() => {
   streamBuffer.reset();
   cancelScrollRaf();
   window.removeEventListener("focus", refreshMode);
+  window.removeEventListener("focus", refreshVisibleWork);
+  document.removeEventListener("visibilitychange", refreshVisibleWork);
   window.removeEventListener("storage", executionStorage);
   leaveTurn();
   document.removeEventListener("mousedown", onDocMouseDown);
@@ -2587,7 +2614,7 @@ onUnmounted(() => {
         </div>
       </div>
     </header>
-    <div v-if="detail && !detail.model_configured" class="model-warn-bar" role="status">
+    <div v-if="detail?.model_configured === false" class="model-warn-bar" role="status">
       <span>{{ t("chat.noModelHint") }}</span>
       <RouterLink class="model-warn-link" to="/me/settings?tab=model">{{ t("work.opening.configureModelLink") }}</RouterLink>
     </div>
@@ -2647,7 +2674,7 @@ onUnmounted(() => {
       >
         <div v-if="isWorkRelayMessage(item)" class="relay-event-bar" role="status">
           <span class="relay-event-check" aria-hidden="true">✓</span>
-          <span>{{ cleanRelayDisplayText(displayMessageText(item)) }}</span>
+          <span>{{ displayMessageText(item) }}</span>
         </div>
         <template v-else>
           <details v-if="item.role === 'assistant' && item.body.tool_trace?.length" class="tool-timeline" @toggle="toggleTrace(item.seq, $event)">
@@ -2683,6 +2710,13 @@ onUnmounted(() => {
           </details>
           <p v-if="item.role === 'system'" class="muted system-note">{{ item.body.text || t("chat.contextCompactedShort") }}</p>
           <MarkdownText v-else-if="displayMessageText(item)" :source="displayMessageText(item)" :highlight="highlight" />
+          <div v-if="linkedFiles.get(item.seq)?.length" class="reply-files">
+            <span v-for="file in linkedFiles.get(item.seq)" :key="file.path" class="reply-file">
+              <button class="link-btn" type="button" :title="t('files.preview')" @click="previewReplyFile(file.path)">{{ file.path }}</button>
+              <small>{{ t('chat.currentFile') }} · {{ sizeLabel(file.size || 0) }}<template v-if="file.modified"> · {{ formatTime(new Date(file.modified * 1000).toISOString(), undefined, true) }}</template></small>
+              <button class="link-btn" type="button" @click="downloadReplyFile(file)">{{ t('files.download') }}</button>
+            </span>
+          </div>
           <WorkLinks v-if="item.role === 'assistant' && item.body.work_links?.length" :links="item.body.work_links" />
           <div v-if="item.role !== 'system' && displayMessageText(item)" class="message-actions">
             <button type="button" class="link-btn" @click="copyMessage(item)">{{ copiedSeq === item.seq ? t("chat.copied") : t("chat.copy") }}</button>
@@ -2729,6 +2763,7 @@ onUnmounted(() => {
         v-if="!openingInPanel && detail?.work_card?.type==='opening'"
         :sid="sessionId"
         :card="detail.work_card"
+        :model-configured="detail.model_configured"
         @changed="(msg) => (msg ? relayWork(msg) : syncWork())"
         @cancel="(msg) => (msg ? relayWork(msg) : syncWork())"
       />
@@ -2855,7 +2890,7 @@ onUnmounted(() => {
       </div>
       <div v-if="visibleSupplements.length" class="muted" style="font-size: 12px; margin: 4px 0; display: flex; flex-wrap: wrap; gap: 8px">
         <span v-for="sup in visibleSupplements" :key="sup.input_id" class="tag">
-          <template v-if="sup.source === 'work_relay'">{{ cleanRelayDisplayText(sup.text) }}</template>
+          <template v-if="sup.source === 'work_relay'">{{ sup.text }}</template>
           <template v-else>{{ t("chat.supplementChip", { text: sup.text.slice(0, 18) + (sup.text.length > 18 ? "…" : "") }) }}</template>
           {{ sup.state === "delivered" ? t("chat.supplementDelivered") : sup.state === "rejected" ? t("chat.supplementRejected") : sup.state === "cancelled" ? t("chat.supplementCancelled") : t("chat.supplementQueued") }}
           <button v-if="sup.source !== 'work_relay' && sup.state === 'queued' && !text && !pendingFiles.length && !uploadedDraftPaths.length" class="link-btn" type="button"
@@ -3011,6 +3046,8 @@ onUnmounted(() => {
             <button v-if="!card.explicit_confirm" class="btn" type="button" :title="t('chat.allowSessionTitle')" @click="decide(card.request_id, 'allow_session')">{{ t("chat.allowSession") }}</button>
             <button v-if="!card.explicit_confirm" class="btn" type="button" :title="t('chat.allowAlwaysTitle')" @click="decide(card.request_id, 'allow_always')">{{ t("chat.allowAlways") }}</button>
             <button class="btn ghost danger" type="button" @click="decide(card.request_id, 'deny')">{{ t("chat.deny") }}</button>
+            <button v-if="text.trim()" class="btn" type="button" :disabled="supplementing || stopping"
+              @click="send(card)">{{ t("chat.denyAndRedirect") }}</button>
           </div>
         </template>
       </div>
@@ -3064,6 +3101,7 @@ onUnmounted(() => {
       @dblclick="filesWidth = 400"
     />
     <FileManager v-if="sessionId && showFiles" ref="fileManager" :session-id="sessionId" compact
+      :preview-path="previewPath" @previewed="previewPath = ''"
       :producing-files="busy ? (liveProgress?.produced_files || []) : []"
       :style="{ width: filesWidth + 'px', flexBasis: filesWidth + 'px', flexShrink: 0 }"
       @close="closeFiles" @changed="refreshFiles" @reference="path => mention(` @${JSON.stringify(path)} `)" />
@@ -3074,6 +3112,8 @@ onUnmounted(() => {
       <button v-else-if="!workPanelOpen && !busy && !detail?.work?.goal_met && detail?.work?.external_unadopted_count" class="btn soft" @click="emit('workbench')">
         {{ t("chat.progress.extReceived", { count: detail.work.external_unadopted_count }) }}
       </button>
+      <button v-else-if="!workPanelOpen && !busy && detail?.work?.result_conclusion" class="link-btn work-excerpt"
+        @click="emit('workbench')">{{ detail.work.result_conclusion }}</button>
       <slot name="quick-prompts" :busy="busy" />
       <p v-if="error" class="error">{{ error }}</p>
       <p v-if="editingSeq != null" class="hint">{{ t("chat.editingNotice") }}<button class="link-btn" type="button" @click="cancelEdit">{{ t("chat.cancelEdit") }}</button></p>
@@ -3207,7 +3247,7 @@ onUnmounted(() => {
               type="button"
               :title="activeInteractiveCard ? t('chat.sendFreeTextReplyTitle') : busy ? t('chat.queueFollowUpTitle') : t('chat.send')"
               :disabled="!composerKey || switchingWork || modeSaving || (activeInteractiveCard ? (!sessionId || supplementing || (!text.trim() && !pendingFiles.length && !uploadedDraftPaths.length)) : (busy && (!sessionId || !turnId || stopping || supplementing || (!text.trim() && !pendingFiles.length && !uploadedDraftPaths.length))))"
-              @click="send"
+              @click="send()"
             >
               {{ activeInteractiveCard ? t("chat.sendFreeTextReply") : busy ? t("chat.queueFollowUp") : t("chat.send") }}
             </button>
@@ -3286,6 +3326,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.work-excerpt { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; text-align: left; }
 .execution-banner-text {
   display: inline-flex;
   align-items: center;
@@ -3383,6 +3424,10 @@ onUnmounted(() => {
 .tp-pill.ext-pending {
   color: var(--pending, #275875);
 }
+.reply-files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.reply-file { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; padding: 5px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.reply-file .link-btn { overflow-wrap: anywhere; white-space: normal; text-align: start; }
+.reply-file small { color: var(--muted); font-size: 11px; }
 .tp-files-label {
   color: var(--muted-light, #857c70);
 }

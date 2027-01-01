@@ -68,11 +68,11 @@ def prompts(ctx):
 def prompt(ctx, name):
     if name == PHILOSOPHY["name"]:
         text = (
-            "先明确业务意图，再问哪些真实原件必须交齐、哪些外部写入须本人核对。"
-            "每次聚焦 1–2 个业务问题。每个节点对应可打开的原件或有回执的写入，把调研、计算与排查路径留给办理人和助手。"
+            "围绕必交原件、人工决定和外部动作设计成果流，把调研、计算与排查交给办理人和助手。"
+            "按需查企业目录，允许先保存不完整的草稿。局部调整用当前修订，保留人工编辑。"
             "每项 expected_files 对应一份独立原件，同一份文件的备选格式用 | 写在同一项。保存后查看 warnings。"
-            "少数关键分支（如超额需额外说明）用必交说明文件拉回注意力；大量细碎分支说明抽象过碎，合并为单一决策交付物。"
-            "配套技能沉淀企业管控口径、核验要点与避坑提醒，不替代交付或确认。对齐后起草、预演，由本人发布。"
+            "分支按实际交付与授权差异设置。"
+            "配套技能沉淀企业管控口径、核验要点与避坑提醒，不替代交付或确认。试跑按原文判断业务结果，由本人发布。"
         )
         return {"description": PHILOSOPHY["description"], "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
     slug = name.removeprefix("skill:")
@@ -130,8 +130,12 @@ def call(ctx, full_name, args, meta):
             "actor": ctx.actor,
             "roles": ctx.board.app.access.roles(ctx.actor),
             "allow_admin": bool(ctx.roles),
+            "skills": list_skills(ctx, {}),
             "visible_templates": ctx.work.visible_template_count(ctx.actor, access=ctx.access),
         }
+    if name == "query_source":
+        ctx.access.require_template_use(ctx.actor, args["kind"])
+        return ctx.board.query_source(ctx.actor, **args)
     if name == "list_templates":
         return catalogue(ctx, args)
     if name == "list_skills":
@@ -147,6 +151,7 @@ def call(ctx, full_name, args, meta):
         "prepare_action",
         "reconcile_action",
         "search_archive",
+        "refresh_snapshot",
         "search_orders",
         "app_confirm_action",
         "app_order_control",

@@ -418,7 +418,7 @@ export const settingsEn = {
   "jobs.lastRun": "Last: {time}",
   "jobs.noRuns": "No runs recorded yet.",
   "jobs.runningNow": "Job is currently running. Refresh shortly for results.",
-  "jobs.runOk": "Succeeded",
+  "jobs.runOk": "Run ended",
   "jobs.runRunning": "Running",
   "jobs.runFail": "Failed",
   "jobs.openChat": "Open Chat",

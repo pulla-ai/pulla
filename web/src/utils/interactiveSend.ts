@@ -41,6 +41,7 @@ export async function dispatchInteractiveFreeText<T extends InteractiveCardLike>
   sessionId: string;
   card: T;
   message: string;
+  deny?: boolean;
   resolvePermission: (
     sessionId: string,
     requestId: string,
@@ -51,7 +52,7 @@ export async function dispatchInteractiveFreeText<T extends InteractiveCardLike>
   removeCard: (requestId: string) => void;
   appendLiveUserMessage: (entry: { id: string; text: string }) => void;
 }): Promise<void> {
-  await params.resolvePermission(params.sessionId, params.card.request_id, "allow", undefined, {
+  await params.resolvePermission(params.sessionId, params.card.request_id, params.deny ? "deny" : "allow", undefined, {
     free_text: params.message,
   });
   params.removeCard(params.card.request_id);

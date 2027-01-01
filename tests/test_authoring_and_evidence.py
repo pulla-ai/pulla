@@ -57,6 +57,7 @@ def test_lesion1_and_2_explicit_builder_sandbox_and_soul_prompt(tmp_path):
 
     harness = app.state.harness
     ws = harness.sessions.workspace("admin", sid)
+    ws.write("uploads/source.py", b"print(1)")
     # Saying "不用云电脑探路" MUST NOT trigger sandbox tools (no keyword heuristic).
     req_off = chat_request(
         session_id=sid,
@@ -90,7 +91,7 @@ def test_lesion1_and_2_explicit_builder_sandbox_and_soul_prompt(tmp_path):
     assert req_on.allow_bash is True and req_on.allow_fs is True
 
     # Prompt purity assertions: mission text present, no error-report quoting, faithful mapping present.
-    assert "为什么诚实在这里比“看起来圆满”更重要" in PULLA_MISSION
+    assert "区分事实、口述、推断和未核实事项" in PULLA_MISSION
     assert "扫描本地端口" not in PULLA_MISSION
     assert "忠实映射原则" in BUILDER_RESIDENT
     assert "绝不暗中改成普通文档交付步骤" in BUILDER_RESIDENT
@@ -259,7 +260,10 @@ def test_lesion5c_forge_audit_distinguishes_test_ready_vs_prod_ready_and_blocks_
     }
     _ok(admin.put(base + "/draft", json={"draft": draft}))
     _ok(admin.put("/api/work/credentials/test/erp_api", json={"token": "test-tok"}))
-    _ok(admin.post(base + "/handlers/tickets.send/test", json={"proposal": {"comment": "hi"}}))
+    trial = _ok(admin.post(base + "/handlers/tickets.send/test", json={"proposal": {"comment": "hi"}}))
+    saved = _ok(admin.get(base + "/handlers/tickets.send/test"))
+    assert saved["parameters"] == {"comment": "hi"} and saved["result"] == trial["result"]
+    assert saved["tested_digest"] == trial["sha256"]
 
     # Test verification passes (test_ready=True) while honestly flagging prod_ready=False!
     verified = _ok(admin.post(base + "/verify"))

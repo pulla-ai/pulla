@@ -95,6 +95,9 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
             templates.store.rewind(db, tid, actor, args.get("draft_no"), reverse=name == "RedoLampBoard")
         return templates.get(actor, tid)
     if name == "ReadLampBoard":
+        if args.get("trial_handler"):
+            templates.access.require_connector_admin(actor)
+            return templates.store.last_trial(actor, tid, args["trial_handler"])
         return {"draft": draft, "materials": detail["materials"], "audit": detail.get("audit")}
     if name == "ReadBoardMaterial":
         return templates.material(actor, tid, args["sha256"])["text"]
@@ -121,7 +124,7 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
             source_template_id=tid,
         )
     if args.get("draft_no") != draft["draft_no"]:
-        raise Conflict("草稿已更新，请先读取最新工单模板")
+        raise Conflict(f"草稿已更新，当前 draft_no={draft['draft_no']}。请重读草稿，保留人工修改后再调整相关步骤。")
     if name == "ApplyLampBoard":
         spec = args.get("board") if isinstance(args.get("board"), dict) else args
         allowed_top = {
@@ -145,9 +148,15 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
             if key in spec and (spec[key] is not None or key == "visibility"):
                 body[key] = spec[key]
         # Ensure clean defaults for routes & goals if omitted so one-shot declaration lands cleanly.
-        slots = [dict(s) for s in (body.get("slots") or []) if isinstance(s, dict) and s.get("id")]
+        for index, slot in enumerate(body.get("slots") or []):
+            if not isinstance(slot, dict) or not slot.get("id"):
+                raise ValueError(f"第 {index + 1} 个步骤缺少 id，草稿未改动")
+        slots = [dict(s) for s in body.get("slots") or []]
         for s in slots:
-            _validate_slot_expected_files(s)
+            try:
+                _validate_slot_expected_files(s)
+            except ValueError as exc:
+                raise ValueError(f"步骤 {s['id']} · {exc}") from exc
         slot_ids = [str(s["id"]) for s in slots]
         slot_confirm_ids = [str(s["id"]) for s in slots if s.get("confirm")]
         body["slots"] = slots
@@ -173,7 +182,7 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
         else:
             goals = {}
         for r in routes:
-            goals.setdefault(r["id"], "已达到本单目标。")
+            goals.setdefault(r["id"], "完整路线")
         for s in slots:
             if s.get("stoppable"):
                 goals.setdefault(s["id"], s.get("label") or s["id"])
@@ -183,17 +192,16 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
         raw_fields = body.get("opening_fields")
         if isinstance(raw_fields, list):
             norm_fields = []
-            for item in raw_fields:
-                if not isinstance(item, dict):
-                    continue
-                f = dict(item)
+            for index, item in enumerate(raw_fields, 1):
+                f = dict(item) if isinstance(item, dict) else {}
                 fname = str(f.get("name") or f.get("key") or f.get("id") or "").strip()
-                if fname:
-                    f["name"] = fname
-                    f.pop("key", None)
-                    f.pop("id", None)
-                    norm_fields.append(f)
-            body["opening_fields"] = norm_fields[:3]
+                if not fname:
+                    raise ValueError(f"第 {index} 个开单字段缺少 name")
+                f["name"] = fname
+                f.pop("key", None)
+                f.pop("id", None)
+                norm_fields.append(f)
+            body["opening_fields"] = norm_fields
     elif name == "UpdateBoardMeta":
         allowed = {
             "title",
@@ -217,6 +225,8 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
     elif name == "UpsertLamp":
         slot = dict(args["lamp"])
         _validate_slot_expected_files(slot)
+        if not slot.get("id"):
+            raise ValueError("请提供要修改的步骤 lamp.id")
         sid = slot["id"]
         old = next((s for s in body["slots"] if s["id"] == sid), None)
         if (slot.get("kind") or (old or {}).get("kind")) == "sub_order":
@@ -233,16 +243,21 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
             old.update(slot)
         if not body["routes"]:
             body["routes"].append({"id": "default", "label": "默认路线", "steps": [], "confirm": []})
-            body["goals"]["default"] = "已达到本单目标。"
-        route = next(
-            (r for r in body["routes"] if r["id"] == args.get("route", body["routes"][0]["id"])), None
-        )
-        if not route:
-            raise ValueError("路线不存在")
-        if (old is None or "route" in args) and sid not in route["steps"]:
-            route["steps"].append(sid)
+            body["goals"]["default"] = "完整路线"
+        route = None
+        if old is None or "route" in args:
+            if "route" not in args and len(body["routes"]) > 1:
+                raise ValueError("新增步骤有多条可选路线，请用 route 指定归属")
+            rid = args.get("route", body["routes"][0]["id"])
+            route = next((r for r in body["routes"] if r["id"] == rid), None)
+            if not route:
+                raise ValueError("路线不存在")
+            if sid not in route["steps"]:
+                route["steps"].append(sid)
         if "confirm" in args:
-            targets = [route] if "route" in args else body["routes"]
+            targets = [route] if route else [r for r in body["routes"] if sid in r["steps"]]
+            if len(targets) > 1:
+                raise ValueError("该步骤属于多条路线，请用 route 指定要调整确认点的路线")
             for target in targets:
                 if sid in target["steps"]:
                     target["confirm"] = [s for s in target.get("confirm", []) if s != sid] + (
@@ -406,4 +421,7 @@ def operate(templates, actor, tid, name, args, *, editor="human"):
         body["starter_skills"] = list(dict.fromkeys([*body.get("starter_skills", []), args["name"]]))
     else:
         raise ValueError("未知工单模板操作")
+    if editor == "mcp":
+        return templates.save_draft(actor, tid, templates._business_body(body), base_revision=draft["draft_no"],
+                                    editor=editor, bindings_only=True)
     return templates.save_draft(actor, tid, body, base_revision=draft["draft_no"], editor=editor)

@@ -351,28 +351,6 @@ class WorkService(SubOrders):
             )
         return {"templates": items, "total": total, "more": offset + len(items) < total}
 
-    def advance_captures(self, actor, kind, order_id):
-        if not self.access.can_access_template(actor, kind):
-            return self.read(actor, kind, order_id)
-        store = self.store(kind)
-        from pulla.work.line import current, stale_receipt
-        from pulla.work.parameters import proposal_fields
-        doc = store.read(actor, order_id)
-        step = current(doc)
-        if step and not doc["pending"] and step not in doc["slots"] and not any(
-            not stale_receipt(doc, step, r) for r in doc.get("receipts", {}).get(step, ())
-        ):
-            pack_obj = store.pack_for(doc)
-            slot = pack_obj.slot(step)
-            if slot.kind == "capture" and len(slot.bound_capabilities()) == 1:
-                spec = getattr(pack_obj.captures.get(step), "spec", {})
-                if not any(f["required"] for f in proposal_fields(spec)):
-                    try:
-                        self.capture(actor, kind, order_id, step, revision=doc["revision"])
-                    except Exception as exc:
-                        return self.read(actor, kind, order_id) | {"capture_notice": {"step": step, "message": str(exc)}}
-        return self.read(actor, kind, order_id)
-
     def skip(self, actor, kind, order_id, step, reason=None, revision=None, *, allow_required=False):
         return self._mutate("skip", actor, kind, order_id, step, reason, revision=revision, allow_required=allow_required)
 
@@ -390,7 +368,7 @@ class WorkService(SubOrders):
         try:
             variant = pack.variant(scope)
         except Conflict:
-            variant = available[0].id if available else None
+            variant = None
         goals = []
         for route in available:
             for step in route.steps:
@@ -407,7 +385,7 @@ class WorkService(SubOrders):
         return {
             "kind": kind,
             "intent": intent,
-            "goal": scope.get("goal") or (choices[0]["value"] if choices else None),
+            "goal": scope.get("goal") or variant,
             "capability_sources": WorkService._pack_capability_summary(pack)[-1],
             "route_type": variant, "version": pack.version, "title": pack.title,
             "visibility": pack.visibility,
@@ -637,6 +615,10 @@ class WorkService(SubOrders):
 
     def restore_step(self, actor, kind, order_id, step, reason=None, *, revision=None):
         return self._mutate("restore", actor, kind, order_id, step, reason, revision=revision)
+
+    def refresh_snapshot(self, actor, kind, order_id, step, *, handler_name=None, receipt_id=None):
+        self.access.require_template_use(actor, kind)
+        return self.store(kind).refresh_snapshot(actor, order_id, step, handler_name=handler_name, receipt_id=receipt_id)
 
     def capture(self, actor, kind, order_id, step, proposal=None, *, revision=None, reads=None, handler_name: str | None = None, keep_open: bool | None = None):
         return self._mutate("capture", actor, kind, order_id, step, proposal, revision=revision, reads=reads, handler_name=handler_name, keep_open=keep_open)

@@ -3,6 +3,7 @@ from urllib.parse import quote, urlsplit
 
 from pulla.mcp_server.orders import order_kind, select
 from pulla.server.builder import run_trial
+from pulla.skills.service import skill_name_for_read
 from pulla.templates.access import Forbidden
 from pulla.templates.board import operate
 from pulla.work.errors import Conflict, Missing
@@ -73,13 +74,6 @@ def read_skill(ctx, a):
     skills = ctx.board.app.skills
     if not name:
         raise Missing("找不到本账号技能池中的该技能")
-    try:
-        effective = skills.resolve_effective(ctx.actor, name, require_enabled=True)
-    except Missing:
-        raise Missing("找不到本账号技能池中的该技能") from None
-    source = effective.get("source") or "personal"
-    version = effective.get("version")
-    title = effective.get("title") or name
     order_id = (a.get("order_id") or "").strip() or None
     work_kind = None
     order_completed = False
@@ -93,6 +87,19 @@ def read_skill(ctx, a):
             order_id = None
             work_kind = None
             bound_view = None
+    try:
+        effective = skills.resolve_effective(ctx.actor, name, require_enabled=True)
+    except Missing:
+        related = skills.work_skills(ctx.actor, bound_view) if bound_view else []
+        account = account_skills(ctx)
+        linked = {s["name"]: s for s in related if s["name"] not in account}
+        name = skill_name_for_read(name, (*account.values(), *linked.values()))
+        if name not in linked and name not in account:
+            raise Missing("找不到本账号技能池中的该技能") from None
+        effective = linked.get(name) or skills.resolve_effective(ctx.actor, name, require_enabled=True)
+    source = effective.get("source") or "personal"
+    version = effective.get("version")
+    title = effective.get("title") or name
     if a.get("file"):
         file_info = skills.read_effective_file(ctx.actor, effective, a["file"])
         if not file_info.get("text"):
@@ -243,6 +250,9 @@ def manage(ctx, name, a):
             detail = templates.begin_revision(
                 actor, a["template_id"], from_version=a.get("from_version")
             )
+        elif op in {"upsert_step", "remove_step", "reorder"}:
+            operation = {"upsert_step": "UpsertLamp", "remove_step": "RemoveLamp", "reorder": "ReorderLamps"}[op]
+            detail = operate(templates, actor, a["template_id"], operation, a, editor="mcp")
         else:
             detail = templates.save_draft(
                 actor,
@@ -254,6 +264,11 @@ def manage(ctx, name, a):
             )
         return template_card(ctx, detail)
     if name == "template_insights":
+        if a.get("trial_handler"):
+            if not ctx.permits("connector_admin"):
+                raise Forbidden("读取试跑记录需要连接器管理权限")
+            templates.get(actor, a["template_id"])
+            return {"trial": templates.store.last_trial(actor, a["template_id"], a["trial_handler"])}
         if not a.get("template_id"):
             return {
                 "templates": [
@@ -281,6 +296,8 @@ def manage(ctx, name, a):
                 "publication": publication,
             }
         routes = detail["draft"]["body"]["routes"]
+        if not a.get("route") and len(routes) > 1:
+            raise ValueError("多条路线可预演，请传 route 指定路线")
         route = a.get("route") or (routes[0]["id"] if routes else "")
         if not route:
             raise ValueError("请先为模板添加路线")
@@ -310,7 +327,7 @@ def manage(ctx, name, a):
         op = a.get("op", "list")
         if op == "list":
             return {
-                **templates.connectors.design_catalogue(),
+                **templates.connectors.design_page(a.get("query", ""), a.get("offset", 0), a.get("limit", 40)),
                 "mode": "connector",
                 "web_url": ctx.base + "/admin/connectors",
             }
@@ -330,6 +347,8 @@ def manage(ctx, name, a):
             system = directory.save_system(actor, a["connector"])
             return connector(ctx, system["id"])
         cid = directory.resolve(cid=a.get("connector_id"), slug=a.get("connector_slug"))
+        if op == "last_trial":
+            return {**connector(ctx, cid), "trial": directory.last_trial(actor, cid, a["capability_name"])}
         if op == "update_connector":
             directory.save_system(actor, a["connector"], cid)
         elif op == "save":

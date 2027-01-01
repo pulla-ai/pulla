@@ -30,13 +30,13 @@ async function setupForm(component, props) {
   return form;
 }
 
-test("only one intact current read can be preselected, and HTTP errors open with the original response", async () => {
+test("adoption always requires a selection, and HTTP errors open with the original response", async () => {
   const { default: Panel } = await vite.ssrLoadModule("/src/components/work/ReceiptPanel.vue");
   function render(fields) {
     const receipt = { receipt_id: "r", kind: "capture", http_status: 200, raw_body: "网关未转交", files: [], ...fields };
     return renderToString(createSSRApp(Panel, { editable: true, step: { receipts: [receipt], expected_files: [] } }));
   }
-  assert.match(await render({}), /<input[^>]* checked/);
+  assert.doesNotMatch(await render({}), /<input[^>]* checked/);
   for (const fields of [{http_status: 301}, {truncated: true}, {stale_upstream: true}, {kind: "action"}]) {
     assert.doesNotMatch(await render(fields), /<input[^>]* checked/);
   }
@@ -64,7 +64,7 @@ test("MCP protocol errors show the original response for manual selection, ignor
     assert.match(html, /class="http-warning"[^>]*>MCP[^<]*<\/span>[\s\S]*<details open[^>]*>[\s\S]*original/);
   }
   const valid = await render({ isError: false, structuredContent: { ok: false, isError: true, status: "failed" } });
-  assert.match(valid, /<input[^>]* checked/);
+  assert.doesNotMatch(valid, /<input[^>]* checked/);
   assert.doesNotMatch(valid, /class="http-warning"/);
 });
 
@@ -109,7 +109,7 @@ test("a failed step trial keeps its original MCP reply available after binding",
   form.choose({ name: "erp.query", title: "查询", param_schema: [] });
   await form.bind(true);
   assert.match(form.error.value, /HTTP 200/);
-  assert.deepEqual(form.failedTrial.value.result, reply);
+  assert.deepEqual(form.trialRecord.value.result, reply);
 });
 
 test("CapabilityEditor preserves implicit MCP argument forwarding on a description-only edit", async t => {
@@ -139,6 +139,9 @@ test("the selected capability owns both the manual fields and submitted values",
     { handler: "lookup", kind: "capture", action_params: params("request_id") },
   ] };
   const form = await setupForm(Track, { order: { order_id: "o", revision: 2, steps: [step] } });
+  assert.equal(form.activeCapability(step), null);
+  assert.equal(form.activeParamsFor(step), null);
+  form.selectCapability(step, "send");
   form.ensureManualProposal(step).first = "原值";
   form.selectCapability(step, "lookup");
   form.ensureManualProposal(step).request_id = "原请求-123";
@@ -1735,4 +1738,71 @@ test("2026-12-31v3 & v4 UI: protocol_error honesty, WL-9104 folding, honest conf
   } finally {
     locale.value = saved;
   }
+});
+
+test("designer keeps human changes through a concurrent agent refresh until explicit reload", async t => {
+  const { default: Board } = await vite.ssrLoadModule("/src/components/work/DesignBoard.vue");
+  const form = await setupForm(Board, { tid: "t", sid: "s", expanded: false });
+  const draft = (n, title) => ({ id: "t", draft: { draft_no: n, body: { title, slots: [], routes: [] } } });
+  form.apply(draft(1, "原方案"));
+  form.draft.value.title = "人工修改";
+  form.dirty.value = true; // SSR ends the component watchers after rendering.
+  t.mock.method(globalThis, "fetch", async () => Response.json(draft(2, "助手修订")));
+  await form.refresh(true);
+  assert.equal(form.conflict.value, true);
+  assert.equal(form.draft.value.title, "人工修改");
+  await form.refresh(true, true);
+  assert.equal(form.conflict.value, false);
+  assert.equal(form.draft.value.title, "助手修订");
+});
+
+test("chat modes save on click, with separate default and Full Auto consent", async () => {
+  const { default: Picker } = await vite.ssrLoadModule("/src/components/ExecutionModePicker.vue");
+  const saved = [];
+  const form = await setupForm(Picker, {
+    state: { allow_full_auto: true, effective_permission_level: "default", default_permission_level: "default" },
+    saving: false, error: "", save: async (...args) => { saved.push(args); return true; },
+  });
+  for (const mode of ["permissive", "strict", "default"]) await form.select(mode);
+  assert.deepEqual(saved.map(([mode, useDefault]) => [mode, useDefault]), [
+    ["permissive", false], ["strict", false], ["default", false],
+  ]);
+  await form.apply("permissive", undefined, true);
+  assert.deepEqual(saved[3], ["permissive", true, undefined]);
+  await form.select("full_auto");
+  assert.equal(form.consent.value, true);
+  assert.equal(saved.length, 4);
+  const consent = { terms_accepted: true, confirm_steps: 2 };
+  await form.apply("full_auto", consent);
+  assert.deepEqual(saved[4], ["full_auto", false, consent]);
+});
+
+test("only a known missing model selects manual handling on the opening card", async () => {
+  const { default: OpeningCard } = await vite.ssrLoadModule("/src/components/work/OpeningCard.vue");
+  for (const props of [{}, {modelConfigured: true}, {modelConfigured: false}]) {
+    const form = await setupForm(OpeningCard, {sid: "", ...props});
+    assert.equal(form.hasModel.value, props.modelConfigured !== false);
+    assert.equal(form.useAssistant.value, props.modelConfigured !== false);
+  }
+});
+
+test("follow-ups show their time and count before the user opens the transcript", async () => {
+  const { default: Updates } = await vite.ssrLoadModule("/src/components/work/ArchiveUpdates.vue");
+  const order = {kind: "lookup", order_id: "abc"};
+  const render = () => renderToString(createSSRApp(Updates, {order}));
+  assert.doesNotMatch(await render(), /<summary/);
+  order.post_archive_updates = {message_count: 3, latest_at: "2027-01-01T01:36:00Z"};
+  assert.match(await render(), /<summary[^>]*>[^<]*3[^<]*2027/);
+});
+
+test("only exact, local file references get links, including scripts", async () => {
+  const {replyFiles} = await vite.ssrLoadModule("/src/utils/replyFiles.ts");
+  const paths = ["file.csv", "i.py", ".a", "imports/old.csv", "uploads/a.csv", "a.csv", "a.csv.bak", "new/file.csv", "new/report 2.xlsx", "二期.csv", "2.xlsx"];
+  const files = paths.map(path => ({path, kind: "file", modified: 12345678, size: 20}));
+  const linked = text => replyFiles(text, [...files, {kind:"dir",path:"new"}], "s").map(f => f.path);
+  assert.deepEqual(linked("new/file.csv，new/report 2.xlsx"), ["new/file.csv","new/report 2.xlsx"]);
+  assert.deepEqual(linked("missing/file.csv imports/old.csv uploads/a.csv .a new /pulla/sessions/other/a.csv"), []);
+  assert.deepEqual(linked("myfile.csv a.csv.bak 交付 `i.py` 二期.csv。"), ["i.py","a.csv.bak","二期.csv"]);
+  assert.deepEqual(linked("new/report 2.xlsx 和 2.xlsx"), ["new/report 2.xlsx", "2.xlsx"]);
+  assert.deepEqual(linked("见 /pulla/sessions/s/file.csv 或 ./file.csv"), ["file.csv"]);
 });

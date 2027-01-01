@@ -62,9 +62,7 @@ const chosen = computed(() => pending.value.filter(r => checked.value.includes(r
 const replaced = computed(() => chosen.value.some(r => r.newer_receipt_id));
 const stale = computed(() => replaced.value || chosen.value.some(r => r.stale_upstream));
 watch(() => pending.value.map(r => [r.receipt_id, r.stale_upstream, r.newer_receipt_id]).join("|"), () => {
-  const [only] = pending.value;
-  checked.value = pending.value.length === 1 && only.kind === "capture" && !only.stale_upstream && !only.newer_receipt_id && !only.truncated
-    && !isProtocolError(only) ? [only.receipt_id] : [];
+  checked.value = [];
 }, { immediate: true });
 watch(checked, () => { confirmed.value = false; note.value = ""; emit("change"); });
 const missing = computed(() => missingFiles(props.step.expected_files, [

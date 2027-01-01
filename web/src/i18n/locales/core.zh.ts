@@ -57,7 +57,7 @@ export const coreZh = {
   "notice.sysToolBody": "助手请求使用「{tool}」",
   "notice.sysSkillReviewTitle": "待审技能投稿 · {target}",
   "notice.sysSkillReviewBody": "{actor} 提交了技能「{name}」待纳入企业技能池",
-  "notice.sysJobDoneBody": "定时任务已完成，点击查看结果",
+  "notice.sysJobDoneBody": "本次运行已结束，点击查看结果",
   "notice.sysJobErrorBody": "定时任务执行失败，点击查看详情",
   "notice.sysTurnErrorBody": "后台回复出错，点击重试或查看",
   "notice.defaultChatTitle": "对话",

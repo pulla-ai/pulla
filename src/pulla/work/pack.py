@@ -195,9 +195,6 @@ class BusinessPack:
             if len(handlers_map) == 1:
                 name, handler = next(iter(handlers_map.items()))
                 return name, handler
-            spec = self.slot(step)
-            if spec.handler and spec.handler in handlers_map:
-                return spec.handler, handlers_map[spec.handler]
             names = ", ".join(handlers_map.keys())
             raise Conflict(f"此步骤绑定了多个{kind_label}能力，请传 handler 指定要执行的能力（可选：{names}）")
         if req in handlers_map:
@@ -247,21 +244,19 @@ class BusinessPack:
         return self.available(scope) if self.available else self.routes
 
     def variant(self, scope: dict) -> str:
-        """Choose a route id: pack hook, explicit scope.route, a boolean flag, or the only route."""
+        """Only a selection, a template rule or a unique route determines the line."""
         if scope.get("route"):
             return scope["route"]
         if self.select_route:
             return self.select_route(scope)
         available = self.routes_for(scope)
-        ids = [item.id for item in available]
-        for item in available:
-            if scope.get(item.id):
-                return item.id
-        if len(ids) == 1:
-            return ids[0]
-        if available:
+        if len(available) == 1:
             return available[0].id
-        raise Conflict("请选择办理类型")
+        goal = scope.get("goal")
+        matches = [r.id for r in available if goal and (goal == r.id or goal in r.steps)]
+        if len(matches) == 1:
+            return matches[0]
+        raise Conflict("请选择办理路线 scope.route（可选：" + "、".join(r.id for r in available) + "）")
 
     def _chosen(self, scope: dict) -> Route:
         wanted = self.variant(scope)

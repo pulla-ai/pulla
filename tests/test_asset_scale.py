@@ -173,12 +173,14 @@ def test_parallel_mcp_budget_keeps_ready_and_releases_late_connection(tmp_path):
     h = app.state.harness
     h.accounts.setup_first_admin('boss','local-test-password')
     for name in ('slow','fast'):
-        h.mcp.register('boss',dict(name=name,transport='http',url='https://example.invalid/mcp',tools=tools))
+        h.mcp.register('boss',dict(name=name,transport='http',url='https://example.invalid/mcp',tools=[]))
         h.mcp.subscribe('alice',{'service':name})
+    h.mcp.register('boss',dict(name='known',transport='http',url='https://example.invalid/mcp',tools=tools))
+    h.mcp.subscribe('alice',{'service':'known'})
     token = CURRENT.set(ExecutionScope(timeout=0.8))
     try:
         frozen = h.mcp.freeze('alice',readonly_only=True)
-        assert [t['name'] for t in frozen['tools']] == ['mcp__fast__fetch']
+        assert {t['name'] for t in frozen['tools']} == {'mcp__fast__fetch', 'mcp__known__fetch'}
         assert [d['service'] for d in frozen['degraded']] == ['slow']
         h.mcp.close_freeze(frozen)
     finally:

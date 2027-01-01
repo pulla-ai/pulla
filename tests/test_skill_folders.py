@@ -188,7 +188,8 @@ def test_make_skill_without_model_uses_template(tmp_path):
     harness.sessions.store.append("alice", session["id"], "user", {"text": "整理会议纪要"})
     draft = alice.post(f"/api/sessions/{session['id']}/make-skill", json={"title": "会议纪要"}).json()
     assert draft["source"] == "template" and draft["warning"]
-    assert "## 步骤" in draft["body"]
+    assert "## 参考方法" in draft["body"]
+    assert "整理会议纪要" not in draft["body"]
     assert mask_secrets("token: abc123") == "[已隐藏]"
 
 

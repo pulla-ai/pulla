@@ -47,15 +47,16 @@ test("empty proposal_schema (all auto-bound) submits empty proposal object witho
   assert.deepEqual(buildManualProposalPayload(step, {}, "不应该塞成 comment"), { proposal: {} });
 });
 
-test("legacy action without proposal_schema preserves JSON or comment fallback", () => {
+test("legacy action without proposal_schema only accepts an explicit JSON object", () => {
   const legacyStep = { id: "writeback" };
   assert.equal(hasStructuredProposalSchema(legacyStep), false);
   assert.deepEqual(buildManualProposalPayload(legacyStep, {}, '{"status":"closed"}'), {
     proposal: { status: "closed" },
   });
-  assert.deepEqual(buildManualProposalPayload(legacyStep, {}, "已核对无误"), {
-    proposal: { comment: "已核对无误" },
-  });
+  for (const input of ["已核对无误", "[]", "false", "null", '"hello"']) {
+    assert.throws(() => buildManualProposalPayload(legacyStep, {}, input));
+  }
+  assert.deepEqual(buildManualProposalPayload(legacyStep, {}, ""), { proposal: {} });
 });
 
 test("retainManualProposalDrafts keeps user input on same-order validation error and clears after step completes", () => {

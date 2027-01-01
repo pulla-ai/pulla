@@ -41,7 +41,7 @@ export function initManualProposalDraft(
 export function buildManualProposalPayload(
   step: ProposalStepLike,
   draftValues?: Record<string, any> | null,
-  legacyText = "",
+  jsonText = "",
 ): { proposal: Record<string, unknown> } {
   if (hasStructuredProposalSchema(step)) {
     const fields = step.action_params?.proposal_schema || [];
@@ -56,17 +56,11 @@ export function buildManualProposalPayload(
     }
     return { proposal };
   }
-  const trimmed = legacyText.trim();
+  const trimmed = jsonText.trim();
   if (!trimmed) return { proposal: {} };
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return { proposal: parsed as Record<string, unknown> };
-    }
-  } catch {
-    // Legacy non-schema custom handlers accept freeform comment text.
-  }
-  return { proposal: { comment: trimmed } };
+  const parsed = JSON.parse(trimmed);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new TypeError("Expected a JSON object");
+  return { proposal: parsed };
 }
 
 export function retainManualProposalDrafts(

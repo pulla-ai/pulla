@@ -32,12 +32,14 @@ def readable(data):
     elif "visible_templates" in data:
         availability = "已开放管理工具" if data["allow_admin"] else "可办单和查阅"
         body = f"当前账号 {data['actor']}，可见工单模板 {data['visible_templates']} 个。此凭证{availability}。"
+        if data.get("skills", {}).get("items"):
+            body += "\n技能目录（正文按需读取）\n" + json.dumps(data["skills"], ensure_ascii=False)
     else:
         # Keep full fields available to text-only clients, including the unchanged original file.
         fields = {k: v for k, v in data.items() if k != "web_url"}
         lead = data.get("next") or data.get("focus") or data.get("subject") or ""
         body = (str(lead) + "\n" if lead else "") + json.dumps(
-            fields, ensure_ascii=False, indent=2
+            fields, ensure_ascii=False, separators=(",", ":")
         )
     if data.get("web_url"):
         body += "\n在 Pulla 网页核对或继续办理：" + data["web_url"]
@@ -56,10 +58,10 @@ def dispatch(ctx, method, p):
             "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
             "serverInfo": {"name": "pulla", "version": SERVER_VERSION},
             "instructions": (
-                "围绕事实坍缩点办单，不编排 Workflow。"
-                "续办查 pulla_search_orders。开单查 pulla_list_templates 并征得同意。技能用 pulla_list_skills/pulla_read_skill。"
-                "提交带 revision，冲突先复核。核对原文后用 pulla_submit_step(receipt_ids) 采纳。"
-                "按 delivery_state 汇报，归档不代表业务成功。写入须本人确认或本步授权，发布和跳过必经步骤由本人操作。子单看 parent_lit。"
+                "成果流按交付物坍缩，不预设解题 Workflow。开单查 pulla_list_templates 并征得同意。"
+                "pulla_query_source 查授权原账，pulla_list_skills 查方法。历史按需查，现状凭当前证据，区分规定和建议。"
+                "核对回执原文后用 pulla_submit_step(receipt_ids) 采纳，带 revision。回执和归档不证明业务成功。"
+                "写入须本人确认或本步授权，试写限授权样本。尊重拒绝。发布和跳过必经步骤由本人操作。"
             ),
         }
     if method == "ping":

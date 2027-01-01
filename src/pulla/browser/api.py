@@ -25,6 +25,7 @@ INPUT_KINDS = {
     "move",
     "scroll",
     "type",
+    "insert",
     "press",
     "goto",
     "back",
@@ -97,14 +98,16 @@ def browser_routes(app) -> list:
         actor = app._actor(request)
         start = request.query_params.get("start") in {"1", "true"}
         params: dict = {"start": start}
-        for key in ("tab", "width", "height"):
+        for key in ("tab", "width", "height", "after"):
             if request.query_params.get(key):
                 params[key] = request.query_params[key]
         try:
             result = await run_in_threadpool(_view, actor, "preview", params)
         except BrowserNotReady as exc:
             return JSONResponse({"error": str(exc), "available": False}, status_code=503)
-        return _reply(result)
+        response = _reply(result)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     async def takeover(request):
         actor = app._actor(request)
@@ -128,7 +131,7 @@ def browser_routes(app) -> list:
             raise ValueError("不支持的操作")
         params = {
             key: payload[key]
-            for key in ("kind", "x", "y", "x2", "y2", "steps", "dx", "dy", "text", "key", "url", "tab")
+            for key in ("kind", "x", "y", "x2", "y2", "steps", "dx", "dy", "text", "key", "url", "tab", "click_count")
             if key in payload
         }
         try:

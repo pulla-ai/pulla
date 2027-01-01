@@ -72,9 +72,13 @@ def _copy(ledger, actor, workspace, share, remaining):
 
 
 def read_one(board, actor, sid, args):
+    if args.get("view") in {"process", "updates"}:
+        return board.process_page(actor, args["kind"], args["order_id"], step=args.get("step"), updates=args["view"] == "updates",
+                                  offset=args.get("offset", 0), limit=args.get("limit", 20))
     session = board.sessions.store.work_context(actor, sid) if sid else {}
     share = agent_receipts(_read(board, actor, session, args),
                            read_with="ReadArchivedWork(kind, order_id, revision, copy_sha256)")
+    board.with_updates(actor, share)
     if not (args.get("copy_files") or args.get("copy_sha256")):
         return share
     if not session:

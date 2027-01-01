@@ -225,7 +225,7 @@ class Connectors:
                 tool["verified_at"] = ""
         return tools
 
-    def list(self, offset=0, limit=100, q=""):
+    def list(self, offset=0, limit=100, q="", *, design=False):
         with self.store.tx(False) as db:
             systems = []
             where = """ WHERE LOWER(name) LIKE ? OR LOWER(slug) LIKE ? OR LOWER(description) LIKE ?
@@ -241,7 +241,11 @@ class Connectors:
                 systems.append({**item, "capability_count": len(tools), "verified_count": sum(bool(t["verified_at"]) for t in tools),
                                 "matches": [t["title"] or t["name"] for t in tools if q and q.lower() in
                                             " ".join((t["name"], t["title"], t["description"])).lower()],
-                                "credentials": self._status(item)})
+                                **({} if design else {"credentials": self._status(item)})})
+            if design:
+                fields = ("id", "name", "slug", "description", "matches", "capability_count", "verified_count")
+                return {"total": total, "offset": offset, "has_more": offset + limit < total,
+                        "connectors": [{k: item[k] for k in fields} for item in systems]}
             return {"personal_credentials": True, "total": total, "more": offset + limit < total, "connectors": systems, "ungrouped": self.store.list_library_tools(db, connector_id="")}
 
     @staticmethod
@@ -268,6 +272,10 @@ class Connectors:
     def design_tools(self):
         with self.store.tx(False) as db:
             return [self.public_tool(t) for t in self.tools(db) if t["connector_id"]]
+
+    def design_page(self, query="", offset=0, limit=40):
+        offset, limit = max(0, offset), max(1, min(100, limit))
+        return self.list(offset=offset, limit=limit, q=query, design=True)
 
     def design_catalogue(self, cid=None):
         with self.store.tx(False) as db:
@@ -383,7 +391,9 @@ class Connectors:
             if name is not None:
                 item = self._tool(db, system, name)
                 self.store.delete_library_tool(db, item["name"])
+                db.execute("DELETE FROM latest_trial WHERE resource_id=? AND name=?", (cid, item["name"]))
             else:
+                db.execute("DELETE FROM latest_trial WHERE resource_id=?", (cid,))
                 db.execute("DELETE FROM sealed_library WHERE connector_id=?", (cid,))
                 db.execute("DELETE FROM enterprise_connector WHERE id=?", (cid,))
                 slot = system["credential_slot"]
@@ -465,6 +475,12 @@ class Connectors:
             spec, tool = self._compiled(db, cid, name, bindings)
             return {"spec": spec, "default_output_file": tool["default_output_file"]}
 
+    def last_trial(self, actor, cid, name):
+        with self.store.tx(False) as db:
+            system = self._system(db, cid)
+            tool = self._tool(db, system, name)
+        return self.store.last_trial(actor, cid, tool["name"])
+
     def test(self, cid, name, values, *, actor="", requests=None, diagnostics=None, expected_digest=None):
         with self.store.tx(False) as db:
             spec, tool = self._compiled(db, cid, name)
@@ -472,11 +488,12 @@ class Connectors:
                 raise Conflict("能力配置已更新，请重新核对")
             handler = self.forge._handler(spec, environment="test", secrets=self.forge.secrets, mcp=self.forge.mcp)
             credentials = handler.credentials(actor=actor)
-        snapshots = self.forge.snapshots(spec)
+        snapshots = self.forge.trial_snapshots(spec, actor, cid, tool["name"], values)
         requests = [] if requests is None else requests
         diagnostics = {} if diagnostics is None else diagnostics
         try:
-            result = self.forge.run_sample(spec, {"proposal": values}, snapshots, request_log=requests, diagnostics=diagnostics, actor=actor)
+            result = self.forge.run_sample(spec, {"proposal": values}, snapshots, request_log=requests,
+                                           diagnostics=diagnostics, actor=actor, trial=(cid, tool["name"], fingerprint([spec, snapshots])))
         except ValueError:
             # A slow failing trial must not clear a newer successful verification.
             with self.store.tx() as db:

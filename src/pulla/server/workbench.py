@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import json
 import logging
-import re
 from pathlib import Path
 from uuid import uuid4
 
@@ -18,9 +17,10 @@ from pulla.tabular import table_options
 from pulla.persist import postgres_enabled
 from pulla.work.outcome import skill_completion
 from pulla.work.errors import Conflict, Missing
-from pulla.work.ledger import Ledger, markdown, parse_search_tokens
+from pulla.work.ledger import Ledger, markdown
 from pulla.server import work_actions, work_imports
-from pulla.work.store import MAX_ARTIFACT, WEBHOOK_MAX_BODY_BYTES
+from pulla.work.store import MAX_ARTIFACT, WEBHOOK_MAX_BODY_BYTES, read_source
+from pulla.work.view import agent_page, ledger_brief, needs_prior_materials, read_sources, template_brief
 from pulla.skills.distill import draft_from_order
 
 
@@ -270,6 +270,22 @@ class Workbench:
             card["allow_new_from_active"] = True
         return card
 
+    def query_source(self, actor, kind, step, *, scope=None, handler=None, proposal=None):
+        """Read through a published binding without creating an order or an inbox card."""
+        self.app.access.require_template_use(actor, kind)
+        pack = self.work.pack(kind)
+        opening = self.opening_card(pack, "只读查询", scope, allow_partial=False)
+        if not opening["steps"] or opening["steps"][0] != step:
+            raise Conflict("只能直接查询所选路线的首步读取能力，后续步骤请按模板办理")
+        name, reader = pack.resolve_capture(step, handler)
+        if reader is None or needs_prior_materials(reader):
+            raise Conflict("此步骤没有可独立查询的读取能力")
+        doc = {"owner": actor, "kind": kind, "scope": opening["scope"], "slots": {}, "receipts": {}}
+        if proposal and not hasattr(reader, "resolve_inputs"):
+            raise Conflict("此读取能力只接受 scope 参数")
+        return {**read_source(pack, doc, step, reader, proposal), "kind": kind, "template_version": pack.version,
+                "route": opening["scope"]["route"], "step": step, "handler": name}
+
     def opening_card(self, pack, intent, scope, *, allow_partial=True, parent=None):
         intent = str(intent or "").strip()
         draft_scope = self._scope(scope)
@@ -296,8 +312,11 @@ class Workbench:
         if route in preview["routes"]:
             scope.update(route=route, goal=goal)
             steps, confirm, actions = pack.path(scope)
-        elif allow_partial and not draft_scope.get("route"):
-            missing.append({"name": "route", "label": "适用路线"})
+        elif allow_partial:
+            preview["route_type"] = goal = None
+            missing.append({"name": "route", "label": "适用路线", "options": list(preview["routes"])})
+        elif not draft_scope.get("route") and preview["routes"]:
+            raise Conflict("请选择办理路线 scope.route（可选：" + "、".join(preview["routes"]) + "）")
         else:
             raise Conflict("当前条件没有适用路线")
         from pulla.templates.forge import readiness_summary
@@ -320,7 +339,7 @@ class Workbench:
                 "steps": steps, "expected_files": {s.id: list(s.expected_files) for s in pack.slots},
                 "optional_steps": [sid for sid in steps if pack.slot(sid).optional],
                 "confirm_steps": sorted(confirm), "action_steps": sorted(actions),
-                "note": "card_id 用于确认开单草稿，并非正式工单号。本人确认后才会生成 order_id。",
+                "note": "card_id 用于确认开单草稿，并非正式工单号。正式发起后才会生成 order_id。",
                 **({"continues": parent} if parent else {})}
 
     def open(self, actor, sid, card_id, *, relay=None, model_note="", skip_idle_check=False):
@@ -409,26 +428,81 @@ class Workbench:
             )
         return receipt
 
-    def dialogue(self, actor, kind, oid):
-        info = self.ledger.origin_info(actor, kind, oid)
-        owner = info["owner"]
-        origin = info["origin"]
-        saved = info["saved"]
+    def dialogue(self, actor, kind, oid, *, process=False, ledger=None):
+        info = (ledger or self.ledger).origin_info(actor, kind, oid)
+        owner, origin, saved = info["owner"], info["origin"], info["saved"]
         if origin.get("kind") == "session" and origin.get("session_id"):
             try:
                 item = self.sessions.store.get(owner, origin["session_id"])
             except Missing:
-                if saved is not None:
-                    return saved
-                raise Missing("原办理会话已删除，且没有归档对话记录") from None
-            return {
-                "title": str(item.get("title") or "来源对话"),
-                "items": self.sessions._sanitize_dialogue(item),
-                "archived": False,
-            }
-        if saved is not None:
-            return saved
-        raise Missing("该工单暂无可查阅的来源对话")
+                if saved is None:
+                    raise Missing("原办理会话已删除，且没有归档对话记录") from None
+            else:
+                saved = {
+                    "title": str(item.get("title") or "来源对话"),
+                    "items": self.sessions._sanitize_dialogue(item, order_id=oid if process else None),
+                    "archived": False,
+                }
+        if saved is None:
+            raise Missing("该工单暂无可查阅的来源对话")
+        if process:
+            return {**saved, "items": [m for m in saved["items"] if not m.get("work_id") or m["work_id"] == oid]}
+        if saved["archived"]:
+            saved["items"] = [{k: v for k, v in m.items() if k != "work_id"}
+                              for m in saved["items"] if m.get("role") != "tool"]
+        return saved
+
+    def _followups(self, actor, kind, oid, ledger):
+        info = ledger.origin_info(actor, kind, oid)
+        cutoff, origin = info["archived_at"], info["origin"]
+        if not cutoff or origin.get("kind") != "session":
+            return []
+        # A delete can fail after taking a snapshot. Prefer the live dialogue until deletion completes.
+        with self.sessions.store.tx(False) as db:
+            rows = [dict(r) for r in db.execute(
+                """SELECT m.seq,m.role,m.created_at,json_extract(body,'$.work_id') AS work_id,
+                          COALESCE(NULLIF(json_extract(body,'$.text'),''),json_extract(body,'$.content')) AS text
+                   FROM chat_message m WHERE m.session_id=(SELECT id FROM chat_session WHERE actor=? AND id=?)
+                   AND m.created_at>? AND m.role IN ('user','assistant')
+                   AND COALESCE(json_extract(body,'$.source'),'') <> 'work_relay'
+                   AND COALESCE(json_extract(body,'$.work_relay_id'),'') = ''
+                   ORDER BY m.seq""", (info["owner"], origin.get("session_id"), cutoff))]
+        if not rows and info["saved"] is not None:
+            rows = info["saved"]["items"]
+        updates = []
+        for msg in rows:
+            if msg.get("relay") or msg.get("work_id") != oid or msg["role"] not in {"user", "assistant"} or (msg.get("created_at") or "") <= cutoff:
+                continue
+            # The agent can finish its delivery reply after the tool has archived the files.
+            if not updates and msg["role"] != "user":
+                continue
+            if text := str(msg.get("text") or "").strip():
+                updates.append({**msg, "text": text})
+        return updates
+
+    def with_updates(self, actor, view, *, ledger=None):
+        if view.get("goal_met") and not view.get("historical"):
+            items = self._followups(actor, view["kind"], view["order_id"], ledger or self.ledger)
+            if items:
+                view["post_archive_updates"] = {"message_count": len(items), "latest_at": items[-1]["created_at"],
+                                                "view": "updates"}
+        return view
+
+    def process_page(self, actor, kind, oid, *, offset=0, limit=20, step=None, ledger=None, updates=False):
+        from pulla.work.process import process_page
+
+        ledger = ledger or self.ledger
+        share = ledger.archived(actor, kind, oid)
+        if updates:
+            rows = self._followups(actor, kind, oid, ledger)
+            return process_page({**share, "steps": [], "closed_steps": []}, {"items": rows, "archived": True},
+                                [], offset=int(offset), limit=int(limit)) | {"view": "updates", "dialogue": "followup"}
+        try:
+            dialogue = self.dialogue(actor, kind, oid, process=True, ledger=ledger)
+        except Missing:
+            dialogue = None
+        events = ledger.history(actor, kind, oid, before=share["revision"] + 1, limit=share["revision"] + 1)
+        return process_page(share, dialogue, events, offset=int(offset), limit=int(limit), step=step)
 
     def search_ledger(self, actor, **kwargs):
         result = self.ledger.search(actor, **kwargs)
@@ -470,48 +544,6 @@ class Workbench:
                     row["origin_session_alive"] = False
         return result
 
-    def related_cases(self, actor: str, kind: str, order_id: str, intent: str = "", limit: int = 3) -> list[dict]:
-        picked: list[dict] = []
-        seen: set[str] = {str(order_id)}
-        if not (intent or "").strip():
-            return []
-        # Also support partial matches in unsegmented Chinese. No business stop words.
-        pairs = dict.fromkeys(re.findall(r"(?=([一-龥]{2}))", intent))
-        queries = dict.fromkeys([intent.strip(), " ".join(list(pairs)[:10])])
-        for q in queries:
-            if not q or len(picked) >= limit:
-                break
-            try:
-                res = self.ledger.search(actor, scope="enterprise", status="goal_met", kind=kind, q=q, limit=limit + 3)
-            except Exception:
-                continue
-            words, numbers = parse_search_tokens(q)
-            for item in res.get("items") or []:
-                oid = str(item.get("order_id") or "")
-                # The search index also includes template names and static step labels.
-                # Only surface hits in the actual case or its original evidence.
-                title = (item.get("intent") or "").casefold()
-                if not item.get("matches") and not any(v.casefold() in title for v in words + numbers):
-                    continue
-                if not oid or oid in seen:
-                    continue
-                seen.add(oid)
-                picked.append(
-                    {
-                        "kind": item.get("kind") or kind,
-                        "order_id": oid,
-                        "title": item.get("title") or kind,
-                        "intent": item.get("intent") or "",
-                        "owner": item.get("owner") or "",
-                        "updated": item.get("updated") or "",
-                        "outcome": item.get("outcome"),
-                        "matches": item.get("matches") or [],
-                    }
-                )
-                if len(picked) >= limit:
-                    break
-        return picked
-
     def require_session_work_tree(self, actor, sid, kind, order_id):
         session = self.sessions.store.work_context(actor, sid)
         if session.get("work_kind") and session.get("work_id"):
@@ -529,7 +561,7 @@ class Workbench:
         return view
 
     def refresh(self, actor, kind, oid, *, session_id=None):
-        view = self.work.advance_captures(actor, kind, oid)
+        view = self.work.read(actor, kind, oid)
         self.app.skills.store.set_order_completed(kind, oid, skill_completion(view))
         if view["goal_met"] and view.get("parent_chain"):
             target = None
@@ -681,20 +713,40 @@ class Workbench:
                     return {
                         **opened,
                         "auto_opened": True,
-                        "hint": "全自动模式已直接开出工单并绑定到本会话，请立即继续推进办理，无需等待用户点击确认。",
+                        "hint": "全自动模式已开单并绑定到本会话。",
                     }
             count = sum(not c.get("order_id") for c in card["queue"])
             return {**card, "hint": f"当前共 {count} 张待开办草稿。"
                     + (f"本笔还缺少{labels}，补充时传本笔 card_id。" if labels else
                        "本笔待本人确认开单，尚未交付。不同笔请分别从清单选择。")}
+        if name == "QueryWorkSource":
+            return self.query_source(actor, **args)
         if name == "ListWorkTemplates":
-            return self.templates.catalogue_page(actor, query=str(args.get("query") or ""),
-                                                 offset=max(0, int(args.get("offset") or 0)), limit=20)
+            kind = args.get("kind")
+            offset = max(0, int(args.get("offset", 0)))
+            limit = min(50, max(1, int(args.get("limit", 20))))
+            page = self.templates.catalogue_page(actor, query=str(args.get("query") or ""), kind=kind,
+                                                 offset=offset, limit=limit)
+            agent_page(page, args, offset, limit)
+            if not page["detail"]:
+                page["templates"] = [template_brief(item) for item in page["templates"]]
+                return page
+            for item in page["templates"]:
+                # The catalogue's display route is not a recommendation for this turn.
+                item.pop("lamps", None)
+                item.pop("default_route_label", None)
+                preview = self.work.template_preview(actor, item["kind"])
+                item.update(routes=preview["routes"], descriptions=preview["descriptions"],
+                            read_sources=read_sources(self.work.pack(item["kind"])))
+            return page
         if name == "SearchWorkLedger":
             q = str(args.get("query", "") or "").strip()
-            if args.get("scope") == "mine":
+            offset = max(0, int(args.get("offset", 0)))
+            mine = args.get("scope") == "mine"
+            limit = min(100, max(1, int(args.get("limit", 15 if mine else 30))))
+            if mine:
                 result = self.search_ledger(actor, scope="mine", q=q, kind=args.get("kind"), domain=args.get("domain"),
-                                            status="active", limit=15, offset=max(0, int(args.get("offset") or 0)))
+                                            status="active", limit=limit, offset=offset)
                 summaries = []
                 for row in result["items"]:
                     entry = {k: row[k] for k in ("kind", "order_id", "title", "subject", "status", "revision", "next")}
@@ -716,12 +768,18 @@ class Workbench:
                     guidance = "已显示站内「回到原单」按钮，请说明业务标题和当前缺项，由用户点击继续。"
                 else:
                     guidance = "请说明业务标题和当前缺项，引导用户从本人在办清单继续。"
+                if args.get("detail"):
+                    summaries = [{**row, **entry} for row, entry in zip(result["items"], summaries)]
+                agent_page(result, args, offset, limit, auto_expand=False)
                 return {**result, "items": summaries, "scope": "mine",
                         "guidance": guidance + "不要自行拼接网址，续办原单请勿调用 ReadArchivedWork 或 OpenWork。"}
             res = self.ledger.search(
                 actor, q=q, kind=args.get("kind"), domain=args.get("domain"), status=args.get("status", ""),
-                offset=max(0, int(args.get("offset") or 0)),
+                offset=offset, limit=limit,
             )
+            agent_page(res, args, offset, limit)
+            if not res["detail"]:
+                res["items"] = [ledger_brief(row) for row in res["items"]]
             if q:
                 try:
                     sess = self.sessions.store.work_context(actor, sid)
@@ -737,9 +795,7 @@ class Workbench:
                 except Exception:
                     pass
             if not res.get("items"):
-                res["guidance"] = (
-                    "台账暂无匹配的工单。可仅保留 1~2 个核心业务词重试一次，或直接基于当前已提供的业务材料办理。"
-                )
+                res["guidance"] = "本页没有匹配的成果流。"
             return res
         if name == "ReadArchivedWork":
             return work_imports.read_one(self, actor, sid, args)
@@ -911,9 +967,7 @@ def work_routes(board):
                                                         revision=body.get("revision")))
         if request.method == "GET":
             view = await run_in_threadpool(work.read, actor, kind, oid, revision=rev)
-            if not view.get("historical"):
-                view["related_cases"] = await run_in_threadpool(board.related_cases, actor, kind, oid, view.get("intent") or "", limit=3)
-            return JSONResponse(view)
+            return JSONResponse(await run_in_threadpool(board.with_updates, actor, view))
         if op == "artifacts":
             data = bytearray()
             async for chunk in request.stream():
@@ -1041,8 +1095,7 @@ def work_routes(board):
             return JSONResponse(await run_in_threadpool(board.distill, actor, kind, oid))
         elif op != "capture":
             raise Missing("未知工单操作")
-        # A capture never advances the step. Refreshing with auto-read could issue
-        # a second query with default inputs after a failed explicit query.
+        # Recording a reply leaves the current step and focus unchanged.
         if op == "capture":
             result = await run_in_threadpool(work.read, actor, kind, oid)
         else:
@@ -1099,6 +1152,9 @@ def work_routes(board):
                     }
                 )
             if path.endswith("/dialogue"):
+                if args.get("view") in {"process", "updates"}:
+                    return JSONResponse(board.process_page(actor, kind, oid, updates=args["view"] == "updates", offset=args.get("offset", 0),
+                                                           limit=args.get("limit", 20), step=args.get("step")))
                 return JSONResponse(board.dialogue(actor, kind, oid))
             if "sha" in request.path_params and path.endswith("/text"):
                 return JSONResponse(
@@ -1121,7 +1177,7 @@ def work_routes(board):
                     markdown(share, events=events),
                     media_type="text/markdown; charset=utf-8",
                 )
-            return JSONResponse(share)
+            return JSONResponse(await run_in_threadpool(board.with_updates, actor, share))
         return JSONResponse(
             await run_in_threadpool(
                 board.search_ledger, actor,

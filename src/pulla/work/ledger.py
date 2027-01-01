@@ -110,15 +110,24 @@ def _clip_sentence(text: str, limit: int = 110) -> str:
     return cut + "…"
 
 
-def result_summary_with_step(steps) -> tuple[str, str | None]:
-    """Return (summary, source_step_id) keeping conclusion separate from transport facts."""
+def result_fields(steps) -> dict:
+    """Keep transport details separate, preserving the existing one-line summary for older clients."""
     done = [s for s in steps if s["state"] == "done" or s.get("step_open")]
     mcp_error = any(r.get("adopted") and r.get("protocol_error") for s in done for r in s.get("receipts", ()))
     conclusion, step_id = _conclusion_with_step(done)
-    summary = " · ".join(
-        filter(None, (conclusion, _adopted_http_statuses(done), "含 MCP 工具错误回执" if mcp_error else ""))
-    )
-    return summary, step_id
+    transport = " · ".join(filter(None, (_adopted_http_statuses(done), "含 MCP 工具错误回执" if mcp_error else "")))
+    authored = next((s.get("summary") for s in reversed(done) if s.get("id") == step_id), "")
+    return {
+        "result_summary": " · ".join(filter(None, (conclusion, transport))),
+        "result_summary_step": step_id,
+        "result_conclusion": str(authored or ""),
+        "transport_summary": transport,
+    }
+
+
+def result_summary_with_step(steps) -> tuple[str, str | None]:
+    fields = result_fields(steps)
+    return fields["result_summary"], fields["result_summary_step"]
 
 
 def result_summary(steps):
@@ -634,6 +643,7 @@ class Ledger:
             ),
             "result_summary": view["result_summary"],
             "result_summary_step": view.get("result_summary_step"),
+            "result_conclusion": view["result_conclusion"], "transport_summary": view["transport_summary"],
             "confirmed_by": confirmation[0] if confirmation else None,
             "last_source_at": max((s["recorded_at"] for s in view["result_sources"] if s.get("recorded_at")), default=None),
             **{k: view[k] for k in ("external_attempt_count", "external_adopted_count",
@@ -649,7 +659,7 @@ class Ledger:
         if owner != actor and not view["goal_met"]:
             # Share only an explicitly adopted stage, never an unfinished draft or raw payload.
             stages = [s for s in view["steps"] if s.get("receipt_ids") and s.get("summary")]
-            item["result_summary"], item["result_summary_step"] = result_summary_with_step(stages)
+            item.update(result_fields(stages))
         if origin.get("continues"):
             item["continues"] = {"kind": origin.get("continues_kind") or store.kind, "order_id": origin["continues"]}
         if owner == actor and origin.get("kind") == "session" and origin.get("session_id"):
@@ -736,6 +746,7 @@ class Ledger:
                 "current_revision": current_rev,
                 "result_summary": view["result_summary"],
                 "result_summary_step": view.get("result_summary_step"),
+                "result_conclusion": view["result_conclusion"], "transport_summary": view["transport_summary"],
                 "last_confirmed_at": last_confirmation[0] if last_confirmation else None,
                 "historical": historical,
                 "has_dialogue": has_dialogue,
@@ -786,7 +797,14 @@ class Ledger:
             owner = self._visible_owner(db, actor, kind, order_id, require_goal_met=False)
             doc = store.load(db, owner, order_id)
             saved = archive.read_dialogue(db, order_id)
+            # Only completion moves the boundary. Renames and later references do not.
+            event = db.execute(
+                "SELECT json_extract(body,'$.at') FROM event WHERE work_id=? "
+                "AND CAST(json_extract(body,'$.goal_met') AS TEXT) IN ('1','true') "
+                "ORDER BY revision DESC LIMIT 1", (order_id,),
+            ).fetchone() if archive.status(doc) == "goal_met" else None
             return {
+                "archived_at": event[0] if event else None,
                 "owner": owner,
                 "origin": dict(doc.get("origin") or {}),
                 "saved": saved,
@@ -848,6 +866,7 @@ class Ledger:
             reason_counts: dict[tuple[str, str], int] = {}
             reason_order: list[tuple[str, str]] = []
             fallback_orders: set[tuple[str, str]] = set()
+            affected: dict[tuple[str, str], set[str]] = {}
             for order_id, raw in rows:
                 event = json.loads(raw)
                 stage = event.get("stage")
@@ -862,6 +881,8 @@ class Ledger:
                     if key not in fallback_orders:
                         fallback_orders.add(key)
                         counts["fallback"] += 1
+                if action in {"redo", "skipped"}:
+                    affected.setdefault((stage, action), set()).add(order_id)
                 if action == "redo" and event.get("reason"):
                     cleaned = " ".join(str(event["reason"]).split())[:160]
                     if cleaned:
@@ -873,10 +894,10 @@ class Ledger:
                     counts[action] += 1
                 if action == "executed" and event.get("status") == "failed":
                     counts["failed"] += 1
-            for counts in steps.values():
+            for stage, counts in steps.items():
                 counts.update(
-                    redo_rate=counts["redo"] / total if total else 0,
-                    skip_rate=counts["skipped"] / total if total else 0,
+                    redo_rate=len(affected.get((stage, "redo"), ())) / total if total else 0,
+                    skip_rate=len(affected.get((stage, "skipped"), ())) / total if total else 0,
                     failed_rate=counts["failed"] / counts["sent"] if counts["sent"] else 0,
                     pending_rate=counts["pending"] / counts["sent"] if counts["sent"] else 0,
                     fallback_rate=counts["fallback"] / total if total else 0,

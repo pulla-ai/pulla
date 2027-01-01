@@ -88,8 +88,8 @@ def test_every_http_response_is_a_record_not_delivery(tmp_path, wire, kind, stat
     step = (*args, "download")
     count = len(calls)
     if kind == "capture":
-        result = svc.advance_captures(*args)
-        assert svc.advance_captures(*args)["revision"] == result["revision"]
+        result = svc.capture(*args, "download")
+        assert svc.read(*args)["revision"] == result["revision"]
     else:
         preview = svc.prepare_action(*step, {})
         result = svc.submit_action(*step, token=preview["token"], user_confirmed=True)
@@ -169,7 +169,7 @@ def test_opening_context_includes_the_entire_reply(tmp_path, wire):
     text = "a" * 13000 + "末尾标记"
     responses[203] = (text.encode(), "text/plain")
     svc, args = service(tmp_path, base, 203)
-    view = svc.advance_captures(*args)
+    view = svc.capture(*args, "download")
     raw, = view["steps"][0]["receipts"]
     context = work_context_block(view)
     assert text in context and raw["receipt_id"] in context and raw["sha256"] in context
@@ -450,6 +450,11 @@ def test_sdk_receipt_is_present_once_or_addressable_by_digest(tmp_path, wire, si
         assert text.count("LAST_BYTE") == 1 and receipt["raw_body"] == payload
     page = adapter.handle(args[0], "ReadWorkFile", {"order_id": args[2], "sha256": receipt["sha256"], "offset": size-10})
     assert "LAST_BYTE" in str(page)
+    raw = svc.read(*args)["steps"][0]["receipts"][0]
+    query = {"order_id": args[2], "step": "download", "filename": raw["files"][0]["filename"], "offset": size-10}
+    assert adapter.handle(args[0], "ReadWorkFile", query) == page
+    adopt(svc, args[0], svc.read(*args))
+    assert adapter.handle(args[0], "ReadWorkFile", query)["sha256"] == raw["sha256"]
 
 
 def test_vendor_fields_never_create_attachments_or_overwrite_the_conclusion(tmp_path, wire):
@@ -534,7 +539,7 @@ def test_incomplete_http_body_preserves_received_bytes_and_status(chunked):
     }
 
 
-def paired_replies(tmp_path):
+def paired_replies(tmp_path, second="srm"):
     from pulla.work import HandlerRegistry, load_pack
 
     handlers = HandlerRegistry()
@@ -552,10 +557,54 @@ def paired_replies(tmp_path):
     oid = svc.open("alice", "pair", "测试", {"goal": "full"}, approved_goal="full")["order_id"]
     args = ("alice", "pair", oid)
     receipts = []
-    for name, item in (("erp", "ERP-HOLD-21"), ("srm", "SRM-HOLD-43")):
+    for name, item in (("erp", "ERP-HOLD-21"), (second, "SRM-HOLD-43")):
         preview = svc.prepare_action(*args, "sync", {"item": item}, handler_name=name)
         receipts.append(svc.submit_action(*args, "sync", token=preview["token"], user_confirmed=True)["receipt"])
     return svc, args, receipts
+
+
+def test_repeated_source_requires_selected_original_and_never_projects_last_reply(tmp_path):
+    from pulla.work.view import _handler_action_params
+
+    svc, args, receipts = paired_replies(tmp_path, second="erp")
+    ids = [r["receipt_id"] for r in receipts]
+    svc.complete_step(*args, "sync", receipt_ids=ids[::-1])
+    step = svc.read(*args)["steps"][0]
+    assert step["evidence"] == {} and len(step["receipts"]) == 2 and not step.get("verification")
+    store = svc.store("pair")
+    doc = store.read("alice", args[2])
+    rules = {"reference": {"from": "slot_data", "slot": "sync", "handler": "erp", "key": "item"},
+             "invoice": {"from": "slot_files", "slot": "sync", "handler": "erp", "filename": "res.json"}}
+    handler = SealedHandler({"kind": "action", "driver": "http_declarative", "parameters": list(rules),
+                             "param_schema": [{"name": name, "label": name, "type": "string", "required": True}
+                                              for name in rules],
+                             "input_bindings": rules, "allowed_hosts": ["example.com"],
+                             "test": {"execute": "https://example.com/unused"}},
+                            environment="test", secrets=None, mcp=None)
+    params = _handler_action_params(doc, handler, "action")
+    assert {f["name"]: f["options"] for f in params["proposal_schema"]} == {
+        "reference.receipt_id": ids, "invoice.receipt_id": ids}
+    with store.tx(False) as db:
+        inline = store._preload_inline_files(db, doc, handler)
+    with handler.blob_context(None, inline):
+        with pytest.raises(ValueError, match="多份"):
+            handler.prepare(doc, {})
+        pick = {"reference.receipt_id": ids[0], "invoice.receipt_id": ids[1]}
+        for override in ({"reference": "forged"}, {"reference.receipt_id": "other"}, {"invoice.receipt_id": "other"}):
+            with pytest.raises(ValueError):
+                handler.prepare(doc, {**pick, **override})
+        preview = handler.prepare(doc, pick)
+        assert set(preview["after"]) == set(rules)
+        assert preview["after"]["reference"] == "ERP-HOLD-21"
+        assert json.loads(preview["after"]["invoice"])["item"] == "SRM-HOLD-43"
+        assert preview["field_sources"]["reference"]["receipt_id"] == ids[0]
+        assert preview["field_sources"]["invoice"]["receipt_id"] == ids[1]
+        assert preview["proposal"] == pick
+        legacy = SealedHandler({k: v for k, v in handler.spec.items() if k != "param_schema"},
+                               environment="test", secrets=None, mcp=None)
+        legacy_preview = legacy.prepare(doc, pick)
+        assert legacy_preview["proposal"] == pick
+        assert legacy_preview["after"] == preview["after"]
 
 
 def test_reconcile_requires_unique_request_across_capabilities(tmp_path):
@@ -623,8 +672,8 @@ def test_replacing_upstream_refreshes_once_and_explicit_reuse_survives_archive(t
         svc.put(*args, "deliver", uploads={"invoice.pdf": version.encode()})
         responses[207] = (json.dumps({"invoice": version}).encode(), "application/json")
         before = len(calls)
-        view = svc.advance_captures(*args)
-        assert svc.advance_captures(*args)["revision"] == view["revision"] and len(calls) == before + 1
+        view = svc.capture(*args, "download")
+        assert svc.read(*args)["revision"] == view["revision"] and len(calls) == before + 1
         if version == "A":
             adopt(svc, "alice", view)
     old, new = view["steps"][1]["receipts"]
@@ -702,7 +751,7 @@ def test_archive_and_refresh_preserve_facts_without_reinterpreting_vendor_fields
     assert not done["outcome"]["flags"]
     copied = []
     workspace = SimpleNamespace(import_original=lambda name, body, sha: copied.append(body) or {})
-    board = SimpleNamespace(ledger=Ledger(svc, svc.access),
+    board = SimpleNamespace(ledger=Ledger(svc, svc.access), with_updates=lambda *a: None,
                             sessions=SimpleNamespace(workspace=lambda *a: workspace,
                                                      store=SimpleNamespace(work_context=lambda *a: {"id": "s"})))
     report = read_one(board, args[0], "s", {"kind": args[1], "order_id": args[2], "copy_files": True})
@@ -794,6 +843,31 @@ def test_capture_reports_actual_locked_inputs_separately_from_external_body(tmp_
     assert receipt["effective_inputs"] == {"supplier_name": "小瓦创意"}
     assert receipt["field_sources"] == {"supplier_name": {"origin": "scope", "key": "company"}}
     assert receipt["raw_body"] == json.loads(wire[1][200][0])
+
+
+def test_recheck_replays_selected_filter_instead_of_scope_default(tmp_path, wire, monkeypatch):
+    handler = SealedHandler({"kind": "capture", "driver": "http_declarative",
+                             "allowed_hosts": ["127.0.0.1"], "allow_insecure_http": True,
+                             "test": {"capture": wire[0] + "/200"},
+                             "param_schema": [{"name": "supplier", "label": "供方", "type": "string", "required": True}],
+                             "input_bindings": {"supplier": {"from": "scope", "key": "company"}}},
+                            environment="test", secrets=None, mcp=None)
+    svc, _ = work_order(tmp_path, handler, ["any_file"])
+    order = svc.open("alice", "verify", "查询", {"goal": "full", "company": "默认"}, approved_goal="full")
+    step = ("alice", "verify", order["order_id"], "download")
+    ids = [svc.capture(*step, {"supplier": value})["receipt"]["receipt_id"] for value in ("甲", "乙")]
+    done = svc.complete_step(*step, receipt_ids=ids)
+    seen = []
+    monkeypatch.setattr(handler, "invoke", lambda phase, data, **kw: seen.append(data) or data)
+    with pytest.raises(Conflict, match="receipt_id"):
+        svc.refresh_snapshot(*step)
+    with pytest.raises(Conflict, match="回执"):
+        svc.refresh_snapshot(*step, receipt_id="other")
+    assert not seen
+    args = {"order_id": order["order_id"], "step": "download", "receipt_id": ids[0]}
+    fresh = HarnessAdapter(EngineSurface(svc), default_kind="verify").handle("alice", "RefreshWorkSnapshot", args)
+    assert fresh["receipt_id"] == ids[0] and seen == [{"supplier": "甲"}]
+    assert svc.read(*step[:3])["revision"] == done["revision"]
 
 
 def test_collision_suffix_is_not_a_second_declared_filename():
@@ -920,7 +994,7 @@ def test_redo_unadopted_capture_persists_baseline_and_refreshes_once(tmp_path, w
     base, responses, calls = wire
     svc, args = service(tmp_path, base, 206)
     responses[206] = (b'{"stock":100}', "application/json")
-    before = svc.advance_captures(*args)
+    before = svc.capture(*args, "download")
     assert not before["steps"][0]["receipts"][0]["adopted"]
     redo = svc.redo(*args, "download")
     assert redo["cleared"] == [] and redo["revision"] == before["revision"] + 1
@@ -929,10 +1003,29 @@ def test_redo_unadopted_capture_persists_baseline_and_refreshes_once(tmp_path, w
     assert old["stale_upstream"] and old["baseline_revision"] == redo["revision"]
     responses[206] = (b'{"stock":0}', "application/json")
     start = len(calls)
-    old, new = svc.advance_captures(*args)["steps"][0]["receipts"]
+    old, new = svc.capture(*args, "download")["steps"][0]["receipts"]
     assert old["raw_body"] == {"stock": 100} and new["raw_body"] == {"stock": 0}
     assert not new["stale_upstream"]
-    svc.advance_captures(*args)
+    from pulla.mcp_server.orders import with_file
+    from pulla.work.errors import Missing
+
+    adapter = HarnessAdapter(EngineSurface(svc), default_kind=args[1])
+    ctx = SimpleNamespace(actor=args[0], work=svc)
+    current = svc.read(*args)
+    query = {"order_id": args[2], "step": "download", "filename": old["files"][0]["filename"]}
+    assert query["filename"] == new["files"][0]["filename"]
+    for reader in (lambda a: adapter.handle(args[0], "ReadWorkFile", a),
+                   lambda a: with_file(ctx, dict(current), a)["file"]):
+        with pytest.raises(ValueError, match="同名") as error:
+            reader(query)
+        for ref in (old, new):
+            assert ref["sha256"] in str(error.value) and ref["receipt_id"] in str(error.value)
+            assert reader({**query, "sha256": ref["sha256"]})["sha256"] == ref["sha256"]
+        with pytest.raises(Missing):
+            reader({**query, "step": "elsewhere", "sha256": old["sha256"]})
+    original = adapter.handle(args[0], "ReadWorkFile", {**query, "revision": before["revision"]})
+    assert original["sha256"] == old["sha256"] and "100" in original["text"]
+    assert svc.read(*args)["revision"] == current["revision"] and not current["steps"][0]["files"]
     assert calls[start:] == [206]
 
 

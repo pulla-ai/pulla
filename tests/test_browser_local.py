@@ -29,12 +29,16 @@ for line in sys.stdin:
         elif op == "open":
             state.update(started=True, tabs=[{"id": "tab-1", "url": p["url"], "active": True}])
             out = {"url": p["url"], "workspace": ws, "state": dict(state)}
+        elif op == "ensure_view":
+            state["started"] = True
+            out = dict(state)
         elif op == "preview":
             if not state["started"] and not p.get("start"):
                 out = {"started": False}
             else:
                 state["started"] = True
                 out = {"started": True, "url": "https://example.com/", "data": "AAAA", "mime": "image/jpeg",
+                       "tabs": [{"id": "page", "url": "https://example.com/"}], "active_tab": "page", "after": p.get("after"),
                        "viewport": {"width": int(p.get("width", 1280)), "height": int(p.get("height", 720))}, "control": state["control"]}
         elif op == "takeover":
             state["control"] = "human"; out = dict(state)
@@ -140,7 +144,13 @@ def test_pane_routes_are_per_account(runtime, tmp_path):
     assert alice.post("/api/browser/takeover").json()["control"] == "human"
     frame = alice.get("/api/browser/preview").json()
     assert frame["started"] is True and frame["data"]
-    resized = alice.get("/api/browser/preview?width=540&height=630").json()
+    cached = alice.get("/api/browser/status").json()
+    assert cached["active_tab"] == "page" and cached["tabs"] == frame["tabs"]
+    assert "data" not in runtime._workers["alice"].state
+    response = alice.get("/api/browser/preview?width=540&height=630&after=frame-1")
+    assert response.headers["cache-control"] == "no-store"
+    resized = response.json()
+    assert resized["after"] == "frame-1"
     assert resized["viewport"] == {"width": 540, "height": 630}
     assert alice.post("/api/browser/input", json={"kind": "press", "key": "Enter"}).json()["ok"] is True
     assert alice.post("/api/browser/input", json={"kind": "shell"}).status_code == 400

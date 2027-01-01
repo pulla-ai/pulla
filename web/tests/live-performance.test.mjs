@@ -103,5 +103,6 @@ test("F1 and F5 wiring: SessionPane delegates elapsed ticking to TurnElapsed and
 
   const wb = readFileSync(new URL("../src/components/Workbench.vue", import.meta.url), "utf8");
   assert.match(wb, /document\.hidden/);
-  assert.match(wb, /active\.value !== "browser" && !browserSeen\.value/);
+  assert.match(wb, /active\.value === "browser" \|\| !browserSeen\.value/);
+  assert.match(wb, /<BrowserPane[^>]+@control="handoff = \$event"/);
 });

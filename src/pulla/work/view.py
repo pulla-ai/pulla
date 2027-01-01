@@ -3,6 +3,7 @@
 import json
 
 from pulla.work import line, parameters
+from pulla.work.errors import Conflict, Missing
 from pulla.work.outcome import actual_endpoint, summarize
 from pulla.work.pack import BusinessPack
 from pulla.work.parameters import is_locked_binding, proposal_fields
@@ -188,10 +189,14 @@ def annotate_history(view, latest):
 def _step_verification(doc: dict, step: str, kind: str, provenance: str | None, value: dict) -> dict | None:
     if kind != "action" or not value:
         return None
-    if value.get("captured_at") and not any(e.get("kind") == "action" for e in value.get("executions", ())):
+    executions = value.get("executions", ())
+    actions = [e for e in executions if e.get("kind") == "action"]
+    if not actions and (executions or value.get("captured_at")):
         return None
     ev = value.get("data") if isinstance(value.get("data"), dict) else {}
-    req_id = next((e["request_id"] for e in reversed(value.get("executions", ())) if e.get("request_id")), "")
+    if len(actions) > 1 and provenance != "manual_verified":
+        return None  # Each write has its own evidence in receipts.
+    req_id = actions[0].get("request_id", "") if len(actions) == 1 else ""
     if not req_id:
         for h in reversed(doc.get("history") or ()):
             if h.get("step") == step and h.get("completed"):
@@ -199,10 +204,12 @@ def _step_verification(doc: dict, step: str, kind: str, provenance: str | None, 
                 break
     if provenance == "manual_verified":
         # A later notification in an open step has its own reply and request ID.
-        manual = next((r for r in reversed(doc.get("receipts", {}).get(step, ()))
-                       if r.get("provenance") == "manual_verified" and r["receipt_id"] in value.get("receipt_ids", ())), None)
+        manual = [r for r in doc.get("receipts", {}).get(step, ())
+                  if r.get("provenance") == "manual_verified" and r["receipt_id"] in value.get("receipt_ids", ())]
+        if len(manual) > 1:
+            return None
         if manual:
-            ev, req_id = manual["raw_body"], manual["request_id"]
+            ev, req_id = manual[0]["raw_body"], manual[0]["request_id"]
         verified_by = str(ev.get("verified_by") or value.get("dispatched_by") or doc.get("confirmed", {}).get(step) or "")
         verified_at = str(ev.get("verified_at") or "")
         note = str(ev.get("note") or ev.get("summary") or "")
@@ -324,7 +331,7 @@ def _slot_provenance(doc, step, kind, value):
 def _handler_action_params(doc, handler, slot_kind: str):
     spec = getattr(handler, "spec", None)
     if isinstance(spec, dict) and "param_schema" in spec:
-        fields = proposal_fields(spec)
+        fields = proposal_fields(spec) + parameters.source_choices(doc, spec)
         bindings = spec.get("input_bindings") or {}
         auto_bound = [
             f["name"]
@@ -338,11 +345,11 @@ def _handler_action_params(doc, handler, slot_kind: str):
             "auto_bound": auto_bound,
             "bound_preview": bound,
         }
-    if slot_kind == "action" and isinstance(spec, dict):
+    if slot_kind in {"action", "capture"} and isinstance(spec, dict):
         bindings = spec.get("input_bindings") or {}
         declared_params = [str(p) for p in (spec.get("parameters") or []) if str(p)]
         auto_bound: list[str] = []
-        proposal_keys: list[str] = []
+        proposal_keys = [f["name"] for f in parameters.source_choices(doc, spec)]
         for p_name, rule in bindings.items():
             if not isinstance(rule, dict):
                 continue
@@ -361,6 +368,27 @@ def _handler_action_params(doc, handler, slot_kind: str):
             "bound_preview": _bound_preview(doc, spec),
         }
     return None
+
+
+def needs_prior_materials(handler):
+    spec = getattr(handler, "spec", {}) or {}
+    return bool(spec.get("reads_slots")) or any(
+        isinstance(binding, dict) and binding.get("from") in {"slot_data", "slot_files"}
+        for binding in (spec.get("input_bindings") or {}).values()
+    )
+
+
+def read_sources(pack):
+    """Only a route's entry reads are usable without a prior delivery."""
+    sources = []
+    for step in dict.fromkeys(r.steps[0] for r in pack.routes if r.steps):
+        for name, handler in pack.capture_handlers(step).items():
+            if needs_prior_materials(handler):
+                continue
+            params = _handler_action_params({}, handler, "capture") or {}
+            sources.append({"step": step, "handler": name, "title": pack.capability_title(step, name, handler),
+                            **{k: params[k] for k in ("proposal_schema", "proposal_keys") if params.get(k)}})
+    return sources
 
 
 def _step_entry_epoch(doc, step: str) -> int:
@@ -484,7 +512,7 @@ def view(doc, pack: BusinessPack):
                 actions["CaptureWorkSlot"] = {"order_id": oid, "step": step}
                 actions["PutWorkSlot"] = {"order_id": oid, "slot": step}
         handler = pack.actions.get(step) or pack.captures.get(step)
-        action_params = _handler_action_params(doc, handler, slot_kind)
+        action_params = None if len(step_caps_meta) > 1 else _handler_action_params(doc, handler, slot_kind)
         executions = [dict(e) for e in (value.get("executions") or ()) if isinstance(e, dict)]
         step_writes = [e for e in writes if e["step"] == step]
         sa = doc.get("step_auto") if isinstance(doc.get("step_auto"), dict) else None
@@ -512,6 +540,12 @@ def view(doc, pack: BusinessPack):
             executions=executions,
             write_count=len(step_writes),
             locks_upstream=line.is_external_executed(doc, step),
+            can_close_without_write=(
+                step == current and slot_kind == "action" and state == line.TODO and not pending
+                and any(row["state"] == "done" for row in rows)
+                and not any(req["step"] == step for req in requests)
+                and not originals and not step_open
+            ),
             waiting_confirm=waiting,
             skip_reason=doc.get("skipped", {}).get(step), confirmed_by=doc["confirmed"].get(step),
             confirmation_mode=(step_writes[-1].get("confirmation_mode", "manual") if step_writes else
@@ -520,7 +554,7 @@ def view(doc, pack: BusinessPack):
             is_action=step in actions_on_line,
             missing=missing,
             files=value.get("files", []),
-            evidence=value.get("data", {}),
+            evidence=value.get("data", {}) if len(value.get("receipt_ids", ())) <= 1 else {},
             summary=value.get("summary") or ("" if value.get("receipt_ids") else (value.get("data") or {}).get("summary", "")),
         )
         if step_caps_meta:
@@ -536,7 +570,8 @@ def view(doc, pack: BusinessPack):
                         ready.append({"handler": cap["handler"]})
                 if 1 < len(ready) <= 12:
                     row_data["ready_reads"] = ready
-        row_data.update(evidence_metadata(value))
+        if len(value.get("receipt_ids", ())) <= 1:
+            row_data.update(evidence_metadata(value))
         if slot_kind == "sub_order":
             spec_slot = pack.slot(step)
             link = doc.get("sub_orders", {}).get(step) or {}
@@ -557,6 +592,12 @@ def view(doc, pack: BusinessPack):
             row_data["action_params"] = action_params
         rows.append(row_data)
     plan = doc.get("plan") or doc["line"]
+    try:
+        route_id = pack.variant(doc["scope"])
+    except Conflict:
+        # Old orders may only have recorded the actual line, without a route ID.
+        matches = [r.id for r in pack.routes if list(r.steps) == plan]
+        route_id = matches[0] if len(matches) == 1 else None
     moved_off = {
         step for h in doc["history"] for step in h.get("left_the_line", ()) if step in plan
     }
@@ -581,10 +622,11 @@ def view(doc, pack: BusinessPack):
             needs_confirm=step in needs_confirm,
             is_action=step in actions_on_line,
             missing=why,
-            files=value.get("files", []), evidence=value.get("data", {}),
+            files=value.get("files", []), evidence=value.get("data", {}) if len(value.get("receipt_ids", ())) <= 1 else {},
             confirmed_by=value.get("dispatched_by"), confirmation_mode=value.get("confirmation_mode"),
         )
-        row.update(evidence_metadata(value))
+        if len(value.get("receipt_ids", ())) <= 1:
+            row.update(evidence_metadata(value))
         verification = _step_verification(doc, step, slot_kind, provenance, value)
         if verification is not None:
             row["verification"] = verification
@@ -643,9 +685,8 @@ def view(doc, pack: BusinessPack):
                 last_cascade["previous_files"] = [f["filename"] for f in prior.get("files", []) if f.get("filename")]
     ended = not pending and current is None
     receipts = [_enrich_unresolved_receipt(u) for u in (doc.get("unresolved_receipts") or []) if isinstance(u, dict)]
-    from pulla.work.ledger import result_summary_with_step
+    from pulla.work.ledger import result_fields
     outcome = summarize(rows, closed, receipts, ended=ended)
-    summary_text, summary_step = result_summary_with_step(rows)
     # Only the selected originals support the operator's conclusion.
     sources = [{"step": row["id"], **{key: r[key] for key in (
         "receipt_id", "handler", "connector_tool", "capability_title", "request_id", "recorded_at",
@@ -678,7 +719,7 @@ def view(doc, pack: BusinessPack):
     } | {
         "title": pack.title, "domain": pack.domain, "template_version": pack.version,
         "subject": doc.get("subject") or doc["intent"],
-        "route_label": pack.route_labels.get(pack.variant(doc["scope"])) or pack.route(pack.variant(doc["scope"])).label,
+        "route_label": (pack.route_labels.get(route_id) or pack.route(route_id).label) if route_id else "",
         "readonly_tools": list(pack.readonly_tools), "starter_skill_draft": pack.starter_skill_draft,
         "visibility": pack.visibility, "starter_skills": list(pack.starter_skills),
         "steps": rows,
@@ -691,8 +732,7 @@ def view(doc, pack: BusinessPack):
         "frozen": frozen,
         "last_cascade": last_cascade,
         "unresolved_receipts": receipts,
-        "result_summary": summary_text,
-        "result_summary_step": summary_step,
+        **result_fields(rows),
         "result_sources": sources,
         "external_receipt_count": len(received),
         "external_unadopted_count": len(received - {h["completed"] for h in writes}),
@@ -709,3 +749,70 @@ def view(doc, pack: BusinessPack):
         "carried_files": doc.get("carried_files", {}),
         "status": "pending" if pending else ("goal_met" if current is None else "in_progress"),
     }
+
+def original_digest(view, *, filename=None, step=None, sha256=None):
+    """Resolve only within the caller's visible revision, including unadopted originals."""
+    matches = {}
+    for node in (*view["steps"], *view.get("closed_steps", ()), *view.get("not_reached_steps", ())):
+        if step is not None and node["id"] != step:
+            continue
+        for source in (node, *node.get("receipts", ())):
+            for item in source.get("files", ()):
+                digest = item.get("sha256")
+                if not digest or (sha256 and digest != sha256):
+                    continue
+                if filename is not None and item.get("filename") != filename:
+                    continue
+                receipt = source.get("receipt_id") or item.get("receipt_id")
+                revision = item.get("recorded_revision") or source.get("recorded_revision") or view.get("revision")
+                adopted = source is node or source.get("adopted")
+                origin = [f"步骤 {node['id']}（{node.get('label') or node['id']}）"]
+                if receipt:
+                    origin.append(f"回执 {receipt}")
+                if revision is not None:
+                    origin.append(f"修订 r{revision}")
+                origin.append("已采纳" if adopted else "未采纳")
+                matches.setdefault(digest, set()).add(" · ".join(origin))
+    if not matches:
+        raise Missing("没有找到这份原件")
+    if len(matches) > 1:
+        lines = [f"- sha256={digest}（前12位 {digest[:12]}） · " + " / ".join(sorted(origins))
+                 for digest, origins in matches.items()]
+        raise ValueError(f"有多份同名原件「{filename}」，请提供文件摘要 sha256：\n" + "\n".join(lines))
+    return next(iter(matches))
+
+
+def agent_page(page, args, offset, limit, *, auto_expand=True):
+    """List tools keep the same authorized page. Expand a single match by default."""
+    page.update(offset=offset, limit=limit, detail=args.get("detail", auto_expand and page["total"] == 1))
+    if offset:
+        page["previous_offset"] = max(0, offset - limit)
+    if page["more"]:
+        page["next_offset"] = offset + limit
+    return page
+
+
+def template_brief(row):
+    return {key: row[key] for key in (
+        "kind", "title", "domain", "tags", "trigger_hint", "version", "visibility", "route_labels",
+        "connector_names", "connector_unverified", "sealed_capabilities",
+    ) if key in row}
+
+
+def ledger_brief(row):
+    """Project an already filtered row. Keep evidence for drafts the caller cannot open."""
+    keys = (
+        "kind", "order_id", "title", "subject", "owner", "role", "domain", "tags", "status",
+        "version", "revision", "updated", "next", "opening_values", "result_summary", "result_summary_step",
+        "continues", "continued_count", "matches", "external_attempt_count", "external_receipt_count",
+        "external_adopted_count", "external_unadopted_count", "external_error_count", "last_source_at",
+        "read_only_completion", "confirmed_by", "confirmation_mode", "transport_summary", "done_count",
+        "total_count", "step", "can_open", "web_url", "outcome",
+    )
+    item = {k: row[k] for k in keys if k in row and row[k] is not None}
+    if row.get("intent") and row["intent"] != row.get("subject"):
+        item["intent"] = row["intent"]
+    if row.get("can_open") is False or (row.get("role") == "enterprise" and row["status"] != "goal_met"):
+        if row.get("result_conclusion"):
+            item["result_conclusion"] = row["result_conclusion"]
+    return item

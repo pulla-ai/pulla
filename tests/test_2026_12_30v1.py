@@ -268,7 +268,7 @@ def test_supplement_separates_model_text_and_display_text_for_async_receipt(tmp_
     assert res["ok"] is True
     assert len(injected) == 1
     assert "req_9911" in injected[0] and "rcpt_8822" in injected[0]
-    assert "请先读取最新回执原文" in injected[0]
+    assert "收到新回执" in injected[0] and "请先" not in injected[0]
 
     # Persisted chat message must only contain the clean human display text and work_relay source.
     msgs = store.get("alice", sid)["messages"]

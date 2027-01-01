@@ -3,7 +3,6 @@
 import pytest
 from starlette.testclient import TestClient
 
-from pulla.harness.prompts import format_catalogue
 from pulla.mcp.service import merge_tools
 from pulla.server.app import create_app
 from pulla.templates.access import Forbidden
@@ -82,7 +81,7 @@ def test_template_scope_excludes_catalogue_open_archive_files_and_revoked_mutati
     assert standard["steps"][0]["confirm"] and preview["descriptions"]["delivery"]
     assert "handler" not in standard["steps"][0]
     board = app.state.harness.sessions.workbench
-    assert kind not in format_catalogue(app.state.work.catalogue(actor="support"))
+    assert kind not in {i["kind"] for i in app.state.work.catalogue(actor="support")}
     sid = ok(support.post("/api/sessions", json={}))["id"]
     assert kind not in {x["kind"] for x in board.card("support", sid, "ListWorkTemplates", {})["templates"]}
     args = {
@@ -110,7 +109,7 @@ def test_template_scope_excludes_catalogue_open_archive_files_and_revoked_mutati
     assert not ok(finance.get("/api/ledger?scope=mine&tag=客服"))["items"]
     assert not ok(support.get("/api/ledger?q=PO-R2-604"))["items"]
     assert not board.card("support", "", "SearchWorkLedger", {"query": "PO-R2-604"})["items"]
-    assert not board.related_cases("support", kind, "another", "本月结算")
+    assert not board.ledger.search("support", scope="enterprise", status="goal_met", kind=kind)["items"]
     with pytest.raises(Missing):
         board.card("support", "", "ReadArchivedWork", {"kind": kind, "order_id": oid})
     for endpoint in [

@@ -58,7 +58,7 @@ function enter() {
       <form v-if="child?.can_spawn !== false" class="sub-opening" @submit.prevent="run(() => spawnSubOrder(order, step.id, scope, sid))">
         <p v-if="missing.length" class="muted">{{ t('work.sub.missing') }}</p>
         <label v-for="f in missing" :key="f.name" class="field">{{ f.label || f.name }}
-          <select v-if="f.type === 'select'" v-model="scope[f.name]" required><option v-for="v in f.options || []" :key="v" :value="v">{{ v }}</option></select>
+          <select v-if="f.type === 'select'" v-model="scope[f.name]" required><option disabled :value="undefined">{{ t('work.opening.select') }}</option><option v-for="v in f.options || []" :key="v" :value="v">{{ v }}</option></select>
           <input v-else-if="f.type === 'number'" v-model.number="scope[f.name]" type="number" required />
           <input v-else v-model="scope[f.name]" :type="f.type === 'date' ? 'date' : 'text'" required />
         </label>

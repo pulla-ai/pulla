@@ -56,6 +56,7 @@ def _compact_trace(trace: list) -> list:
                 "error": _summary(item.get("error"), 200) if item.get("error") else None,
                 "output": _summary(item.get("output")),
                 "duration_ms": item.get("duration_ms"),
+                **{key: item[key] for key in ("order_id", "started_at") if item.get(key)},
             }
         )
     return out
@@ -566,11 +567,13 @@ class SessionStore(SqliteStore):
     @staticmethod
     def _append_message(db, actor, session_id, role, body, stamp):
         row = db.execute(
-            "SELECT id, title FROM chat_session WHERE id = ? AND actor = ?",
+            "SELECT id, title, work_id FROM chat_session WHERE id = ? AND actor = ?",
             (session_id, actor),
         ).fetchone()
         if not row:
             raise Missing("没有这个会话")
+        if row["work_id"] and role in {"user", "assistant"}:
+            body = {**body, "work_id": row["work_id"]}
         seq = db.execute(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_message WHERE session_id = ?",
             (session_id,),
@@ -808,6 +811,15 @@ class SessionStore(SqliteStore):
         self.notify_events(turn_id)
         return True
 
+    def turn_running(self, db, actor, session_id, *, since=""):
+        # Job claims share this database, even before the first chat has been created.
+        if not (self._sqlite_migrated or self._ready) and not table_columns(db, "chat_turn"):
+            return False
+        return db.execute(
+            "SELECT 1 FROM chat_turn WHERE actor=? AND session_id=? AND status='running' AND created_at>=?",
+            (actor, session_id, since),
+        ).fetchone() is not None
+
     def record_turn(self, actor: str, session_id: str, turn_id: str, status: str = "running", *, user_text: str | None = None, relay=None) -> dict:
         stamp = now()
         with self.tx() as db:
@@ -832,7 +844,7 @@ class SessionStore(SqliteStore):
                      actor, session_id, relay["kind"], relay["order_id"]))
                 if not claimed.rowcount:
                     raise Conflict("接续状态已变化，请刷新")
-            if db.execute("SELECT 1 FROM chat_turn WHERE actor=? AND session_id=? AND status='running'", (actor, session_id)).fetchone():
+            if self.turn_running(db, actor, session_id):
                 raise Conflict("这个会话仍在执行，请先停止或等待结束")
             db.execute(
                 """
@@ -972,7 +984,8 @@ class SessionStore(SqliteStore):
         with self.tx(write=False) as db:
             rows = db.execute(
                 """
-                SELECT t.id AS turn_id, t.session_id, t.status, t.updated_at, s.title, s.source
+                SELECT t.id AS turn_id, t.session_id, t.status, t.updated_at, s.title, s.source,
+                       CASE WHEN s.source='job' THEN substr(json_extract(t.result, '$.text'),1,140) END AS excerpt
                 FROM chat_turn t
                 JOIN chat_session s ON s.id = t.session_id
                 WHERE t.actor = ? AND s.builder_id IS NULL AND s.source NOT IN ('builder','connector_studio') AND t.status IN ('done', 'error')

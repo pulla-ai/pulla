@@ -153,15 +153,6 @@ export interface Collaborator {
   is_admin: boolean;
   is_self: boolean;
 }
-export interface RelatedCase {
-  kind: string;
-  order_id: string;
-  title?: string;
-  intent: string;
-  owner?: string;
-  updated?: string;
-  matches?: SearchMatch[];
-}
 export interface OrderBrief {
   kind: string;
   order_id: string;
@@ -300,6 +291,7 @@ export interface StepExecution {
   files?: { filename: string; sha256: string }[];
 }
 export interface Lamp extends EvidenceTimeFields {
+  can_close_without_write?: boolean;
   id: string;
   label: string;
   description: string;
@@ -344,10 +336,13 @@ export interface Lamp extends EvidenceTimeFields {
   method?: { skill: string; hint: string };
 }
 export interface Order {
+  post_archive_updates?: { message_count: number; latest_at: string };
   outcome?: OrderOutcome;
   parent_chain?: ParentChainNode[];
   popped_from_sub_order?: { subject: string; parent_subject: string; step_label: string };
   result_summary?: string;
+  result_conclusion?: string;
+  transport_summary?: string;
   result_summary_step?: string | null;
   last_source_at?: string;
   external_attempt_count?: number;
@@ -371,7 +366,6 @@ export interface Order {
   has_dialogue?: boolean;
   continues?: OrderBrief;
   continued_by?: OrderBrief[];
-  related_cases?: RelatedCase[];
   last_confirmed_at?: string | null;
   template_version: number;
   external_write_count?: number;
@@ -452,6 +446,8 @@ export interface LedgerRow {
   intent: string;
   subject?: string;
   result_summary?: string;
+  result_conclusion?: string;
+  transport_summary?: string;
   result_summary_step?: string | null;
   last_source_at?: string;
   external_receipt_count?: number;

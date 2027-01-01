@@ -30,9 +30,17 @@
 | `ctx.cache_get(key)` / `ctx.cache_set(key, value, ttl=600)` / `ctx.cache_delete(key)` | 在同一宿主进程短期复用登录态。未命中返回 `None`，遇到 401 可删除后重新登录。条目按凭证槽和环境隔离，使用个人凭证的能力还按办理人隔离。有效期 10–3600 秒，单项 32 KiB，全局最多 512 项，按最近使用顺序淘汰。凭证轮换、删除或服务重启会清空对应缓存。 |
 | `ctx.hmac_sha256(field, message)` | 在宿主端用命名凭证字段对消息签名，返回十六进制 HMAC-SHA256。 |
 | `ctx.call_mcp(service, tool, arguments=None)` | 调用 `allowed_mcp_tools` 中列出的 `service.tool`，读取及对账阶段要求工具标为只读。 |
-| `ctx.slot_data(slot)` | 读取已授权前序槽的结构化数据。 |
+| `ctx.slot_data(slot, handler=None, receipt_id=None)` | 读取已授权前序槽的结构化数据。多份匹配时可按来源或已采纳回执编号指定。 |
 | `ctx.slot_files(slot)` | 列出该槽可用的原件文件名。 |
-| `ctx.read_slot_file(slot, filename)` | 读取具体原件，返回 `filename`、`encoding` 和 `content`，文本为 UTF-8，二进制为 Base64。 |
+| `ctx.read_slot_file(slot, filename, handler=None, receipt_id=None)` | 读取具体原件，返回 `filename`、`encoding` 和 `content`，文本为 UTF-8，二进制为 Base64。 |
+
+## 查询与选源
+
+普通对话和定时任务可用 `ListWorkTemplates(kind)` 查阅已发布模板的 `read_sources`，再按需调用 `QueryWorkSource(kind, step, scope, handler, proposal)`。外部 Agent 对应 `pulla_list_templates` 与 `pulla_query_source`。仅选定路线首步、无前序材料依赖的读取可以直接查询。沿用本账号权限、开单必填项、参数绑定和连接器凭证，返回本次证据、查询条件和取证时间。查询不创建成果流或交付记录。需要沿用某份原件的原始参数时，用复查快照。
+
+发起、查看、刷新成果流和进入子单只展示当前状态。要向外部系统取证，可在步骤中点击查询，或由 Agent 调用读取能力。收到回执和采纳原件是两次独立操作。系统保留原文、传输状态与时间，业务含义由办理人或 Agent 核对。
+
+`slot_data` 和 `slot_files` 的固定绑定仍从原件取值。同一能力对应多份已采纳回执时，参数表可给出 `参数名.receipt_id` 和可选编号。选源用于定位原件，不能修改锁定值，也不会把选源字段附加到对外请求。引用同名文件应使用原文件名，下载时添加的重名序号只用于区分文件。旧式无参数表的连接器按声明填写 JSON 对象。
 
 ## 原件与上传
 
@@ -55,7 +63,7 @@ def capture(payload, ctx):
 
 ## 写入与对账
 
-确认执行默认同步返回最终回执。异步能力在能力编辑器选择异步执行，返回 `{"status":"pending"}`，用原请求号查询最终结果。HTTP 配置测试及生产对账地址与只读查询方法（GET 或查询用 POST），MCP 选择服务目录中标记为只读的工具，Python 提供 `reconcile(payload, ctx)`。对账回执的 `status` 可为 `done`、`pending`、`absent` 或 `failed`，成功时同样可附 `_files`。声明式 HTTP 的只读对账端点也可直接返回约定的文件，HTTP 202 表示等待，HTTP 200 和原件一起归档。
+同步执行返回当次请求的原始回执。异步能力可配置按原请求号进行的只读回查。HTTP 配置测试及生产对账地址与只读查询方法，MCP 选择服务目录中标记为只读的工具，Python 提供 `reconcile(payload, ctx)`。异步回查保留变化的回执，内容相同的连续回包去重。HTTP 状态、返回体中的 `status`、`ok` 以及附件都交给办理者判断。请求发出后没有取得回执时保留待核对状态，避免重复写入。
 
 ## 导入与导出
 

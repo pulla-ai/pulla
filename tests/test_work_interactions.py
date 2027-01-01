@@ -320,7 +320,7 @@ def test_delete_preserves_only_the_origin_and_retries_a_failed_snapshot(tmp_path
     assert saved["archived"] and saved["items"] == live["items"]
 
 
-def test_honest_archive_dialogue_visibility_and_authoritative_export(tmp_path):
+def test_honest_archive_dialogue_visibility_and_authoritative_export(tmp_path, monkeypatch):
     app, admin, alice, chen = _setup(tmp_path)
     sid = _ok(alice.post("/api/sessions", json={}))["id"]
     app.state.harness.sessions.store.append("alice", sid, "user", {"text": "开单前的问题"})
@@ -330,6 +330,28 @@ def test_honest_archive_dialogue_visibility_and_authoritative_export(tmp_path):
     # Record a chat turn in Alice's session so raw dialogue exists.
     app.state.harness.sessions.store.append("alice", sid, "user", {"text": "请帮我核对 INC-401 退款口径"})
     app.state.harness.sessions.store.append("alice", sid, "assistant", {"text": "已核对日志并起草结论。"})
+
+    svc = app.state.harness.sessions
+    from pulla.harness.prompts import RESULT_DISCIPLINE
+
+    class TrialRuntime:
+        name = "test"
+        def run(self, request, controller):
+            assert RESULT_DISCIPLINE in request.system_prompt
+            name = "mcp__pulla__PutWorkSlot"
+            args = {"step": "evidence"}
+            controller.emit("tool", phase="start", name=name, index=0, arguments=args)
+            controller.emit("tool", phase="start", name="Bash", index=1, arguments={})
+            return {"status": "done", "text": "继续办理", "tool_trace": [
+                {"name": name, "arguments": args, "ok": False, "error": "未附日志原件"},
+                {"name": "Bash", "output": "personal-shell-history"},
+            ]}
+
+    monkeypatch.setattr(svc, "_model_override", object())
+    monkeypatch.setattr(svc, "_runtime", lambda *_: TrialRuntime())
+    svc.turn("alice", sid, "请继续办理")
+    proc = f"/api/ledger/issue_triage/{oid}/dialogue?view=process"
+    assert chen.get(proc).status_code == 404
 
     # Deliver evidence & report and prepare external writeback preview.
     log_sha = _ok(alice.post(root + "/artifacts", content=b"refund timeout raw log"))["sha256"]
@@ -365,6 +387,37 @@ def test_honest_archive_dialogue_visibility_and_authoritative_export(tmp_path):
     assert not dl_ok["archived"]
     assert dl_ok["items"][0]["text"] == "开单前的问题"
     assert dl_ok["items"][-1]["text"] == "归档后补充"
+
+    # Only the work trace is shared. The original dialogue and its existing API keep their shape.
+    assert all(row["role"] != "tool" for row in dl_ok["items"])
+    first = _ok(chen.get(proc + "&limit=2"))
+    assert first["next_offset"] == 2 and first["read_only"] and first["dialogue"] == "live"
+    peer_sid = svc.create("chen_expert")["id"]
+    def page(offset=0, **extra):
+        return svc.workbench.card("chen_expert", peer_sid, "ReadArchivedWork",
+                                  {"kind": "issue_triage", "order_id": oid, "view": "process",
+                                   "offset": offset, "limit": 2, **extra})
+    def all_rows():
+        rows, offset = [], 0
+        while offset is not None:
+            data = page(offset)
+            rows.extend(data["items"])
+            offset = data["next_offset"]
+        assert len(rows) == data["total"]
+        return rows
+    assert page() == first
+    rows = all_rows()
+    assert "personal-shell-history" not in str(rows)
+    assert any(r["role"] == "tool" and r["step"] == "evidence" and r["ok"] is False
+               and r["text"] == "未附日志原件" for r in rows)
+    assert any(r["role"] == "receipt" for r in rows)
+    assert log_sha in str(rows)
+    assert all(r["step"] == "report" for r in page(step="report")["items"])
+    svc.store.set_work("alice", sid, "unrelated", "issue_triage")
+    svc.store.append("alice", sid, "user", {"text": "另一笔业务的信息"})
+    assert all_rows() == rows
+    svc.delete("alice", sid)
+    assert page()["dialogue"] == "snapshot" and all_rows() == rows
 
     # A single clean export contains delivery summaries and filenames only.
     report = chen.get(f"{root}/export")

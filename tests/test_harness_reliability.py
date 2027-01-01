@@ -1,5 +1,6 @@
 """Fault injection and account-boundary regressions for the mandatory container harness."""
 import asyncio
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -724,7 +725,7 @@ def test_repeated_tool_results_do_not_block_research_or_delivery(monkeypatch):
             assert big in result["content"][0]["text"]
         delivered = await handlers["PutWorkSlot"]({"slot": "report"})
         assert not delivered.get("is_error")
-        assert '"ok": true' in delivered["content"][0]["text"]
+        assert json.loads(delivered["content"][0]["text"]) == {"ok": True, "slot": "report"}
 
     asyncio.run(exercise())
 
@@ -1070,3 +1071,34 @@ def test_stream_idle_watchdog_aborts_stalled_thinking_but_keeps_active_stream_al
     assert res_active["status"] == "done"
     assert "深度思考完成" in res_active["text"]
 
+
+
+def test_resume_defers_history_load_and_preserves_boundary_on_recovery(tmp_path, monkeypatch):
+    app, clients = app_clients(tmp_path)
+    sessions = app.state.harness.sessions
+    sid = clients["alice"].post("/api/sessions", json={}).json()["id"]
+    requests = []
+
+    class Runtime:
+        name = "test-runtime"
+
+        def run(self, request, controller):
+            requests.append(request)
+            return {"text": "已记录", "sdk_session_id": "sdk-id"}
+
+    monkeypatch.setattr(sessions, "_runtime", lambda *_: Runtime())
+    sessions.turn("alice", sid, "上一轮")
+    assert requests[0].history == []
+    pages = []
+    load = sessions.store._message_page
+
+    def record(*args, **kwargs):
+        pages.append(kwargs.get("limit"))
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(sessions.store, "_message_page", record)
+    sessions.run_turn("alice", sid, "本轮", include_session=False)
+    assert requests[1].sdk_session_id == "sdk-id" and not requests[1].history
+    assert 1 in pages and None not in pages
+    history = requests[1].load_history()
+    assert [m["body"]["text"] for m in history] == ["上一轮", "已记录"]

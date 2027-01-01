@@ -223,9 +223,19 @@ class SubOrders:
         scope = {key: parent["intent"] if source == "intent" else parent["scope"].get(source)
                  for key, source in spec.sub_scope_map}
         scope.update(extra or {})
-        scope.setdefault("route", spec.sub_route or child_pack.variant(scope))
-        scope.setdefault("goal", scope["route"])
         missing = [dict(f) for f in child_pack.opening_fields if f.get("required") and scope.get(f["name"]) in (None, "")]
+        if spec.sub_route:
+            if scope.get("route") and scope["route"] != spec.sub_route:
+                raise Conflict("子模板路线已由父模板指定")
+            scope["route"] = spec.sub_route
+        try:
+            scope["route"] = child_pack.variant(scope)
+        except Conflict:
+            routes = child_pack.routes_for(scope)
+            missing.append({"name": "route", "label": "子单路线", "required": True,
+                            "type": "select", "options": [r.id for r in routes or child_pack.routes]})
+        else:
+            scope.setdefault("goal", scope["route"])
         return scope, missing
 
     def _sub_parent(self, actor, kind, oid, step):
@@ -272,7 +282,6 @@ class SubOrders:
                                       "parent_order_id": parent_order_id, "parent_step": step})
             self.store(parent_kind).bind_sub_order(actor, parent_order_id, step, spec.sub_kind, child["order_id"])
             self.store(spec.sub_kind).record_reference(child["order_id"], "parent_slot", f"{parent_kind}:{parent_order_id}:{step}")
-            self.advance_captures(actor, spec.sub_kind, child["order_id"])
             return {"parent": self.read(actor, parent_kind, parent_order_id),
                     "child": self.read(actor, spec.sub_kind, child["order_id"]), "reused": False}
 

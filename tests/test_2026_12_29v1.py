@@ -256,7 +256,7 @@ def test_1_idle_session_pull_wakeup_dedup_and_5xx_silence(tmp_path, monkeypatch)
     assert len(woken_prompts) == 1
     prompt = woken_prompts[0]
     assert "外部审批" in prompt and req_id in prompt and rcpt_id in prompt
-    assert "请先读取最新回执原文" in prompt
+    assert "收到新回执" in prompt and "请先" not in prompt
 
     # Verify step stays todo (engine never auto-completes or parses APPROVED) and has 2 receipts.
     view_after = app.state.work.read("alice", "async_approval", oid)
@@ -883,4 +883,3 @@ def test_e2e_sealed_http_callback_roundtrip_pending_recovery_and_expiry(tmp_path
     view_p = app_p.state.work.read("alice", "async_approval", oid_p)
     assert view_p["frozen"] is None
     assert len(view_p["steps"][0]["receipts"]) == 1
-

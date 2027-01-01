@@ -136,6 +136,13 @@ class McpStore(SqliteStore):
         rows = f"{POOL_ROWS} UNION ALL {SOURCE_ROWS}" if include_connector_sources else POOL_ROWS
         return self._get_service(rows, name)
 
+    def pool_services(self, names):
+        """Only fetch the selected enterprise services, never connector-only sources."""
+        placeholders = ",".join("?" for _ in names)
+        with self.tx(write=False) as db:
+            rows = db.execute(f"{POOL_ROWS} AND name IN ({placeholders})", names).fetchall()
+        return {row["name"]: _enterprise(row) for row in rows}
+
     def get_connector_source(self, name):
         return self._get_service(SOURCE_ROWS, name)
 
