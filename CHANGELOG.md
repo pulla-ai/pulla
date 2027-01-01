@@ -2,7 +2,16 @@
 
 All notable changes to Pulla are documented in this file.
 
-## [0.4.7] - 2027-01-01
+## [0.4.8] - 2027-01-01
+
+### Highlights
+
+- **PostgreSQL `json_extract` Table-Alias Compatibility Fix**: Updated the PostgreSQL SQL translator (`src/pulla/pg.py`) to support table-qualified columns (such as `t.result`) in `json_extract(...)`, fixing `recent_turns` on PostgreSQL and adding cross-backend regression coverage (`tests/test_session_admin_flow.py`).
+- **Agent Autonomy, Archive Projection & Browser Input (from unreleased 0.4.7)**: Includes the full agent autonomy audit and runtime discipline improvements (`docs/AGENT_AUTONOMY_AUDIT.md`, `src/pulla/harness/`, `src/pulla/sdkhost/`, `src/pulla/skills/`, `src/pulla/schedule/`), on-demand archive process projection and follow-ups (`src/pulla/work/process.py`, `web/src/components/work/ArchiveUpdates.vue`, `web/src/utils/replyFiles.ts`), browser worker preview and ordered input handling (`src/pulla/browser/worker/preview.mjs`, `web/src/utils/browserInput.ts`), and synced MCP server & MCP App cards (`src/pulla/mcp_server/`, `web/mcp-apps/`).
+
+## [0.4.7] - 2027-01-01 (unreleased)
+
+> Note: Tagged on `main` (`2d300b8`) but not published as a GitHub Release due to a PostgreSQL CI failure (`json_extract` on table-qualified column `t.result`); superseded by `0.4.8`.
 
 ### Highlights
 

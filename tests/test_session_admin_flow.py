@@ -13,6 +13,7 @@ from starlette.testclient import TestClient
 from pulla.auth import AccountStore, bootstrap_admins
 from pulla.harness.session import ModelTurn, ScriptedModel
 from pulla.server.app import create_app
+from pulla.sessions.store import SessionStore
 from pulla.templates.access import Access
 
 
@@ -266,6 +267,18 @@ def test_job_sessions_are_tagged_and_filterable(tmp_path):
     chats_only = client.get("/api/sessions?source=chat").json()["sessions"]
     assert [s["source"] for s in jobs_only] == ["job"]
     assert all(s["source"] == "chat" for s in chats_only) and chats_only
+
+
+def test_recent_turns_only_excerpt_job_results(tmp_path, backend):
+    store = SessionStore(tmp_path / "harness.sqlite")
+    text = "日" * 139 + "报📄"
+    for source in ("job", "chat"):
+        session = store.create("alice", workspace=str(tmp_path), source=source)
+        store.record_turn("alice", session["id"], source)
+        store.finish_turn(source, "done", {"text": text})
+
+    excerpts = {row["source"]: row["excerpt"] for row in store.recent_turns("alice")}
+    assert excerpts == {"job": text[:140], "chat": None}
 
 
 def test_folders_tags_and_auto_title(tmp_path):

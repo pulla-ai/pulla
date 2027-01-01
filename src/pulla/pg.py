@@ -146,7 +146,7 @@ class Connection:
             sql = sql.replace("bytes BLOB", "bytes BIGINT")
         sql = re.sub(r"\bBLOB\b", "BYTEA", sql, flags=re.I)
         sql = re.sub(
-            r"json_extract\((\w+),\s*'\$\.([\w.]+)'\)",
+            r"json_extract\((\w+(?:\.\w+)?),\s*'\$\.([\w.]+)'\)",
             lambda m: f"({m[1]}::jsonb #>> '{{{m[2].replace('.', ',')}}}')",
             sql,
         )
