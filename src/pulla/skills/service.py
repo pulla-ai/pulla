@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import stat
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,6 +22,19 @@ from pulla.templates.access import Access, Forbidden
 from pulla.work.errors import Conflict, Missing
 
 SCRIPT_SUFFIXES = {".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".ts", ".exe", ".bin", ".ps1"}
+
+
+def _remove_readonly_copy(func, path, exc_info):
+    """Windows refuses to unlink the read-only copies made by materialize()."""
+    error = exc_info[1]
+    if func is not os.unlink or getattr(error, "winerror", None) != 5:
+        raise error
+    info = os.lstat(path)
+    # Never change permissions through a link, or retry an unrelated access denial.
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & stat.S_IWRITE:
+        raise error
+    os.chmod(path, info.st_mode | stat.S_IWRITE)
+    func(path)
 
 
 def skill_name_for_read(value, visible):
@@ -648,11 +663,8 @@ class SkillService:
         root = workspace.root / ".pulla" / "skills"
         if root.resolve() != root:
             raise ValueError("不能通过链接写入技能副本")
-        # rmtree unlinks directory entries without chmod on user-controlled targets.
-        import shutil
-
         if root.exists():
-            shutil.rmtree(root)
+            shutil.rmtree(root, onerror=_remove_readonly_copy)
         root.mkdir(parents=True, exist_ok=True)
         snapshot = []
         for item in effective:

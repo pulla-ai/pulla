@@ -1022,6 +1022,7 @@ class SessionService:
                 self._running.pop(session_id, None)
                 self._active_runtimes.pop(session_id, None)
                 self._execution_scopes.pop(session_id, None)
+                self._stops.discard(session_id)
             self._pending_supplements.pop(turn_id, None)
             self._turn_events.pop(turn_id, None)
             self._turn_generations.pop(turn_id, None)
@@ -1035,6 +1036,7 @@ class SessionService:
                         event.set()
                     self._permission_decisions.pop(rid, None)
                     self._permission_answers.pop(rid, None)
+        self.store.notify_events(turn_id)
 
     def _fail_worker(self, session_id, turn_id):
         from pulla.harness.failures import message_for
@@ -1985,6 +1987,12 @@ class SessionService:
         self._maybe_close_orphan(actor, session_id)
         item = self.store.get_turn(actor, session_id, turn_id, after)
         events = item["events"]
+        # The reply commits before title and usage bookkeeping. Don't advertise
+        # readiness for the next input until the worker has released this turn.
+        if item["status"] != "running":
+            with self._lock:
+                if self._running.get(session_id) == turn_id:
+                    return {"turn": {"id": turn_id, "status": "running", "result": {}}, "events": events}
         return {"turn": {"id": item["id"], "status": item["status"], "result": item.get("result")}, "events": events}
 
     def job_session_busy(self, db, actor, session_id):
@@ -2334,12 +2342,7 @@ class SessionService:
             scope.cancel()
             CURRENT.reset(token)
             self.store.finish_turn(turn_id, status, failure)
-            with self._lock:
-                self._running.pop(session_id, None)
-                self._active_runtimes.pop(session_id, None)
-                self._execution_scopes.pop(session_id, None)
-                self._stops.discard(turn_id)
-                self._stops.discard(session_id)
+            self._release_turn(session_id, turn_id)
             self._drain_deferred_relays(turn_id)
         result["session"] = self.get(actor, session_id)
         return result

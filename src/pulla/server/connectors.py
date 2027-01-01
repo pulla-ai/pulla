@@ -5,6 +5,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from pulla.templates.connectors import PACK_LIMIT, read_pack, zip_pack
+from pulla.work.errors import Conflict, Missing
 
 
 def connector_routes(board):
@@ -62,13 +63,14 @@ def connector_routes(board):
         if sid:
             item = sessions.get(actor, sid)
             if item.get("source") != "connector_studio":
-                from pulla.work.errors import Missing
                 raise Missing("没有这个接入会话")
             if req.method == "PATCH":
                 data = await req.json()
                 cid = directory.resolve(cid=data["connector"]) if data.get("connector") else None
-                sessions.store.focus_connector(actor, sid, cid, directory.get(cid)["name"] if cid else None)
-                item = sessions.get(actor, sid)
+                if cid != item.get("connector_id"):
+                    if not cid or not sessions.store.bind_connector(actor, sid, cid, directory.get(cid)["name"]):
+                        raise Conflict("这场对话已关联系统，请打开目标系统的对话")
+                    item = sessions.get(actor, sid)
             return JSONResponse(item)
         if req.method == "GET":
             return JSONResponse({"sessions": sessions.store.connector_sessions(actor)})
@@ -78,7 +80,7 @@ def connector_routes(board):
         sessions.store.set_flags(actor, item["id"], builder_sandbox=True)
         item["builder_sandbox"] = True
         if system:
-            sessions.store.focus_connector(actor, item["id"], system["id"])
+            sessions.store.bind_connector(actor, item["id"], system["id"], system["name"])
             item["connector_id"] = system["id"]
         return JSONResponse(item, status_code=201)
 
@@ -119,7 +121,6 @@ def connector_routes(board):
         try:
             result = await run_in_threadpool(directory.probe, actor, req.path_params["cid"], body)
         except ValueError as exc:
-            from pulla.work.errors import Conflict
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=409 if isinstance(exc, Conflict) else 400)
         return JSONResponse(result)
 
@@ -136,7 +137,6 @@ def connector_routes(board):
             result = await run_in_threadpool(directory.test, **req.path_params, actor=actor, requests=requests, diagnostics=diagnostics,
                                             values=body.get("parameters", body.get("proposal", {})))
         except ValueError as exc:
-            from pulla.work.errors import Conflict
             return JSONResponse({"error": str(exc), "request_preview": requests, **diagnostics},
                                 status_code=409 if isinstance(exc, Conflict) else 400)
         return JSONResponse(result)

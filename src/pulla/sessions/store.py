@@ -316,18 +316,29 @@ class SessionStore(SqliteStore):
         with self.tx(False) as db:
             rows = db.execute(
                 """SELECT s.id, s.title, s.connector_id, s.updated_at,
-                          EXISTS(SELECT 1 FROM chat_message m WHERE m.session_id = s.id AND m.role = 'user') AS has_user_messages
+                          (SELECT substr(COALESCE(json_extract(body, '$.text'), ''), 1, 80)
+                           FROM chat_message m WHERE m.session_id = s.id AND m.role = 'user'
+                           ORDER BY m.seq LIMIT 1) AS first_message,
+                          EXISTS(SELECT 1 FROM session_upload u WHERE u.session_id = s.id) AS has_uploads
                    FROM chat_session s
                    WHERE s.actor=? AND s.source='connector_studio'
                    ORDER BY s.updated_at DESC""",
                 (actor,),
             ).fetchall()
-            return [{**dict(row), "has_user_messages": bool(row["has_user_messages"])} for row in rows]
+            return [
+                {**dict(row), "has_user_messages": row["first_message"] is not None, "has_uploads": bool(row["has_uploads"])}
+                for row in rows
+            ]
 
-    def focus_connector(self, actor, sid, cid, title=None):
+    def bind_connector(self, actor, sid, cid, title):
+        """Only a new, unbound conversation can join a system."""
         with self.tx() as db:
-            db.execute("""UPDATE chat_session SET connector_id=?, title=CASE WHEN title='Connector Studio' AND ?<>'' THEN ? ELSE title END,
-                       updated_at=? WHERE actor=? AND id=? AND source='connector_studio'""", (cid, title or '', title or '', now(), actor, sid))
+            changed = db.execute(
+                """UPDATE chat_session SET connector_id=?, title=CASE WHEN title='Connector Studio' THEN ? ELSE title END,
+                          updated_at=? WHERE actor=? AND id=? AND source='connector_studio' AND connector_id IS NULL""",
+                (cid, title, now(), actor, sid),
+            )
+            return changed.rowcount == 1
 
     def record_upload(self, actor: str, session_id: str, path: str):
         self.require_session(actor, session_id)
@@ -895,7 +906,7 @@ class SessionStore(SqliteStore):
             if message is not None:
                 if links := self._latest_work_links(db, turn_id):
                     message = {**message, "work_links": links}
-                self._append_message(db, turn["actor"], turn["session_id"], "assistant", message, stamp)
+                self._append_message(db, turn["actor"], turn["session_id"], "assistant", {**message, "turn_id": turn_id}, stamp)
             if session_update is not None:
                 freeze, runtime, sdk_id, bound_id, opening = session_update
                 # A tool can switch the order during a turn. Never restore the old CLI transcript then.

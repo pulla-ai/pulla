@@ -1,7 +1,7 @@
 {
   "name": "pulla-web",
   "private": true,
-  "version": "0.4.8",
+  "version": "0.4.9",
   "type": "module",
   "description": "Pulla enterprise workbench for agent sessions, files and work orders",
   "scripts": {

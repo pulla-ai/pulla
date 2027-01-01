@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { api, request, type ChatSessionDetail } from "../../api";
+import { api, formatShortTime, request, type ChatSessionDetail } from "../../api";
 import { t } from "../../i18n";
 import BrowserPane from "../BrowserPane.vue";
 import DetailDrawer from "../DetailDrawer.vue";
@@ -9,7 +9,7 @@ import NavIcon from "../NavIcon.vue";
 import SessionPane from "../SessionPane.vue";
 import EnterpriseConnectors from "./EnterpriseConnectors.vue";
 import type { System } from "../../connectors";
-import { resolveStudioEntry, type StudioSessionItem } from "../../utils/connectorStudioEntry";
+import { resolveStudioEntry, studioHistory, type StudioSessionItem } from "../../utils/connectorStudioEntry";
 import { parseConnectorImport, type ParsedConnectorImport } from "../../utils/connectorImport";
 
 const route = useRoute();
@@ -18,8 +18,18 @@ const base = "/api/connectors/studio";
 
 const sid = computed(() => String(route.params.sessionId || ""));
 const recent = ref<StudioSessionItem[]>([]);
-const systems = ref<Pick<System, "id" | "name">[]>([]);
+const systems = ref<Pick<System, "id" | "name" | "slug">[]>([]);
 const session = ref<ChatSessionDetail>();
+const systemId = computed(() => session.value?.connector_id || "");
+const system = computed(() => systems.value.find((s) => s.id === systemId.value));
+const historyOpen = ref(false);
+const history = computed(() => studioHistory(recent.value, systemId.value));
+const firstUser = computed(() => session.value?.messages.find((m) => m.role === "user"));
+const activeChat = computed(() => history.value.find((s) => s.id === sid.value));
+const emptyChat = computed(() => !firstUser.value && !activeChat.value?.has_user_messages &&
+  !session.value?.files?.length && !activeChat.value?.has_uploads);
+const lastViewed = new Map<string, string>();
+let pendingImport: { sid: string; message: string } | undefined;
 const pane = ref<InstanceType<typeof SessionPane>>();
 const error = ref("");
 const busy = ref(false);
@@ -46,6 +56,7 @@ const parsedImport = computed<{ data?: ParsedConnectorImport; error?: string }>(
 async function submitSafeImport() {
   const parsed = parsedImport.value.data;
   if (!parsed || importBusy.value) return;
+  const current = sid.value;
   importBusy.value = true;
   importError.value = "";
   try {
@@ -54,7 +65,7 @@ async function submitSafeImport() {
     const existing = catalog.connectors.find((s) => s.slug === parsed.slug);
     const sysPayload: Record<string, unknown> = {
       slug: parsed.slug,
-      name: parsed.name,
+      name: existing ? undefined : parsed.name,
       base_url_test: parsed.baseUrl,
       base_url_prod: parsed.baseUrl,
       allowed_hosts: parsed.host ? [parsed.host] : [],
@@ -108,11 +119,10 @@ async function submitSafeImport() {
       });
     }
 
-    await focus(savedSystem.id);
-    revision.value++;
+    if (current !== sid.value) return;
+    await systemSaved(savedSystem.id, relayMsg);
     importOpen.value = false;
     importRaw.value = "";
-    void pane.value?.relayWork(relayMsg);
   } catch (e) {
     importError.value = formatErr(e);
   } finally {
@@ -181,16 +191,60 @@ async function lists() {
 }
 
 function go(id: string, replace = false) {
+  historyOpen.value = false;
   const targetPath = "/admin/connectors/studio/" + encodeURIComponent(id);
   return replace ? router.replace(targetPath) : router.push(targetPath);
 }
 
-async function create(target = "", replace = false) {
+async function createSession(target: string) {
   const created = await request<ChatSessionDetail>(base, {
     method: "POST",
     body: JSON.stringify({ connector: target }),
   });
-  return go(created.id, replace);
+  return created.id;
+}
+
+async function newChat() {
+  const gen = generation;
+  const id = await createSession(systemId.value);
+  if (gen === generation) await go(id);
+}
+
+async function openEntry(query: { connector?: unknown; new?: unknown }, replace = false, message = "") {
+  const gen = generation;
+  const entry = resolveStudioEntry(recent.value, query, lastViewed.get(String(query.connector || "")));
+  const id = entry.kind === "open" ? entry.sessionId : await createSession(entry.connector);
+  if (gen !== generation) return;
+  if (message) pendingImport = { sid: id, message };
+  return go(id, replace);
+}
+
+function selectSystem(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const connector = select.value;
+  // Keep the controls on the current conversation until navigation succeeds.
+  select.value = systemId.value;
+  if (connector !== systemId.value) void action(() => openEntry(connector ? { connector } : { new: 1 }));
+}
+
+function sessionUpdated(detail: ChatSessionDetail) {
+  if (detail.id !== sid.value) return;
+  // A pane update can still carry the snapshot from before the first binding.
+  session.value = { ...detail, connector_id: systemId.value || detail.connector_id };
+  if (pendingImport?.sid === detail.id) {
+    const { message } = pendingImport;
+    pendingImport = undefined;
+    void nextTick(() => {
+      if (sid.value === detail.id) void pane.value?.relayWork(message);
+    });
+  }
+}
+
+function topic(item?: StudioSessionItem) {
+  const current = item?.id === sid.value;
+  const text = item?.first_message || (current && firstUser.value?.body.text);
+  if (text) return text.trim().replace(/\s+/g, " ").slice(0, 80);
+  return t(item?.has_uploads || (current && session.value?.files?.length) ? "connector.author.filesOnly" : "chat.newChat");
 }
 
 async function action(fn: () => Promise<unknown>) {
@@ -210,7 +264,12 @@ watch(
   () => route.fullPath,
   async () => {
     const gen = ++generation;
+    if (systemId.value && session.value) lastViewed.set(systemId.value, session.value.id);
+    if (pendingImport?.sid !== sid.value) pendingImport = undefined;
     session.value = undefined;
+    historyOpen.value = false;
+    importOpen.value = false;
+    importRaw.value = "";
     browser.value = false;
     highlight.value = "";
     error.value = "";
@@ -218,18 +277,14 @@ watch(
     try {
       await lists();
       if (gen !== generation) return;
-      const target = String(route.query.connector || "");
-      if (!sid.value) {
-        const entry = resolveStudioEntry(recent.value, route.query);
-        if (entry.kind === "open") await go(entry.sessionId, true);
-        else await create(entry.connector, true);
-      } else {
-        const detail = await request<ChatSessionDetail>(base + "/" + encodeURIComponent(sid.value));
-        if (gen === generation) {
-          session.value = detail;
-          if (target && detail.connector_id !== target) await focus(target);
-        }
+      const requested = String(route.query.connector || "").trim();
+      const target = systems.value.find((s) => s.slug === requested)?.id || requested;
+      if (!sid.value || (target && recent.value.find((s) => s.id === sid.value)?.connector_id !== target)) {
+        await openEntry({ connector: target, new: route.query.new }, true);
+        return;
       }
+      const detail = await request<ChatSessionDetail>(base + "/" + encodeURIComponent(sid.value));
+      if (gen === generation) session.value = detail;
     } catch (e) {
       if (gen === generation) error.value = formatErr(e);
     }
@@ -237,15 +292,25 @@ watch(
   { immediate: true },
 );
 
-async function focus(id: string) {
+async function systemSaved(id: string, message = "") {
   const current = sid.value;
-  const detail = await request<ChatSessionDetail>(base + "/" + encodeURIComponent(current), {
-    method: "PATCH",
-    body: JSON.stringify({ connector: id }),
-  });
-  if (current === sid.value) {
-    session.value = detail;
+  if (!id || (systemId.value && systemId.value !== id)) {
     await lists();
+    if (current === sid.value) await openEntry(id ? { connector: id } : { new: 1 }, false, message);
+    return;
+  }
+  if (!systemId.value) {
+    const detail = await request<ChatSessionDetail>(base + "/" + encodeURIComponent(current), {
+      method: "PATCH",
+      body: JSON.stringify({ connector: id }),
+    });
+    if (current !== sid.value) return;
+    session.value = detail;
+  }
+  await lists();
+  if (current === sid.value && message) {
+    revision.value++;
+    void pane.value?.relayWork(message);
   }
 }
 
@@ -255,10 +320,12 @@ async function changed(name: string, args: Record<string, unknown>) {
   try {
     const detail = await request<ChatSessionDetail>(base + "/" + encodeURIComponent(current));
     if (current !== sid.value || requestId !== changeRequest) return;
-    session.value = detail;
+    sessionUpdated(detail);
+    await lists();
+    if (current !== sid.value || requestId !== changeRequest) return;
+    if (args.connector_slug && args.connector_slug !== system.value?.slug) return;
     revision.value++;
     highlight.value = ["SaveConnectorCapability", "TestConnectorCapability"].includes(name) ? String(args.name || "") : "";
-    await lists();
   } catch (e) {
     if (current === sid.value && requestId === changeRequest) error.value = formatErr(e);
   }
@@ -281,10 +348,10 @@ async function openBrowser() {
 </script>
 
 <template>
-  <main v-if="ready && session" class="connector-studio" :class="{ wide, 'show-workspace': mobileWorkspace }" :style="studioGridStyle">
+  <main v-if="ready && session" class="connector-studio" @keydown.esc="historyOpen = false" :class="{ wide, 'show-workspace': mobileWorkspace }" :style="studioGridStyle">
     <div class="mobile-switch">
       <RouterLink class="back-link" to="/admin/connectors"><NavIcon name="arrow-left" :size="14" /><span>{{ t("connector.author.back") }}</span></RouterLink>
-      <strong class="mobile-title">{{ session.title || t("connector.author.studio") }}</strong>
+      <strong class="mobile-title">{{ system?.name || t(systemId ? "connector.author.removedSystem" : "connector.author.newSystem") }}</strong>
       <button
         class="btn ghost compact"
         type="button"
@@ -304,11 +371,7 @@ async function openBrowser() {
       :session-id="sid"
       studio
       connector-studio
-      @updated="
-        (d) => {
-          if (d.id === sid) session = d;
-        }
-      "
+      @updated="sessionUpdated"
       @connector-changed="changed"
       @workbench="browser = false"
       @browser="action(openBrowser)"
@@ -349,32 +412,56 @@ async function openBrowser() {
             </button>
           </div>
         </div>
-        <div class="cs-controls">
-          <select
-            class="cs-select"
-            :aria-label="t('connector.author.sessions')"
-            :value="sid"
-            @change="go(($event.target as HTMLSelectElement).value)"
+        <div class="cs-switcher">
+          <label class="cs-system">
+            <span>{{ t("connector.author.currentSystem") }}</span>
+            <select :value="systemId" :disabled="busy" :title="system?.name" @change="selectSystem">
+              <option v-if="systemId && !system" :value="systemId" disabled>{{ t("connector.author.removedSystem") }}</option>
+              <option v-for="s in systems" :key="s.id" :value="s.id">{{ s.name }}</option>
+              <option value="">＋ {{ t("connector.author.newSystem") }}</option>
+            </select>
+          </label>
+          <div class="cs-actions">
+            <button
+              v-if="systemId || history.length > 1 || !emptyChat"
+              class="btn ghost compact"
+              type="button"
+              :disabled="busy"
+              :aria-expanded="historyOpen"
+              aria-controls="cs-history"
+              @click="historyOpen = !historyOpen"
+            >
+              <NavIcon name="history" :size="15" />{{ t("connector.author.sessions") }}
+            </button>
+            <button
+              v-if="system || (!systemId && !emptyChat)"
+              class="btn primary compact"
+              type="button"
+              :disabled="busy || emptyChat"
+              @click="action(newChat)"
+            >
+              <NavIcon name="plus" :size="14" />{{ t("chat.newChat") }}
+            </button>
+          </div>
+        </div>
+        <div v-if="historyOpen" id="cs-history" class="cs-history" :aria-label="t('connector.author.sessions')" role="group">
+          <button
+            v-for="item in history" :key="item.id" type="button"
+            :aria-current="item.id === sid ? 'true' : undefined"
+            :disabled="busy" @click="go(item.id)"
           >
-            <option v-for="s in recent" :key="s.id" :value="s.id">{{ s.title }}</option>
-          </select>
-          <button class="btn ghost compact" type="button" :disabled="busy" @click="action(() => create())">
-            + {{ t("connector.author.newSession") }}
+            <span :title="topic(item)">{{ topic(item) }}</span>
+            <time :datetime="item.updated_at">{{ formatShortTime(item.updated_at) }}</time>
           </button>
-          <select
-            class="cs-select cs-target"
-            :aria-label="t('connector.author.target')"
-            :value="session.connector_id || ''"
-            @change="action(() => focus(($event.target as HTMLSelectElement).value))"
-          >
-            <option value="">{{ t("connector.author.choose") }}</option>
-            <option v-for="s in systems" :key="s.id" :value="s.id">{{ s.name }}</option>
-          </select>
+        </div>
+        <div v-else-if="!emptyChat" class="cs-topic">
+          <strong :title="topic(activeChat)">{{ topic(activeChat) }}</strong>
+          <time :datetime="session.updated_at">{{ formatShortTime(session.updated_at) }}</time>
         </div>
       </template>
 
       <template #quick-prompts="{ busy: running }">
-        <div v-if="!session.messages?.some((m) => m.role === 'user')" class="quick-prompts">
+        <div v-if="!firstUser && !activeChat?.has_user_messages" class="quick-prompts">
           <button type="button" class="quick-import-btn" :disabled="running" @click="importOpen = true; importError = ''">
             <NavIcon name="zap" :size="12" />{{ t("connector.author.quickImportBtn") }}
           </button>
@@ -409,7 +496,7 @@ async function openBrowser() {
           :focus-id="session.connector_id"
           :revision="revision"
           :highlight="highlight"
-          @focus="(id) => action(() => focus(id))"
+          @focus="(id) => action(() => systemSaved(id))"
         />
       </div>
       <div v-if="browser" class="studio-browser">
@@ -551,27 +638,113 @@ async function openBrowser() {
   background: var(--paper, #f6f3ed);
   color: var(--ink);
 }
-.cs-controls {
+.cs-switcher,
+.cs-system,
+.cs-actions,
+.cs-actions button {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin: 8px 0 2px;
+  gap: 5px;
 }
-.cs-select {
-  flex: 1 1 120px;
+.cs-switcher,
+.cs-system {
   min-width: 0;
-  max-width: 15rem;
+  gap: 10px;
+}
+.cs-system {
+  flex: 1;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.cs-system select {
+  min-width: 0;
+  width: 100%;
+  max-width: 22rem;
   height: 32px;
   padding-inline-start: 10px;
-  font-size: 12.5px;
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: #fff;
+  background-color: var(--card);
   color: var(--ink);
 }
-.cs-select.cs-target {
-  background-color: var(--paper, #faf7f2);
+.cs-actions {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.cs-actions button {
+  white-space: nowrap;
+  min-height: 32px;
+}
+.cs-topic,
+.cs-history {
+  grid-column: 1/-1;
+  order: 1;
+  min-width: 0;
+  border-top: 1px solid var(--line);
+  padding-top: 7px;
+  margin-top: 4px;
+}
+.cs-history {
+  max-height: min(220px, 30dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.cs-topic,
+.cs-history button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+.cs-history button {
+  text-align: left;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  border-radius: 7px;
+}
+.cs-history button:hover,
+.cs-actions button[aria-expanded=true] {
+  background: var(--surface-soft);
+}
+.cs-history button[aria-current] {
+  font-weight: 600;
+  background: var(--tint, #eee8dd);
+}
+.cs-history button[aria-current] span::before {
+  content: "✓ ";
+  color: var(--seal);
+}
+.cs-topic strong,
+.cs-history button span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cs-topic time,
+.cs-history time {
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+@container studio-chat (max-width: 680px) {
+  .cs-switcher { display: contents; }
+  .cs-system { grid-column: 1/-1; }
+  .cs-system select { flex: 1; max-width: none; }
+}
+@container studio-chat (max-width: 400px) {
+  .cs-actions button { padding-inline: 6px; }
+  .cs-actions .nav-icon { display: none; }
+  .cs-history button { flex-wrap: wrap; gap: 2px 10px; }
 }
 .studio-browser-toolbar {
   flex: 0 0 auto;

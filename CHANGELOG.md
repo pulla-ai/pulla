@@ -2,6 +2,14 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.4.9] - 2027-01-01
+
+### Highlights
+
+- **Connector Studio Single-Binding & Per-System Session Switching**: Switched connector sessions to single-binding on first system creation or assignment with guarded updates to prevent cross-system rebinding, enabled per-system historical session switching in Connector Studio, and ensured sessions with uploaded files are not treated as reusable empty sessions (`src/pulla/sessions/store.py`, `src/pulla/server/connectors.py`, `src/pulla/harness/work_tools.py`, `web/src/components/connectors/ConnectorStudio.vue`, `web/src/components/connectors/EnterpriseConnectors.vue`, `web/src/utils/connectorStudioEntry.ts`, `docs/CONNECTORS.md`).
+- **Reply Deduplication by `turn_id` & Fast Follow-Up Guard**: Delayed SSE completion notification until the active turn lock is fully released so immediate follow-up prompts do not hit "still running" errors, and deduplicated assistant replies by `turn_id` on the frontend while preserving legacy fallback (`src/pulla/sessions/service.py`, `web/src/components/SessionPane.vue`, `web/src/utils/chatHistory.ts`, `tests/test_harness_reliability.py`, `web/tests/chat-history.test.mjs`).
+- **Windows Read-Only Skill Copy Cleanup & CI Regression**: Handled read-only skill mirror cleanup failures on Windows by relaxing write permissions only on regular non-hardlinked files before retry, and added corresponding test coverage to Windows CI (`src/pulla/skills/service.py`, `tests/test_skill_folders.py`, `.github/workflows/ci.yml`).
+
 ## [0.4.8] - 2027-01-01
 
 ### Highlights

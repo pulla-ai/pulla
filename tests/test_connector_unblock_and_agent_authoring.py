@@ -47,6 +47,42 @@ def mounted(h, actor, sid, *, browser=None, **kwargs):
     return {tool.name: tool.handler for tool in turn.tools}
 
 
+def test_connector_studio_preserves_system_and_history(site):
+    h, clients = site
+    c = clients["connector"]
+    studio = ROOT + "/studio"
+    first = good(c.post(studio, json={}))["id"]
+    tools = mounted(h, "connector", first, connector_studio=True)
+    h.sessions.store.append("connector", first, "user", {"text": "核对销售出库单"})
+    a = tools["UpsertEnterpriseConnector"]({"slug": "sales", "name": "销售系统"})
+    assert good(c.get(studio + "/" + first))["connector_id"] == a["id"]
+
+    # Working with another system must not move this conversation or its files.
+    b = tools["UpsertEnterpriseConnector"]({"slug": "finance", "name": "财务系统"})
+    assert tools["ListEnterpriseConnectors"]({"slug": "finance"})["id"] == b["id"]
+    assert good(c.get(studio + "/" + first))["connector_id"] == a["id"]
+    for target in (b["id"], ""):
+        assert c.patch(studio + "/" + first, json={"connector": target}).status_code == 409
+
+    second = good(c.post(studio, json={"connector": a["id"]}))
+    assert second["id"] != first and second["messages"] == []
+    assert second["connector_id"] == a["id"]
+    assert second["workspace"] != h.sessions.store.get("connector", first)["workspace"]
+    h.sessions.store.append("connector", second["id"], "user", {"text": "查退货单"})
+    third = good(c.post(studio, json={}))["id"]
+    assert good(c.patch(studio + "/" + third, json={"connector": b["id"]}))["connector_id"] == b["id"]
+    draft = good(c.post(studio, json={}))["id"]
+    good(c.post(f"/api/sessions/{draft}/files", files={"file": ("guide.txt", b"example", "text/plain")}))
+    rows = good(c.get(studio))["sessions"]
+    files_only = next(r for r in rows if r["id"] == draft)
+    assert files_only["has_uploads"] and not files_only["has_user_messages"]
+    assert [(r["id"], r["first_message"]) for r in rows if r["connector_id"] == a["id"]] == [
+        (second["id"], "查退货单"), (first, "核对销售出库单")
+    ]
+    assert not next(r for r in rows if r["id"] == third)["has_user_messages"]
+    assert good(clients["chief"].get(studio))["sessions"] == []
+
+
 def test_authoring_roles_sessions_and_binding(site, external, backend):
     h, clients = site
     base, observed = external

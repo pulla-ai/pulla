@@ -1,6 +1,8 @@
 """Folder skills, fork, ZIP/Git import, make-skill drafts and review back to the enterprise pool."""
 
 import io
+import os
+import stat
 import zipfile
 
 import pytest
@@ -105,6 +107,49 @@ def test_installed_enterprise_skill_materializes_helper_files(tmp_path):
     assert (tmp_path / "ws" / ".pulla" / "skills" / "guide" / "references" / "a.md").read_text() == "A"
     assert snap[0]["files"] == ["references/a.md"]
     harness.skills.materialize("alice", ws)  # read-only copies are replaced cleanly
+
+
+def test_followup_turn_refreshes_readonly_skills(tmp_path, monkeypatch):
+    model = FakeModel("收到")
+    h = _app(tmp_path, model).state.harness
+    h.skills.publish("admin", name="guide", body="# 指南", files={"references/a.md": b"A"}, mandatory=True)
+    sid = h.sessions.create("alice")["id"]
+    root = h.sessions.workspace("alice", sid).root / ".pulla" / "skills" / "guide"
+    if os.name != "nt":
+        # Windows exercises the actual filesystem. POSIX otherwise permits unlinking a read-only file.
+        unlink = os.unlink
+
+        def windows_unlink(path, **kwargs):
+            if str(path).endswith(("SKILL.md", "a.md")) and not os.lstat(path, **kwargs).st_mode & stat.S_IWRITE:
+                denied = PermissionError("read-only copy")
+                denied.winerror = 5
+                raise denied
+            unlink(path, **kwargs)
+
+        monkeypatch.setattr(os, "unlink", windows_unlink)
+    for question in ("你好", "你能做什么", "你好"):
+        reply = h.sessions.turn("alice", sid, question)
+        assert reply["status"] == "done" and reply["text"] == "收到"
+        for rel in ("SKILL.md", "references/a.md"):
+            assert not (root / rel).stat().st_mode & stat.S_IWRITE
+    assert len(model.prompts) == 3
+
+
+def test_readonly_skill_cleanup_leaves_hardlinked_original_untouched(tmp_path):
+    from pulla.skills.service import _remove_readonly_copy
+
+    original, copy = tmp_path / "original", tmp_path / "SKILL.md"
+    original.write_text("shared")
+    os.link(original, copy)
+    original.chmod(0o444)
+    error = PermissionError("access denied")
+    error.winerror = 5
+    try:
+        with pytest.raises(PermissionError):
+            _remove_readonly_copy(os.unlink, copy, (PermissionError, error, None))
+        assert copy.exists() and not original.stat().st_mode & stat.S_IWRITE
+    finally:
+        original.chmod(0o644)
 
 
 def test_zip_import_guards(tmp_path):

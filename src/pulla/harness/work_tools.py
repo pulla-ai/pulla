@@ -422,7 +422,8 @@ def connector_tools(board, actor, sid, tid=None, *, turn_id=None):
                                                  description=args.get("description", ""), force=args.get("force") is True)
         if name == "UpsertEnterpriseConnector":
             system = directory.save_system(actor, args, cid)
-            cid = system["id"]
+            if not tid and not session.get("connector_id"):
+                board.sessions.store.bind_connector(actor, sid, system["id"], system["name"])
             result = describe(system)
         elif not cid:
             raise ValueError("请指定 connector_slug")
@@ -455,8 +456,6 @@ def connector_tools(board, actor, sid, tid=None, *, turn_id=None):
         else:
             tool_name = directory.verified_tool_name(cid, args["capability_name"])
             return operate(templates, actor, tid, "BindConnectorCapability", {**args, "library_name": tool_name}, editor="assistant")
-        if not tid:
-            board.sessions.store.focus_connector(actor, sid, cid, result.get("name") if name == "UpsertEnterpriseConnector" else None)
         return result
 
     return [_tool(name, title, fields, lambda args, n=name: call(n, args))

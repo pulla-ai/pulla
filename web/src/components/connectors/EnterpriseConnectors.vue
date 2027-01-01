@@ -553,13 +553,13 @@ function credentialText(s: System, env: string) {
       </div>
       <div class="toolbar">
         <button class="btn ghost sm" type="button" @click="sourcesOpen = true">{{ t("connector.author.sources") }}</button>
-        <button v-if="embedded" class="btn sm" type="button" @click="config()">{{ t("connector.newBtn") }}</button>
+        <button v-if="embedded && !focusId" class="btn sm" type="button" @click="config()">{{ t("connector.author.manualCreate") }}</button>
         <RouterLink
-          v-else
+          v-if="!embedded"
           class="btn primary sm"
           :to="{ path: '/admin/connectors/studio', query: { new: '1' } }"
         >
-          {{ t("connector.author.studio") }}
+          ＋ {{ t("connector.author.newSystem") }}
         </RouterLink>
       </div>
     </header>
@@ -634,7 +634,7 @@ function credentialText(s: System, env: string) {
               class="btn soft sm sys-studio-btn"
               :to="{ path: '/admin/connectors/studio', query: { connector: system.id } }"
             >
-              {{ t("connector.author.studio") }}
+              {{ t("connector.author.openChat") }}
             </RouterLink>
             <button
               class="btn sm sys-edit-btn"
@@ -855,7 +855,8 @@ function credentialText(s: System, env: string) {
       </section>
 
       <section v-else class="card-block empty-card empty">
-        <p>{{ loading ? t("connector.loadingSystems") : selected ? t("connector.loadingConnector") : t("connector.emptyGuide") }}</p>
+        <p v-if="loading || selected">{{ t(loading ? "connector.loadingSystems" : "connector.loadingConnector") }}</p>
+        <p v-else>{{ t(embedded ? "connector.author.emptyWorkspace" : "connector.emptyGuide") }}</p>
       </section>
     </div>
 

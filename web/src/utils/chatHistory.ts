@@ -35,6 +35,11 @@ export function updateSupplement(items: Supplement[], update: Supplement) {
   if (item.state === 'queued') item.state = update.state;
 }
 
+// The final message can be visible while the server is still closing this turn.
+export function hasSavedReply(messages: ChatSessionDetail["messages"], turnId: string) {
+  return !!turnId && messages.some(m => m.role === "assistant" && m.body.turn_id === turnId);
+}
+
 // Reuse explicitly opened history when SSE or a workbench refresh brings a new tail.
 // Seq numbers can be reused after a rewind; only join overlapping, identical turns.
 export function mergeHistory(previous: ChatSessionDetail | null, next: ChatSessionDetail): ChatSessionDetail {

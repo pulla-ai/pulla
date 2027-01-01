@@ -4,7 +4,15 @@ import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 const src = readFileSync(new URL('../src/utils/chatHistory.ts', import.meta.url), 'utf8');
 const js = ts.transpileModule(src, {compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022}}).outputText;
-const {mergeHistory, updateSupplement, withSessionTitle} = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
+const {hasSavedReply, mergeHistory, updateSupplement, withSessionTitle} = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
+
+test('history replaces the matching stream only, even for identical answers', () => {
+  const messages = [{role:'assistant', body:{text:'你好', turn_id:'first'}}, {role:'user', body:{text:'你好'}}];
+  assert.equal(hasSavedReply(messages, 'second'), false);
+  messages.push({role:'assistant', body:{text:'你好', turn_id:'second'}});
+  assert.equal(hasSavedReply(messages, 'second'), true);
+  assert.equal(hasSavedReply([{role:'assistant',body:{text:'你好'}}], 'second'), false);
+});
 
 test('a late rename only updates its own title and preserves newer messages and work', () => {
   const current = {id:'b', title:'original', messages:[1,2], work:{revision:6}};

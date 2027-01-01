@@ -3222,9 +3222,7 @@ select {
   .chat-pane.is-studio .chat-header .pane-head { justify-content: end; min-height: 32px; }
   .chat-pane.is-studio .chat-toolbar { gap: 4px; }
   .chat-pane.is-studio .chat-toolbar .btn { padding-inline: 8px; }
-  .chat-pane.is-studio :is(.cs-controls, .studio-name) { display: contents; }
-  .chat-pane.is-studio .cs-select { width: 100%; max-width: none; align-self: center; }
-  .chat-pane.is-studio .cs-controls .btn { justify-self: end; }
+  .chat-pane.is-studio .studio-name { display: contents; }
   .chat-pane.is-studio .studio-title-input { grid-column: 1/-1; width: 100%; margin: 0; font-size: 15px; }
   .chat-pane.is-studio .save-badge { place-self: center start; white-space: normal; }
   .chat-pane.is-studio .scroll { padding: 14px; }

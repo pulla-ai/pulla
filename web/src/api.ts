@@ -768,7 +768,7 @@ export type WorkLinkItem = {
 export type ChatTurn = {
   seq: number;
   role: string;
-  body: { text?: string; tool_trace?: ToolStep[]; error_code?: string; status?: string; work_links?: WorkLinkItem[]; work_relay_id?: string; source?: string };
+  body: { turn_id?: string; text?: string; tool_trace?: ToolStep[]; error_code?: string; status?: string; work_links?: WorkLinkItem[]; work_relay_id?: string; source?: string };
   created_at: string;
 };
 

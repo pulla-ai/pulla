@@ -7,7 +7,7 @@ import {relativeName, droppedFiles} from "../droppedFiles";
 import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import WorkLinks from "./work/WorkLinks.vue";
 import { composerDraftsKey, draftKey } from "../utils/composerDrafts";
-import { chatRenameKey, chatSearchKey, mergeHistory, updateSupplement, vSelectTitle, withSessionTitle, type Supplement } from "../utils/chatHistory";
+import { chatRenameKey, chatSearchKey, hasSavedReply, mergeHistory, updateSupplement, vSelectTitle, withSessionTitle, type Supplement } from "../utils/chatHistory";
 import {
   dispatchInteractiveFreeText,
   findActiveInteractiveCard,
@@ -247,6 +247,10 @@ async function syncWork(){
   const latest = await api.getSession(id);
   if (ticket !== workSync || props.sessionId !== id || generation !== pumpGen.value) return;
   detail.value = mergeHistory(detail.value, latest);
+  if (!turnId.value && !latest.active_turn_id && latest.messages.at(-1)?.role === "assistant") {
+    resetLiveReply();
+    if (failed.value?.code === "stream") failed.value = savedFailure(latest.messages.at(-1));
+  }
   emit("updated", detail.value);
   if(detail.value.active_turn_id && !busy.value){
     turnId.value=detail.value.active_turn_id;
@@ -364,6 +368,7 @@ const error = ref("");
 const busy = ref(false);
 const status = ref("");
 const streamText = ref("");
+const streamId = ref("");
 const turnId = ref("");
 const fileInput = ref<HTMLInputElement | null>(null);
 const files = ref<WorkspaceFile[]>([]);
@@ -439,6 +444,7 @@ const showBind = ref(false);
 const stopping = ref(false);
 const pumpGen = ref(0);
 let turnStreamAbort: AbortController | null = null;
+let finalSnapshot: Promise<ChatSessionDetail> | null = null;
 let sending: { session: string | undefined; cancelled: boolean; posted: boolean } | null = null;
 const streamBuffer = new StreamTextBuffer((next) => {
   streamText.value = next;
@@ -477,9 +483,13 @@ function leaveTurn() {
   status.value = "";
   failed.value = null;
 }
-watch(pumpGen, () => turnStreamAbort?.abort(), { flush: "sync" });
+watch(pumpGen, () => {
+  turnStreamAbort?.abort();
+  finalSnapshot = null;
+}, { flush: "sync" });
 onUnmounted(leaveTurn);
 const turns = computed(() => detail.value?.messages || []);
+const replySaved = computed(() => hasSavedReply(turns.value, streamId.value));
 const isDraft = computed(() => !props.sessionId);
 
 function formatSize(size?: number) {
@@ -584,6 +594,7 @@ async function load() {
       status.value = "";
       liveProgress.value = null;
       clearTurnStarted();
+      if (snapshot.messages.at(-1)?.role === "assistant") resetLiveReply();
       failed.value = detail.value.work?.goal_met ? null : savedFailure(detail.value.messages.at(-1));
       interruptSummary.value = detail.value.last_interrupt_summary || null;
     }
@@ -782,6 +793,18 @@ async function cancelSkipCard() {
   }
 }
 
+function resetLiveReply() {
+  streamBuffer.reset();
+  streamText.value = "";
+  streamId.value = "";
+  liveTools.value = [];
+  showAllLiveTools.value = false;
+  liveWorkLinks.value = [];
+  liveTasks.value = [];
+  queuedSupplements.value = [];
+  liveTurnUserMessages.value = [];
+}
+
 async function pump(sessionId: string, id: string, pending: PermissionCard[] = []) {
   const gen = pumpGen.value + 1;
   pumpGen.value = gen;
@@ -790,15 +813,9 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
   turnStreamAbort = streamAbort;
   let after = 0;
   let finalStatus = "running";
-  streamBuffer.reset();
-  streamText.value = "";
+  resetLiveReply();
+  streamId.value = id;
   failed.value = null;
-  liveTools.value = [];
-  showAllLiveTools.value = false;
-  liveWorkLinks.value = [];
-  liveTasks.value = [];
-  queuedSupplements.value = [];
-  liveTurnUserMessages.value = [];
   workQuestionResult.value = "";
   permissions.value = pending;
   for (const card of permissions.value) {
@@ -1067,9 +1084,9 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
     if (mine()) failed.value = { ...failFrom(item), code: "stream", message: t("chat.errStreamDisconnected") };
   } finally {
     streamAbort.abort();
-    streamBuffer.flush();
-    clearWorkSyncTimer();
     if (mine()) {
+      streamBuffer.flush();
+      clearWorkSyncTimer();
       status.value = "";
       stopping.value = false;
       clearTurnStarted();
@@ -1082,9 +1099,15 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
       try {
         // The final snapshot supersedes refreshes started by earlier tool events.
         const ticket = ++workSync;
-        const latest = await api.getSession(sessionId);
+        finalSnapshot = api.getSession(sessionId, AbortSignal.timeout(5000));
+        const latest = await finalSnapshot;
         if (mine() && ticket === workSync) {
           detail.value = mergeHistory(detail.value, latest);
+          const last = latest.messages.at(-1);
+          if (last?.role === "assistant" && (replySaved.value || !latest.active_turn_id || finalStatus !== "running")) {
+            resetLiveReply();
+            if (failed.value?.code === "stream") failed.value = savedFailure(last);
+          }
           emit("updated", detail.value);
           if (latest.active_turn_id) {
             if (latest.active_turn_id === id) window.setTimeout(reconnect, 1500);
@@ -1101,23 +1124,11 @@ async function pump(sessionId: string, id: string, pending: PermissionCard[] = [
           } else if (latest.last_interrupt_summary) {
             interruptSummary.value = latest.last_interrupt_summary;
           }
-          const last = latest.messages.at(-1);
-          if (failed.value?.code === "stream" && last?.role === "assistant") {
-            failed.value = savedFailure(last);
-          }
-          if (last?.role === "assistant") {
-            streamBuffer.reset();
-            streamText.value = "";
-          }
-          liveTools.value = [];
-          showAllLiveTools.value = false;
-          liveWorkLinks.value = [];
-          liveTasks.value = [];
-          queuedSupplements.value = [];
-          liveTurnUserMessages.value = [];
         }
       } catch {
         if (mine()) window.setTimeout(reconnect, 1500);
+      } finally {
+        if (mine()) finalSnapshot = null;
       }
     }
   }
@@ -1169,6 +1180,7 @@ async function finishPreviousTurn(sid: string, id: string, generation: number) {
     if (latest.active_turn_id === id) continue;
     if (latest.active_turn_id) return false;
     leaveTurn();
+    resetLiveReply();
     detail.value = mergeHistory(detail.value, latest);
     emit("updated", detail.value);
     return true;
@@ -1180,6 +1192,12 @@ async function send(redirect?: PermissionCard) {
   if (modeSaving.value || supplementing.value || !composerKey.value || props.switchingWork) return;
   const epoch = draftEpoch;
   await readingDrop;
+  // Don't discard the last streamed answer while its saved copy is still in flight.
+  if (finalSnapshot) {
+    const generation = pumpGen.value, draft = text.value;
+    await finalSnapshot.catch(() => null);
+    if (generation !== pumpGen.value || draft !== text.value) return;
+  }
   if (epoch !== draftEpoch || props.switchingWork) return;
   const typed = text.value;
   let message = typed.trim();
@@ -1477,7 +1495,7 @@ async function stop() {
     const latest = await api.getSession(sid, AbortSignal.timeout(1500));
     if (generation === pumpGen.value && sid === props.sessionId && latest.active_turn_id !== id) {
       detail.value = mergeHistory(detail.value, latest); emit("updated", detail.value);
-      if (latest.messages.at(-1)?.role === "assistant") streamText.value = "";
+      if (latest.messages.at(-1)?.role === "assistant") resetLiveReply();
     }
   } catch { /* Preserve the last streamed text. */ }
 }
@@ -2463,13 +2481,8 @@ watch(
     previewPath.value = "";
     showFiles.value = false;
     showBind.value = false;
-    streamBuffer.reset();
-    streamText.value = "";
+    resetLiveReply();
     permissions.value = [];
-    liveTools.value = [];
-    showAllLiveTools.value = false;
-    liveWorkLinks.value = [];
-    liveTurnUserMessages.value = [];
     liveProgress.value = null;
     interruptSummary.value = null;
     progressExpanded.value = false;
@@ -2843,7 +2856,7 @@ onUnmounted(() => {
           </button>
         </div>
       </section>
-      <div v-if="liveTools.length || streamText || liveWorkLinks.length" class="message assistant">
+      <div v-if="!replySaved && (liveTools.length || streamText || liveWorkLinks.length)" class="message assistant">
         <details v-if="liveTools.length" class="tool-timeline" open>
           <summary>{{ t("chat.usingToolsCount", { count: liveTools.length }) }}</summary>
           <div v-if="liveToolWindow.hiddenCount > 0" class="tool-window-toggle">

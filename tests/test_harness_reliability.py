@@ -944,6 +944,42 @@ def test_session_detail_never_returns_stale_messages_after_turn_finishes(tmp_pat
     assert detail["messages"][-1]["body"]["text"] == "已经落库的回答"
 
 
+def test_turn_completion_waits_for_release_without_replaying_reply(tmp_path, monkeypatch):
+    app, _ = app_clients(tmp_path)
+    svc = app.state.harness.sessions
+    sid = svc.create("alice")["id"]
+    committed, release = threading.Event(), threading.Event()
+
+    def slow_title(*args):
+        committed.set()
+        release.wait(5)
+
+    monkeypatch.setattr(svc.store, "maybe_autotitle", slow_title)
+    turn = svc.start_turn("alice", sid, "你好")["turn_id"]
+
+    async def check_completion():
+        assert committed.wait(3)
+        with svc.store.subscribe(turn) as changed:
+            detail = svc.get("alice", sid)
+            assert detail["messages"][-1]["body"]["turn_id"] == turn
+            first = svc.turn_events("alice", sid, turn)
+            assert first["turn"]["status"] == "running"
+            release.set()
+            await asyncio.wait_for(changed.wait(), 3)
+        final = svc.turn_events("alice", sid, turn, first["events"][-1]["seq"])
+        assert final["turn"]["status"] == "done" and final["events"] == []
+
+    try:
+        asyncio.run(check_completion())
+    finally:
+        release.set()
+    followup = svc.turn("alice", sid, "再问一次")
+    assert followup["status"] == "done"
+    assert [m["body"]["turn_id"] for m in followup["session"]["messages"] if m["role"] == "assistant"] == [
+        turn, followup["turn_id"]
+    ]
+
+
 def test_supplement_rejected_during_sdk_closing_window(tmp_path):
     from pulla.sdkhost.runtime import SdkRuntime
     from pulla.work.errors import Conflict
