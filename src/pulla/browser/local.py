@@ -418,11 +418,14 @@ class LocalBrowser:
                 state = _browser_dir(self.data_dir, actor)
                 env = tool_env(state)
                 if sys.platform == "win32":
-                    env["PULLA_CDP_PIPES"] = "1"
-                    # Windows PathService resolves default profile paths via USERPROFILE;
-                    # a non-profile folder makes Edge refuse DevTools startup.
-                    if os.environ.get("USERPROFILE"):
-                        env["USERPROFILE"] = os.environ["USERPROFILE"]
+                    # AppContainer Edge does not complete Chromium's inherited-pipe CDP
+                    # handshake, so the Windows worker uses loopback DevTools (port 0)
+                    # inside the account AppContainer + PRIVATE_NETWORK capability.
+                    env.pop("PULLA_CDP_PIPES", None)
+                    # outlet() injects HTTP(S)_PROXY; undici would proxy 127.0.0.1 and
+                    # Playwright's CDP websocket discovery then times out.
+                    env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+                    env["no_proxy"] = env["NO_PROXY"]
                 deps = [self.worker.parent, Path(self.node)]
                 env["OPENSSL_CONF"] = os.devnull
                 if self.playwright:
@@ -446,8 +449,18 @@ class LocalBrowser:
 
                 args = ["--window-size=1280,720"]
                 if os.name == "nt":
-                    # Keep Chromium's own renderer sandbox as well as the account token.
-                    args.extend(["--disable-background-networking", "--disable-breakpad"])
+                    # Windows cannot nest Chromium's renderer sandbox inside the
+                    # outer account AppContainer. Keep the account AppContainer
+                    # and disable the inner renderer sandbox, matching macOS Seatbelt.
+                    args.extend([
+                        "--disable-background-networking",
+                        "--disable-breakpad",
+                        "--disable-crash-reporter",
+                        "--in-process-gpu",
+                        "--edge-skip-compat-layer-relaunch",
+                        "--do-not-de-elevate",
+                        "--no-sandbox",
+                    ])
                 if sys.platform == "darwin":
                     # macOS cannot nest Seatbelt. The default-deny account sandbox
                     # is inherited by Chrome and its children before Node starts.
@@ -455,7 +468,9 @@ class LocalBrowser:
                 worker = BrowserWorker(
                     node=self.node, launcher=launch, cwd=state, state_dir=state, env=env,
                     options={
-                        "pipe": True,
+                        # Windows AppContainer uses loopback DevTools (pipe=False). Other
+                        # platforms keep Playwright pipe / launchPersistentContext attach.
+                        "pipe": sys.platform != "win32",
                         "headless": self.headless,
                         "args": args,
                         **({"executable": self.chrome} if self.chrome else {}),

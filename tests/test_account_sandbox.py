@@ -77,11 +77,13 @@ def test_windows_private_network_is_scoped_to_the_browser_and_shell(tmp_path, mo
     resources.close()
     assert shell["network_sids"] == ["S-1-15-3-1", "S-1-15-3-3"]
     assert shell["rw"] == sorted(os.path.normcase(str(p)) for p in account.mounts.values())
-    assert not shell["browser"] and browser["browser"] and not browser["network_sids"]
+    assert not shell["browser"] and browser["browser"] and browser["network_sids"] == ["S-1-15-3-1", "S-1-15-3-3"]
     assert not any("PROXY" in k.upper() for k in env)
     assert shell["name"] != browser["name"]
     assert set(browser["rw"]) == {*shell["rw"], os.path.normcase(str(worker.state_dir))}
-    assert worker.env["PULLA_CDP_PIPES"] == "1"
+    assert "PULLA_CDP_PIPES" not in worker.env
+    assert worker.env["NO_PROXY"] == "127.0.0.1,localhost,::1"
+    assert worker.options["pipe"] is False
     assert worker.env["PULLA_ACCOUNT_PROXY"].startswith("http://127.0.0.1:")
     # The SDK and sealed MCP launchers keep their previous network capabilities.
     assert windows_sandbox.policy([tmp_path], [], True)["network_sids"] == ["S-1-15-3-1"]
@@ -109,16 +111,21 @@ def test_windows_proxy_scope(monkeypatch):
 def test_windows_browser_acl_uses_a_stable_account_sid(tmp_path, monkeypatch):
     ws = windows_sandbox
     grants = []
+    profiles = []
     monkeypatch.setattr(ws, "_grant_once", lambda path, sid, mode, inode: grants.append((path, sid, mode)))
+    monkeypatch.setattr(ws, "_profile_sid", lambda name: profiles.append(name) or f"pkg-{name}")
+    monkeypatch.setattr(ws, "_allow_sandbox_devices", lambda: None)
     alice, bob, worker = (tmp_path / p for p in ("alice", "bob", "worker"))
     for path in (alice, bob, worker):
         path.mkdir()
     spec = ws.policy([alice], [worker], True, browser=True)
     sid = ws._prepare(spec)
-    assert sid.startswith("S-1-5-21-")
-    assert sid == ws._browser_sid(spec["name"])
-    assert sid != ws._browser_sid(ws.policy([bob], [worker], True, browser=True)["name"])
+    assert sid == f"pkg-{spec['name']}"
+    other = ws.policy([bob], [worker], True, browser=True)
+    assert other["name"] != spec["name"]
+    assert profiles == [spec["name"]]
     assert grants == [(worker, sid, "RX"), (alice, sid, "M")]
+    assert spec["network_sids"] == [ws._INTERNET_CLIENT]
 
 
 @pytest.mark.parametrize("error", [0, 87, 5])
@@ -153,8 +160,9 @@ def test_windows_browser_token_keeps_account_restriction(monkeypatch, error):
     adv.SetEntriesInAclW.return_value = 0
     if not error:
         with ws._browser_token(account):
-            entry = adv.SetEntriesInAclW.call_args.args[1]._obj
-            assert identifiers[entry.trustee.name] == account
+            entries = adv.SetEntriesInAclW.call_args.args[1]
+            names = [identifiers[entries[i].trustee.name] for i in range(adv.SetEntriesInAclW.call_args.args[0])]
+            assert names == ["logon", account, "S-1-5-12", "S-1-5-32-545"]
     else:
         with pytest.raises(OSError, match="CreateRestrictedToken"):
             with ws._browser_token(account):
@@ -245,7 +253,7 @@ def test_windows_prepare_only_modifies_declared_trees(tmp_path, monkeypatch):
     monkeypatch.setattr(ws, "_extended", str)
     monkeypatch.setattr(ws, "_apply_dacl_entry", lambda path, sid, mask, flags: updates.append((Path(path), mask)))
     monkeypatch.setattr(ws, "_allow_sandbox_devices", lambda: None)
-    monkeypatch.setattr(ws, "_profile_sid", lambda name: "test")
+    monkeypatch.setattr(ws, "_profile_sid", lambda name: f"test-{name}")
     monkeypatch.setattr(ws, "os", SimpleNamespace(
         path=os.path, environ=os.environ, scandir=os.scandir,
         lstat=lambda p: SimpleNamespace(st_file_attributes=0x10 if Path(p).is_dir() else 0),
@@ -351,7 +359,11 @@ import ctypes as c, pathlib, subprocess, sys
 from ctypes import wintypes as w
 token, in_job = w.HANDLE(), w.BOOL()
 assert c.windll.advapi32.OpenProcessToken(w.HANDLE(-1), 8, c.byref(token))
-assert c.windll.advapi32.IsTokenRestricted(token)
+size = w.DWORD()
+c.windll.advapi32.GetTokenInformation(token, 29, None, 0, c.byref(size))  # TokenIsAppContainer
+buf = c.create_string_buffer(max(size.value, 4))
+assert c.windll.advapi32.GetTokenInformation(token, 29, buf, len(buf), c.byref(size))
+assert int.from_bytes(buf[:4], "little"), "browser child must run in an AppContainer"
 assert c.windll.kernel32.IsProcessInJob(w.HANDLE(-1), None, c.byref(in_job)) and in_job.value
 try:
     list(pathlib.Path(sys.argv[1]).parent.iterdir())
@@ -407,7 +419,11 @@ def test_windows_edge_starts_through_account_worker(tmp_path):
         frame = browser.view("alice", "preview", {"start": True})
         assert frame.get("started"), frame.get("error")
         assert frame.get("data"), frame.get("error")
-        assert not (browser._worker("alice").state_dir / "profile" / "DevToolsActivePort").exists()
+        # Windows AppContainer workers publish a loopback DevTools port inside the
+        # account package; inherited-pipe CDP does not complete under Edge+AC.
+        port_file = browser._worker("alice").state_dir / "profile" / "DevToolsActivePort"
+        assert port_file.is_file()
+        assert port_file.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip().isdigit()
     finally:
         browser.shutdown()
 

@@ -34,10 +34,13 @@ def policy(writable, read, network, *, allow_lan=False, browser=False):
     key = json.dumps([rw, ro, "browser" if browser else network]).encode()
     # Network capabilities belong to each new token. Keep the account profile
     # and its existing file ACLs stable across upgrades.
-    # Desktop Chromium uses its own proxy, not AppContainer capabilities.
+    # Desktop Chromium needs AppContainer network capabilities for its egress proxy.
+    # Restricted tokens cannot host Chromium (Mojo named-pipe default DACL) or uv's
+    # CPython (STATUS_DLL_INIT_FAILED) without adding Administrators as a restricting
+    # SID, which would also open Admin-readable host paths.
     if browser and not network:
         raise ValueError("浏览器进程需要联网策略")
-    sids = [_INTERNET_CLIENT] if network and not browser else []
+    sids = [_INTERNET_CLIENT] if network else []
     if sids and allow_lan:
         sids.append(_PRIVATE_NETWORK_CLIENT_SERVER)
     return dict(name="Pulla." + hashlib.sha256(key).hexdigest()[:32], rw=rw, ro=ro,
@@ -501,11 +504,10 @@ def _profile_sid(name):
 
 
 def _prepare(spec, touched=None):
-    if spec.get("browser"):
-        sid = _browser_sid(spec["name"])
-    else:
-        _allow_sandbox_devices()
-        sid = _profile_sid(spec["name"])
+    # Browser and shell workers both use AppContainer package SIDs for file ACLs.
+    # NUL / DOS-volume grants are required for Node stdio and Chromium utilities.
+    _allow_sandbox_devices()
+    sid = _profile_sid(spec["name"])
     try:
         # Only the declared trees belong to the sandbox. Ancestors may be
         # shared by other accounts, or be the host profile or volume root.
@@ -558,11 +560,15 @@ def _browser_token(account_sid):
         restricted = (_Sid * (1 + len(sids)))(_Sid(group.group.sid, 0), *(_Sid(s, 0) for s in sids))
         _check(adv.CreateRestrictedToken(source, 1, 0, None, 0, None, len(restricted), restricted, c.byref(token)),
                "CreateRestrictedToken")
-        # Node creates pipe endpoints with the token's default DACL. Give its
-        # children access to their own new objects, without changing host objects.
+        # Node/Chromium create pipe endpoints with the token's default DACL.
+        # Every restricting SID must appear there or the second access check
+        # rejects the client end (anonymous CreatePipe is fine; named pipes are not).
         default = _token_info(adv, token, 6)  # TokenDefaultDacl
-        entry = _ExplicitAccess(0x10000000, 1, 0, _Trustee(None, 0, 0, 0, sids[0]))
-        rc = adv.SetEntriesInAclW(1, c.byref(entry), _PTR.from_buffer(default), c.byref(acl))
+        dacl_sids = (group.group.sid, *sids)  # logon + account + RESTRICTED + Users
+        entries = (_ExplicitAccess * len(dacl_sids))(
+            *(_ExplicitAccess(0x10000000, 1, 0, _Trustee(None, 0, 0, 0, sid)) for sid in dacl_sids)
+        )
+        rc = adv.SetEntriesInAclW(len(entries), entries, _PTR.from_buffer(default), c.byref(acl))
         if rc:
             raise c.WinError(rc)
         _check(adv.SetTokenInformation(token, 6, c.byref(acl), c.sizeof(acl)), "SetTokenInformation")
@@ -576,6 +582,34 @@ def _browser_token(account_sid):
             kernel.CloseHandle(token)
         if source.value:
             kernel.CloseHandle(source)
+
+
+
+def _ensure_appcontainer_package_dirs(name, writable):
+    """Create the AppContainer LocalCache/Temp tree under each account LOCALAPPDATA.
+
+    CreateAppContainerProfile only provisions folders under the host user's real
+    LocalAppData. Browser workers set LOCALAPPDATA to the account sandbox home, and
+    AppContainer GetTempPath then resolves to
+    <LOCALAPPDATA>\\Packages\\<name>\\AC\\Temp. Playwright's mkdtemp fails with
+    ENOENT unless that tree already exists inside the sandbox mounts.
+    """
+    families = {name, name.lower()}
+    for raw in writable:
+        root = Path(raw)
+        packages_roots = [root / "AppData" / "Local" / "Packages"]
+        if root.name.lower() == "local" and root.parent.name.lower() == "appdata":
+            packages_roots.append(root / "Packages")
+        if root.name.lower() == "packages":
+            packages_roots.append(root)
+        for packages in packages_roots:
+            for family in families:
+                for rel in (("AC", "Temp"), ("AC", "LocalCache"), ("Temp",)):
+                    path = packages.joinpath(family, *rel)
+                    try:
+                        path.mkdir(parents=True, exist_ok=True)
+                    except OSError:
+                        continue
 
 
 def _check_browser_roots(token, writable):
@@ -663,18 +697,21 @@ def _run_job(spec, argv, env):
         for handle in unique:
             _check(kernel.SetHandleInformation(w.HANDLE(handle), 1, 1), "SetHandleInformation")
         attrs = [(0x2000D, job)]
-        if not browser:
-            result = userenv.DeriveAppContainerSidFromAppContainerName(name, c.byref(package))
-            if result:
-                raise c.WinError(result)
-            # Keep the capability array alive until CreateProcessW consumes it.
-            for capability in spec["network_sids"]:
-                sid = _PTR()
-                _check(adv.ConvertStringSidToSidW(capability, c.byref(sid)), "ConvertStringSidToSidW")
-                allocated.append(sid)
-            entries = (_Sid * len(allocated))(*(_Sid(sid, 4) for sid in allocated))  # SE_GROUP_ENABLED
-            caps = _Capabilities(package, entries if allocated else None, len(entries), 0)
-            attrs.insert(0, (0x20009, caps))
+        # Browser workers use AppContainer (same as shells). Restricted tokens cannot
+        # host Chromium Mojo named pipes or uv CPython without weakening host isolation.
+        result = userenv.DeriveAppContainerSidFromAppContainerName(name, c.byref(package))
+        if result:
+            raise c.WinError(result)
+        if browser:
+            _ensure_appcontainer_package_dirs(name, [*spec["rw"], os.getcwd()])
+        # Keep the capability array alive until CreateProcessW consumes it.
+        for capability in spec["network_sids"]:
+            sid = _PTR()
+            _check(adv.ConvertStringSidToSidW(capability, c.byref(sid)), "ConvertStringSidToSidW")
+            allocated.append(sid)
+        entries = (_Sid * len(allocated))(*(_Sid(sid, 4) for sid in allocated)) if allocated else (_Sid * 0)()
+        caps = _Capabilities(package, entries if allocated else None, len(allocated), 0)
+        attrs.insert(0, (0x20009, caps))
         if unique:
             pipes = (w.HANDLE * len(unique))(*unique)
             attrs.insert(1, (0x20002, pipes))
@@ -699,21 +736,15 @@ def _run_job(spec, argv, env):
             exe = shutil.which(argv[0], path=env.get("PATH"))
             if not exe or Path(exe).suffix.lower() != ".exe":
                 raise RuntimeError("Windows 沙箱需要可执行程序")
+            # uv's python.exe lives behind a versionless directory junction. Resolve so
+            # AppContainer image-path checks and DLL search use the real install root.
+            exe = str(Path(exe).resolve())
             line = c.create_unicode_buffer(subprocess.list2cmdline([exe, *argv[1:]]))
             block = c.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(env.items(), key=lambda kv: kv[0].upper())))
-            flags = 0x00080000 | 0x400  # EXTENDED_STARTUPINFO_PRESENT | UNICODE_ENVIRONMENT
-            # The browser inherits the launcher's private console. A restricted
-            # child cannot reliably initialize a second conhost during DLL startup.
-            if not browser:
-                flags |= subprocess.CREATE_NO_WINDOW
+            flags = 0x00080000 | 0x400 | subprocess.CREATE_NO_WINDOW  # EXTENDED | UNICODE | NO_WINDOW
             args = (exe, line, None, None, bool(unique), flags, block, os.getcwd(),
                     c.byref(startup), c.byref(proc))
-            if browser:
-                with _browser_token(_browser_sid(name)) as token:
-                    _check_browser_roots(token, spec["rw"])
-                    _check(adv.CreateProcessAsUserW(token, *args), f"CreateProcessAsUserW({exe})")
-            else:
-                _check(kernel.CreateProcessW(*args), f"CreateProcessW({exe})")
+            _check(kernel.CreateProcessW(*args), f"CreateProcessW({exe})")
         finally:
             kernel.DeleteProcThreadAttributeList(buf)
         # Keeping a copy of either writer here would suppress EOF after a crash.

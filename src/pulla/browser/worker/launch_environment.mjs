@@ -306,13 +306,30 @@ export function desktopChromeLaunchArgs({
   if (platform === 'win32' && path.win32.basename(executable || '').toLowerCase() === 'msedge.exe') {
     args.push(AUTOMATION_SWITCH)
   }
-  if (headless) args.push('--headless=new')
+  // Playwright still uses classic --headless on Chromium/Edge. --headless=new
+  // plus Edge's compat-layer relaunch drops inherited CDP pipe fds on Windows.
+  if (headless) args.push(platform === 'win32' ? '--headless' : '--headless=new')
   if (!sandbox?.enabled) args.push('--no-sandbox')
   // Chrome 138+ disables SwiftShader WebGL fallback in GPU-less Linux
   // containers unless --enable-unsafe-swiftshader is passed, leaving WebGL
   // completely null (an immediate anti-bot red flag).
   if (platform === 'linux') {
     args.push('--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader')
+  }
+  if (platform === 'win32') {
+    // Edge may relaunch through the compat layer and drop inherited stdio / CDP
+    // pipe fds 3 and 4. Playwright ships the same switches for that reason.
+    // Crashpad's helper uses Mojo named pipes with the Windows default DACL
+    // (SYSTEM/Administrators only), which fails the restricted-token check and
+    // aborts the browser; disable it and keep GPU in-process for the same reason.
+    args.push(
+      '--edge-skip-compat-layer-relaunch',
+      '--do-not-de-elevate',
+      '--disable-stack-profiler',
+      '--disable-crash-reporter',
+      '--disable-breakpad',
+      '--in-process-gpu',
+    )
   }
   if (proxy) args.push(`--proxy-server=${typeof proxy === 'string' ? proxy : proxy.server}`)
   for (const raw of extraArgs) {
@@ -509,9 +526,21 @@ export async function startDesktopChromeProcess({
     })
     return { context, args, sandbox, executable, extension: stealthExtension }
   }
+  // Strip proxy env for Windows AppContainer so Edge can publish DevTools before
+  // any CONNECT to the account egress proxy.
+  const childEnv = { ...(env || chromeProcessEnv(process.env, environment)) }
+  if (process.platform === 'win32') {
+    for (const key of Object.keys(childEnv)) {
+      if (/^(https?_proxy|all_proxy|ftp_proxy)$/i.test(key)) delete childEnv[key]
+    }
+    childEnv.NO_PROXY = childEnv.NO_PROXY || '127.0.0.1,localhost,::1'
+    childEnv.no_proxy = childEnv.NO_PROXY
+  }
   const child = spawn(executable, args, {
-    env: env || chromeProcessEnv(process.env, environment),
-    stdio: ['ignore', 'pipe', 'pipe'],
+    env: childEnv,
+    // AppContainer workers deadlock if Edge stdio uses pipes here (CreatePipe /
+    // inheritance stalls before the child runs). Wait for DevToolsActivePort only.
+    stdio: process.platform === 'win32' ? ['ignore', 'ignore', 'ignore'] : ['ignore', 'ignore', 'pipe'],
     detached: false,
   })
   let endpoint

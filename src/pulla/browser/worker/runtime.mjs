@@ -193,12 +193,14 @@ export class BrowserRuntime {
     if (!executable) throw new Error('No Chrome executable is configured for the harness browser.')
     const env = { ...process.env, ...(this.config.env || {}) }
     const canUnshare = process.platform === 'linux' ? await probeUserNamespace() : undefined
-    const sandbox = process.platform === 'darwin' && this.config.args?.includes('--no-sandbox')
-      ? { enabled: false, reason: 'macOS account Seatbelt active' }
+    const sandbox = (process.platform === 'darwin' || process.platform === 'win32') && this.config.args?.includes('--no-sandbox')
+      ? { enabled: false, reason: process.platform === 'win32' ? 'Windows account AppContainer active' : 'macOS account Seatbelt active' }
       : resolveChromeSandbox({ platform: process.platform, env, canUnshare })
     const environment = resolveLaunchEnvironment(this.config, {
       // Edge --version can start another browser and needs captured stdio.
-      executable, chromeVersion: env.PULLA_CDP_PIPES === '1' ? undefined : await detectChromeVersion(executable),
+      // Edge --version under the Windows AppContainer can hang or spawn a UI
+      // process; skip version probing on win32 just like the old pipe path.
+      executable, chromeVersion: (env.PULLA_CDP_PIPES === '1' || process.platform === 'win32') ? undefined : await detectChromeVersion(executable),
       platform: process.platform,
       arch: process.arch,
       sandbox,

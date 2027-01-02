@@ -164,7 +164,8 @@ def windows_env(home):
     paths = [Path(sys.executable).parent, Path(sys.base_prefix), root / "System32", root,
              root / "System32/WindowsPowerShell/v1.0"]
     env = {k: os.environ[k] for k in ("PROGRAMFILES", "PROGRAMFILES(X86)") if k in os.environ}
-    env.update(SYSTEMROOT=str(root), WINDIR=str(root), COMSPEC=str(root / "System32/cmd.exe"),
+    env.update(SYSTEMROOT=str(root), SystemRoot=str(root), WINDIR=str(root),
+               COMSPEC=str(root / "System32/cmd.exe"),
                PATHEXT=".COM;.EXE;.BAT;.CMD", PATH=os.pathsep.join(map(str, paths)), USERPROFILE=str(home),
                LOCALAPPDATA=str(home / "AppData/Local"), APPDATA=str(home / "AppData/Roaming"),
                HOMEDRIVE=home.drive, HOMEPATH=str(home)[len(home.drive):])
