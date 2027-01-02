@@ -24,6 +24,7 @@ from uuid import uuid4
 LOGGER = logging.getLogger(__name__)
 WORKER_DIR = Path(__file__).with_name("worker")
 WORKER = WORKER_DIR / "worker.mjs"
+_WORKER_EXITED = object()
 
 # Ops that never touch the agent queue and never restart the runtime on timeout.
 VIEW_OPS = frozenset({"status", "takeover", "release", "ui_select", "ensure_view", "preview", "human"})
@@ -166,14 +167,26 @@ class BrowserWorker:
         finally:
             for future in list(self._pending.values()):
                 if not future.done():
-                    tail = " | ".join(self._stderr_tail[-3:])
-                    future.set_exception(
-                        BrowserRuntimeError(
-                            "浏览器进程已断开，页面脚本变量已丢失；下次调用会尝试恢复登录状态和当前网址。"
-                            + (f" ({tail})" if tail else "")
-                        )
-                    )
+                    future.set_result(_WORKER_EXITED)
             self._pending.clear()
+
+    async def _exit_message(self, process: asyncio.subprocess.Process, op: str) -> str:
+        # EOF, stderr and the process exit notification can arrive in any order.
+        # Bound the wait in case a descendant still holds a pipe.
+        try:
+            async with asyncio.timeout(0.5):
+                await process.wait()
+                if self._stderr:
+                    await asyncio.shield(self._stderr)
+        except (TimeoutError, ConnectionError):
+            pass
+        message = ("内置浏览器启动失败，工作进程在初始化完成前退出。" if op == "initialize" else
+                   "浏览器进程已断开，页面脚本变量已丢失；下次调用会尝试恢复登录状态和当前网址。")
+        code = process.returncode
+        if code is not None:
+            message += f" 退出码 0x{code:08X}" if code > 0x7fffffff else f" 退出码 {code}"
+        tail = " | ".join(self._stderr_tail[-3:])
+        return message + (f" ({tail})" if tail else "")
 
     async def _exchange(self, op: str, params: dict, *, workspace: str, timeout: float) -> dict:
         process = self._process
@@ -182,15 +195,23 @@ class BrowserWorker:
         future = asyncio.get_running_loop().create_future()
         self._pending[identity] = future
 
-        async def send_and_wait() -> dict:
+        async def send_and_wait():
             async with self._write_lock:
+                if self._reader and self._reader.done():
+                    return _WORKER_EXITED
                 message = {"id": identity, "op": op, "params": params, "workspace": workspace}
-                process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode())
-                await process.stdin.drain()
+                try:
+                    process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode())
+                    await process.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    return _WORKER_EXITED
             return await future
 
         try:
-            return await asyncio.wait_for(send_and_wait(), timeout)
+            result = await asyncio.wait_for(send_and_wait(), timeout)
+            if result is _WORKER_EXITED:
+                raise BrowserRuntimeError(await self._exit_message(process, op))
+            return result
         finally:
             self._pending.pop(identity, None)
 

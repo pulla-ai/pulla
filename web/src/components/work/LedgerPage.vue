@@ -1488,7 +1488,7 @@ function closeDetail() {
                   class="muted"
                   style="margin: 8px 0 0; font-size: 12.5px"
                 >
-                  {{ localizeStepMissing(s.missing) || s.description || t("ledger.stepNotSubmitted") }}
+                  {{ localizeStepMissing(s, detail.steps) || s.description || t("ledger.stepNotSubmitted") }}
                 </p>
 
                 <SubOrderTree v-if="s.sub_order" :child="s.sub_order" />

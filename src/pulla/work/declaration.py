@@ -22,6 +22,12 @@ SLOT_KINDS = {"delivery", "capture", "action", "sub_order"}
 CONDITION_KEYS = {"truthy", "falsy", "any_present", "all_absent", "equals", "all", "any"}
 
 
+class DeclarationSyntaxError(ValueError):
+    def __init__(self, format: str, message: str):
+        super().__init__(message)
+        self.code = f"invalid_template_{format}"
+
+
 def load_pack_file(
     path,
     *,
@@ -53,6 +59,11 @@ def read_declaration(path) -> dict:
 
 
 def parse_declaration_text(text: str, *, format: str = "json") -> dict:
+    if format == "auto":
+        # Older import clients sent only text. Preserve strict errors for JSON
+        # arrays and quoted objects (some malformed JSON is also valid YAML).
+        # Explicit YAML files, including flow mappings, never use this inference.
+        format = "json" if re.match(r'^\s*(?:\[|\{\s*")', text) else "yaml"
     if format == "yaml":
         try:
             import yaml
@@ -60,13 +71,15 @@ def parse_declaration_text(text: str, *, format: str = "json") -> dict:
             raise ValueError("读取 YAML 模板声明需要安装 pyyaml") from exc
         try:
             data = yaml.safe_load(text)
-        except Exception as exc:  # YAMLError and parser failures
-            raise ValueError("模板声明 YAML 格式无效") from exc
-    else:
+        except (yaml.YAMLError, ValueError) as exc:
+            raise DeclarationSyntaxError(format, "模板 YAML 格式错误，请检查缩进与标点") from exc
+    elif format == "json":
         try:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
-            raise ValueError("模板声明 JSON 格式无效") from exc
+            raise DeclarationSyntaxError(format, f"模板 JSON 格式错误，请检查第 {exc.lineno} 行第 {exc.colno} 列") from exc
+    else:
+        raise ValueError("请指定 JSON 或 YAML 模板格式")
     if not isinstance(data, dict):
         raise ValueError("模板声明必须是一个对象")
     return data

@@ -218,10 +218,8 @@ function onJobsWindowKeydown(event: KeyboardEvent) {
     resetForm();
   }
 }
-if (typeof window !== "undefined") window.addEventListener("keydown", onJobsWindowKeydown);
-onBeforeUnmount(() => {
-  if (typeof window !== "undefined") window.removeEventListener("keydown", onJobsWindowKeydown);
-});
+onMounted(() => window.addEventListener("keydown", onJobsWindowKeydown));
+onBeforeUnmount(() => window.removeEventListener("keydown", onJobsWindowKeydown));
 
 async function save() {
   formError.value = "";

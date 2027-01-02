@@ -57,6 +57,7 @@ export const studioZh = {
   "studio.list.exportFailed": "导出失败",
   "studio.list.importedNotice": "已导入模板「{title}」，正在打开成果流模板…",
   "studio.list.importFailed": "导入失败，请确认是合法的模板 JSON/YAML 文件",
+  "studio.list.importYamlInvalid": "模板 YAML 格式错误，请检查缩进与标点",
   "studio.list.importJsonInvalid": "JSON 格式错误：文件不是有效的 JSON，请检查逗号、引号与括号是否完整",
   "studio.list.enabledNotice": "已重新启用「{title}」，成员可以继续使用它发起成果流。",
   "studio.list.disabledNotice": "已停用「{title}」，新对话将不再显示此模板，历史成果流不受影响。",

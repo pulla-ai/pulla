@@ -4,7 +4,9 @@ No Chrome is started: the worker process is a tiny Python stand-in that
 speaks the same newline JSON protocol as worker.mjs.
 """
 
+import asyncio
 import json
+import os
 import sys
 import urllib.error
 from pathlib import Path
@@ -15,6 +17,7 @@ from pulla.browser import net
 from pulla.browser.local import LocalBrowser
 from pulla.browser.net import Http, NetError, WebAccess, html_to_text, parse_bing
 from pulla.browser.runtime import bind_browser
+from pulla.browser.session import BrowserRuntimeError, BrowserWorker
 
 FAKE_WORKER = r'''
 import json, sys
@@ -62,6 +65,34 @@ for line in sys.stdin:
     except Exception as exc:
         print(json.dumps({"id": m["id"], "error": str(exc)}), flush=True)
 '''
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_worker_exit_retains_stage_stderr_and_code(tmp_path, initialized):
+    script = """
+import json, sys
+request = json.loads(sys.stdin.readline())
+if sys.argv[1] == "True":
+    print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+    sys.stdin.readline()
+print("worker failed", file=sys.stderr)
+sys.exit(17)
+"""
+
+    async def run():
+        worker = BrowserWorker(state_dir=tmp_path, env=os.environ,
+                               command=[sys.executable, "-u", "-c", script, str(initialized)])
+        try:
+            with pytest.raises(BrowserRuntimeError) as err:
+                await worker.request("preview", {"start": True}, workspace=str(tmp_path))
+            message = str(err.value)
+            assert "worker failed" in message and "退出码 17" in message
+            assert ("启动失败" in message) is not initialized
+            assert ("页面脚本变量已丢失" in message) is initialized
+        finally:
+            await worker.close()
+
+    asyncio.run(run())
 
 
 @pytest.fixture

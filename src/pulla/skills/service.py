@@ -234,7 +234,8 @@ class SkillService:
         )
 
     def save_personal(
-        self, actor: str, *, name: str, body: str, title: str = "", description: str = "", files: dict | None = None
+        self, actor: str, *, name: str, body: str, title: str = "", description: str = "",
+        files: dict | None = None, create_only: bool = False,
     ) -> dict:
         name = require_name(name, label="技能名")
         if self._is_mandatory_enterprise(name):
@@ -247,23 +248,18 @@ class SkillService:
         )
         self._reject_scripts(composed)
         clean = self._clean_files(files) if files is not None else None
-        forked = None
-        inherited = None
-        try:
-            current = self.store.get_account(actor, name)
-            if current["source"] == "enterprise":
-                resolved = self._resolve(actor, current)
-                forked = f"{name}/{resolved.get('version') or '?'}"
-                if resolved.get("version"):
-                    inherited = self.store.files("enterprise", "", name, resolved["version"])
-            else:
-                forked = current.get("forked_from")
-        except Missing:
-            current = None
-        if clean is not None:
-            self.store.replace_files("account", actor, name, clean)
-        elif inherited is not None:
-            self.store.replace_files("account", actor, name, inherited)
+        current = None
+        if not create_only:
+            try:
+                current = self.store.get_account(actor, name)
+            except Missing:
+                pass
+        forked = current.get("forked_from") if current else None
+        if current and current["source"] == "enterprise" and clean is None:
+            resolved = self._resolve(actor, current)
+            forked = f"{name}/{resolved.get('version') or '?'}"
+            if resolved.get("version"):
+                clean = self.store.files("enterprise", "", name, resolved["version"])
         return self.store.put_account(
             actor,
             {
@@ -277,6 +273,8 @@ class SkillService:
                 "enabled": True if current is None else current["enabled"],
                 "forked_from": forked,
             },
+            create_only=create_only,
+            files=clean,
         )
 
     def set_enabled(self, actor: str, name: str, enabled: bool) -> dict:
@@ -390,11 +388,8 @@ class SkillService:
             current = self.store.get_account(actor, target)
         except Missing:
             current = None
-        if current is not None and current["source"] == "personal" and not overwrite:
-            raise Conflict(f"你已经有一份叫 {target} 的个人技能，请换个名字或确认覆盖")
         body = _rename_front(published["body"], target)
         files = self.store.files("enterprise", "", name, ver)
-        self.store.replace_files("account", actor, target, files)
         self.store.put_account(
             actor,
             {
@@ -408,6 +403,8 @@ class SkillService:
                 "enabled": True if current is None else current["enabled"],
                 "forked_from": f"{name}/{ver}",
             },
+            protect_personal=not overwrite,
+            files=files,
         )
         return self.detail(actor, target)
 
@@ -441,15 +438,10 @@ class SkillService:
         body, helpers, skipped = bundle.normalize_files(raw)
         parsed = parse_skill(body)
         target = require_name(bundle.slug(name or parsed["name"] or fallback_name), label="技能名")
-        try:
-            current = self.store.get_account(actor, target)
-        except Missing:
-            current = None
-        if current is not None and not overwrite:
-            raise Conflict(f"已经有叫 {target} 的技能，请换个名字或勾选覆盖")
-        if current is not None and current["source"] == "enterprise":
-            self.store.delete_account(actor, target)
-        saved = self.save_personal(actor, name=target, body=_rename_front(body, target) if parsed["name"] else body, files=helpers)
+        saved = self.save_personal(
+            actor, name=target, body=_rename_front(body, target) if parsed["name"] else body,
+            files=helpers, create_only=not overwrite,
+        )
         result = self.detail(actor, saved["name"])
         result["skipped"] = skipped
         result["origin"] = origin

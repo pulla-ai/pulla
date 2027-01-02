@@ -11,6 +11,10 @@ from pulla.persist import SqliteStore, now, require_name, row_dict
 from pulla.work.errors import Conflict, Missing
 
 
+class SkillNameConflict(Conflict):
+    code = "skill_name_exists"
+
+
 def _migrate_file_payloads(db):
     if not hasattr(db, "raw"):
         return
@@ -385,7 +389,7 @@ class SkillStore(SqliteStore):
             ).fetchall()
         return [row_dict(r) for r in rows]
 
-    def put_account(self, actor: str, record: dict, *, protect_personal=False) -> dict:
+    def put_account(self, actor: str, record: dict, *, create_only=False, protect_personal=False, files=None) -> dict:
         stamp = now()
         record = dict(record)
         record.setdefault("created_at", stamp)
@@ -393,12 +397,8 @@ class SkillStore(SqliteStore):
         record["actor"] = actor
         record["name"] = require_name(record["name"], label="技能名")
         with self.tx() as db:
-            if protect_personal and db.execute(
-                "SELECT 1 FROM account_skill WHERE actor=? AND name=? AND source='personal'",
-                (actor, record["name"]),
-            ).fetchone():
-                raise Conflict(f"你已有同名个人技能「{record['name']}」，直接安装会覆盖个人原稿；请先改名保留个人版，或显式确认替换")
-            db.execute(
+            # Decide conflicts in the write itself, including concurrent creates.
+            saved = db.execute(
                 """
                 INSERT INTO account_skill(
                     actor, name, source, follow_latest, pin_version, body, title, description,
@@ -413,8 +413,11 @@ class SkillStore(SqliteStore):
                     title=excluded.title, description=excluded.description,
                     enabled=excluded.enabled, forked_from=excluded.forked_from,
                     updated_at=excluded.updated_at
+                WHERE :create_only = 0 AND (:protect_personal = 0 OR account_skill.source <> 'personal')
                 """,
                 {
+                    "create_only": int(create_only),
+                    "protect_personal": int(protect_personal),
                     "follow_latest": 1 if record.get("follow_latest") else 0,
                     "pin_version": record.get("pin_version"),
                     "body": record.get("body"),
@@ -429,6 +432,12 @@ class SkillStore(SqliteStore):
                     "updated_at": record["updated_at"],
                 },
             )
+            if not saved.rowcount:
+                if create_only:
+                    raise SkillNameConflict(f"已有同名技能「{record['name']}」，请换个名称或编辑已有技能")
+                raise Conflict(f"你已有同名个人技能「{record['name']}」，直接替换会覆盖个人原稿。请先改名保留个人版，或显式确认替换")
+            if files is not None:
+                self._replace_files(db, "account", actor, record["name"], files, 0)
         return self.get_account(actor, record["name"])
 
     def get_account(self, actor: str, name: str) -> dict:
@@ -458,14 +467,17 @@ class SkillStore(SqliteStore):
     # ---- helper files of folder skills (scope: account / enterprise / submission) ----
 
     def replace_files(self, scope: str, owner: str, name: str, files: dict, version: int = 0):
-        stamp = now()
         with self.tx() as db:
-            db.execute(
-                "DELETE FROM skill_file WHERE scope = ? AND owner = ? AND name = ? AND version = ?",
-                (scope, owner, name, version),
-            )
-            for path, data in (files or {}).items():
-                self._write_file(db, scope, owner, name, version, path, data, stamp)
+            self._replace_files(db, scope, owner, name, files, version)
+
+    def _replace_files(self, db, scope, owner, name, files, version):
+        db.execute(
+            "DELETE FROM skill_file WHERE scope = ? AND owner = ? AND name = ? AND version = ?",
+            (scope, owner, name, version),
+        )
+        stamp = now()
+        for path, data in (files or {}).items():
+            self._write_file(db, scope, owner, name, version, path, data, stamp)
 
     def put_file(self, scope: str, owner: str, name: str, path: str, data: bytes, version: int = 0):
         with self.tx() as db:

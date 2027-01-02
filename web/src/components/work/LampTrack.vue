@@ -7,7 +7,7 @@ import { downloadFile } from "../../api";
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { api, formatTime, formatTimeWithZone, request } from "../../api";
-import { t } from "../../i18n";
+import { requestErrorMessage, t } from "../../i18n";
 import {
   del,
   exportPath,
@@ -717,7 +717,7 @@ async function saveSkill() {
   draftSaving.value = true;
   draftError.value = "";
   try {
-    const saved = await api.saveSkill({
+    const saved = await api.createSkill({
       name: cleanName,
       title: String(draft.value.title || "").trim(),
       description: String(draft.value.description || "").trim(),
@@ -726,7 +726,7 @@ async function saveSkill() {
     notice.value = t("work.track.skillSaved", { title: saved.title || saved.name, name: saved.name });
     draft.value = null;
   } catch (e) {
-    draftError.value = e instanceof Error ? e.message : t("work.operationFailed");
+    draftError.value = requestErrorMessage(e, t("work.operationFailed"));
   } finally {
     draftSaving.value = false;
   }
@@ -847,7 +847,7 @@ async function focusParent(kind: string, oid: string) {
         :title="t('work.track.jumpCurrent')" @click="jumpToCurrent">
         <span>{{ activeLamp.label }}</span><span aria-hidden="true">↓</span>
       </button>
-      <span v-else-if="!displayOrder.goal_met">{{ localizeOrderNext(displayOrder.next) || t("work.track.defaultNext") }}</span>
+      <span v-else-if="!displayOrder.goal_met">{{ localizeOrderNext(displayOrder) || t("work.track.defaultNext") }}</span>
       <div v-if="displayOrder.result_summary || showGoalAdjustBtn" class="run-banner-actions">
         <button
           v-if="displayOrder.result_summary"
@@ -1256,7 +1256,7 @@ async function focusParent(kind: string, oid: string) {
                   <summary>{{ t("work.track.instructions") }}</summary>
                   {{ s.description }}
                 </details>
-                <p v-else class="pod-desc">{{ s.skip_reason || localizeStepMissing(s.missing) || s.description }}</p>
+                <p v-else class="pod-desc">{{ s.skip_reason || localizeStepMissing(s, displayOrder.steps) || s.description }}</p>
 
                 <p v-if="s.kind !== 'delivery' && s.is_fallback" class="pod-provenance source-tag fallback">
                   {{ t("work.track.provenanceFallback") }}

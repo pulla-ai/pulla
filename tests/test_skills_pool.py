@@ -36,6 +36,22 @@ def test_admin_publishes_and_account_follows_or_pins(tmp_path, backend):
     assert "第一版" in pinned["body"]
 
 
+def test_create_skill_rejects_normalized_duplicates_and_keeps_edit_explicit(tmp_path, backend):
+    app = _app(tmp_path)
+    alice = TestClient(app, headers={"X-Pulla-Actor": "alice"})
+    bob = TestClient(app, headers={"X-Pulla-Actor": "bob"})
+    assert alice.post("/api/skills", json={"name": "report", "body": "original"}).status_code == 201
+    for name in ("report", " Report "):
+        rejected = alice.post("/api/skills", json={"name": name, "body": "unintended"})
+        assert rejected.status_code == 409
+        assert rejected.json()["code"] == "skill_name_exists"
+    assert "original" in alice.get("/api/skills/report").json()["body"]
+    assert bob.post("/api/skills", json={"name": "report", "body": "independent"}).status_code == 201
+    edited = alice.put("/api/skills/report", json={"body": "updated"})
+    assert edited.status_code == 200 and "updated" in edited.json()["body"]
+    assert "independent" in bob.get("/api/skills/report").json()["body"]
+
+
 def test_personal_skill_and_fork_on_edit(tmp_path):
     app = _app(tmp_path)
     admin = TestClient(app, headers={"X-Pulla-Actor": "admin"})

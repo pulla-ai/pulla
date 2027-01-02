@@ -86,6 +86,17 @@ export function t(key: MessageKey, params?: Record<string, string | number>): st
   );
 }
 
+export function requestErrorMessage(error: unknown, fallback: string): string {
+  if (!(error instanceof Error)) return fallback;
+  if (!("code" in error)) return error.message;
+  switch (error.code) {
+    case "skill_name_exists": return t("skill.nameExists");
+    case "invalid_template_json": return locale.value === "zh" ? error.message : t("studio.list.importJsonInvalid");
+    case "invalid_template_yaml": return t("studio.list.importYamlInvalid");
+    default: return error.message;
+  }
+}
+
 export function localeTag(): string {
   return locale.value === "en" ? "en-US" : "zh-CN";
 }

@@ -25,6 +25,23 @@ def _access(root, user="alice", session="now"):
     return FileAccess(root, user, session, ws)
 
 
+@pytest.mark.parametrize("docker", [False, True])
+def test_referenced_account_paths_resolve_in_the_callers_mounts(tmp_path, docker):
+    access = _access(tmp_path)
+    reader = FileAccess(tmp_path, "alice", "now", access.workspace, docker=docker)
+    other = _access(tmp_path, "bob")
+    for root in ("/pulla/files", "/pulla/home"):
+        filename = "same name.txt"
+        path = access.mounts[root] / filename
+        path.write_text(root)
+        (other.mounts[root] / filename).write_text("other account")
+        reference = f"{root}/{filename}"
+        result = reader.native_input("Read", {"file_path": reference})
+        assert result["file_path"] == (reference if docker else str(path))
+        with pytest.raises(ValueError):
+            reader.native_input("Read", {"file_path": str(other.mounts[root] / filename)})
+
+
 def test_profile_scoped_to_account_and_role(tmp_path):
     def identity(access, *extra):
         return windows_sandbox.policy([*access.mounts.values(), *extra], [], True)["name"]
@@ -88,7 +105,6 @@ def test_windows_proxy_scope(monkeypatch):
 def test_windows_browser_acl_uses_a_stable_account_sid(tmp_path, monkeypatch):
     ws = windows_sandbox
     grants = []
-    monkeypatch.setattr(ws, "_cached_traverse", lambda path, sid: None)
     monkeypatch.setattr(ws, "_grant_once", lambda path, sid, mode, inode: grants.append((path, sid, mode)))
     alice, bob, worker = (tmp_path / p for p in ("alice", "bob", "worker"))
     for path in (alice, bob, worker):
@@ -101,7 +117,7 @@ def test_windows_browser_acl_uses_a_stable_account_sid(tmp_path, monkeypatch):
     assert grants == [(worker, sid, "RX"), (alice, sid, "M")]
 
 
-@pytest.mark.parametrize("error", [87, 5])
+@pytest.mark.parametrize("error", [0, 87, 5])
 def test_windows_browser_token_keeps_account_restriction(monkeypatch, error):
     from unittest.mock import Mock
 
@@ -118,9 +134,9 @@ def test_windows_browser_token_keeps_account_restriction(monkeypatch, error):
         return True
 
     def restrict(source, flags, disable, disabled, delete, deleted, count, entries, token):
-        assert flags == 1  # DISABLE_MAX_PRIVILEGE, including on the retry
+        assert flags == 1  # DISABLE_MAX_PRIVILEGE
         attempts.append([identifiers[entries[i].sid] for i in range(count)])
-        return len(attempts) == 2
+        return error == 0
 
     group = ws._LogonGroup(1, ws._Sid(1, 0))
     monkeypatch.setattr(ws, "_winapi", lambda: (kernel, None, adv))
@@ -131,61 +147,168 @@ def test_windows_browser_token_keeps_account_restriction(monkeypatch, error):
     adv.ConvertStringSidToSidW.side_effect = convert
     adv.CreateRestrictedToken.side_effect = restrict
     adv.SetEntriesInAclW.return_value = 0
-    expected = ["logon", account, "S-1-5-12"]
-    if error == 87:
+    if not error:
         with ws._browser_token(account):
-            assert attempts == [[*expected, "S-1-15-2-1"], expected]
             entry = adv.SetEntriesInAclW.call_args.args[1]._obj
             assert identifiers[entry.trustee.name] == account
     else:
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="CreateRestrictedToken"):
             with ws._browser_token(account):
-                pytest.fail("access denied must stop the launch")
-        assert attempts == [[*expected, "S-1-15-2-1"]]
+                pytest.fail("a failed token must stop the launch")
+    assert attempts == [["logon", account, "S-1-5-12", "S-1-5-32-545"]]
 
 
-def test_windows_ancestor_grants_do_not_require_admin(tmp_path, monkeypatch):
+def test_windows_browser_checks_private_roots_with_child_token(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    ws = windows_sandbox
+    adv, token = Mock(), object()
+    monkeypatch.setattr(ws, "_winapi", lambda: (None, None, adv))
+    roots = [tmp_path / "work", tmp_path / "work" / "nested"]
+    with pytest.raises(PermissionError, match="私人目录"):
+        ws._check_browser_roots(token, roots)
+    adv.ImpersonateLoggedOnUser.assert_called_once_with(token)
+    adv.RevertToSelf.assert_called_once_with()
+    denied = Mock(side_effect=PermissionError)
+    monkeypatch.setattr(ws, "os", Mock(scandir=denied))
+    ws._check_browser_roots(token, roots)
+    denied.assert_called_once_with(tmp_path)
+    assert adv.RevertToSelf.call_count == 2
+
+
+@pytest.mark.parametrize("persisted", [True, False])
+def test_windows_cleanup_matches_only_account_allow_entries(monkeypatch, persisted):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    ws = windows_sandbox
+    # Direct and inherited grants to this SID, a deny and an unrelated grant.
+    entries = [ws._AllowedAce(type=t, flags=flags, sid_start=sid) for t, flags, sid in (
+        (0, 0, 12), (1, 0, 12), (0, 0x10, 12), (0, 0x10, 13),
+    )]
+    acl = ws._Acl(count=len(entries))
+
+    def get_ace(dacl, index, dest):
+        dest._obj.value = ws.c.addressof(entries[index])
+        return True
+
+    # Simulate an inherited ACE reappearing when the OS writes back the ACL.
+    saved = list(entries)
+
+    def delete_ace(dacl, index):
+        entries.pop(index)
+        acl.count -= 1
+        return True
+
+    def store(path, flags, sd):
+        if not persisted:
+            entries[:] = saved
+            acl.count = len(entries)
+        return True
+
+    def convert(name, dest):
+        dest._obj.value = int(name)
+        return True
+
+    kernel, adv = Mock(), Mock()
+    adv.ConvertStringSidToSidW.side_effect = convert
+    adv.GetAce.side_effect = get_ace
+    adv.EqualSid.side_effect = lambda ptr, sid: ws.c.c_uint32.from_address(ptr).value == sid.value
+    adv.DeleteAce.side_effect = delete_ace
+    adv.SetFileSecurityW.side_effect = store
+    monkeypatch.setattr(ws, "_winapi", lambda: (kernel, None, adv))
+    monkeypatch.setattr(ws, "_file_dacl", lambda _: nullcontext(ws._PTR(ws.c.addressof(acl))))
+    if persisted:
+        ws._apply_dacl_entry("root", "12", None, 0)
+        assert entries == [saved[1], saved[3]]
+    else:
+        with pytest.raises(PermissionError, match="still present"):
+            ws._apply_dacl_entry("root", "12", None, 0)
+    assert [call.args[1] for call in adv.DeleteAce.call_args_list] == [2, 0]
+
+
+def test_windows_prepare_only_modifies_declared_trees(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     ws = windows_sandbox
-    calls = []
-
-    def denied(path, sid, mask, inheritance):
-        calls.append((path, mask, inheritance))
-        raise PermissionError("protected ancestor")
-
-    monkeypatch.setenv("SYSTEMROOT", str(tmp_path / "Windows"))
-    monkeypatch.setattr(ws, "_extended", str)
-    monkeypatch.setattr(ws, "_apply_dacl_entry", denied)
-    monkeypatch.setattr(ws, "os", SimpleNamespace(environ=os.environ, lstat=lambda _: SimpleNamespace(st_file_attributes=0)))
-    for ancestor in (Path(tmp_path.anchor), tmp_path / "Users", tmp_path / "Windows", tmp_path / "Managed"):
-        assert ws._grant_traverse(ancestor, "test") is None
-    assert calls == [(str(p), 0x80, 0) for p in (Path(tmp_path.anchor), tmp_path / "Users", tmp_path / "Managed")]
-    assert not (ws._MASK_MODIFY & 0xC0000)  # WRITE_DAC and WRITE_OWNER
-    with pytest.raises(PermissionError):
-        ws._acl(tmp_path, "test", "M")
-
-
-def test_windows_offline_acl_cleanup_includes_children_and_ancestors(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    ws = windows_sandbox
-    work = tmp_path / "work"
-    work.mkdir()
+    work = tmp_path / "Users" / "employee" / "account" / "work"
+    work.mkdir(parents=True)
     (work / "asset").write_text("read")
-    monkeypatch.setenv("SYSTEMROOT", str(tmp_path / "Windows"))
-    monkeypatch.setattr(ws, "_extended", str)
+    runtime = tmp_path / "tools" / "node.exe"
+    runtime.parent.mkdir()
+    runtime.touch()
     updates = []
-    monkeypatch.setattr(ws, "_apply_dacl_entry", lambda path, sid, mask, flags: updates.append((path, mask)))
-    touched = []
+    monkeypatch.setattr(ws, "_extended", str)
+    monkeypatch.setattr(ws, "_apply_dacl_entry", lambda path, sid, mask, flags: updates.append((Path(path), mask)))
+    monkeypatch.setattr(ws, "_allow_sandbox_devices", lambda: None)
+    monkeypatch.setattr(ws, "_profile_sid", lambda name: "test")
     monkeypatch.setattr(ws, "os", SimpleNamespace(
-        environ=os.environ, scandir=os.scandir, lstat=lambda _: SimpleNamespace(st_file_attributes=0),
+        path=os.path, environ=os.environ, scandir=os.scandir,
+        lstat=lambda p: SimpleNamespace(st_file_attributes=0x10 if Path(p).is_dir() else 0),
     ))
-    touched.append(ws._grant_traverse(tmp_path, "temp"))
-    ws._acl(work, "temp", "RX", touched)
-    ws._revoke_temporary(touched, "temp")
-    assert set(touched) == {str(tmp_path), str(work), str(work / "asset")}
-    assert [p for p, mask in updates if mask is None] == touched[::-1]
+    for network, browser in ((False, False), (True, False), (True, True)):
+        updates.clear()
+        spec = ws.policy([work], [runtime], network, browser=browser)
+        touched = None if network else []
+        sid = ws._prepare(spec, touched)
+        assert set(updates) == {(runtime, ws._MASK_RX), (work, ws._MASK_MODIFY), (work / "asset", ws._MASK_MODIFY)}
+        if touched is not None:
+            new = work / "new"
+            new.touch()
+            ws._revoke_temporary(touched, sid)
+            revoked = [p for p, mask in updates if mask is None]
+            assert set(revoked) == {work, runtime, work / "asset", new}
+            assert revoked.index(work) < revoked.index(new)
+            new.unlink()
+    assert not (ws._MASK_MODIFY & 0xC0000)  # WRITE_DAC and WRITE_OWNER
+
+
+def test_windows_revoke_reports_error_after_cleaning_remaining_roots(monkeypatch):
+    from unittest.mock import Mock
+
+    ws = windows_sandbox
+    update = Mock(side_effect=[PermissionError("denied"), None])
+    monkeypatch.setattr(ws, "_update_tree", update)
+    with pytest.raises(OSError, match="denied"):
+        ws._revoke_temporary(["root", "other"], "sid")
+    update.assert_called_with("other", "sid", None)
+
+
+def test_windows_sdk_transport_preserves_cli_options_and_permissions(monkeypatch):
+    from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+    from pulla.sdkhost.sandbox_transport import WindowsSandboxCLITransport, make_windows_sandbox_client
+
+    async def can_use_tool(*args):
+        pytest.fail("assembling the command must not invoke a tool")
+
+    env = {}
+    monkeypatch.setattr(windows_sandbox, "_prepare", lambda spec: None)
+    python = windows_sandbox.sdk_wrapper("claude.exe", {"name": "test"}, env)
+    options = ClaudeAgentOptions(cli_path=python, env=env, can_use_tool=can_use_tool,
+                                 model="probe", extra_args={"replay-user-messages": None})
+    client = make_windows_sandbox_client(ClaudeSDKClient, options)
+    transport = client._custom_transport
+    assert isinstance(transport, WindowsSandboxCLITransport)
+    cmd = transport._build_command()
+    assert cmd[:4] == [sys._base_executable, "-I", "-S", windows_sandbox.__file__]
+    assert cmd[cmd.index("--model") + 1] == "probe"
+    assert cmd[cmd.index("--permission-prompt-tool") + 1] == "stdio"
+    assert cmd[cmd.index("--input-format") + 1] == "stream-json"
+    assert "--replay-user-messages" in cmd
+    assert transport._options.env[windows_sandbox._SDK_SPEC] == env[windows_sandbox._SDK_SPEC]
+    assert options.can_use_tool is can_use_tool and options.permission_prompt_tool_name is None
+
+
+def _ancestor_acls(path):
+    import win32security
+
+    flags = win32security.DACL_SECURITY_INFORMATION
+    return {
+        parent: win32security.ConvertSecurityDescriptorToStringSecurityDescriptor(
+            win32security.GetFileSecurity(str(parent), flags), 1, flags
+        )
+        for parent in path.parents
+    }
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows token and job")
@@ -204,6 +327,12 @@ token, in_job = w.HANDLE(), w.BOOL()
 assert c.windll.advapi32.OpenProcessToken(w.HANDLE(-1), 8, c.byref(token))
 assert c.windll.advapi32.IsTokenRestricted(token)
 assert c.windll.kernel32.IsProcessInJob(w.HANDLE(-1), None, c.byref(in_job)) and in_job.value
+try:
+    list(pathlib.Path(sys.argv[1]).parent.iterdir())
+except PermissionError:
+    pass
+else:
+    raise AssertionError('host directory is visible')
 pathlib.Path('own').write_text('mine')
 assert pathlib.Path('own').read_text() == 'mine'
 for name in sys.argv[1:]:
@@ -220,11 +349,22 @@ print('ok')
 """
     program = own.workspace / "probe.py"
     program.write_text(code)
+    before = _ancestor_acls(host)
     command = sandbox_command([sys._base_executable, "-I", "-S", program, host, other],
                               writable=own.mounts.values(), network=True, browser=True)
+    assert _ancestor_acls(host) == before
     result = subprocess.run(command, cwd=own.workspace, env=tool_env(own.workspace),
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
-    assert result.returncode == 0 and result.stdout.strip() == b"ok", result.stderr
+    assert result.returncode == 0, (hex(result.returncode & 0xffffffff), result.stderr)
+    assert result.stdout.strip() == b"ok", result.stderr
+    assert _ancestor_acls(host) == before
+
+    # Exercise an early, silent native exit, independent of the Python exception path.
+    program.write_text("import ctypes; ctypes.windll.kernel32.ExitProcess(ctypes.c_uint32(0xC0000022))")
+    failed = subprocess.run(command, cwd=own.workspace, env=tool_env(own.workspace),
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
+    assert failed.returncode == 0xC0000022, failed.stderr
+    assert b"0xC0000022" in failed.stderr
 
 
 @pytest.mark.skipif(os.name != "nt" or not os.getenv("PULLA_TEST_WINDOWS_BROWSER"), reason="native Edge")
@@ -236,6 +376,7 @@ def test_windows_edge_starts_through_account_worker(tmp_path):
     try:
         frame = browser.view("alice", "preview", {"start": True})
         assert frame.get("started"), frame.get("error")
+        assert frame.get("data"), frame.get("error")
     finally:
         browser.shutdown()
 
@@ -570,34 +711,46 @@ def test_windows_sandbox_long_paths_and_metadata_ancestors(tmp_path):
     ext_lf.write_text("LONG_OK_123", encoding="utf-8")
     assert len(str(long_file)) > 280
 
-    # Forward-slash symlink (unresolvable on Windows) and junction pointing outside rw.
-    symlink_ok = True
+    # A junction and an optional dangling symlink must never carry ACLs outside the tree.
     try:
         os.symlink("../../missing_target", work / "fwd_link", target_is_directory=True)
     except OSError:
-        symlink_ok = False
+        pass  # Creating symlinks requires Developer Mode on some hosts.
     subprocess.run(["cmd", "/c", "mklink", "/J", str(work / "junc"), str(sentinel_dir)], check=True,
                    capture_output=True)
 
-    node_code = r"""
-const fs = require('fs');
-const out = {};
-out.realpath = true;
-try { fs.realpathSync(process.argv[1]); } catch (e) {
-  out.realpath = {code: e.code, syscall: e.syscall, path: e.path};
-}
-out.longRead = fs.readFileSync(process.argv[2], 'utf8');
-try { fs.readdirSync(process.argv[3]); out.listParent = 'LEAK'; } catch (e) { out.listParent = 'DENIED'; }
-console.log(JSON.stringify(out));
-"""
-    # Run node from available distribution or skip when node not present
-    from pulla.browser.local import find_node
+    from pulla.browser.local import WORKER_DIR, find_node, worker_command
     node = find_node(os.environ)
     if not node:
         pytest.skip("node runtime not available for AppContainer node check")
+    # Exercise the actual worker's path checks, including its module loader,
+    # with the same permissions even when the test runner is elevated.
+    shutil.copyfile(WORKER_DIR / "file_access.mjs", work / "file_access.mjs")
+    probe = work / "probe.mjs"
+    probe.write_text(r"""
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileAccess } from './file_access.mjs'
+const [work, file, base] = process.argv.slice(2)
+const scoped = fileAccess({ workspace: work }).fs
+const out = {
+  realpath: path.relative(work, scoped.realpathSync(work)) === '',
+  longRead: scoped.readFileSync(file, 'utf8'),
+}
+const created = path.join(path.dirname(file), 'created')
+fs.mkdirSync(created)
+fs.writeFileSync(path.join(created, 'live.txt'), 'new')
+try { fs.readdirSync(base); out.listParent = 'LEAK' }
+catch (e) { out.listParent = e.code }
+try { scoped.readFileSync('junc/keep.txt'); out.junction = 'LEAK' }
+catch { out.junction = 'DENIED' }
+console.log(JSON.stringify(out))
+""", encoding="utf-8")
+
+    before = _ancestor_acls(work)
     node_path = Path(node).resolve()
-    cmd = local_sandbox._sandbox_command([str(node_path), "-e", node_code, str(work), str(long_file), str(base)],
-                                         writable=[work], read=[node_path], network=False, allow_lan=False)
+    cmd = local_sandbox._sandbox_command([*worker_command(str(node_path), probe), work, long_file, base],
+                                         writable=[work], read=[node_path], network=False)
     env = tool_env(base / "home")
     (base / "home").mkdir(exist_ok=True)
     out = subprocess.run(cmd, cwd=str(work), env=env, capture_output=True, text=True,
@@ -608,10 +761,15 @@ console.log(JSON.stringify(out));
     data = _json.loads(line)
     assert data["realpath"] is True, data
     assert data["longRead"] == "LONG_OK_123"
-    assert data["listParent"] == "DENIED"
+    assert data["listParent"] in ("EPERM", "EACCES"), data
+    assert data["junction"] == "DENIED"
+    assert _ancestor_acls(work) == before
 
     # Neither the junction target nor the probe tree and its parents retain a per-package grant.
-    for path in (sentinel_dir, base, work, ext_lf.parent, ext_lf):
+    created = ext_lf.parent / "created"
+    assert (created / "live.txt").read_text() == "new"
+    for path in (sentinel_dir, sentinel_dir / "keep.txt", base, work, ext_lf.parent, ext_lf,
+                 created, created / "live.txt"):
         sd = win32security.GetFileSecurity(str(path), win32security.DACL_SECURITY_INFORMATION)
         dacl = sd.GetSecurityDescriptorDacl()
         sids = [win32security.ConvertSidToStringSid(dacl.GetAce(i)[2]) for i in range(dacl.GetAceCount())]

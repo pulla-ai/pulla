@@ -59,6 +59,7 @@ export const studioEn = {
   "studio.list.exportFailed": "Failed to export template.",
   "studio.list.importedNotice": "Imported \"{title}\". Opening template…",
   "studio.list.importFailed": "Import failed. Make sure the file is valid template JSON or YAML.",
+  "studio.list.importYamlInvalid": "Invalid YAML. Check indentation, quotes, and brackets.",
   "studio.list.importJsonInvalid": "Invalid JSON format: the file is not valid JSON. Check commas, quotes, and brackets.",
   "studio.list.enabledNotice": "Re-enabled \"{title}\". Members can now create resultflows with it.",
   "studio.list.disabledNotice": "Disabled \"{title}\". It will no longer appear in new chats; existing resultflows are unaffected.",

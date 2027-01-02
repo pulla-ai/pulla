@@ -150,10 +150,10 @@ def capability(system, body):
         raise ValueError("请填写能力实现")
     spec = {key: deepcopy(v) for key, v in raw.items() if key in IMPLEMENTATION}
     if "timeout_seconds" in spec:
-        tv = spec["timeout_seconds"]
-        if isinstance(tv, bool) or not isinstance(tv, (int, float)) or tv != int(tv) or not 5 <= int(tv) <= 120:
+        seconds = spec["timeout_seconds"]
+        if not isinstance(seconds, (int, float)) or not 5 <= seconds <= 120 or seconds != int(seconds):
             raise ValueError("超时需在 5–120 秒范围内（整数秒）")
-        spec["timeout_seconds"] = int(tv)
+        spec["timeout_seconds"] = int(seconds)
     fields = set(system["credential_fields"] + system.get("personal_credential_fields", []))
     for config in (spec, spec.get("transport") or {}):
         mappings = config.get("credential_headers", {}) if isinstance(config, dict) else {}

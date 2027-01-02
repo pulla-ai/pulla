@@ -4,7 +4,24 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileAccess } from '../../src/pulla/browser/worker/file_access.mjs';
+import { desktopChromeLaunchArgs } from '../../src/pulla/browser/worker/launch_environment.mjs';
 import { BrowserKernel } from '../../src/pulla/browser/worker/kernel.mjs';
+
+test('only Windows Edge receives its required DevTools switch, exactly once', () => {
+  const flag = '--enable-automation';
+  for (const [platform, executable, count] of [
+    ['win32', 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\MsEdge.EXE', 1],
+    ['win32', 'C:/Browser/chrome.exe', 0],
+    ['win32', 'C:/Browser/other-msedge.exe', 0],
+    ['linux', 'msedge.exe', 0],
+    ['darwin', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', 0],
+  ]) {
+    for (const extraArgs of [[], [flag, flag + '=true']]) {
+      const args = desktopChromeLaunchArgs({ platform, executable, extraArgs });
+      assert.equal(args.filter(arg => arg.startsWith(flag)).length, count, executable);
+    }
+  }
+});
 
 test('browser filesystem and Playwright uploads obey the same account boundary', async () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pulla-browser-files-')));
@@ -16,6 +33,12 @@ test('browser filesystem and Playwright uploads obey the same account boundary',
     const guard = fileAccess(runtime);
     assert.throws(() => guard.fs.readFileSync(outside), /本人账号/);
     assert.throws(() => guard.fs.readFileSync(path.join(workspace, 'alias')), /本人账号/);
+    const missing = path.join(root, 'not-created.txt');
+    fs.symlinkSync(missing, path.join(workspace, 'dangling'));
+    assert.throws(() => guard.fs.writeFileSync('dangling', 'outside'), { code: 'ENOENT' });
+    assert.equal(fs.existsSync(missing), false);
+    guard.fs.mkdirSync('a/b', { recursive: true });
+    assert.equal(guard.fs.realpathSync('a/b'), path.join(workspace, 'a/b'));
     class Page { async setInputFiles(selector, files) { return { selector, files }; } async screenshot(options) { return options; } }
     class Locator { async setInputFiles(files) { return files; } }
     const page = guard.wrap(new Page());

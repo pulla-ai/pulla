@@ -104,6 +104,14 @@ def _browser_dir(data_dir: Path, actor: str) -> Path:
     return path
 
 
+def worker_command(node, script):
+    # On Windows Node's module loader otherwise lstats every ancestor of
+    # the entry point and its dependencies. The worker resolves file links
+    # separately using the native filesystem API before checking account scope.
+    flags = ["--preserve-symlinks-main", "--preserve-symlinks"] if sys.platform == "win32" else []
+    return [node, *flags, script]
+
+
 def find_node(environ=None) -> str | None:
     from pulla.browser.install import browser_root, portable_node_path, read_state
 
@@ -429,7 +437,7 @@ class LocalBrowser:
                     with ExitStack() as resources:
                         endpoint = resources.enter_context(outlet(worker.env, browser=True))
                         command = sandbox_command(
-                            [self.node, self.worker], network=True, allow_lan=True, browser=True, outlet=endpoint,
+                            worker_command(self.node, self.worker), network=True, allow_lan=True, browser=True, outlet=endpoint,
                             writable=[state, *work_mounts(self.data_dir, actor).values()], read=deps,
                         )
                         return command, resources.pop_all()

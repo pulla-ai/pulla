@@ -11,7 +11,7 @@ from starlette.routing import Route
 from pulla.templates.board import operate
 from pulla.work.file_contract import missing_files, sample_names
 from pulla.templates.rehearsal import rehearsal_pack, sub_order_samples
-from pulla.work.declaration import load_pack
+from pulla.work.declaration import load_pack, parse_declaration_text
 from pulla.work.errors import Conflict
 from pulla.work.hashing import fingerprint
 from pulla.work.registry import Registry
@@ -425,24 +425,7 @@ def builder_routes(board):
         data = await request.json()
         raw = data.get("declaration")
         if isinstance(raw, str):
-            import yaml
-            from pulla.work.declaration import parse_declaration_text
-
-            looks_json = raw.lstrip().startswith(("{", "["))
-            if looks_json:
-                try:
-                    raw = parse_declaration_text(raw, format="json")
-                except ValueError as exc:
-                    raise ValueError(
-                        "JSON 格式错误：模板 JSON 语法不正确，请检查逗号、引号与括号是否完整"
-                    ) from exc
-            else:
-                try:
-                    raw = parse_declaration_text(raw, format="yaml")
-                except (ValueError, yaml.YAMLError) as exc:
-                    raise ValueError(
-                        "模板 YAML 格式错误：文件不是合法的 JSON 或 YAML，请检查文件格式"
-                    ) from exc
+            raw = parse_declaration_text(raw, format=data.get("format", "auto"))
         if not isinstance(raw, dict):
             raise ValueError("请提供合法的模板声明 JSON 或 YAML")
         body = dict(raw)

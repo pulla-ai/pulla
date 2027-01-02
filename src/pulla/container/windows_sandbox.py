@@ -113,6 +113,16 @@ class _Limits(c.Structure):
                 ("scheduling", w.DWORD), ("io", c.c_uint64 * 6), ("memory", _SIZE * 4)]
 
 
+class _Acl(c.Structure):
+    _fields_ = [("revision", c.c_ubyte), ("sbz1", c.c_ubyte), ("size", w.WORD),
+                ("count", w.WORD), ("sbz2", w.WORD)]
+
+
+class _AllowedAce(c.Structure):
+    _fields_ = [("type", c.c_ubyte), ("flags", c.c_ubyte), ("size", w.WORD),
+                ("mask", c.c_uint32), ("sid_start", c.c_uint32)]
+
+
 class _Trustee(c.Structure):
     _fields_ = [("multiple", _PTR), ("op", w.DWORD), ("form", w.DWORD), ("kind", w.DWORD), ("name", _PTR)]
 
@@ -157,6 +167,12 @@ def _winapi():
     adv.GetKernelObjectSecurity.restype = w.BOOL
     adv.GetSecurityDescriptorDacl.argtypes = [_PTR, c.POINTER(w.BOOL), c.POINTER(_PTR), c.POINTER(w.BOOL)]
     adv.GetSecurityDescriptorDacl.restype = w.BOOL
+    adv.GetAce.argtypes = [_PTR, w.DWORD, c.POINTER(_PTR)]
+    adv.GetAce.restype = w.BOOL
+    adv.DeleteAce.argtypes = [_PTR, w.DWORD]
+    adv.DeleteAce.restype = w.BOOL
+    adv.EqualSid.argtypes = [_PTR, _PTR]
+    adv.EqualSid.restype = w.BOOL
     adv.SetEntriesInAclW.argtypes = [w.ULONG, c.POINTER(_ExplicitAccess), _PTR, c.POINTER(_PTR)]
     adv.SetEntriesInAclW.restype = w.DWORD
     adv.InitializeSecurityDescriptor.argtypes = [_PTR, w.DWORD]
@@ -195,11 +211,18 @@ def _winapi():
     kernel.GetCurrentProcess.argtypes = []
     kernel.GetCurrentProcess.restype = w.HANDLE
     adv.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, c.POINTER(w.HANDLE)]
+    adv.OpenProcessToken.restype = w.BOOL
     adv.GetTokenInformation.argtypes = [w.HANDLE, c.c_int, _PTR, w.DWORD, c.POINTER(w.DWORD)]
+    adv.GetTokenInformation.restype = w.BOOL
     adv.SetTokenInformation.argtypes = [w.HANDLE, c.c_int, _PTR, w.DWORD]
+    adv.SetTokenInformation.restype = w.BOOL
     adv.CreateRestrictedToken.argtypes = [w.HANDLE, w.DWORD, w.DWORD, _PTR, w.DWORD, _PTR,
                                           w.DWORD, c.POINTER(_Sid), c.POINTER(w.HANDLE)]
     adv.CreateRestrictedToken.restype = w.BOOL
+    adv.ImpersonateLoggedOnUser.argtypes = [w.HANDLE]
+    adv.ImpersonateLoggedOnUser.restype = w.BOOL
+    adv.RevertToSelf.argtypes = []
+    adv.RevertToSelf.restype = w.BOOL
     adv.CreateProcessAsUserW.argtypes = [w.HANDLE, *kernel.CreateProcessW.argtypes]
     adv.CreateProcessAsUserW.restype = w.BOOL
     kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
@@ -243,7 +266,6 @@ def _profile(name):
 _REPARSE_POINT_ATTR = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
 _MASK_MODIFY = 0x1301BF      # Read, Write, Execute and Delete. No WRITE_DAC or WRITE_OWNER.
 _MASK_RX = 0x1200A9          # Read & Execute
-_MASK_READ_ATTR = 0x80       # FILE_READ_ATTRIBUTES only (lstat/realpath without directory listing)
 
 
 def _extended(path_str):
@@ -253,54 +275,102 @@ def _extended(path_str):
     return "\\\\?\\" + os.path.abspath(s)
 
 
-def _apply_dacl_entry(ext_path, sid, permission_mask, inheritance):
-    """Apply or revoke explicit DACL entries for one SID on one object, without tree propagation.
-
-    Uses Win32 security APIs on extended-length paths so paths beyond MAX_PATH and
-    reparse points never fail like `icacls /T` did. `permission_mask=None` revokes.
-    """
+@contextmanager
+def _file_dacl(path):
     kernel, _, adv = _winapi()
-    sid_ptr = _PTR()
-    if not adv.ConvertStringSidToSidW(sid, c.byref(sid_ptr)):
-        raise c.WinError(c.get_last_error())
-    sd = _PTR()
-    old_dacl = _PTR()
-    acl1 = _PTR()
-    acl2 = _PTR()
+    sd, dacl = _PTR(), _PTR()
+    rc = adv.GetNamedSecurityInfoW(path, 1, 4, None, None, c.byref(dacl), None, c.byref(sd))
+    if rc:
+        raise c.WinError(rc)
     try:
-        rc = adv.GetNamedSecurityInfoW(ext_path, 1, 4, None, None, c.byref(old_dacl), None, c.byref(sd))
-        if rc:
-            raise c.WinError(rc)
-        revoke = _ExplicitAccess(0, 4, 0, _Trustee(None, 0, 0, 0, sid_ptr))  # REVOKE_ACCESS
-        rc = adv.SetEntriesInAclW(1, c.byref(revoke), old_dacl if old_dacl.value else None, c.byref(acl1))
-        if rc:
-            raise OSError(rc, f"SetEntriesInAclW: {c.WinError(rc).strerror}")
-        target = acl1
-        if permission_mask is not None:
-            ea = _ExplicitAccess(permission_mask, 1, inheritance, _Trustee(None, 0, 0, 0, sid_ptr))  # GRANT_ACCESS
-            rc = adv.SetEntriesInAclW(1, c.byref(ea), target if target.value else None, c.byref(acl2))
-            if rc:
-                raise OSError(rc, f"SetEntriesInAclW: {c.WinError(rc).strerror}")
-            target = acl2
-        nsd = c.create_string_buffer(64)
-        if not adv.InitializeSecurityDescriptor(nsd, 1):
-            raise c.WinError(c.get_last_error())
-        if not adv.SetSecurityDescriptorDacl(nsd, True, target if target.value else None, False):
-            raise c.WinError(c.get_last_error())
-        if not adv.SetFileSecurityW(ext_path, 4, nsd):
-            raise c.WinError(c.get_last_error())
+        yield dacl
     finally:
-        for ptr in (acl2, acl1):
-            if ptr.value:
-                kernel.LocalFree(ptr)
-        if sd.value:
-            kernel.LocalFree(sd)
+        kernel.LocalFree(sd)
+
+
+def _allow_entries(adv, dacl, sid):
+    """Yield exact allow ACEs in reverse order so DeleteAce cannot shift the next index."""
+    if not dacl.value:
+        return
+    ace = _PTR()
+    for index in reversed(range(_Acl.from_address(dacl.value).count)):
+        _check(adv.GetAce(dacl, index, c.byref(ace)), "GetAce")
+        if _AllowedAce.from_address(ace.value).type == 0:  # ACCESS_ALLOWED_ACE_TYPE
+            if adv.EqualSid(ace.value + _AllowedAce.sid_start.offset, sid):
+                yield index
+
+
+def _apply_dacl_entry(ext_path, sid, permission_mask, inheritance):
+    """Change only this identity's allow entries. Never propagate through junctions."""
+    kernel, _, adv = _winapi()
+    sid_ptr, added = _PTR(), _PTR()
+    _check(adv.ConvertStringSidToSidW(sid, c.byref(sid_ptr)), "ConvertStringSidToSidW")
+    try:
+        with _file_dacl(ext_path) as dacl:
+            # REVOKE_ACCESS alone can leave inherited grants behind. The ACL
+            # returned by GetNamedSecurityInfo is a private copy for this edit.
+            removed = False
+            for index in _allow_entries(adv, dacl, sid_ptr):
+                _check(adv.DeleteAce(dacl, index), "DeleteAce")
+                removed = True
+            if permission_mask is None and not removed:
+                return
+            if permission_mask is not None:
+                ea = _ExplicitAccess(permission_mask, 1, inheritance, _Trustee(None, 0, 0, 0, sid_ptr))
+                rc = adv.SetEntriesInAclW(1, c.byref(ea), dacl, c.byref(added))
+                if rc:
+                    raise c.WinError(rc)
+                dacl = added
+            nsd = c.create_string_buffer(64)
+            _check(adv.InitializeSecurityDescriptor(nsd, 1), "InitializeSecurityDescriptor")
+            _check(adv.SetSecurityDescriptorDacl(nsd, True, dacl, False), "SetSecurityDescriptorDacl")
+            _check(adv.SetFileSecurityW(ext_path, 4, nsd), "SetFileSecurityW")
+        if permission_mask is None:
+            with _file_dacl(ext_path) as saved:
+                if next(_allow_entries(adv, saved, sid_ptr), None) is not None:
+                    raise PermissionError("temporary sandbox grant still present after removal")
+    finally:
+        if added.value:
+            kernel.LocalFree(added)
         kernel.LocalFree(sid_ptr)
 
 
 def _system_path(path):
     return any(path.is_relative_to(Path(os.environ[k]))
                for k in ("SYSTEMROOT", "PROGRAMFILES", "PROGRAMFILES(X86)") if k in os.environ)
+
+
+def _update_tree(root, sid, mask):
+    """Walk parent first for both grant and cleanup, including files created during the job."""
+    stack = [root]
+    errors = []
+    while stack:
+        target = stack.pop()
+        try:
+            attrs = os.lstat(target).st_file_attributes
+            if attrs & _REPARSE_POINT_ATTR:
+                continue
+            directory = bool(attrs & 0x10)  # FILE_ATTRIBUTE_DIRECTORY
+            if directory:
+                # Queue children even if updating this directory's ACL fails.
+                try:
+                    with os.scandir(target) as entries:
+                        stack.extend(entry.path for entry in entries)
+                except PermissionError as exc:
+                    errors.append((target, exc))
+            _apply_dacl_entry(target, sid, mask, 3 if directory and mask is not None else 0)
+        except FileNotFoundError:
+            if target == root and mask is not None:
+                raise
+        except OSError as exc:
+            if target == root and mask is not None:
+                raise
+            errors.append((target, exc))
+    if errors:
+        path, error = errors[0]
+        if mask is None:
+            raise OSError(f"failed to revoke {len(errors)} temporary grant(s), first at {path}: {error}") from error
+        print(f"windows_sandbox: skipped {len(errors)} inaccessible item(s) under {root}", file=sys.stderr)
 
 
 def _acl(path, sid, permission, touched=None):
@@ -310,46 +380,10 @@ def _acl(path, sid, permission, touched=None):
         if permission == "M":
             raise ValueError("账号文件不能存放在 Windows 系统或应用目录")
         return  # System installations already grant package RX. Never edit their ACLs.
-    mask = _MASK_MODIFY if permission == "M" else _MASK_RX
-    def grant(target, is_dir):
-        _apply_dacl_entry(target, sid, mask, 3 if is_dir else 0)
-        if touched is not None:
-            touched.append(target)
-
-    root_ext = _extended(path)
-    grant(root_ext, path.is_dir())
-    if not path.is_dir():
-        return
-    skipped = 0
-    stack = [root_ext]
-    while stack:
-        cur = stack.pop()
-        try:
-            entries = list(os.scandir(cur))
-        except OSError:
-            skipped += 1
-            continue
-        for entry in entries:
-            child = entry.path
-            try:
-                st = os.lstat(child)
-            except OSError:
-                skipped += 1
-                continue
-            attrs = st.st_file_attributes
-            # Never traverse or modify reparse points (symlinks, junctions) from inside the tree:
-            # they can point outside the sandbox boundary or use '/' targets that confuse tools.
-            if attrs & _REPARSE_POINT_ATTR:
-                continue
-            is_dir = bool(attrs & 0x10)
-            try:
-                grant(child, is_dir)
-            except OSError:
-                skipped += 1
-            if is_dir:
-                stack.append(child)
-    if skipped:
-        print(f"windows_sandbox: skipped {skipped} inaccessible item(s) under {path}", file=sys.stderr)
+    root = _extended(path)
+    if touched is not None:
+        touched.append(root)
+    _update_tree(root, sid, _MASK_MODIFY if permission == "M" else _MASK_RX)
 
 
 @lru_cache(maxsize=512)
@@ -359,35 +393,15 @@ def _grant_once(path, sid, permission, inode):
     _acl(path, sid, permission)
 
 
-def _grant_traverse(path, sid):
-    """Only enable lstat of ancestors, never directory listing or inheritance."""
-    # Node's realpathSync stats every component, including the volume root and
-    # Users. Try metadata-only access there too, subject to the existing DACL.
-    if _system_path(path):
-        return None
-    target = _extended(path)
-    try:
-        if os.lstat(target).st_file_attributes & _REPARSE_POINT_ATTR:
-            return None
-        _apply_dacl_entry(target, sid, _MASK_READ_ATTR, 0)
-    except PermissionError:
-        # A standard user cannot edit system-managed ancestors. Their existing
-        # permissions may already suffice. The actual child probe checks access.
-        return None
-    return target
-
-
-_cached_traverse = lru_cache(maxsize=4096)(_grant_traverse)
-
-
 def _revoke_temporary(touched, sid):
-    # SetFileSecurityW does not propagate revocation into an existing tree.
-    for target in reversed(touched):
+    failures = []
+    for root in touched:
         try:
-            if not os.lstat(target).st_file_attributes & _REPARSE_POINT_ATTR:
-                _apply_dacl_entry(target, sid, None, 0)
-        except OSError:
-            pass  # A processor can remove or replace its own temporary files.
+            _update_tree(root, sid, None)
+        except OSError as exc:
+            failures.append(str(exc))
+    if failures:
+        raise OSError("windows_sandbox: " + ", ".join(failures))
 
 
 _INVALID_HANDLES = (None, 0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
@@ -492,13 +506,8 @@ def _prepare(spec, touched=None):
         _allow_sandbox_devices()
         sid = _profile_sid(spec["name"])
     try:
-        roots = {Path(p) for p in [*spec["rw"], *spec["ro"]]}
-        parents = {parent for path in roots for parent in path.parents} - roots
-        for parent in parents:
-            if touched is None:
-                _cached_traverse(parent, sid)
-            elif target := _grant_traverse(parent, sid):
-                touched.append(target)
+        # Only the declared trees belong to the sandbox. Ancestors may be
+        # shared by other accounts, or be the host profile or volume root.
         for permission, paths in (("RX", spec["ro"]), ("M", spec["rw"])):
             for raw in paths:
                 path = Path(raw)
@@ -526,9 +535,9 @@ def _token_info(adv, token, kind):
 def _browser_token(account_sid):
     """Restrict the desktop browser to its account without AppContainer's pipe namespace.
 
-    Windows checks both the original identity and the restricting SIDs. Keep
-    package-readable software, restricted-code resources and desktop IPC. Never
-    add the host user, Administrators, Users or Everyone to the restricting list.
+    The restricting check also has to pass for desktop IPC (logon SID),
+    KnownDlls (RESTRICTED) and WinSxS / installed software (the local Users group).
+    Use desktop SIDs only. The original user's SID is never a restricting SID.
     """
     kernel, _, adv = _winapi()
     source, token = w.HANDLE(), w.HANDLE()
@@ -541,18 +550,13 @@ def _browser_token(account_sid):
         logon = _token_info(adv, source, 28)  # TokenLogonSid
         group = _LogonGroup.from_buffer(logon)
         _check(group.count == 1, "TokenLogonSid")
-        for name in (account_sid, "S-1-5-12", "S-1-15-2-1"):  # RESTRICTED, ALL APPLICATION PACKAGES
+        for name in (account_sid, "S-1-5-12", "S-1-5-32-545"):
             sid = _PTR()
             _check(adv.ConvertStringSidToSidW(name, c.byref(sid)), "ConvertStringSidToSidW")
             sids.append(sid)
         restricted = (_Sid * (1 + len(sids)))(_Sid(group.group.sid, 0), *(_Sid(s, 0) for s in sids))
-        # If the desktop token rejects the shared package group, retry with
-        # strictly fewer permissions. The account restriction is always present.
-        count = len(restricted)
-        ok = adv.CreateRestrictedToken(source, 1, 0, None, 0, None, count, restricted, c.byref(token))
-        if not ok and c.get_last_error() == 87:  # ERROR_INVALID_PARAMETER
-            ok = adv.CreateRestrictedToken(source, 1, 0, None, 0, None, count - 1, restricted, c.byref(token))
-        _check(ok, "CreateRestrictedToken")
+        _check(adv.CreateRestrictedToken(source, 1, 0, None, 0, None, len(restricted), restricted, c.byref(token)),
+               "CreateRestrictedToken")
         # Node creates pipe endpoints with the token's default DACL. Give its
         # children access to their own new objects, without changing host objects.
         default = _token_info(adv, token, 6)  # TokenDefaultDacl
@@ -571,6 +575,27 @@ def _browser_token(account_sid):
             kernel.CloseHandle(token)
         if source.value:
             kernel.CloseHandle(source)
+
+
+def _check_browser_roots(token, writable):
+    """Reject a shared account directory before starting any desktop process."""
+    _, _, adv = _winapi()
+    roots = set(map(Path, writable))
+    parents = {root.parent for root in roots}
+    # Probe with the actual child identity. Never edit ancestors to make this pass.
+    _check(adv.ImpersonateLoggedOnUser(token), "ImpersonateLoggedOnUser")
+    try:
+        for parent in parents:
+            if any(parent.is_relative_to(root) for root in roots):
+                continue
+            try:
+                with os.scandir(parent):
+                    pass
+            except PermissionError:
+                continue
+            raise PermissionError("浏览器可列出账号工作区以外的目录，请将 Pulla 数据目录放在私人目录下。")
+    finally:
+        _check(adv.RevertToSelf(), "RevertToSelf")
 
 
 def _launch(spec, argv, env):
@@ -645,6 +670,7 @@ def _run_job(spec, argv, env):
                     c.byref(startup), c.byref(proc))
             if browser:
                 with _browser_token(_browser_sid(name)) as token:
+                    _check_browser_roots(token, spec["rw"])
                     _check(adv.CreateProcessAsUserW(token, *args), f"CreateProcessAsUserW({exe})")
             else:
                 _check(kernel.CreateProcessW(*args), f"CreateProcessW({exe})")
@@ -656,6 +682,8 @@ def _run_job(spec, argv, env):
             _check(kernel.WaitForSingleObject(process, 0xFFFFFFFF) == 0, "WaitForSingleObject")
             code = w.DWORD()
             _check(kernel.GetExitCodeProcess(process, c.byref(code)), "GetExitCodeProcess")
+            if browser and code.value:
+                print(f"windows_sandbox: {Path(exe).name} exited 0x{code.value:08X}", file=sys.stderr, flush=True)
             return code.value
         finally:
             kernel.CloseHandle(process)
@@ -679,4 +707,5 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # sys.exit expects a signed C int. Preserve all 32 NTSTATUS bits across the launcher.
+    sys.exit(c.c_int32(main()).value)

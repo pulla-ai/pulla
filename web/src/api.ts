@@ -305,10 +305,10 @@ export const api = {
   duplicateTemplate: (id: string) =>
     request<TemplateDetail>(`/api/templates/${id}/duplicate`, { method: "POST", body: JSON.stringify({}) }),
   exportTemplate: (id: string) => request<Record<string, unknown>>(`/api/templates/${id}/export`),
-  importTemplatePack: (declaration: Record<string, unknown>) =>
+  importTemplatePack: (declaration: string, format: "json" | "yaml") =>
     request<TemplateDetail>("/api/templates/import-pack", {
       method: "POST",
-      body: JSON.stringify({ declaration }),
+      body: JSON.stringify({ declaration, format }),
     }),
   versions: (id: string) => request<{ versions: VersionInfo[] }>(`/api/templates/${id}/versions`),
   handlers: () => request<{ handlers: HandlerInfo[] }>("/api/handlers"),
@@ -443,7 +443,7 @@ export const api = {
   },
 
   mySkills: () => request<{ skills: AccountSkill[] }>("/api/skills?summary=1"),
-  saveSkill: (payload: { name: string; body: string; title?: string; description?: string }) =>
+  createSkill: (payload: { name: string; body: string; title?: string; description?: string }) =>
     request<AccountSkill>("/api/skills", { method: "POST", body: JSON.stringify(payload) }),
   updateSkill: (name: string, payload: { body: string; title?: string; description?: string }) =>
     request<AccountSkill>(`/api/skills/${name}`, { method: "PUT", body: JSON.stringify(payload) }),
@@ -809,7 +809,7 @@ export type WorkSummary = {
   revision?: number;
   next?: string;
   error?: string;
-  steps?: { id: string; label: string; state: string; kind?: string; missing?: string; description?: string }[];
+  steps?: { id: string; label: string; state: string; kind?: string; waiting_confirm?: boolean; missing?: string; description?: string }[];
   frozen?: { message?: string };
 };
 

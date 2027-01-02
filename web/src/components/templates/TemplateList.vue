@@ -5,7 +5,7 @@ import MiniLampStrip from "../work/MiniLampStrip.vue";
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import { api, formatShortTime, formatTimeWithZone, type TemplateSummary } from "../../api";
-import { t } from "../../i18n";
+import { requestErrorMessage, t } from "../../i18n";
 import { designSession } from "../../workApi";
 import NavIcon from "../NavIcon.vue";
 
@@ -132,23 +132,13 @@ async function onImportFile(event: Event) {
   error.value = "";
   notice.value = "";
   try {
-    const text = await file.text();
-    let declaration: any = text;
-    try {
-      declaration = JSON.parse(text);
-    } catch {
-      if (file.name.toLowerCase().endsWith(".json")) {
-        error.value = t("studio.list.importJsonInvalid");
-        return;
-      }
-      /* Non-.json extension: let backend try YAML parsing. */
-    }
-    const created = await api.importTemplatePack(declaration);
+    const format = /\.ya?ml$/i.test(file.name) ? "yaml" : "json";
+    const created = await api.importTemplatePack(await file.text(), format);
     await load();
     notice.value = t("studio.list.importedNotice", { title: created.title });
     await openDesign(created.id);
   } catch (err) {
-    error.value = err instanceof Error ? err.message : t("studio.list.importFailed");
+    error.value = requestErrorMessage(err, t("studio.list.importFailed"));
   }
 }
 

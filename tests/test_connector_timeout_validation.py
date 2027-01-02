@@ -23,7 +23,7 @@ def test_capability_save_rejects_timeout_outside_5_to_120(admin_client):
     cid = r.json().get("id")
     assert cid
 
-    for bad in (999, 4, 0, 3.5, "abc"):
+    for bad in (999, 4, 0, 3.5, 5.5, True, "abc"):
         resp = admin_client.post(f"/api/connectors/{cid}/capabilities", json={
             "name": "bad_timeout_cap", "title": "坏超时能力", "kind": "capture",
             "driver": "http_declarative", "default_output_file": "snapshot.json", "param_schema": [],

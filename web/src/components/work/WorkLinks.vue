@@ -25,7 +25,7 @@ watch(() => props.links[0]?.order_id, () => { expanded.value = false; });
             <code class="work-link-id">{{ link.order_id.slice(0, 8) }}</code>
             <span v-if="link.step" class="tag">{{ link.step }}</span>
           </div>
-          <p v-if="link.next" class="work-link-next muted">{{ localizeOrderNext(link.next) }}</p>
+          <p v-if="link.next" class="work-link-next muted">{{ localizeOrderNext(link) }}</p>
         </div>
         <RouterLink class="btn soft compact" :to="link.url">{{ t("chat.backToOrder") }}</RouterLink>
       </div>

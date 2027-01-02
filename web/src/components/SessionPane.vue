@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { externalStateBadge } from "../utils/workStatus";
-import { streamTurn, formatTime, getToken } from "../api";
-import { fileApi, type FileEntry, sizeLabel } from "../fileApi";
+import { streamTurn, formatTime } from "../api";
+import { sizeLabel } from "../fileApi";
+import { useComposerSuggestions } from "../utils/composerSuggestions";
 import { replyFiles } from "../utils/replyFiles";
 import {relativeName, droppedFiles} from "../droppedFiles";
 import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
@@ -2303,18 +2304,10 @@ function withAttachments(message: string, paths: string[]) {
 
 // Slash commands and @file references.
 const menuIndex = ref(0);
-const composerSkills = ref<{ name: string; title?: string; enabled?: boolean }[]>([]);
-const mentionDismissed = ref(false);
-let skillsLoadedAt = 0;
-function loadComposerSkills(force = false) {
-  const now = Date.now();
-  if (!force && now - skillsLoadedAt < 5000) return;
-  skillsLoadedAt = now;
-  api.mySkills().then((res) => {
-    composerSkills.value = (res.skills || []).filter((s: any) => s.enabled !== false).map((s: any) => ({ name: s.name, title: s.title }));
-  }).catch(() => { /* optional for slash menu */ });
-}
-onMounted(() => loadComposerSkills(true));
+const composerMenu = ref<HTMLUListElement | null>(null);
+const {
+  skills: composerSkills, mentionQuery, mentionItems, loadingFiles, mentionDismissed,
+} = useComposerSuggestions(text, files, () => detail.value?.skills, composerKey);
 
 const slashItems = computed(() => {
   const value = text.value;
@@ -2325,42 +2318,13 @@ const slashItems = computed(() => {
     { key: "/compact", label: "/compact", hint: t("chat.slashCompactHint") },
     { key: "/export", label: "/export", hint: t("chat.slashExportHint") },
   ];
-  const rawSkills = detail.value?.skills?.length ? detail.value.skills : composerSkills.value;
-  const skills = (rawSkills || []).map((skill) => ({
+  const skills = composerSkills.value.map((skill) => ({
     key: "/skill:" + skill.name,
     label: "/" + skill.name,
     hint: (skill.title && skill.title !== skill.name ? skill.title + " · " : "") + t("chat.slashSkillHint"),
   }));
   return [...base, ...skills].filter((item) => item.label.toLowerCase().includes(q) || item.key.includes(q)).slice(0, 8);
 });
-const mentionQuery = computed(() => {
-  if (mentionDismissed.value) return null;
-  const match = text.value.match(/(?:^|\s)@([^\s@]*)$/);
-  return match ? match[1] : null;
-});
-type MentionCandidate = WorkspaceFile & { home?: boolean; fullPath?: string; mime?: string; name?: string };
-const homeMentionFiles = ref<FileEntry[]>([]);
-let homeMentionLoadedAt = 0;
-function loadHomeMentions(force = false) {
-  const now = Date.now();
-  if (!force && now - homeMentionLoadedAt < 4000) return;
-  homeMentionLoadedAt = now;
-  fileApi.list("/pulla/home", { limit: 100 }).then((res) => {
-    homeMentionFiles.value = (res.files || []).filter((f) => f.kind === "file");
-  }).catch(() => { /* home mention optional if filesystem unavailable */ });
-}
-onMounted(() => loadHomeMentions(true));
-
-const mentionItems = computed(() => {
-  if (mentionQuery.value === null) return [] as MentionCandidate[];
-  const q = mentionQuery.value.toLowerCase();
-  const sessionItems: MentionCandidate[] = files.value.filter((f) => (f.path || "") && f.path !== "shared");
-  const homeItems: MentionCandidate[] = homeMentionFiles.value
-    .filter((f) => !sessionItems.some((s) => s.path === f.name))
-    .map((f) => ({ path: f.name, kind: "file", size: f.size, modified: f.modified, etag: f.etag, home: true, fullPath: f.path, mime: f.mime } as unknown as MentionCandidate));
-  return [...sessionItems, ...homeItems].filter((file) => (file.path || "").toLowerCase().includes(q)).slice(0, 8);
-});
-
 async function pickSlash(item: { key: string }) {
   menuIndex.value = 0;
   if (item.key === "/clear") {
@@ -2380,29 +2344,16 @@ async function pickSlash(item: { key: string }) {
   }
   if (item.key.startsWith("/skill:")) {
     const name = item.key.slice(7);
-    const pool = detail.value?.skills?.length ? detail.value.skills : composerSkills.value;
-    const skill = pool.find((entry) => entry.name === name);
+    const skill = composerSkills.value.find((entry) => entry.name === name);
     text.value = t("chat.useSkillPrompt", { name: skill?.title || skill?.name || name });
     menuIndex.value = 0;
     nextTick(() => composerBox.value?.focus());
   }
 }
 
-async function readHomeFile(path: string, name: string, mime?: string) {
-  const token = getToken();
-  const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
-  const res = await fetch(fileApi.url([path], false), { headers, credentials: "same-origin" });
-  if (!res.ok) throw new Error(`${t("chat.loadFailed")} · ${name}`);
-  const blob = await res.blob();
-  if (token !== getToken()) throw new Error(t("files.uploadAccountSwitched"));
-  return [new File([blob], name, { type: mime || blob.type || "application/octet-stream" })];
-}
-
-function pickMention(file: MentionCandidate) {
-  const fname = file.fullPath ? file.fullPath.split("/").pop() || file.path : file.path;
-  text.value = text.value.replace(/@([^\s@]*)$/, `@${fname} `);
+function pickMention(file: WorkspaceFile) {
+  text.value = text.value.replace(/@[^\s@]*$/, () => `@${JSON.stringify(file.path)} `);
   menuIndex.value = 0;
-  if (file.home && file.fullPath) stageFiles(readHomeFile(file.fullPath, fname, file.mime));
   nextTick(() => composerBox.value?.focus());
 }
 
@@ -2445,11 +2396,13 @@ function onComposerKey(event: KeyboardEvent) {
   }
 }
 
-watch(text, (v) => {
-  mentionDismissed.value = false;
-  if (v.startsWith("/")) loadComposerSkills();
-  if (mentionQuery.value !== null) loadHomeMentions();
+watch(text, () => { menuIndex.value = 0; });
+watch([slashItems, mentionItems], ([commands, mentions]) => {
+  if (menuIndex.value >= (commands.length || mentions.length)) menuIndex.value = 0;
 });
+watch(menuIndex, () => {
+  composerMenu.value?.querySelector(".active")?.scrollIntoView({ block: "nearest" });
+}, { flush: "post" });
 watch(searchHit, hit => { if (hit) void applySearchHit(); });
 async function applySearchHit() {
   const hit = searchHit.value, session = detail.value;
@@ -3238,16 +3191,17 @@ onUnmounted(() => {
           <button class="link-btn" type="button" :aria-label="t('chat.removeFileAria', { name: file.name })" @click="removePending(index)">{{ t("chat.remove") }}</button>
         </li>
       </ul>
-      <ul v-if="slashItems.length || mentionQuery !== null" class="composer-menu" role="listbox">
+      <ul v-if="slashItems.length || mentionQuery !== null" ref="composerMenu" class="composer-menu" role="listbox">
         <template v-if="slashItems.length">
           <li v-for="(item, index) in slashItems" :key="item.key" :class="{ active: index === menuIndex }" role="option" @mousedown.prevent="pickSlash(item)">
             <strong>{{ item.label }}</strong> <span class="muted">{{ item.hint }}</span>
           </li>
         </template>
         <template v-else>
-          <li v-if="!mentionItems.length" class="muted" role="status">{{ mentionQuery ? t("chat.noMatchingFiles") : t("chat.noWorkspaceFiles") }}</li>
+          <li v-if="!mentionItems.length && loadingFiles" class="muted" role="status">{{ t("chat.loading") }}</li>
+          <li v-else-if="!mentionItems.length" class="muted" role="status">{{ mentionQuery ? t("chat.noMatchingFiles") : t("chat.noWorkspaceFiles") }}</li>
           <li v-for="(file, index) in mentionItems" :key="file.path" :class="{ active: index === menuIndex }" role="option" @mousedown.prevent="pickMention(file)">
-            <strong>@{{ file.path }}</strong> <span class="muted">{{ file.kind === "dir" ? t("chat.folder") : formatSize(file.size) }}{{ (file as MentionCandidate).home ? " · " + t("files.shortcutHome") : "" }}</span>
+            <strong>@{{ file.path }}</strong> <span class="muted">{{ file.kind === "dir" ? t("chat.folder") : formatSize(file.size) }}</span>
           </li>
         </template>
       </ul>

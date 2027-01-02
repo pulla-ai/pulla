@@ -38,13 +38,13 @@ function stateText(state?: string) {
     </header>
     <div class="scroll">
       <p v-if="work.error" class="error">{{ work.error }}</p>
-      <div class="next">{{ work.frozen?.message || localizeOrderNext(work.next) || t("work.detail.allDelivered") }}</div>
+      <div class="next">{{ localizeOrderNext(work) || t("work.detail.allDelivered") }}</div>
       <div v-for="step in work.steps || []" :key="step.id" class="step">
         <div>
           <span class="state" :class="step.state">{{ stateText(step.state) }}</span>
           <strong>{{ step.label }}</strong>
         </div>
-        <p class="hint">{{ localizeStepMissing(step.missing) || step.description }}</p>
+        <p class="hint">{{ localizeStepMissing(step, work.steps) || step.description }}</p>
       </div>
     </div>
   </section>

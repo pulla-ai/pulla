@@ -14,9 +14,22 @@ export function fileAccess(runtime) {
       throw new Error('请使用账号内的本地文件路径')
     }
     target = path.resolve(runtime.workspace, target)
-    let parent = target, suffix = []
-    while (!fs.existsSync(parent) && parent !== path.dirname(parent)) { suffix.unshift(path.basename(parent)); parent = path.dirname(parent) }
-    return path.join(fs.realpathSync(parent), ...suffix)
+    // Resolve through the handle on Windows. Walking from the drive root with
+    // lstat would need permissions on directories outside the account.
+    const suffix = []
+    for (;;) {
+      try {
+        return path.join(fs.realpathSync.native(target), ...suffix)
+      } catch (error) {
+        const parent = path.dirname(target)
+        if (error.code !== 'ENOENT' || parent === target) throw error
+        // A new file may have missing parents. A dangling link is an existing
+        // object and must never be treated as a new path inside the account.
+        if (fs.lstatSync(target, { throwIfNoEntry: false })) throw error
+        suffix.unshift(path.basename(target))
+        target = parent
+      }
+    }
   }
   function check(value, mode = 'read') {
     if (typeof value !== 'string' && !(value instanceof URL)) throw new Error('文件操作需要明确路径；编程任务请使用 Bash')
@@ -45,7 +58,9 @@ export function fileAccess(runtime) {
       return (...args) => {
         args[0] = check(args[0], writes.has(base) || base === 'rename' ? 'write' : 'read')
         if (['copyFile','rename'].includes(base)) args[1] = check(args[1], 'write')
-        return source[method](...args)
+        const call = source[method]
+        if (base === 'realpath' && call.native) return call.native(...args)
+        return call(...args)
       }
     } })
   }

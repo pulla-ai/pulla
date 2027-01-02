@@ -197,7 +197,7 @@ export class BrowserRuntime {
       ? { enabled: false, reason: 'macOS account Seatbelt active' }
       : resolveChromeSandbox({ platform: process.platform, env, canUnshare })
     const environment = resolveLaunchEnvironment(this.config, {
-      chromeVersion: await detectChromeVersion(executable),
+      executable, chromeVersion: await detectChromeVersion(executable),
       platform: process.platform,
       arch: process.arch,
       sandbox,
@@ -219,10 +219,6 @@ export class BrowserRuntime {
         proxy: env.PULLA_ACCOUNT_PROXY || this.config.proxy,
         extraArgs: [
           ...(this.config.args || []),
-          // ignoreDefaultArgs strips Playwright's --enable-automation; Edge on Windows
-          // exits immediately without it when opening a DevTools endpoint. Combined with
-          // --disable-blink-features=AutomationControlled, navigator.webdriver stays false.
-          ...(process.platform === 'win32' ? ['--enable-automation'] : []),
           ...(env.PULLA_ACCOUNT_PROXY
             ? ['--proxy-bypass-list=<-loopback>', '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'] : []),
         ],

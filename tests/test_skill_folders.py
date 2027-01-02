@@ -167,11 +167,29 @@ def test_zip_import_guards(tmp_path):
     body = ok.json()
     assert [s["path"] for s in body["skipped"]] == ["run.py"]
     assert [f["path"] for f in body["files"]] == ["docs/a.txt"]
-    assert up({"SKILL.md": "# 包"}, name="pack").status_code == 409
-    assert up({"SKILL.md": "# 包"}, name="pack", overwrite="1").status_code == 201
+    duplicate = up({"SKILL.md": "# 新包", "docs/a.txt": "changed"}, name="Pack")
+    assert duplicate.status_code == 409
+    assert alice.get("/api/skills/pack/files/docs/a.txt").json()["content"] == "a"
+    replacement = up({"SKILL.md": "# 新包"}, name="pack", overwrite="1")
+    assert replacement.status_code == 201 and replacement.json()["files"] == []
     assert alice.post("/api/skills/import", files={"file": ("x.zip", b"not zip", "application/zip")}).status_code == 400
     with pytest.raises(bundle.BundleError):
         bundle.normalize_files({"a/SKILL.md": b"x", "b/SKILL.md": b"y"})
+
+
+def test_import_rolls_back_body_and_files_together(tmp_path, backend, monkeypatch):
+    service = _app(tmp_path).state.harness.skills
+    service.import_files("alice", {"SKILL.md": b"# Original", "one.txt": b"original"}, name="brief")
+
+    def interrupted(*args):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(service.store, "_write_file", interrupted)
+    with pytest.raises(OSError, match="storage unavailable"):
+        service.import_files("alice", {"SKILL.md": b"# Replacement", "two.txt": b"other"},
+                             name="brief", overwrite=True)
+    assert "# Original" in service.detail("alice", "brief")["body"]
+    assert service.store.files("account", "alice", "brief") == {"one.txt": b"original"}
 
 
 def test_git_import_validates_url_and_reads_subdir(tmp_path):

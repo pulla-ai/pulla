@@ -2,7 +2,7 @@
 import { defineAsyncComponent, onMounted, ref, onBeforeUnmount, watch } from "vue";
 import { api, type AccountSkill, type EnterpriseSkill } from "../../api";
 import { skillsApi, submissionLabel, type SkillSubmission } from "../../skillsApi";
-import { t } from "../../i18n";
+import { requestErrorMessage, t } from "../../i18n";
 import ConfirmButton from "../ConfirmButton.vue";
 import NavIcon from "../NavIcon.vue";
 const SkillEditor = defineAsyncComponent(() => import("./SkillEditor.vue"));
@@ -26,12 +26,8 @@ const showAddModal = ref(false);
 function onAddSkillWindowKeydown(event: KeyboardEvent) {
   if (event.key === "Escape" && showAddModal.value) showAddModal.value = false;
 }
-if (typeof window !== "undefined") {
-  window.addEventListener("keydown", onAddSkillWindowKeydown);
-}
-onBeforeUnmount(() => {
-  if (typeof window !== "undefined") window.removeEventListener("keydown", onAddSkillWindowKeydown);
-});
+onMounted(() => window.addEventListener("keydown", onAddSkillWindowKeydown));
+onBeforeUnmount(() => window.removeEventListener("keydown", onAddSkillWindowKeydown));
 
 function openAddModal(mode: "write" | "zip" | "git" = "write") {
   addMode.value = mode;
@@ -40,7 +36,7 @@ function openAddModal(mode: "write" | "zip" | "git" = "write") {
 }
 
 function fail(item: unknown, fallback: string) {
-  error.value = item instanceof Error ? item.message : fallback;
+  error.value = requestErrorMessage(item, fallback);
 }
 
 async function load() {
@@ -55,14 +51,9 @@ async function load() {
 }
 
 async function saveSkill() {
-  const trimmedName = skillForm.value.name.trim();
-  if (skills.value.some((s) => s.name === trimmedName && s.source === "personal")) {
-    error.value = t("skill.nameExists");
-    return;
-  }
   try {
     error.value = "";
-    const saved = await api.saveSkill(skillForm.value);
+    const saved = await api.createSkill(skillForm.value);
     skillForm.value = { name: "", title: "", body: "" };
     showAddModal.value = false;
     await load();

@@ -140,25 +140,34 @@ export function stepConfirmLabel(s: Lamp): string {
   return t("ledger.stepBadge.confirmedBy", { by: who });
 }
 
-export function localizeStepMissing(text?: string | null): string {
-  if (!text) return "";
-  const clean = text.trim();
-  if (clean === "等你在确认卡上核对") return t("work.track.missingWaitingConfirm");
-  if (clean === "还没办") return t("work.track.missingNotStarted");
-  const m = clean.match(/^先办「([^」]+)」：(.+)$/);
-  if (m) {
-    const reason = m[2] === "等你在确认卡上核对" ? t("work.track.missingWaitingConfirm")
-      : m[2] === "还没办" ? t("work.track.missingNotStarted") : m[2];
-    return t("work.track.missingFirstStep", { step: m[1], reason });
+type StepStatus = {
+  label: string;
+  state: string;
+  waiting_confirm?: boolean;
+  missing?: string | null;
+};
+
+export function localizeStepMissing(step: StepStatus, steps: StepStatus[] = []): string {
+  if (step.state === "todo" && step.waiting_confirm) return t("work.track.missingWaitingConfirm");
+  if (step.state === "grey") {
+    const current = steps.find((item) => item.state === "todo");
+    if (current) {
+      const reason = t(current.waiting_confirm ? "work.track.missingWaitingConfirm" : "work.track.missingNotStarted");
+      return t("work.track.missingFirstStep", { step: current.label, reason });
+    }
   }
-  if (clean.includes("等你在确认卡上核对") || clean.includes("还没办")) {
-    return clean
-      .replaceAll("等你在确认卡上核对", t("work.track.missingWaitingConfirm"))
-      .replaceAll("还没办", t("work.track.missingNotStarted"));
-  }
-  return text;
+  return step.missing || "";
 }
 
-export function localizeOrderNext(text?: string | null): string {
-  return localizeStepMissing(text);
+export function localizeOrderNext(order: {
+  next?: string | null;
+  waiting_confirm?: boolean;
+  frozen?: { message?: string } | null;
+  steps?: StepStatus[];
+}): string {
+  if (order.frozen) return order.frozen.message || order.next || "";
+  const current = order.steps?.find((step) => step.state === "todo");
+  return (current?.waiting_confirm ?? order.waiting_confirm)
+    ? t("work.track.missingWaitingConfirm")
+    : order.next || "";
 }

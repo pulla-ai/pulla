@@ -769,6 +769,7 @@ class HarnessApp:
         return _ok(
             self.skills.save_personal(
                 self._actor(request),
+                create_only=True,
                 name=payload.get("name") or "",
                 body=payload.get("body") or "",
                 title=payload.get("title") or "",

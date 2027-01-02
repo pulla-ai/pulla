@@ -271,6 +271,7 @@ export function withExtensionLaunchArgs(args = [], extensionDirs = []) {
 }
 
 export function desktopChromeLaunchArgs({
+  executable,
   locale = DEFAULT_LOCALE,
   languages = languageListFor(locale),
   profile,
@@ -300,6 +301,10 @@ export function desktopChromeLaunchArgs({
     '--hide-crash-restore-bubble',
     '--disable-session-crashed-bubble',
   )
+  // Windows Edge exits during DevTools startup without this switch.
+  if (platform === 'win32' && path.win32.basename(executable || '').toLowerCase() === 'msedge.exe') {
+    args.push(AUTOMATION_SWITCH)
+  }
   if (headless) args.push('--headless=new')
   if (!sandbox?.enabled) args.push('--no-sandbox')
   // Chrome 138+ disables SwiftShader WebGL fallback in GPU-less Linux
@@ -311,7 +316,7 @@ export function desktopChromeLaunchArgs({
   if (proxy) args.push(`--proxy-server=${typeof proxy === 'string' ? proxy : proxy.server}`)
   for (const raw of extraArgs) {
     const arg = String(raw)
-    if (arg.startsWith(`${AUTOMATION_SWITCH}=`)) continue
+    if (arg === AUTOMATION_SWITCH || arg.startsWith(`${AUTOMATION_SWITCH}=`)) continue
     if (arg.startsWith('--remote-debugging-port=')) continue
     if (arg.startsWith('--user-data-dir=')) continue
     if (arg.startsWith('--lang=') || arg === '--lang') continue
@@ -324,7 +329,7 @@ export function desktopChromeLaunchArgs({
   return withExtensionLaunchArgs(mergeDisableFeatures(args, disabledFeatures), extensions)
 }
 
-export function resolveLaunchEnvironment(config = {}, { chromeVersion, platform = process.platform, arch = process.arch, sandbox } = {}) {
+export function resolveLaunchEnvironment(config = {}, { executable = config.executable, chromeVersion, platform = process.platform, arch = process.arch, sandbox } = {}) {
   const locale = config.locale || DEFAULT_LOCALE
   const timezoneId = config.timezoneId || DEFAULT_TIMEZONE
   const languages = Array.isArray(config.languages) && config.languages.length ? [...config.languages] : languageListFor(locale)
@@ -335,6 +340,7 @@ export function resolveLaunchEnvironment(config = {}, { chromeVersion, platform 
   const resolvedSandbox = sandbox || resolveChromeSandbox({ platform, env: config.env })
   const extraArgs = [...(config.args || [])]
   const args = desktopChromeLaunchArgs({
+    executable, platform,
     locale,
     languages,
     headless: config.headless,
@@ -474,6 +480,7 @@ export async function startDesktopChromeProcess({
     ? await resolveStealthExtensionPath({ env: env || process.env })
     : extensionPath
   const args = desktopChromeLaunchArgs({
+    executable,
     locale: environment?.locale,
     languages: environment?.languages,
     profile,

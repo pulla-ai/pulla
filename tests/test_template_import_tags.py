@@ -21,6 +21,25 @@ def test_broken_json_template_import_returns_400_not_500(tmp_path, backend):
     assert resp2.status_code == 400
 
 
+def test_template_source_format_is_preserved(tmp_path):
+    app = create_app(tmp_path, environ={})
+    accounts = app.state.harness.accounts
+    accounts.setup_first_admin("root", "local-test-password")
+    client = TestClient(app, headers={"Authorization": "Bearer " + accounts.issue("root")})
+    for payload in [
+        {"declaration": "{title: flow, steps: []}"},
+        {"declaration": '{"title": foo, steps: []}', "format": "yaml"},
+        {"declaration": "title: yaml\nsteps: []", "format": "yaml"},
+        {"declaration": '{"title": "valid"}', "format": "json"},
+    ]:
+        response = client.post("/api/templates/import-pack", json=payload)
+        assert response.status_code == 201, response.text
+    bad = client.post("/api/templates/import-pack", json={"declaration": "{title: foo}", "format": "json"})
+    assert bad.status_code == 400 and bad.json()["code"] == "invalid_template_json"
+    broken_yaml = client.post("/api/templates/import-pack", json={"declaration": "title: [", "format": "yaml"})
+    assert broken_yaml.status_code == 400 and broken_yaml.json()["code"] == "invalid_template_yaml"
+
+
 def test_template_access_policy_rejects_invalid_tags_without_truncating(tmp_path, backend):
     app = create_app(tmp_path, environ={"PULLA_DESIGNERS": "root"})
     accounts = app.state.harness.accounts

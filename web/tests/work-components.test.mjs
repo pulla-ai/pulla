@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "vite";
 import DOMPurify from "dompurify";
 import vue from "@vitejs/plugin-vue";
-import { createSSRApp } from "vue";
+import { createSSRApp, effectScope, nextTick, ref } from "vue";
 import { renderToString } from "vue/server-renderer";
 
 // The attachment preview imports the Markdown renderer, which normally registers a DOM hook.
@@ -1740,29 +1740,105 @@ test("2026-12-31v3 & v4 UI: protocol_error honesty, WL-9104 folding, honest conf
   }
 });
 
-test("chat waits for a referenced file and discards reads from an old draft", async t => {
+test("a delayed drop stays with its original draft and a new upload waits for its own files", async t => {
   const { default: Pane } = await vite.ssrLoadModule("/src/components/SessionPane.vue");
+  const { api } = await vite.ssrLoadModule("/src/api.ts");
   const pane = await setupForm(Pane, { sessionId: "", studio: true });
-  let finish, uploads = 0;
-  t.mock.method(globalThis, "fetch", async url => {
-    if (String(url).startsWith("/api/filesystem/download?")) return new Promise(resolve => { finish = resolve; });
-    uploads++;
-    return Response.json({ path: "uploads/memo.txt" });
-  });
-  const mention = { path: "memo.txt", home: true, fullPath: "/pulla/home/memo.txt" };
-  pane.pickMention(mention);
+  const upload = t.mock.method(api, "uploadFile", async (id, file, path) => ({ path }));
+  let finish;
+  pane.stageFiles(new Promise(resolve => { finish = resolve; }));
   const old = pane.readingFiles;
   pane.draftEpoch++;
-  finish(new Response("old"));
+  finish([new File(["old"], "old.txt")]);
   assert.equal(await old, false);
-  assert.equal(pane.pendingFiles.value.length, 0);
-  pane.pickMention(mention);
-  const sent = pane.uploadPending("s");
-  await Promise.resolve();
-  assert.equal(uploads, 0);
-  finish(new Response("new"));
-  assert.deepEqual(await sent, ["uploads/memo.txt"]);
-  assert.equal(uploads, 1);
+  pane.stageFiles(new Promise(resolve => { finish = resolve; }));
+  const sent = pane.uploadPending("new");
+  assert.equal(upload.mock.callCount(), 0);
+  finish([new File(["current"], "current.txt")]);
+  assert.deepEqual(await sent, ["uploads/current.txt"]);
+  assert.equal(upload.mock.callCount(), 1);
+});
+
+test("account references reuse the full virtual path without transferring file contents", async t => {
+  const { default: Pane } = await vite.ssrLoadModule("/src/components/SessionPane.vue");
+  const pane = await setupForm(Pane, { sessionId: "", studio: true });
+  const fetch = t.mock.method(globalThis, "fetch", () => assert.fail("a reference is not an upload"));
+  for (const path of ["memo.txt", "/pulla/files/a b.txt", "/pulla/home/a b.txt", "/pulla/home/report$&.csv"]) {
+    pane.text.value = "read @";
+    pane.pickMention({ path, kind: "file" });
+    assert.equal(pane.text.value, `read @${JSON.stringify(path)} `);
+    assert.deepEqual(await pane.uploadPending("s"), []);
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("composer looks up suggestions on demand and drops late replies from a previous draft", async t => {
+  const { useComposerSuggestions } = await vite.ssrLoadModule("/src/utils/composerSuggestions.ts");
+  const { api } = await vite.ssrLoadModule("/src/api.ts");
+  const { fileApi } = await vite.ssrLoadModule("/src/fileApi.ts");
+  const text = ref("hello"), draft = ref("one"), scope = effectScope();
+  t.after(() => scope.stop());
+  const skills = t.mock.method(api, "mySkills", async () => ({ skills: [{ name: "test", enabled: true }] }));
+  const pending = [];
+  const list = t.mock.method(fileApi, "list", root => new Promise(resolve => pending.push(
+    () => resolve({ files: [{ path: root + "/memo.txt", kind: "file" }] })
+  )));
+  const local = ref([{ path: "memo.txt" }]);
+  const menu = scope.run(() => useComposerSuggestions(text, local, () => [], draft));
+  assert.equal(skills.mock.callCount(), 0);
+  assert.equal(list.mock.callCount(), 0);
+  text.value = "/";
+  await nextTick();
+  assert.equal(skills.mock.callCount(), 1);
+  assert.equal(list.mock.callCount(), 0);
+  text.value = "@";
+  await nextTick();
+  assert.equal(list.mock.callCount(), 2);
+  const previous = pending.splice(0);
+  draft.value = "two";
+  await nextTick();
+  assert.equal(pending.length, 2);
+  previous.forEach(finish => finish());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(menu.mentionItems.value.map(f => f.path), ["memo.txt"]);
+  pending.forEach(finish => finish());
+  await new Promise(resolve => setImmediate(resolve));
+  const account = ["/pulla/files/memo.txt", "/pulla/home/memo.txt"];
+  assert.deepEqual(menu.mentionItems.value.map(f => f.path), ["memo.txt", ...account]);
+  local.value = Array.from({ length: 12 }, (_, i) => ({ path: String(i) }));
+  assert.deepEqual(menu.mentionItems.value.slice(-2).map(f => f.path), account);
+  menu.mentionDismissed.value = true;
+  assert.deepEqual(menu.mentionItems.value, []);
+});
+
+test("skill conflicts and template errors use stable API codes even after a locale change", async () => {
+  const { locale, setLocale, t, requestErrorMessage } = await vite.ssrLoadModule("/src/i18n/index.ts");
+  const original = locale.value;
+  try {
+    setLocale("en");
+    for (const [code, key] of [
+      ["skill_name_exists", "skill.nameExists"],
+      ["invalid_template_json", "studio.list.importJsonInvalid"],
+      ["invalid_template_yaml", "studio.list.importYamlInvalid"],
+    ]) {
+      assert.equal(requestErrorMessage(Object.assign(new Error("server"), { code }), "fallback"), t(key));
+    }
+    assert.equal(requestErrorMessage(new Error("specific detail"), "fallback"), "specific detail");
+  } finally {
+    setLocale(original);
+  }
+});
+
+test("step translation follows state and preserves business text verbatim", async () => {
+  const { localizeStepMissing, localizeOrderNext } = await vite.ssrLoadModule("/src/utils/workStepDisplay.ts");
+  const { t } = await vite.ssrLoadModule("/src/i18n/index.ts");
+  const first = { label: "A」B", state: "todo", waiting_confirm: true, missing: "changed wording" };
+  const later = { state: "grey", missing: "other wording" };
+  const reason = t("work.track.missingWaitingConfirm");
+  assert.equal(localizeOrderNext({ steps: [first], next: first.missing }), reason);
+  assert.equal(localizeOrderNext({ frozen: {message: "frozen"}, steps: [first] }), "frozen");
+  assert.equal(localizeStepMissing(later, [first, later]), t("work.track.missingFirstStep", { step: first.label, reason }));
+  assert.equal(localizeStepMissing({ state: "todo", missing: "客户还没办理" }), "客户还没办理");
 });
 
 test("chat clears a removed preset and preserves real model errors", async t => {
