@@ -61,9 +61,12 @@ def test_windows_private_network_is_scoped_to_the_browser_and_shell(tmp_path, mo
     from pulla.container import local_sandbox
 
     account = _access(tmp_path)
-    worker = LocalBrowser(tmp_path, node=sys.executable, environ={})._worker("alice")
+    local = LocalBrowser(tmp_path, node=sys.executable, environ={})
     # Exercise the real launch paths up to the Windows API on every CI platform.
     monkeypatch.setattr(sys, "platform", "win32")
+    if os.name != "nt":
+        monkeypatch.setenv("SYSTEMROOT", str(tmp_path / "Windows"))
+    worker = local._worker("alice")
     monkeypatch.setattr(local_sandbox, "validate_local_sandbox", lambda: None)
     env = {}
     monkeypatch.setattr(local_sandbox, "_shell_environment", lambda access: (env, []))
@@ -78,6 +81,7 @@ def test_windows_private_network_is_scoped_to_the_browser_and_shell(tmp_path, mo
     assert not any("PROXY" in k.upper() for k in env)
     assert shell["name"] != browser["name"]
     assert set(browser["rw"]) == {*shell["rw"], os.path.normcase(str(worker.state_dir))}
+    assert worker.env["PULLA_CDP_PIPES"] == "1"
     assert worker.env["PULLA_ACCOUNT_PROXY"].startswith("http://127.0.0.1:")
     # The SDK and sealed MCP launchers keep their previous network capabilities.
     assert windows_sandbox.policy([tmp_path], [], True)["network_sids"] == ["S-1-15-3-1"]
@@ -311,6 +315,28 @@ def _ancestor_acls(path):
     }
 
 
+def test_windows_browser_descriptor_table_and_pipe_lifetime():
+    from contextlib import ExitStack
+    import struct
+
+    # ucrt and libuv consume a packed count, per-fd flags and x64 HANDLEs.
+    handles = [2**33 + n for n in range(8)]
+    table = windows_sandbox._crt_stdio(handles)
+    assert struct.unpack_from("<I", table)[0] == 8
+    assert table[4:12] == bytes([9] * 7 + [65])
+    assert struct.unpack_from("<8Q", table, 12) == tuple(handles)
+    with ExitStack() as resources:
+        chrome_in, chrome_out, node_in, node_out, null = windows_sandbox._cdp_fds(resources)
+        os.write(node_out, b"command")
+        assert os.read(chrome_in, 7) == b"command"
+        os.write(chrome_out, b"event")
+        assert os.read(node_in, 5) == b"event"
+        assert os.read(null, 1) == b""
+    for fd in (chrome_in, chrome_out, node_in, node_out, null):
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="native Windows token and job")
 def test_windows_browser_token_and_child_access(tmp_path):
     from pulla.container.local_sandbox import sandbox_command
@@ -353,16 +379,20 @@ print('ok')
     command = sandbox_command([sys._base_executable, "-I", "-S", program, host, other],
                               writable=own.mounts.values(), network=True, browser=True)
     assert _ancestor_acls(host) == before
-    result = subprocess.run(command, cwd=own.workspace, env=tool_env(own.workspace),
-                            stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
+    # Same hidden launcher as the local account worker, even in a headless CI service.
+    def launch():
+        return subprocess.run(command, cwd=own.workspace, env=tool_env(own.workspace),
+                              creationflags=subprocess.CREATE_NO_WINDOW,
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
+
+    result = launch()
     assert result.returncode == 0, (hex(result.returncode & 0xffffffff), result.stderr)
     assert result.stdout.strip() == b"ok", result.stderr
     assert _ancestor_acls(host) == before
 
     # Exercise an early, silent native exit, independent of the Python exception path.
     program.write_text("import ctypes; ctypes.windll.kernel32.ExitProcess(ctypes.c_uint32(0xC0000022))")
-    failed = subprocess.run(command, cwd=own.workspace, env=tool_env(own.workspace),
-                            stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
+    failed = launch()
     assert failed.returncode == 0xC0000022, failed.stderr
     assert b"0xC0000022" in failed.stderr
 
@@ -377,6 +407,7 @@ def test_windows_edge_starts_through_account_worker(tmp_path):
         frame = browser.view("alice", "preview", {"start": True})
         assert frame.get("started"), frame.get("error")
         assert frame.get("data"), frame.get("error")
+        assert not (browser._worker("alice").state_dir / "profile" / "DevToolsActivePort").exists()
     finally:
         browser.shutdown()
 

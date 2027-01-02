@@ -423,7 +423,7 @@ def test_find_playwright_discovers_pulla_home_browser(tmp_path):
 
     pw_dir = tmp_path / "browser" / "node_modules" / "playwright-core"
     pw_dir.mkdir(parents=True)
-    (pw_dir / "package.json").write_text('{"name":"playwright-core"}', encoding="utf-8")
+    (pw_dir / "package.json").write_text('{"name":"playwright-core","version":"1.65.1"}', encoding="utf-8")
     found = find_playwright({"PULLA_HOME": str(tmp_path)})
     assert found == str(pw_dir)
 

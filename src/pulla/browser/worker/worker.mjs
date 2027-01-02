@@ -23,7 +23,7 @@ let printed = []
 let queue = Promise.resolve()
 let busy = false
 const readOnly = new Set(['help', 'tabs', 'downloads', 'network', 'console', 'response', 'status', 'observe', 'read', 'screenshot'])
-const output = (value) => process.stdout.write(JSON.stringify(value) + '\n')
+const output = (value, flushed) => process.stdout.write(JSON.stringify(value) + '\n', flushed)
 
 async function makeKernel() {
   const server = new BrowserKernel()
@@ -51,7 +51,10 @@ async function execute(code) {
 
 async function dispatch(message) {
   if (message.op === 'initialize') {
-    if (!runtime) runtime = new BrowserRuntime(playwright(), message.params)
+    if (!runtime) {
+      runtime = new BrowserRuntime(playwright(), message.params)
+      runtime.onPipeClosed = shutdown
+    }
     return { initialized: true }
   }
   if (!runtime) throw new Error('Browser runtime has not been initialized')
@@ -129,7 +132,9 @@ input.on('line', (line) => {
     catch (error) {
       output({ id: message.id, error: String(error.message || error),
         state: runtime ? await runtime.state().catch(() => ({})) : {},
-        guidance: ['human', 'preview', 'ensure_view'].includes(message.op) ? undefined : 'Inspect the current page. A timeout is not proof that an action failed; do not blindly resubmit. Browser.execute uses real Playwright APIs; browser helpers are listed by help.' })
+        guidance: ['human', 'preview', 'ensure_view'].includes(message.op) ? undefined : 'Inspect the current page. A timeout is not proof that an action failed; do not blindly resubmit. Browser.execute uses real Playwright APIs; browser helpers are listed by help.' },
+      // Deliver the launch error before the worker exits and releases its pipes.
+      runtime?.retireAfterResponse ? shutdown : undefined)
     }
   }
   if (['status', 'takeover', 'release', 'ui_select', 'preview', 'human'].includes(message.op) || (message.op === 'ensure_view' && runtime?.context)) void run()

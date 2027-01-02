@@ -4,6 +4,6 @@
   "type": "module",
   "description": "Pulla built-in browser worker (Playwright driver attached to desktop Chrome over CDP).",
   "dependencies": {
-    "playwright-core": "^1.57.0"
+    "playwright-core": "^1.65.1"
   }
 }

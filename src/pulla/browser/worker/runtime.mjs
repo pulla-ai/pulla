@@ -197,7 +197,8 @@ export class BrowserRuntime {
       ? { enabled: false, reason: 'macOS account Seatbelt active' }
       : resolveChromeSandbox({ platform: process.platform, env, canUnshare })
     const environment = resolveLaunchEnvironment(this.config, {
-      executable, chromeVersion: await detectChromeVersion(executable),
+      // Edge --version can start another browser and needs captured stdio.
+      executable, chromeVersion: env.PULLA_CDP_PIPES === '1' ? undefined : await detectChromeVersion(executable),
       platform: process.platform,
       arch: process.arch,
       sandbox,
@@ -263,6 +264,8 @@ export class BrowserRuntime {
         this.active = null
         this.control = 'agent'
         this.reason = ''
+        // Only a fresh worker has a fresh pair of inherited DevTools pipes.
+        if (env.PULLA_CDP_PIPES === '1') this.onPipeClosed?.()
       }
       this.context.on('close', disconnected)
       this.browser.on('disconnected', disconnected)
@@ -275,6 +278,7 @@ export class BrowserRuntime {
     } catch (error) {
       this.restoring = false
       await this._stopChrome()
+      if (env.PULLA_CDP_PIPES === '1') this.retireAfterResponse = true
       throw error
     }
   }

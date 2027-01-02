@@ -117,7 +117,7 @@ def test_plan_install_fast_path_and_self_heal(tmp_path, monkeypatch):
 
     pw = root / "node_modules" / "playwright-core"
     pw.mkdir(parents=True, exist_ok=True)
-    (pw / "package.json").write_text('{"name":"playwright-core"}', encoding="utf-8")
+    (pw / "package.json").write_text('{"name":"playwright-core","version":"1.65.1"}', encoding="utf-8")
 
     chrome = root / "browsers" / "chromium-1200" / "chrome-linux" / "chrome"
     chrome.parent.mkdir(parents=True, exist_ok=True)
@@ -161,7 +161,7 @@ def test_plan_install_reuses_system_chrome(tmp_path, monkeypatch, worker_has_pla
     playwright = worker / "node_modules" / "playwright-core"
     if worker_has_playwright:
         playwright.mkdir(parents=True)
-        (playwright / "package.json").write_text("{}", encoding="utf-8")
+        (playwright / "package.json").write_text('{"version":"1.65.1"}', encoding="utf-8")
     home = tmp_path / "pulla-home"
     fake_chrome = tmp_path / "Chrome"
     fake_chrome.write_text("", encoding="utf-8")
@@ -173,6 +173,25 @@ def test_plan_install_reuses_system_chrome(tmp_path, monkeypatch, worker_has_pla
     assert plan["need_node"] is True
     assert plan["need_playwright"] is (not worker_has_playwright)
     assert plan["playwright"] == (str(playwright) if worker_has_playwright else None)
+
+
+def test_windows_install_upgrades_only_outdated_pipe_driver(tmp_path, monkeypatch):
+    monkeypatch.setattr(binst.sys, "platform", "win32")
+    monkeypatch.setattr(blocal, "WORKER_DIR", tmp_path / "empty")
+    pw = tmp_path / "browser" / "node_modules" / "playwright-core"
+    pw.mkdir(parents=True)
+    package = pw / "package.json"
+    package.write_text('{"version":"1.57.0"}')
+    node, edge = tmp_path / "node.exe", tmp_path / "msedge.exe"
+    node.touch()
+    edge.touch()
+    env = {"PULLA_NODE": str(node), "PULLA_CHROME": str(edge), "PULLA_PLAYWRIGHT_MODULE": str(pw)}
+    binst.write_state({"node_path": str(node), "playwright_path": str(pw), "chrome_path": str(edge)}, tmp_path)
+    plan = binst.plan_install(tmp_path, environ=env)
+    assert not plan["ready"] and plan["need_playwright"]
+    assert not plan["need_node"] and not plan["need_chromium"]
+    package.write_text('{"version":"1.65.1"}')
+    assert binst.plan_install(tmp_path, environ=env)["ready"]
 
 
 def test_download_with_sha256_verifies_and_rejects_bad_hash(tmp_path):

@@ -150,21 +150,21 @@ def find_chrome(environ=None) -> str | None:
 
 
 def find_playwright(environ=None) -> str | None:
-    from pulla.browser.install import read_state
+    from pulla.browser.install import read_state, usable_playwright
 
     environ = os.environ if environ is None else environ
     configured = environ.get("PULLA_PLAYWRIGHT_MODULE")
-    if configured and Path(configured).exists():
+    if configured and Path(configured).exists() and (sys.platform != "win32" or usable_playwright(configured)):
         return configured
     pulla_home = Path(environ.get("PULLA_HOME") or (Path.home() / ".pulla")).expanduser()
     search_roots = (pulla_home / "browser" / "node_modules", WORKER_DIR / "node_modules")
     for root in search_roots:
         for name in ("playwright-core", "playwright"):
             path = root / name
-            if (path / "package.json").exists():
+            if usable_playwright(path):
                 return str(path)
     state_pw = read_state(environ=environ).get("playwright_path")
-    if state_pw and (Path(state_pw) / "package.json").is_file():
+    if state_pw and usable_playwright(state_pw):
         return str(state_pw)
     return None
 
@@ -417,10 +417,12 @@ class LocalBrowser:
                 from pulla.browser.install import browser_root
                 state = _browser_dir(self.data_dir, actor)
                 env = tool_env(state)
-                if sys.platform == "win32" and os.environ.get("USERPROFILE"):
+                if sys.platform == "win32":
+                    env["PULLA_CDP_PIPES"] = "1"
                     # Windows PathService resolves default profile paths via USERPROFILE;
                     # a non-profile folder makes Edge refuse DevTools startup.
-                    env["USERPROFILE"] = os.environ["USERPROFILE"]
+                    if os.environ.get("USERPROFILE"):
+                        env["USERPROFILE"] = os.environ["USERPROFILE"]
                 deps = [self.worker.parent, Path(self.node)]
                 env["OPENSSL_CONF"] = os.devnull
                 if self.playwright:

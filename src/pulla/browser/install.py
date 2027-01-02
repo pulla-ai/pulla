@@ -24,7 +24,9 @@ from pathlib import Path
 from typing import Callable
 
 NODE_VERSION = "v22.14.0"
-PLAYWRIGHT_VERSION = "1.57.0"
+# The Win32 worker uses connectOverCDP(transport) over inherited anonymous pipes.
+WINDOWS_PLAYWRIGHT_VERSION = "1.65.1"
+PLAYWRIGHT_VERSION = WINDOWS_PLAYWRIGHT_VERSION if sys.platform == "win32" else "1.57.0"
 STATE_SCHEMA = 1
 
 NODE_OFFICIAL_BASE = f"https://nodejs.org/dist/{NODE_VERSION}"
@@ -147,6 +149,19 @@ def write_state(state: dict, home: Path | str | None = None, environ=None) -> Pa
     return path
 
 
+def usable_playwright(path) -> bool:
+    package = Path(path) / "package.json"
+    if sys.platform != "win32":
+        return package.is_file()
+    # Inspect the installed module, since a previous setup may have cached
+    # a working browser alongside an older Playwright without pipe transport.
+    try:
+        version = json.loads(package.read_text(encoding="utf-8-sig"))["version"]
+        return tuple(map(int, version.split("."))) >= tuple(map(int, WINDOWS_PLAYWRIGHT_VERSION.split(".")))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def is_state_valid(state: dict) -> bool:
     if not isinstance(state, dict):
         return False
@@ -155,7 +170,7 @@ def is_state_valid(state: dict) -> bool:
     chrome = state.get("chrome_path")
     if not (node and pw and chrome):
         return False
-    return Path(node).is_file() and (Path(pw) / "package.json").is_file() and Path(chrome).is_file()
+    return Path(node).is_file() and usable_playwright(pw) and Path(chrome).is_file()
 
 
 def find_bundled_chromium(browsers_dir: Path) -> str | None:
@@ -414,8 +429,8 @@ def _install_playwright_core(
         tail = (proc.stderr or proc.stdout or "").strip().splitlines()
         raise BrowserInstallError(f"安装 playwright-core 失败：{tail[-1] if tail else proc.returncode}")
     pw_dir = root / "node_modules" / "playwright-core"
-    if not (pw_dir / "package.json").is_file():
-        raise BrowserInstallError("playwright-core 安装完成后未找到 package.json")
+    if not usable_playwright(pw_dir):
+        raise BrowserInstallError(f"未找到可用的 playwright-core@{PLAYWRIGHT_VERSION}")
     return pw_dir
 
 

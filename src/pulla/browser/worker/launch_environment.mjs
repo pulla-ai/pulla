@@ -17,6 +17,7 @@ import { execFile } from 'node:child_process'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { connectInheritedChrome } from './windows_pipe.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -495,6 +496,10 @@ export async function startDesktopChromeProcess({
   if (seedPreferences) await seedPreferences(profile)
   // A network-backed new-tab page can block CDP attachment before tabs can be restored.
   args.push('about:blank')
+  if (chromium && env?.PULLA_CDP_PIPES === '1') {
+    const connected = await connectInheritedChrome({ chromium, executable, args, env, spawn, timeout })
+    return { ...connected, args, sandbox, executable, extension: stealthExtension }
+  }
   if (chromium) {
     // The local worker controls Chrome over inherited pipes. No localhost listener
     // or Windows loopback exemption, and no third-party browser profile.

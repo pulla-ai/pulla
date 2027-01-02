@@ -16,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -99,6 +101,12 @@ class BrowserWorker:
             try:
                 self._process = await asyncio.create_subprocess_exec(
                     *argv,
+                    # Give the Windows account launcher its own hidden console.
+                    # The restricted worker and its children inherit that console.
+                    creationflags=(
+                        subprocess.CREATE_NO_WINDOW
+                        if sys.platform == "win32" and self.runtime_kind == "local" and self.launcher else 0
+                    ),
                     cwd=str(self.cwd) if self.cwd else None,
                     env=self.env,
                     stdin=asyncio.subprocess.PIPE,

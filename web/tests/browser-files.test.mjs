@@ -3,9 +3,43 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { devToolsPipe } from '../../src/pulla/browser/worker/windows_pipe.mjs';
 import { fileAccess } from '../../src/pulla/browser/worker/file_access.mjs';
 import { desktopChromeLaunchArgs } from '../../src/pulla/browser/worker/launch_environment.mjs';
 import { BrowserKernel } from '../../src/pulla/browser/worker/kernel.mjs';
+
+test('Chromium pipe preserves split UTF-8, batched packets and command framing', () => {
+  const input = new PassThrough(), output = new PassThrough();
+  const pipe = devToolsPipe(input, output);
+  const received = [];
+  pipe.onmessage = event => received.push(event);
+  const packet = Buffer.from('{"title":"中文"}\0{"id":2}\0');
+  const split = packet.indexOf('文') + 1;
+  input.write(packet.subarray(0, split));
+  assert.deepEqual(received, []);
+  input.write(packet.subarray(split));
+  assert.deepEqual(received, [{ title: '中文' }, { id: 2 }]);
+  pipe.send({ id: 3 });
+  assert.equal(output.read().toString(), '{"id":3}\0');
+  pipe.close();
+});
+
+test('Chromium pipe closes exactly once on invalid frames, EOF or I/O failure', async () => {
+  for (const interrupt of [s => s.write('bad\0'), s => s.end(), s => s.destroy(new Error('closed'))]) {
+    const input = new PassThrough(), output = new PassThrough();
+    const pipe = devToolsPipe(input, output);
+    const closed = [];
+    pipe.onmessage = () => assert.fail('unexpected packet');
+    pipe.onclose = reason => closed.push(reason);
+    interrupt(input);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(closed.length, 1);
+    assert.ok(input.destroyed && output.destroyed);
+    pipe.close();
+    assert.equal(closed.length, 1);
+  }
+});
 
 test('only Windows Edge receives its required DevTools switch, exactly once', () => {
   const flag = '--enable-automation';

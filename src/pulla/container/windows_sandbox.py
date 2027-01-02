@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import ctypes as c
 from ctypes import wintypes as w
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -615,6 +616,30 @@ def _launch(spec, argv, env):
         userenv.DeleteAppContainerProfile(spec["name"])
 
 
+def _cdp_fds(resources):
+    """Two anonymous pipes for one worker and its Chromium child. No named endpoint."""
+
+    def pipe():
+        reader, writer = os.pipe()
+        resources.callback(os.close, reader)
+        resources.callback(os.close, writer)
+        return reader, writer
+
+    command_in, command_out = pipe()
+    event_in, event_out = pipe()
+    null = os.open(os.devnull, os.O_RDWR)
+    resources.callback(os.close, null)
+    # FDs 3,4 go to Chromium. Node keeps 5,6. FD 7 replaces libuv opening NUL.
+    return command_in, event_out, event_in, command_out, null
+
+
+def _crt_stdio(handles):
+    """Win32 CRT descriptor table used by Node/libuv for inherited fds beyond stderr."""
+    # Unaligned int count, byte flags, intptr_t handles (libuv win/process-stdio.c).
+    flags = bytes([0x01 | 0x08] * 7 + [0x01 | 0x40])  # FOPEN | FPIPE, FOPEN | FDEV
+    return struct.pack("<I8s8Q", len(handles), flags, *handles)  # Windows x64
+
+
 def _run_job(spec, argv, env):
     kernel, userenv, adv = _winapi()
     name = spec["name"]
@@ -623,11 +648,17 @@ def _run_job(spec, argv, env):
     job = w.HANDLE(kernel.CreateJobObjectW(None, None))
     _check(job, "CreateJobObjectW")
     allocated = []
+    resources = ExitStack()
     try:
         limits = _Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         _check(kernel.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits)), "SetInformationJobObject")
         raw_handles = [kernel.GetStdHandle(n & 0xFFFFFFFF) for n in (-10, -11, -12)]
         handles = [0 if h in (None, 0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF) else h for h in raw_handles]
+        cdp = browser and env.get("PULLA_CDP_PIPES") == "1"
+        if cdp:
+            import msvcrt
+
+            handles.extend(msvcrt.get_osfhandle(fd) for fd in _cdp_fds(resources))
         unique = [h for h in dict.fromkeys(handles) if h]
         for handle in unique:
             _check(kernel.SetHandleInformation(w.HANDLE(handle), 1, 1), "SetHandleInformation")
@@ -659,13 +690,22 @@ def _run_job(spec, argv, env):
             startup_flags = subprocess.STARTF_USESTDHANDLES if unique else 0
             startup = _Startup(cb=c.sizeof(_Startup), flags=startup_flags,
                                stdin=handles[0], stdout=handles[1], stderr=handles[2], attributes=c.addressof(buf))
+            if cdp:
+                descriptors = _crt_stdio(handles)
+                table = c.create_string_buffer(descriptors)
+                startup.reserved_size = len(descriptors)
+                startup.reserved_data = c.addressof(table)
             proc = _Process()
             exe = shutil.which(argv[0], path=env.get("PATH"))
             if not exe or Path(exe).suffix.lower() != ".exe":
                 raise RuntimeError("Windows 沙箱需要可执行程序")
             line = c.create_unicode_buffer(subprocess.list2cmdline([exe, *argv[1:]]))
             block = c.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(env.items(), key=lambda kv: kv[0].upper())))
-            flags = 0x00080000 | 0x400 | subprocess.CREATE_NO_WINDOW  # EXTENDED_STARTUPINFO_PRESENT | UNICODE_ENVIRONMENT
+            flags = 0x00080000 | 0x400  # EXTENDED_STARTUPINFO_PRESENT | UNICODE_ENVIRONMENT
+            # The browser inherits the launcher's private console. A restricted
+            # child cannot reliably initialize a second conhost during DLL startup.
+            if not browser:
+                flags |= subprocess.CREATE_NO_WINDOW
             args = (exe, line, None, None, bool(unique), flags, block, os.getcwd(),
                     c.byref(startup), c.byref(proc))
             if browser:
@@ -676,6 +716,8 @@ def _run_job(spec, argv, env):
                 _check(kernel.CreateProcessW(*args), f"CreateProcessW({exe})")
         finally:
             kernel.DeleteProcThreadAttributeList(buf)
+        # Keeping a copy of either writer here would suppress EOF after a crash.
+        resources.close()
         kernel.CloseHandle(w.HANDLE(proc.thread))
         process = w.HANDLE(proc.process)
         try:
@@ -689,6 +731,7 @@ def _run_job(spec, argv, env):
             kernel.CloseHandle(process)
     finally:
         kernel.CloseHandle(job)
+        resources.close()
         if package.value:
             adv.FreeSid(package)
         for sid in allocated:
