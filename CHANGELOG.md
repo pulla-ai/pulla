@@ -2,7 +2,18 @@
 
 All notable changes to Pulla are documented in this file.
 
-## [0.4.11] - 2027-01-02
+## [0.4.12] - 2027-01-02
+
+> Note: `v0.4.10` and `v0.4.11` were tagged on `main` but left unpublished due to `windows-local` CI failures; `v0.4.12` is the first published release since `v0.4.9` and includes all changes from both.
+
+### Highlights
+
+- **Windows Browser Worker in Account AppContainer**: Switched the Windows local browser worker from restricted tokens + inherited-pipe CDP to the account AppContainer with loopback DevTools (`pipe=False`, `--no-sandbox` inside the outer AppContainer matching macOS Seatbelt, `NO_PROXY=127.0.0.1,localhost,::1`, AppContainer `Packages/<name>/AC/Temp` provisioning, and resolved `python.exe` executable paths), passing all 5 CI jobs including `windows-local` (`src/pulla/container/windows_sandbox.py`, `src/pulla/container/software.py`, `src/pulla/browser/local.py`, `src/pulla/browser/worker/launch_environment.mjs`, `src/pulla/browser/worker/runtime.mjs`, `tests/test_account_sandbox.py`).
+- **Includes All Changes from Unpublished `0.4.10` & `0.4.11`**: Carries forward the full Windows sandbox/workspace-links/browser fixes, cross-platform backend API validation fixes, and frontend UX polish originally prepared for `0.4.10` and `0.4.11`.
+
+## [0.4.11] - 2027-01-02 (unreleased)
+
+> Note: Tagged on `main` (`f63538b`) but not published as a GitHub Release due to `windows-local` CI failures in restricted-token browser child/Edge launch; superseded by `0.4.12`.
 
 ### Highlights
 
