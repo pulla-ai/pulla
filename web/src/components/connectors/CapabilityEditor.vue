@@ -248,8 +248,12 @@ async function save(trial: boolean) {
       if (testService.value) implementation.test_service = testService.value;
       else delete implementation.test_service;
     }
-    const secs = Number(timeout.value);
-    implementation.timeout_seconds = Number.isFinite(secs) ? Math.min(120, Math.max(5, Math.round(secs))) : 25;
+    const rawTimeout = timeout.value as unknown;
+    const secs = typeof rawTimeout === "number" ? rawTimeout : Number(rawTimeout);
+    if (rawTimeout === "" || rawTimeout === null || rawTimeout === undefined || !Number.isInteger(secs) || secs < 5 || secs > 120) {
+      throw new Error(t("connector.timeoutOutOfRange"));
+    }
+    implementation.timeout_seconds = secs;
     const saved = await post<Capability>(path(props.system.id) + "/capabilities", {
       ...cap,
       spec: implementation,

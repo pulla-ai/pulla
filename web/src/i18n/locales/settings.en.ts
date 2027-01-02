@@ -92,6 +92,7 @@ export const settingsEn = {
   "settings.shortcuts.groupGlobal": "Global",
   "settings.shortcuts.cmdPalette": "Open command palette: search chats, jump to pages, or start a new chat",
   "settings.shortcuts.esc": "Close command palette, menus, or rename dialog",
+  "settings.shortcuts.openHelp": "Open keyboard shortcuts",
   "settings.shortcuts.groupInput": "Composer",
   "settings.shortcuts.send": "Send message",
   "settings.shortcuts.newline": "Insert new line",

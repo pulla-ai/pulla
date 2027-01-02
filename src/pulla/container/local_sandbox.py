@@ -90,7 +90,7 @@ def _sandbox_command(argv, *, writable, read=(), network=False, allow_lan=False,
     ro = list(dict.fromkeys(p.resolve() for p in ro if p.exists()))
     if sys.platform == "win32":
         from pulla.container.windows_sandbox import command, policy
-        return command(argv, policy(rw, ro, network, allow_lan=allow_lan))
+        return command(argv, policy(rw, ro, network, allow_lan=allow_lan, browser=browser))
     if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
         def subpaths(paths):
             return ' '.join('(subpath ' + json.dumps(str(p), ensure_ascii=False) + ')' for p in paths)
@@ -198,6 +198,9 @@ def _probe_failure(data_dir):
             probe = 'echo ok > probe && cat probe && ! cat ../sibling/private && ! echo bad > ../sibling/private'
             if sys.platform == "win32":
                 shell_argv = [env["PULLA_WINDOWS_SANDBOX_SHELL"], "sh", "-c", probe, "probe"]
+                # This offline probe only runs BusyBox. Do not touch the whole
+                # Git distribution on every startup just to check a temporary folder.
+                read = [shell_argv[0]]
             else:
                 # The Linux network forwarder also depends on the installed interpreter.
                 if sys.platform == "linux":

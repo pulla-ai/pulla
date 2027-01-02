@@ -34,10 +34,18 @@ const counts = computed(() => ({
 }));
 
 const query = ref(""), tag = ref(""), editingAccess = ref<TemplateSummary>();
+const featureFilter = ref<"" | "external" | "confirm" | "delivery">("");
+function toggleFeature(f: "external" | "confirm" | "delivery") {
+  featureFilter.value = featureFilter.value === f ? "" : f;
+}
 const tags = computed(() => [...new Set(items.value.flatMap(item => item.tags || []))]);
 const filtered = computed(() => {
   return items.value.filter(i => (statusFilter.value === "all" || i.status === statusFilter.value) &&
     (!tag.value || i.tags?.includes(tag.value)) &&
+    (!featureFilter.value ||
+      (featureFilter.value === "external" && i.lamps?.some(l => l.kind === "capture" || l.kind === "action")) ||
+      (featureFilter.value === "confirm" && i.lamps?.some(l => l.confirm || l.kind === "action")) ||
+      (featureFilter.value === "delivery" && i.lamps?.some(l => l.kind === "delivery"))) &&
     [i.title, i.kind, i.domain, domainText(i.domain), ...(i.tags || [])].join(" ").toLowerCase().includes(query.value.trim().toLowerCase()));
 });
 
@@ -129,7 +137,11 @@ async function onImportFile(event: Event) {
     try {
       declaration = JSON.parse(text);
     } catch {
-      /* Let backend parse YAML text if not JSON. */
+      if (file.name.toLowerCase().endsWith(".json")) {
+        error.value = t("studio.list.importJsonInvalid");
+        return;
+      }
+      /* Non-.json extension: let backend try YAML parsing. */
     }
     const created = await api.importTemplatePack(declaration);
     await load();
@@ -296,10 +308,10 @@ onUnmounted(() => {
     </div>
 
     <div v-else>
-      <div class="bead-legend" aria-hidden="true">
-        <span><i class="legend-dot external" />{{ t("work.legend.external") }}</span>
-        <span><i class="legend-dot confirm" />{{ t("work.legend.confirm") }}</span>
-        <span><i class="legend-dot delivery" />{{ t("work.legend.delivery") }}</span>
+      <div class="bead-legend feature-legend" role="group" :aria-label="t('ledger.featureFilterAria')">
+        <span role="button" tabindex="0" class="legend-chip" :class="{ active: featureFilter === 'external' }" :aria-pressed="featureFilter === 'external'" @click="toggleFeature('external')" @keydown.enter.prevent="toggleFeature('external')" @keydown.space.prevent="toggleFeature('external')"><i class="legend-dot external" />{{ t("work.legend.external") }}</span>
+        <span role="button" tabindex="0" class="legend-chip" :class="{ active: featureFilter === 'confirm' }" :aria-pressed="featureFilter === 'confirm'" @click="toggleFeature('confirm')" @keydown.enter.prevent="toggleFeature('confirm')" @keydown.space.prevent="toggleFeature('confirm')"><i class="legend-dot confirm" />{{ t("work.legend.confirm") }}</span>
+        <span role="button" tabindex="0" class="legend-chip" :class="{ active: featureFilter === 'delivery' }" :aria-pressed="featureFilter === 'delivery'" @click="toggleFeature('delivery')" @keydown.enter.prevent="toggleFeature('delivery')" @keydown.space.prevent="toggleFeature('delivery')"><i class="legend-dot delivery" />{{ t("work.legend.delivery") }}</span>
       </div>
       <div class="lamp-card-grid">
       <article
@@ -410,6 +422,8 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.legend-chip { cursor: pointer; user-select: none; }
+.legend-chip.active { font-weight: 600; text-decoration: underline; text-underline-offset: 4px; }
 .templates-toolbar {
   display: flex;
   align-items: center;

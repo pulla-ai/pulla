@@ -414,7 +414,9 @@ def create_app(
                             headers={"Content-Security-Policy":"frame-ancestors 'none'"} if request.url.path.startswith("/me/mcp-card/") else None)
 
         routes.append(Route("/", spa))
-        routes.append(Mount("/assets", StaticFiles(directory=Path(static_dir) / "assets", check_dir=False), name="assets"))
+        assets = Path(static_dir) / "assets"
+        if assets.is_dir():
+            routes.append(Mount("/assets", StaticFiles(directory=assets), name="assets"))
         for prefix in ("login", "chat", "ledger", "me", "admin"):
             routes.append(Route("/"+prefix, spa))
             routes.append(Route("/"+prefix+"/{path:path}", spa))
@@ -472,7 +474,21 @@ def create_app(
                 finally:
                     lock.close()
 
-    app = Starlette(routes=routes, lifespan=lifespan)
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+    from starlette.responses import PlainTextResponse
+
+    async def http_exception_handler(request, exc):
+        status_code = getattr(exc, "status_code", 500)
+        if status_code == 404:
+            path = request.url.path
+            # Serve SPA shell on non-API browser routes so vue-router renders its friendly NotFound view.
+            if static_dir and request.method in ("GET", "HEAD") and not path.startswith(("/api", "/mcp", "/assets", "/healthz", "/readyz")):
+                return await spa(request)
+            return PlainTextResponse("Not Found", status_code=404, headers=getattr(exc, "headers", None))
+        detail = getattr(exc, "detail", "")
+        return PlainTextResponse(str(detail), status_code=status_code, headers=getattr(exc, "headers", None))
+
+    app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={StarletteHTTPException: http_exception_handler})
     app.add_middleware(RequestMiddleware)
     config = os.environ if environ is None else environ
     origins = [url.strip() for url in config.get("PULLA_CORS_ORIGINS", "").split(",") if url.strip()]

@@ -51,6 +51,7 @@ import TemplatePreview from "./TemplatePreview.vue";
 import MiniLampStrip from "./MiniLampStrip.vue";
 import WorkSubject from "./WorkSubject.vue";
 import PriorExecutionNotice from "./PriorExecutionNotice.vue";
+import { localizeStepMissing } from "../../utils/workStepDisplay";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -68,7 +69,7 @@ const initialTab = (): TabScope => {
 // Keep business search terms in the current history entry, not in copied links.
 interface LedgerPosition {
   actor: string; tab: TabScope; kind: string; domain: string; q: string; status: string;
-  tplDomain: string; tplQuery: string; tag: string; page: number; top: number;
+  tplDomain: string; tplQuery: string; tag: string; feature?: string; page: number; top: number;
 }
 const previous: LedgerPosition | undefined = history.state?.ledgerPosition;
 const saved = previous?.actor === getActor() && (!route.query.tab || previous.tab === initialTab())
@@ -159,14 +160,18 @@ const returnStep = ref("");
 const returnReason = ref("");
 
 const tag = ref(saved?.tag ?? "");
+const feature = ref(saved?.feature ?? "");
 const allTags = computed(() => [...new Set([...catalog.value, ...items.value].flatMap(item => item.tags || []).concat(tag.value || []).filter(Boolean))]);
 const domains = computed(() => [...new Set(catalog.value.map((c) => c.domain).filter(Boolean))]);
-const hasFilters = computed(() => Boolean(tag.value || q.value.trim() || domain.value || kind.value || status.value));
+const hasFilters = computed(() => Boolean(tag.value || q.value.trim() || domain.value || kind.value || status.value || feature.value));
 const filteredCatalog = computed(() => {
   const kw = tplQuery.value.trim().toLowerCase();
   return catalog.value.filter((item) => {
     if (tag.value && !item.tags?.includes(tag.value)) return false;
     if (tplDomain.value && item.domain !== tplDomain.value) return false;
+    if (feature.value === "external" && !item.lamps?.some((l) => l.kind === "capture" || l.kind === "action")) return false;
+    if (feature.value === "confirm" && !item.lamps?.some((l) => l.confirm || l.kind === "action")) return false;
+    if (feature.value === "delivery" && !item.lamps?.some((l) => l.kind === "delivery")) return false;
     if (!kw) return true;
     const hay = [
       ...(item.tags || []), item.title,
@@ -617,6 +622,7 @@ function clearFilters() {
   kind.value = "";
   status.value = "";
   tag.value = "";
+  feature.value = "";
   page.value = 0;
   void load();
 }
@@ -676,7 +682,7 @@ onBeforeRouteLeave(() => {
   const ledgerPosition: LedgerPosition = {
     actor: getActor(), tab: scope.value, kind: kind.value, domain: domain.value, q: q.value,
     status: status.value, tplDomain: tplDomain.value, tplQuery: tplQuery.value,
-    tag: tag.value, page: page.value, top: root.value?.closest(".stage")?.scrollTop ?? 0,
+    tag: tag.value, feature: feature.value, page: page.value, top: root.value?.closest(".stage")?.scrollTop ?? 0,
   };
   if (history.state?.current === route.fullPath) history.replaceState({ ...history.state, ledgerPosition }, "");
 });
@@ -814,14 +820,21 @@ function closeDetail() {
           <option value="">{{ t("ledger.allDomains") }}</option>
           <option v-for="d in domains" :key="d" :value="d">{{ domainText(d) }}</option>
         </select>
+        <select v-model="feature" class="filter-select feature-select" :aria-label="t('ledger.featureFilterAria')">
+          <option value="">{{ t("ledger.allFeatures") }}</option>
+          <option value="external">{{ t("work.legend.external") }}</option>
+          <option value="confirm">{{ t("work.legend.confirm") }}</option>
+          <option value="delivery">{{ t("work.legend.delivery") }}</option>
+        </select>
         <button
-          v-if="tplQuery || tplDomain || tag"
+          v-if="tplQuery || tplDomain || tag || feature"
           class="btn ghost"
           type="button"
           @click="
             tplQuery = '';
             tplDomain = '';
             tag = '';
+            feature = '';
           "
         >
           {{ t("work.clear") }}
@@ -1475,7 +1488,7 @@ function closeDetail() {
                   class="muted"
                   style="margin: 8px 0 0; font-size: 12.5px"
                 >
-                  {{ s.missing || s.description || t("ledger.stepNotSubmitted") }}
+                  {{ localizeStepMissing(s.missing) || s.description || t("ledger.stepNotSubmitted") }}
                 </p>
 
                 <SubOrderTree v-if="s.sub_order" :child="s.sub_order" />

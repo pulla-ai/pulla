@@ -1,4 +1,4 @@
-"""Native-process checks. No model key, Internet, Docker or WSL needed."""
+"""Native-process checks. External connectivity and Edge checks are opt-in."""
 import os
 from pathlib import Path
 import shutil
@@ -48,18 +48,150 @@ def test_windows_private_network_is_scoped_to_the_browser_and_shell(tmp_path, mo
     # Exercise the real launch paths up to the Windows API on every CI platform.
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(local_sandbox, "validate_local_sandbox", lambda: None)
-    monkeypatch.setattr(local_sandbox, "_shell_environment", lambda access: ({}, []))
+    env = {}
+    monkeypatch.setattr(local_sandbox, "_shell_environment", lambda access: (env, []))
     monkeypatch.setattr(local_sandbox, "_execute_shell", lambda cmd, *args: cmd)
     monkeypatch.setattr(windows_sandbox, "command", lambda argv, spec: spec)
     shell = run_shell(account, {"command": "curl https://erp.internal"})
     browser, resources = worker.launcher()
     resources.close()
-    assert shell["network_sids"] == browser["network_sids"] == ["S-1-15-3-1", "S-1-15-3-3"]
-    assert shell["name"] != browser["name"]
+    assert shell["network_sids"] == ["S-1-15-3-1", "S-1-15-3-3"]
     assert shell["rw"] == sorted(os.path.normcase(str(p)) for p in account.mounts.values())
+    assert not shell["browser"] and browser["browser"] and not browser["network_sids"]
+    assert not any("PROXY" in k.upper() for k in env)
+    assert shell["name"] != browser["name"]
+    assert set(browser["rw"]) == {*shell["rw"], os.path.normcase(str(worker.state_dir))}
+    assert worker.env["PULLA_ACCOUNT_PROXY"].startswith("http://127.0.0.1:")
     # The SDK and sealed MCP launchers keep their previous network capabilities.
     assert windows_sandbox.policy([tmp_path], [], True)["network_sids"] == ["S-1-15-3-1"]
     assert windows_sandbox.policy([tmp_path], [], False, allow_lan=True)["network_sids"] == []
+
+
+def test_windows_proxy_scope(monkeypatch):
+    import json
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    env = {"https_proxy": "http://localhost:7897", "HTTP_PROXY": "127.0.0.1:7897",
+           "All_Proxy": "http://[::1]:7897", "NO_PROXY": "erp.internal"}
+    monkeypatch.setattr(windows_sandbox, "_prepare", lambda spec: None)
+    windows_sandbox.sdk_wrapper("cli.exe", {}, env)
+    _, _, allowed = json.loads(env["PULLA_WINDOWS_CLI"])
+    assert {key for key in allowed if key.upper().endswith("_PROXY")} == {"NO_PROXY"}
+    proxy = {"HTTPS_PROXY": "https://proxy.corp:8443"}
+    windows_sandbox.sdk_wrapper("cli.exe", {}, proxy)
+    assert "HTTPS_PROXY" in json.loads(proxy["PULLA_WINDOWS_CLI"])[2]
+    install_env = {}
+    with egress.outlet(install_env) as endpoint:
+        assert endpoint is None and install_env == {}
+
+
+def test_windows_ancestor_grants_do_not_require_admin(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    ws = windows_sandbox
+    calls = []
+
+    def denied(path, sid, mask, inheritance):
+        calls.append((path, mask, inheritance))
+        raise PermissionError("protected ancestor")
+
+    monkeypatch.setenv("SYSTEMROOT", str(tmp_path / "Windows"))
+    monkeypatch.setattr(ws, "_extended", str)
+    monkeypatch.setattr(ws, "_apply_dacl_entry", denied)
+    monkeypatch.setattr(ws, "os", SimpleNamespace(environ=os.environ, lstat=lambda _: SimpleNamespace(st_file_attributes=0)))
+    for ancestor in (Path(tmp_path.anchor), tmp_path / "Users", tmp_path / "Windows", tmp_path / "Managed"):
+        assert ws._grant_traverse(ancestor, "test") is None
+    assert calls == [(str(tmp_path / "Managed"), 0x80, 0)]
+    assert not (ws._MASK_MODIFY & 0xC0000)  # WRITE_DAC and WRITE_OWNER
+    with pytest.raises(PermissionError):
+        ws._acl(tmp_path, "test", "M")
+
+
+def test_windows_offline_acl_cleanup_includes_children_and_ancestors(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    ws = windows_sandbox
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "asset").write_text("read")
+    monkeypatch.setenv("SYSTEMROOT", str(tmp_path / "Windows"))
+    monkeypatch.setattr(ws, "_extended", str)
+    updates = []
+    monkeypatch.setattr(ws, "_apply_dacl_entry", lambda path, sid, mask, flags: updates.append((path, mask)))
+    touched = []
+    monkeypatch.setattr(ws, "os", SimpleNamespace(
+        environ=os.environ, scandir=os.scandir, lstat=lambda _: SimpleNamespace(st_file_attributes=0),
+    ))
+    touched.append(ws._grant_traverse(tmp_path, "temp"))
+    ws._acl(work, "temp", "RX", touched)
+    ws._revoke_temporary(touched, "temp")
+    assert set(touched) == {str(tmp_path), str(work), str(work / "asset")}
+    assert [p for p, mask in updates if mask is None] == touched[::-1]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows token and job")
+def test_windows_browser_token_and_child_access(tmp_path):
+    from pulla.container.local_sandbox import sandbox_command
+
+    own = _access(tmp_path)
+    other = _access(tmp_path, "bob").workspace / "report"
+    other.write_text("theirs")
+    host = tmp_path / "host"
+    host.write_text("host")
+    code = """
+import ctypes as c, pathlib, subprocess, sys
+from ctypes import wintypes as w
+token, in_job = w.HANDLE(), w.BOOL()
+assert c.windll.advapi32.OpenProcessToken(w.HANDLE(-1), 8, c.byref(token))
+assert c.windll.advapi32.IsTokenRestricted(token)
+assert c.windll.kernel32.IsProcessInJob(w.HANDLE(-1), None, c.byref(in_job)) and in_job.value
+pathlib.Path('own').write_text('mine')
+assert pathlib.Path('own').read_text() == 'mine'
+for name in sys.argv[1:]:
+    for mode in ('rb', 'ab'):
+        try:
+            open(name, mode).close()
+        except PermissionError:
+            continue
+        raise AssertionError((name, mode))
+if len(sys.argv) == 3:
+    child = subprocess.check_output([sys.executable, '-I', '-S', __file__, *sys.argv[1:], sys.argv[1]])
+    assert child.strip() == b'ok'
+print('ok')
+"""
+    program = own.workspace / "probe.py"
+    program.write_text(code)
+    command = sandbox_command([sys._base_executable, "-I", "-S", program, host, other],
+                              writable=own.mounts.values(), network=True, browser=True)
+    result = subprocess.run(command, cwd=own.workspace, env=tool_env(own.workspace),
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
+    assert result.returncode == 0 and result.stdout.strip() == b"ok", result.stderr
+
+
+@pytest.mark.skipif(os.name != "nt" or not os.getenv("PULLA_TEST_WINDOWS_BROWSER"), reason="native Edge")
+def test_windows_edge_starts_through_account_worker(tmp_path):
+    from pulla.browser.local import LocalBrowser, _windows_chrome_candidates
+
+    edge = next(p for p in _windows_chrome_candidates(os.environ) if p.endswith("msedge.exe") and Path(p).is_file())
+    browser = LocalBrowser(tmp_path, headless=True, environ={**os.environ, "PULLA_CHROME": edge})
+    try:
+        frame = browser.view("alice", "preview", {"start": True})
+        assert frame.get("started"), frame.get("error")
+    finally:
+        browser.shutdown()
+
+
+@pytest.mark.skipif(os.name != "nt" or not os.getenv("PULLA_TEST_WINDOWS_NETWORK_URL"),
+                    reason="native Windows HTTPS + package download")
+def test_windows_shell_and_package_download(tmp_path):
+    from pulla.container.local_env import install_python_packages
+
+    url = os.environ["PULLA_TEST_WINDOWS_NETWORK_URL"]
+    script = f"import urllib.request; assert urllib.request.urlopen({url!r}, timeout=20).read(1)"
+    result = run_shell(_access(tmp_path), {"command": f"python - <<'PY'\n{script}\nPY"})
+    assert result["exit_code"] == 0, result
+    packages = install_python_packages(tmp_path, ["idna==3.10"], "alice")["packages"]
+    assert any(p["name"] == "idna" and p["version"] == "3.10" and p["user"] for p in packages)
 
 
 def test_full_auto_never_asks_to_override_the_boundary(tmp_path):
@@ -234,9 +366,13 @@ def test_windows_sdk_launcher_and_path_aliases(tmp_path):
     config.mkdir()
     env = tool_env(config)
     exe = cli_wrapper(access, config, bundled_cli(), env)
-    output = subprocess.check_output([exe, "--version"], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                     cwd=access.workspace, env=env, timeout=30)
-    assert output.strip()
+    # Windows launcher uses the signed base Python interpreter (never unsigned .exe shims
+    # that Smart App Control blocks with WinError 4551), executing windows_sandbox.py.
+    assert Path(exe) == Path(sys._base_executable)
+    script = str(Path(windows_sandbox.__file__).resolve())
+    output = subprocess.check_output([exe, "-I", "-S", script, "--version"], stdin=subprocess.DEVNULL,
+                                     stderr=subprocess.PIPE, cwd=access.workspace, env=env, timeout=30)
+    assert b"Claude Code" in output or output.strip()
 
 
 def test_shell_cancellation_closes_descendants(tmp_path):
@@ -352,3 +488,71 @@ def test_windows_busybox_preparation_stages_verified_binary_once(tmp_path, monke
     assert first == second == (home / "tools/busybox/busybox.exe").resolve()
     assert len(downloads) == 1
     assert downloads[0].startswith("https://github.com/pulla-ai/pulla/releases/download/busybox-w32-FRP-6354/")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows sandbox")
+def test_windows_sandbox_long_paths_and_metadata_ancestors(tmp_path):
+    import win32security
+    from pulla.container import local_sandbox
+
+    base = tmp_path.resolve()
+    work = base / "account" / "work"
+    work.mkdir(parents=True)
+    sentinel_dir = base / "outside_sentinel"
+    sentinel_dir.mkdir()
+    (sentinel_dir / "keep.txt").write_text("outside", encoding="utf-8")
+
+    # Pre-create a file whose full path exceeds legacy MAX_PATH (260 chars).
+    long_rel = "sdk/" + ("seg" * 22 + "/") * 3 + "logs"
+    long_file = work / long_rel / ("f" * 60 + ".jsonl")
+    from pulla.container.windows_sandbox import _extended
+    ext_lf = Path(_extended(long_file))
+    ext_lf.parent.mkdir(parents=True)
+    ext_lf.write_text("LONG_OK_123", encoding="utf-8")
+    assert len(str(long_file)) > 280
+
+    # Forward-slash symlink (unresolvable on Windows) and junction pointing outside rw.
+    symlink_ok = True
+    try:
+        os.symlink("../../missing_target", work / "fwd_link", target_is_directory=True)
+    except OSError:
+        symlink_ok = False
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(work / "junc"), str(sentinel_dir)], check=True,
+                   capture_output=True)
+
+    node_code = r"""
+const fs = require('fs');
+const out = {};
+out.realpath = true;
+try { fs.realpathSync(process.argv[1]); } catch (e) { out.realpath = e.code; }
+out.longRead = fs.readFileSync(process.argv[2], 'utf8');
+try { fs.readdirSync(process.argv[3]); out.listParent = 'LEAK'; } catch (e) { out.listParent = 'DENIED'; }
+console.log(JSON.stringify(out));
+"""
+    # Run node from available distribution or skip when node not present
+    from pulla.browser.local import find_node
+    node = find_node(os.environ)
+    if not node:
+        pytest.skip("node runtime not available for AppContainer node check")
+    node_path = Path(node).resolve()
+    cmd = local_sandbox._sandbox_command([str(node_path), "-e", node_code, str(work), str(long_file), str(base)],
+                                         writable=[work], read=[node_path], network=False, allow_lan=False)
+    env = tool_env(base / "home")
+    (base / "home").mkdir(exist_ok=True)
+    out = subprocess.run(cmd, cwd=str(work), env=env, capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", timeout=40)
+    assert out.returncode == 0, out.stderr
+    import json as _json
+    line = [l for l in out.stdout.splitlines() if l.strip().startswith("{")][-1]
+    data = _json.loads(line)
+    assert data["realpath"] is True
+    assert data["longRead"] == "LONG_OK_123"
+    assert data["listParent"] == "DENIED"
+
+    # Neither the junction target nor the probe tree and its parents retain a per-package grant.
+    for path in (sentinel_dir, base, work, ext_lf.parent, ext_lf):
+        sd = win32security.GetFileSecurity(str(path), win32security.DACL_SECURITY_INFORMATION)
+        dacl = sd.GetSecurityDescriptorDacl()
+        sids = [win32security.ConvertSidToStringSid(dacl.GetAce(i)[2]) for i in range(dacl.GetAceCount())]
+        assert not any(s.startswith("S-1-15-2-") and s not in ("S-1-15-2-1", "S-1-15-2-2") for s in sids), path
+

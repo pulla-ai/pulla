@@ -1,7 +1,8 @@
-"""Short-lived HTTP(S) outlet for local tools. The OS denies direct network access.
+"""Short-lived HTTP(S) outlet for local tools.
 
 macOS permits only this listener. Linux gets a private network namespace with
 a loopback forwarder to a single, read-only bind-mounted Unix socket.
+On Windows the desktop browser uses the listener via Chromium proxy settings.
 """
 from __future__ import annotations
 
@@ -109,8 +110,10 @@ def _set_proxy(env, port):
 
 
 @contextmanager
-def outlet(env):
-    if sys.platform == "darwin":
+def outlet(env, *, browser=False):
+    # Windows AppContainer tools have their own network capabilities and cannot
+    # reach a listener on host loopback. Only the desktop browser needs this proxy.
+    if sys.platform == "darwin" or (sys.platform == "win32" and browser):
         with _listen(("127.0.0.1", 0), _Proxy) as server:
             port = server.server_address[1]
             _set_proxy(env, port)
@@ -121,7 +124,7 @@ def outlet(env):
             with _listen(path, _Proxy):
                 yield path
     else:
-        yield None  # Windows uses its native outbound capability.
+        yield None
 
 
 if __name__ == "__main__":

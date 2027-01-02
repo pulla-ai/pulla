@@ -380,19 +380,22 @@ async function preview() {
 }
 .artifact-table {
   border-collapse: collapse;
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   font-size: 12px;
-  white-space: pre-wrap;
+  white-space: nowrap;
 }
 .artifact-table th,
 .artifact-table td {
   border: 1px solid var(--line);
-  padding: 5px 8px;
-  max-width: 240px;
-  overflow-wrap: anywhere;
+  padding: 5px 10px;
+  min-width: 96px;
+  max-width: none;
+  overflow-wrap: normal;
+  white-space: nowrap;
 }
 .artifact-table th {
-  min-width: 28px;
+  min-width: 96px;
   color: var(--muted);
   font-weight: 400;
   background: var(--paper, #f6f3ed);

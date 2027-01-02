@@ -514,8 +514,8 @@ onBeforeUnmount(() => {
           <button v-else class="btn" type="button" :disabled="busy" @click="control('release')">{{ t("browser.release") }}</button>
         </span>
       </footer>
-      <p v-if="error || previewError" class="browser-error" role="alert">{{ error || previewError }}</p>
     </template>
+    <p v-if="error || previewError" class="browser-error" role="alert">{{ error || previewError }}</p>
   </section>
 </template>
 

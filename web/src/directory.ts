@@ -1,6 +1,11 @@
 import { request } from "./api";
 import { t } from "./i18n";
 
+export function templateTags(text: string) {
+  const tags = [...new Set(text.split(/[,，、]/).map(label => label.trim()).filter(Boolean))];
+  return tags.length <= 8 && tags.every(label => [...label].length <= 32) ? tags : null;
+}
+
 export function roleLabels(): Record<string, string> {
   return {
     super_admin: t("admin.roleSuperAdmin"),

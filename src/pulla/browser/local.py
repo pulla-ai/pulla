@@ -12,9 +12,9 @@ account. Downloads and screenshots: the calling conversation's folder.
 
 Desktop launch configuration:
 official desktop Chrome with a window (``headless: False``,
-``--window-size=1280,720``), its own user-data-dir, CDP over inherited pipes, no
-``--enable-automation``. Headless Chrome is easy for anti-bot checks to spot
-(e.g. 小红书 300012), so it is opt-in only: ``PULLA_BROWSER_HEADLESS=1``.
+``--window-size=1280,720``), its own user-data-dir and CDP over inherited pipes.
+Windows retains ``--enable-automation`` for Edge startup. Headless mode is
+available via ``PULLA_BROWSER_HEADLESS=1``.
 The work pane shows frames of the same page and forwards input on takeover;
 the person can also use the real Chrome window directly.
 """
@@ -409,6 +409,10 @@ class LocalBrowser:
                 from pulla.browser.install import browser_root
                 state = _browser_dir(self.data_dir, actor)
                 env = tool_env(state)
+                if sys.platform == "win32" and os.environ.get("USERPROFILE"):
+                    # Windows PathService resolves default profile paths via USERPROFILE;
+                    # a non-profile folder makes Edge refuse DevTools startup.
+                    env["USERPROFILE"] = os.environ["USERPROFILE"]
                 deps = [self.worker.parent, Path(self.node)]
                 env["OPENSSL_CONF"] = os.devnull
                 if self.playwright:
@@ -423,7 +427,7 @@ class LocalBrowser:
                     from contextlib import ExitStack
                     from pulla.container.egress import outlet
                     with ExitStack() as resources:
-                        endpoint = resources.enter_context(outlet(worker.env))
+                        endpoint = resources.enter_context(outlet(worker.env, browser=True))
                         command = sandbox_command(
                             [self.node, self.worker], network=True, allow_lan=True, browser=True, outlet=endpoint,
                             writable=[state, *work_mounts(self.data_dir, actor).values()], read=deps,
@@ -432,7 +436,7 @@ class LocalBrowser:
 
                 args = ["--window-size=1280,720"]
                 if os.name == "nt":
-                    # Chrome's outer process is already confined by the OS job and package token.
+                    # Keep Chromium's own renderer sandbox as well as the account token.
                     args.extend(["--disable-background-networking", "--disable-breakpad"])
                 if sys.platform == "darwin":
                     # macOS cannot nest Seatbelt. The default-deny account sandbox

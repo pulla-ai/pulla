@@ -20,6 +20,32 @@
   -moz-osx-font-smoothing: grayscale;
   line-height: 1.55;
 }
+:root.theme-dark {
+  --ink: #ece7de;
+  --muted: #a8a095;
+  --line: #3a352e;
+  --paper: #191714;
+  --card: #24211d;
+  --surface-soft: #2e2a25;
+  --brand: #d49a5a;
+  --brand-soft: #3b2d1d;
+  --seal: #d6cfc3;
+  --seal-soft: #35312b;
+  --fact: #d49a5a;
+  --good: #5ec489;
+  --warn: #e0a14b;
+  --danger: #e5736b;
+  color-scheme: dark;
+  color: var(--ink);
+  background: var(--paper);
+}
+:root.theme-dark input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+:root.theme-dark textarea,
+:root.theme-dark select {
+  background-color: var(--card);
+  color: var(--ink);
+  border-color: var(--line);
+}
 * { box-sizing: border-box; }
 body { margin: 0; }
 h1, h2, h3 { font-weight: 600; margin: 0; letter-spacing: 0.02em; }

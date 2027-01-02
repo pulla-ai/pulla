@@ -1,6 +1,9 @@
 export const workZh = {
   "work.sessionLabel": "成果流 {id}",
   "ledger.confirmedAt": "最近一次人工确认 · {time}",
+  "work.track.missingWaitingConfirm": "等待你在确认卡上核对",
+  "work.track.missingNotStarted": "尚未办理",
+  "work.track.missingFirstStep": "先办「{step}」：{reason}",
   "work.track.addFile": "+ 添加交付文件",
   "ledger.moreActions": "更多操作",
   "ledger.submittedSummary": "提交时摘要",
@@ -834,6 +837,8 @@ export const workZh = {
   "work.sheet.clearFilter": "清除筛选",
   "work.compare.rawParamsSummary": "查看原始参数",
   "work.legend.external": "系统读写",
+  "ledger.featureFilterAria": "特征筛选",
+  "ledger.allFeatures": "全部特征",
   "work.legend.confirm": "需本人确认",
   "work.legend.delivery": "交付原件",
   "work.track.originalsCount": "{count} 份原件",

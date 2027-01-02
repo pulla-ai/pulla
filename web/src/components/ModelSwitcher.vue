@@ -32,10 +32,16 @@ const groups = computed(() => {
 });
 
 async function loadChoices() {
+  const sid = props.sessionId;
+  const selected = props.pendingChoice;
   try {
     const result = await modelApi.choices();
+    if (sid !== props.sessionId) return;
     choices.value = result.choices;
     defaultModel.value = result.resolved;
+    if (!sid && selected && selected === props.pendingChoice && !choices.value.some(c => c.id === selected)) {
+      emit("selected", "");
+    }
   } catch {
     choices.value = [];
   }

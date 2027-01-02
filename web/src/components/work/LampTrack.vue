@@ -46,6 +46,8 @@ import {
   stepEndorsementText as formatStepEndorsementText,
   stepHasRisk,
   stepRiskBadges,
+  localizeStepMissing,
+  localizeOrderNext,
 } from "../../utils/workStepDisplay";
 import {
   buildManualProposalPayload,
@@ -845,7 +847,7 @@ async function focusParent(kind: string, oid: string) {
         :title="t('work.track.jumpCurrent')" @click="jumpToCurrent">
         <span>{{ activeLamp.label }}</span><span aria-hidden="true">↓</span>
       </button>
-      <span v-else-if="!displayOrder.goal_met">{{ displayOrder.next || t("work.track.defaultNext") }}</span>
+      <span v-else-if="!displayOrder.goal_met">{{ localizeOrderNext(displayOrder.next) || t("work.track.defaultNext") }}</span>
       <div v-if="displayOrder.result_summary || showGoalAdjustBtn" class="run-banner-actions">
         <button
           v-if="displayOrder.result_summary"
@@ -1254,7 +1256,7 @@ async function focusParent(kind: string, oid: string) {
                   <summary>{{ t("work.track.instructions") }}</summary>
                   {{ s.description }}
                 </details>
-                <p v-else class="pod-desc">{{ s.skip_reason || s.missing || s.description }}</p>
+                <p v-else class="pod-desc">{{ s.skip_reason || localizeStepMissing(s.missing) || s.description }}</p>
 
                 <p v-if="s.kind !== 'delivery' && s.is_fallback" class="pod-provenance source-tag fallback">
                   {{ t("work.track.provenanceFallback") }}
@@ -2614,18 +2616,14 @@ async function focusParent(kind: string, oid: string) {
 }
 .fact-md-wrap { margin-bottom: 4px; }
 .fact-md-clamped {
-  max-height: 5.4em;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  position: relative;
+  max-height: none;
 }
 .fact-md-clamped::after {
-  content: "";
-  position: absolute;
-  inset-inline: 0;
-  bottom: 0;
-  height: 22px;
-  background: linear-gradient(transparent, #fff);
-  pointer-events: none;
+  display: none;
 }
 .note-toggle {
   margin-top: 4px;

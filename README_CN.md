@@ -181,7 +181,7 @@ pulla upgrade          # 一键升级到最新版本
 ```
 
 - 首次 `pulla start` 会按需准备本地浏览器环境（已有 Chrome/Edge 约 40–90 秒；否则下载精简 Chromium 约 2–4 分钟，后续启动毫秒级跳过）。
-- 隔离实现：macOS `sandbox-exec`、Linux `bubblewrap`、Windows `AppContainer` + Job Objects；Docker 模式为每个账号提供独立容器。
+- 本机模式下，macOS 使用 `sandbox-exec`，Linux 使用 `bubblewrap`。Windows 命令使用 AppContainer，浏览器使用按账号限制的进程令牌，进程树由 Job Object 统一回收。Docker 模式为每个账号提供独立容器。
 - **源码启动（零配置 SQLite）**：
   ```sh
   uv sync --extra server --extra harness --extra dev

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { externalStateBadge } from "../utils/workStatus";
-import { streamTurn, formatTime } from "../api";
-import { sizeLabel } from "../fileApi";
+import { streamTurn, formatTime, getToken } from "../api";
+import { fileApi, type FileEntry, sizeLabel } from "../fileApi";
 import { replyFiles } from "../utils/replyFiles";
 import {relativeName, droppedFiles} from "../droppedFiles";
 import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
@@ -92,7 +92,31 @@ const interruptExternalBadge = computed(() => interruptSummary.value
 const pendingWorkStep = computed(() => detail.value?.work?.goal_met ? undefined : (detail.value?.work as import("../workApi").Order | undefined)?.steps?.find(s => s.waiting_confirm) ||
   ((detail.value?.work as import("../workApi").Order | undefined)?.preview ? { label: t("chat.externalAction") } : undefined));
 const text = ref("");
+const modelKey = "pulla.pendingModel:" + getActor();
 const pendingModel = ref("");
+try {
+  if (!props.sessionId) pendingModel.value = localStorage.getItem(modelKey) || "";
+} catch { /* storage unavailable */ }
+watch(pendingModel, (v) => {
+  try {
+    if (v) localStorage.setItem(modelKey, v);
+    else localStorage.removeItem(modelKey);
+  } catch { /* storage unavailable */ }
+});
+async function applyPendingModel(sid: string) {
+  const id = pendingModel.value;
+  if (!id) return;
+  try {
+    await modelApi.setSessionModel(sid, id);
+  } catch (err) {
+    // The preset can disappear after the picker loaded. Only a confirmed
+    // removal can fall back to the default on this newly created session.
+    if ((err as { status?: number }).status !== 400) throw err;
+    const { choices } = await modelApi.choices();
+    if (choices.some(c => c.id === id)) throw err;
+    if (pendingModel.value === id) pendingModel.value = "";
+  }
+}
 const executionMode = ref<SessionPermission | null>(null);
 const modeSaving = ref(false);
 const modeError = ref("");
@@ -121,7 +145,7 @@ async function ensureDraftSession(): Promise<string> {
         throw err;
       }
     }
-    if (pendingModel.value) await modelApi.setSessionModel(sid, pendingModel.value);
+    await applyPendingModel(sid);
     return sid;
   };
   const operation = materializing = obtain();
@@ -172,7 +196,7 @@ async function changeMode(mode: ExecutionMode | "", makeDefault = false, consent
       return true;
     }
     const sid = original || draftModeSession;
-    if (!original && pendingModel.value) await modelApi.setSessionModel(sid, pendingModel.value);
+    if (!original) await applyPendingModel(sid);
     if (generation !== modeGeneration) return false;
     const updated = await executionApi.change(sid, mode, makeDefault, consent);
     if (generation !== modeGeneration) return false;
@@ -1191,7 +1215,7 @@ async function finishPreviousTurn(sid: string, id: string, generation: number) {
 async function send(redirect?: PermissionCard) {
   if (modeSaving.value || supplementing.value || !composerKey.value || props.switchingWork) return;
   const epoch = draftEpoch;
-  await readingDrop;
+  if (!(await readingFiles)) return;
   // Don't discard the last streamed answer while its saved copy is still in flight.
   if (finalSnapshot) {
     const generation = pumpGen.value, draft = text.value;
@@ -1776,7 +1800,7 @@ const editingSeq = ref<number | null>(null);
 const copiedSeq = ref<number | null>(null);
 const pendingFiles = ref<File[]>([]);
 const supplementing = ref(false);
-let readingDrop: Promise<void> = Promise.resolve();
+let readingFiles = Promise.resolve(true);
 const dragging = ref(false);
 const highlight = ref("");
 const locatedSeq = ref<number | null>(null);
@@ -1824,9 +1848,9 @@ async function loadLandingContext() {
 }
 watch(
   () => props.sessionId,
-  (sid) => {
+  (sid, prevSid) => {
     if (!sid && !props.studio) {
-      pendingModel.value = "";
+      if (prevSid) pendingModel.value = "";
       if (templateSearch.value) templateSearch.value = "";
       else void loadLandingContext();
     }
@@ -2143,7 +2167,7 @@ function fileIdentity(file: File): string {
 }
 
 function addPending(list: FileList | File[] | null | undefined) {
-  if (!list) return;
+  if (!list) return false;
   const existingKeys = new Set(pendingFiles.value.map(fileIdentity));
   const arr = Array.from(list).filter((file) => {
     const key = fileIdentity(file);
@@ -2151,12 +2175,13 @@ function addPending(list: FileList | File[] | null | undefined) {
     existingKeys.add(key);
     return true;
   });
-  if (!arr.length) return;
+  if (!arr.length) return true;
   if (pendingFiles.value.length + arr.length > 256) {
     error.value = t("chat.maxPendingFiles");
-    return;
+    return false;
   }
   pendingFiles.value = [...pendingFiles.value, ...arr];
+  return true;
 }
 
 function removePending(index: number) {
@@ -2185,7 +2210,7 @@ watch(composerKey, (key, previous) => {
   }
   draftEpoch++;
   uploadingPending = null;
-  readingDrop = Promise.resolve();
+  readingFiles = Promise.resolve(true);
   editingSeq.value = null;
   const source = key && promotion?.sid === props.sessionId ? promotion.key : key;
   const saved = composerDrafts.get(source);
@@ -2200,14 +2225,24 @@ watch(composerKey, (key, previous) => {
 }, { immediate: true, flush: "sync" });
 onUnmounted(() => { draftEpoch++; saveComposerDraft(composerKey.value); });
 
-async function onDrop(event: DragEvent) {
-  dragging.value = false;
+function stageFiles(selection: Promise<File[]>) {
   const epoch = draftEpoch;
-  const selection = droppedFiles(event.dataTransfer);
-  readingDrop = Promise.all([readingDrop, selection])
-    .then(([, files]) => { if (epoch === draftEpoch) addPending(files); })
-    .catch(e => { if (epoch === draftEpoch) error.value = String(e); });
-  await readingDrop;
+  const read = selection.then(files => {
+    if (epoch !== draftEpoch) return false;
+    return addPending(files);
+  }).catch(e => {
+    if (epoch === draftEpoch) error.value = e instanceof Error ? e.message : String(e);
+    return false;
+  });
+  const batch = Promise.all([readingFiles, read]).then(([previous, ok]) => previous && ok);
+  readingFiles = batch;
+  // Cancel a send waiting on a failed read without poisoning the next attempt.
+  void batch.then(() => { if (readingFiles === batch) readingFiles = Promise.resolve(true); });
+}
+
+function onDrop(event: DragEvent) {
+  dragging.value = false;
+  stageFiles(droppedFiles(event.dataTransfer));
 }
 
 function onPaste(event: ClipboardEvent) {
@@ -2232,7 +2267,7 @@ async function uploadPending(sessionId: string): Promise<string[]> {
     }
   };
   const run = (async () => {
-    await readingDrop;
+    if (!(await readingFiles)) throw new Error(t("chat.loadFailed"));
     checkTarget();
     const batch = [...pendingFiles.value];
     const names = [...uploadedDraftPaths.value];
@@ -2268,6 +2303,19 @@ function withAttachments(message: string, paths: string[]) {
 
 // Slash commands and @file references.
 const menuIndex = ref(0);
+const composerSkills = ref<{ name: string; title?: string; enabled?: boolean }[]>([]);
+const mentionDismissed = ref(false);
+let skillsLoadedAt = 0;
+function loadComposerSkills(force = false) {
+  const now = Date.now();
+  if (!force && now - skillsLoadedAt < 5000) return;
+  skillsLoadedAt = now;
+  api.mySkills().then((res) => {
+    composerSkills.value = (res.skills || []).filter((s: any) => s.enabled !== false).map((s: any) => ({ name: s.name, title: s.title }));
+  }).catch(() => { /* optional for slash menu */ });
+}
+onMounted(() => loadComposerSkills(true));
+
 const slashItems = computed(() => {
   const value = text.value;
   if (!value.startsWith("/") || value.includes("\n")) return [] as { key: string; label: string; hint: string }[];
@@ -2277,21 +2325,40 @@ const slashItems = computed(() => {
     { key: "/compact", label: "/compact", hint: t("chat.slashCompactHint") },
     { key: "/export", label: "/export", hint: t("chat.slashExportHint") },
   ];
-  const skills = (detail.value?.skills || []).map((skill) => ({
-    key: `/skill:${skill.name}`,
-    label: `/${skill.title || skill.name}`,
-    hint: t("chat.slashSkillHint"),
+  const rawSkills = detail.value?.skills?.length ? detail.value.skills : composerSkills.value;
+  const skills = (rawSkills || []).map((skill) => ({
+    key: "/skill:" + skill.name,
+    label: "/" + skill.name,
+    hint: (skill.title && skill.title !== skill.name ? skill.title + " · " : "") + t("chat.slashSkillHint"),
   }));
   return [...base, ...skills].filter((item) => item.label.toLowerCase().includes(q) || item.key.includes(q)).slice(0, 8);
 });
 const mentionQuery = computed(() => {
+  if (mentionDismissed.value) return null;
   const match = text.value.match(/(?:^|\s)@([^\s@]*)$/);
   return match ? match[1] : null;
 });
+type MentionCandidate = WorkspaceFile & { home?: boolean; fullPath?: string; mime?: string; name?: string };
+const homeMentionFiles = ref<FileEntry[]>([]);
+let homeMentionLoadedAt = 0;
+function loadHomeMentions(force = false) {
+  const now = Date.now();
+  if (!force && now - homeMentionLoadedAt < 4000) return;
+  homeMentionLoadedAt = now;
+  fileApi.list("/pulla/home", { limit: 100 }).then((res) => {
+    homeMentionFiles.value = (res.files || []).filter((f) => f.kind === "file");
+  }).catch(() => { /* home mention optional if filesystem unavailable */ });
+}
+onMounted(() => loadHomeMentions(true));
+
 const mentionItems = computed(() => {
-  if (mentionQuery.value === null) return [] as WorkspaceFile[];
+  if (mentionQuery.value === null) return [] as MentionCandidate[];
   const q = mentionQuery.value.toLowerCase();
-  return files.value.filter((file) => (file.path || "").toLowerCase().includes(q)).slice(0, 8);
+  const sessionItems: MentionCandidate[] = files.value.filter((f) => (f.path || "") && f.path !== "shared");
+  const homeItems: MentionCandidate[] = homeMentionFiles.value
+    .filter((f) => !sessionItems.some((s) => s.path === f.name))
+    .map((f) => ({ path: f.name, kind: "file", size: f.size, modified: f.modified, etag: f.etag, home: true, fullPath: f.path, mime: f.mime } as unknown as MentionCandidate));
+  return [...sessionItems, ...homeItems].filter((file) => (file.path || "").toLowerCase().includes(q)).slice(0, 8);
 });
 
 async function pickSlash(item: { key: string }) {
@@ -2313,15 +2380,29 @@ async function pickSlash(item: { key: string }) {
   }
   if (item.key.startsWith("/skill:")) {
     const name = item.key.slice(7);
-    const skill = (detail.value?.skills || []).find((entry) => entry.name === name);
-    text.value = t("chat.useSkillPrompt", { name: skill?.title || name });
+    const pool = detail.value?.skills?.length ? detail.value.skills : composerSkills.value;
+    const skill = pool.find((entry) => entry.name === name);
+    text.value = t("chat.useSkillPrompt", { name: skill?.title || skill?.name || name });
+    menuIndex.value = 0;
     nextTick(() => composerBox.value?.focus());
   }
 }
 
-function pickMention(file: WorkspaceFile) {
-  text.value = text.value.replace(/@([^\s@]*)$/, `@${file.path} `);
+async function readHomeFile(path: string, name: string, mime?: string) {
+  const token = getToken();
+  const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+  const res = await fetch(fileApi.url([path], false), { headers, credentials: "same-origin" });
+  if (!res.ok) throw new Error(`${t("chat.loadFailed")} · ${name}`);
+  const blob = await res.blob();
+  if (token !== getToken()) throw new Error(t("files.uploadAccountSwitched"));
+  return [new File([blob], name, { type: mime || blob.type || "application/octet-stream" })];
+}
+
+function pickMention(file: MentionCandidate) {
+  const fname = file.fullPath ? file.fullPath.split("/").pop() || file.path : file.path;
+  text.value = text.value.replace(/@([^\s@]*)$/, `@${fname} `);
   menuIndex.value = 0;
+  if (file.home && file.fullPath) stageFiles(readHomeFile(file.fullPath, fname, file.mime));
   nextTick(() => composerBox.value?.focus());
 }
 
@@ -2350,11 +2431,13 @@ function onComposerKey(event: KeyboardEvent) {
       else pickMention(mentionItems.value[menuIndex.value]);
       return;
     }
-    if (event.key === "Escape") {
-      menuIndex.value = 0;
-      if (slashItems.value.length) text.value = "";
-      return;
-    }
+  }
+  if (event.key === "Escape" && (slashItems.value.length || mentionQuery.value !== null)) {
+    menuIndex.value = 0;
+    event.preventDefault();
+    if (slashItems.value.length) text.value = "";
+    else mentionDismissed.value = true;
+    return;
   }
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
@@ -2362,6 +2445,11 @@ function onComposerKey(event: KeyboardEvent) {
   }
 }
 
+watch(text, (v) => {
+  mentionDismissed.value = false;
+  if (v.startsWith("/")) loadComposerSkills();
+  if (mentionQuery.value !== null) loadHomeMentions();
+});
 watch(searchHit, hit => { if (hit) void applySearchHit(); });
 async function applySearchHit() {
   const hit = searchHit.value, session = detail.value;
@@ -2407,6 +2495,14 @@ function onDocMouseDown(event: MouseEvent) {
   if (!editingTitle.value) return;
   if (target?.closest(".header-rename")) return;
   closeRename();
+}
+
+function onGlobalKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape" && moreOpen.value) {
+    moreOpen.value = false;
+    confirmDeleteSession.value = false;
+    moreWrap.value?.querySelector<HTMLElement>(".header-more-btn")?.focus({ preventScroll: true });
+  }
 }
 
 function toggleMore() {
@@ -2516,6 +2612,7 @@ onMounted(() => {
   }, 10000);
   load();
   document.addEventListener("mousedown", onDocMouseDown);
+  window.addEventListener("keydown", onGlobalKeydown);
 });
 onUnmounted(() => {
   modeGeneration++;
@@ -2531,6 +2628,7 @@ onUnmounted(() => {
   window.removeEventListener("storage", executionStorage);
   leaveTurn();
   document.removeEventListener("mousedown", onDocMouseDown);
+  window.removeEventListener("keydown", onGlobalKeydown);
   renameLock?.release("header");
 });
 </script>
@@ -3149,7 +3247,7 @@ onUnmounted(() => {
         <template v-else>
           <li v-if="!mentionItems.length" class="muted" role="status">{{ mentionQuery ? t("chat.noMatchingFiles") : t("chat.noWorkspaceFiles") }}</li>
           <li v-for="(file, index) in mentionItems" :key="file.path" :class="{ active: index === menuIndex }" role="option" @mousedown.prevent="pickMention(file)">
-            <strong>@{{ file.path }}</strong> <span class="muted">{{ file.kind === "dir" ? t("chat.folder") : formatSize(file.size) }}</span>
+            <strong>@{{ file.path }}</strong> <span class="muted">{{ file.kind === "dir" ? t("chat.folder") : formatSize(file.size) }}{{ (file as MentionCandidate).home ? " · " + t("files.shortcutHome") : "" }}</span>
           </li>
         </template>
       </ul>

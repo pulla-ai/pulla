@@ -3,6 +3,7 @@ import { ANY_FILE, isAnyFile, validFiles } from "../../utils/fileContract";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from "vue-router";
 import { api, request } from "../../api";
+import { templateTags } from "../../directory";
 import { droppedFiles, relativeName } from "../../droppedFiles";
 import { t } from "../../i18n";
 import OpeningCard from "./OpeningCard.vue";
@@ -277,7 +278,18 @@ async function drain() {
   }
 }
 
+const metaTags = ref("");
+const invalidTags = computed(() => !detail.value?.current_version && !templateTags(metaTags.value));
+watch(drawer, (name) => {
+  if (name === "meta") metaTags.value = (draft.value.tags || []).join(t("studio.common.commaSep"));
+});
+function onMetaTagsChange() {
+  const raw = metaTags.value;
+  const tags = templateTags(raw);
+  if (tags) draft.value.tags = tags;
+}
 async function finishSettings() {
+  if (invalidTags.value) return;
   if (await save()) drawer.value = "";
 }
 
@@ -1186,7 +1198,9 @@ const switchOptions = computed<Record<string, string>>(() => ({
             </div>
             <div class="form-grid-2">
               <label v-if="detail.current_version" class="field">{{ t("studio.board.metaAccess") }}<button class="btn" type="button" @click="accessOpen=true">{{ t("studio.board.metaAccessBtn") }}</button></label>
-              <label v-else class="field">{{ t("studio.board.metaTags") }}<input :value="(draft.tags || []).join(t('studio.common.commaSep'))" :placeholder="t('studio.board.metaTagsPlaceholder')" @change="draft.tags = ($event.target as HTMLInputElement).value.split(/[,，、]/).map(tag=>tag.trim()).filter(Boolean)" /></label>
+              <label v-else class="field">{{ t("studio.board.metaTags") }}<input v-model="metaTags" :placeholder="t('studio.board.metaTagsPlaceholder')" :aria-invalid="invalidTags" @change="onMetaTagsChange" />
+                <span v-if="invalidTags" class="error" role="alert">{{ t("studio.access.tagsLimit") }}</span>
+              </label>
               <label class="field">{{ t("studio.board.metaDomain") }}<input v-model="draft.domain" :placeholder="t('studio.board.metaDomainPlaceholder')" /></label>
               <label class="field">
                 {{ t("studio.board.metaVisibility") }}
@@ -1480,7 +1494,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
         </div>
         <footer v-if="drawer === 'meta'" class="modal-foot">
           <small class="muted meta-save" role="status">{{ error || status }}</small>
-          <button class="btn primary" type="button" :disabled="busy || saving" @click="finishSettings">{{ t("studio.common.done") }}</button>
+          <button class="btn primary" type="button" :disabled="busy || saving || invalidTags" @click="finishSettings">{{ t("studio.common.done") }}</button>
         </footer>
         <footer v-if="drawer === 'opening_preview'" class="modal-foot">
               <button class="btn ghost" type="button" @click="openMeta">{{ t("studio.board.editOpeningFieldsBtn") }}</button>

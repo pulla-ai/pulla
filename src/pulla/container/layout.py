@@ -1,4 +1,5 @@
 """Stable container paths shared by the file manager, harness and permissions."""
+import os
 from pathlib import Path, PurePosixPath
 
 ROOT = '/pulla'
@@ -52,6 +53,25 @@ def host_path(data_dir, actor, value):
     return None
 
 
+def local_session_path(path, roots):
+    """Resolve the Windows session library even when creating symlinks is disabled."""
+    if os.name != 'nt' or not path.is_relative_to(roots[SESSIONS]):
+        return path
+    parts = path.relative_to(roots[SESSIONS]).parts
+    if len(parts) < 2 or parts[1].casefold() != 'shared' or '..' in parts:
+        return path
+    session = roots[SESSIONS] / parts[0]
+    if not session.is_dir() or session.resolve() != session:
+        return path
+    link = session / 'shared'
+    if link.is_symlink():
+        if os.readlink(link) not in ('../../shared', os.path.join('..', '..', 'shared')):
+            return path
+    elif link.exists():
+        return path  # Existing session folders take precedence.
+    return roots[FILES].joinpath(*parts[2:])
+
+
 def container_path(data_dir, actor, value):
     p = Path(value).resolve()
     for virtual, host in mounts(data_dir, actor).items():
@@ -73,7 +93,6 @@ def resolve_path(data_dir, actor, value):
     An absolute link to /pulla/files is valid inside Docker even though /pulla
     does not exist on the host. Each hop must be mapped back into this account.
     """
-    import os
     import posixpath
     value = canonical(value)
     for _ in range(40):

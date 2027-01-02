@@ -181,7 +181,7 @@ pulla upgrade          # upgrade to the latest release
 ```
 
 - First `pulla start` prepares a local browser runtime when needed (~40–90s if Chrome/Edge exists; ~2–4 min if downloading Chromium; subsequent starts skip in <1 ms).
-- Local account isolation uses `sandbox-exec` on macOS, `bubblewrap` on Linux, and `AppContainer` + Job Objects on Windows; Docker mode runs one container per account.
+- Local account isolation uses `sandbox-exec` on macOS and `bubblewrap` on Linux. Windows uses AppContainer for commands, an account-restricted token for the browser and Job Objects for process cleanup. Docker mode runs one container per account.
 - **From source (zero-config SQLite):**
   ```sh
   uv sync --extra server --extra harness --extra dev

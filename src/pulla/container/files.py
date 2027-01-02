@@ -92,13 +92,11 @@ class _LocalFiles:
         for prefix, host_root in sorted(self._mounts.items(), key=lambda pair: -len(pair[0])):
             if virtual == prefix or virtual.startswith(prefix + '/'):
                 rel = virtual[len(prefix):].lstrip('/')
-                root_resolved = host_root.resolve()
-                target = host_root / Path(*rel.split('/')) if rel else host_root
-                try:
-                    check = target.resolve()
-                    check.relative_to(root_resolved)
-                except ValueError:
-                    raise ContainerFileError('路径超出了当前账号文件空间', 403) from None
+                target = layout.local_session_path(host_root / rel, self._mounts)
+                # Only follow aliases to a verified mount of this account.
+                check = target.resolve()
+                if not any(check.is_relative_to(root) for root in self._mounts.values()):
+                    raise ContainerFileError('路径超出了当前账号文件空间', 403)
                 return virtual, target
         raise ContainerFileError('路径超出了当前账号文件空间', 403)
 
@@ -112,7 +110,7 @@ class _LocalFiles:
         )
 
     def _writable(self, virtual: str, host: Path, *, entry: bool = False) -> None:
-        if entry and self._managed(virtual):
+        if entry and (self._managed(virtual) or host in self._mounts.values()):
             raise ContainerFileError('这是系统管理的目录，请操作其中的工作文件', 403)
         if virtual.startswith((layout.RUNTIME, '/pulla/.runtime')):
             raise ContainerFileError('运行时文件由系统管理', 403)

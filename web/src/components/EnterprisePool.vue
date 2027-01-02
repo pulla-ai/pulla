@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api, type EnterpriseSkill, type McpHealth, type McpServiceInfo, type McpTool } from "../api";
 import { formatDateTime, t } from "../i18n";
 import SkillReview from "./skills/SkillReview.vue";
@@ -116,7 +116,21 @@ watch(tab, () => {
   void loadActiveTab(false);
 });
 
+function onPoolWindowKeydown(event: KeyboardEvent) {
+  if (event.key !== "Escape") return;
+  if (editingService.value) {
+    editingService.value = null;
+  } else if (showSkillModal.value) {
+    showSkillModal.value = false;
+  } else if (showMcpModal.value) {
+    showMcpModal.value = false;
+  }
+}
+onMounted(() => window.addEventListener("keydown", onPoolWindowKeydown));
+onBeforeUnmount(() => window.removeEventListener("keydown", onPoolWindowKeydown));
+
 async function publish() {
+  error.value = "";
   try {
     await api.publishSkill(skillForm.value);
     skillForm.value = { name: "", title: "", description: "", body: "", mandatory: false };

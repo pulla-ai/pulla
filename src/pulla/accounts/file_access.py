@@ -125,7 +125,13 @@ class FileAccess:
                 raise ValueError('请使用账号内的本地文件路径')
         if not raw.startswith('/') and not Path(raw).is_absolute():
             raw = posixpath.join(base or getattr(self, 'cwd', str(self.workspace)), raw)
-        if raw == layout.ROOT or raw.startswith(layout.ROOT + '/'):
+        logical = raw == layout.ROOT or raw.startswith(layout.ROOT + '/')
+        if os.name == 'nt' and not self.docker:
+            path = layout.host_path(self.data_dir, self.actor, raw) if logical else Path(raw)
+            if path is None:
+                raise ValueError('只能访问本人账号的工作文件')
+            virtual = layout.container_path(self.data_dir, self.actor, layout.local_session_path(path, self.mounts))
+        elif logical:
             virtual = layout.resolve_path(self.data_dir, self.actor, raw)
         else:
             virtual = layout.container_path(self.data_dir, self.actor, raw)

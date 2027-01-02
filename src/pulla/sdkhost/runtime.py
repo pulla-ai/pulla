@@ -40,6 +40,13 @@ from pulla.sdkhost.tools import build_mcp_servers
 
 from pulla.harness.failures import classify as classify_failure, message_for as failure_message
 
+
+
+def windows_sandbox_spec_in_env(env: dict) -> bool:
+    from pulla.container.windows_sandbox import _SDK_SPEC
+
+    return _SDK_SPEC in env
+
 LOGGER = logging.getLogger("pulla.sdkhost")
 
 FIRST_RESPONSE_SECONDS = int(os.environ.get("PULLA_FIRST_RESPONSE_SECONDS") or 300)
@@ -555,7 +562,12 @@ class SdkRuntime:
 
         emit_safe("status", phase="running", runtime=self.name)
         factory = self._client_factory or ClaudeSDKClient
-        client = factory(options=options)
+        if self._client_factory is None and options.env and windows_sandbox_spec_in_env(options.env):
+            from pulla.sdkhost.sandbox_transport import make_windows_sandbox_client
+
+            client = make_windows_sandbox_client(ClaudeSDKClient, options)
+        else:
+            client = factory(options=options)
         loop = asyncio.get_running_loop()
 
         def on_supplement_state(input_id: str, state: str):

@@ -801,6 +801,25 @@ class Workbench:
             return work_imports.read_one(self, actor, sid, args)
         if name == "ImportArchivedFiles":
             return work_imports.import_batch(self, actor, sid, args.get("orders"), turn_id)
+        if name == "RequestCredentialSlot":
+            slot = str(args.get("slot") or args.get("slot_id") or "").strip()
+            if not slot:
+                raise ValueError("请指定凭证槽 slot")
+            env = str(args.get("environment") or "test")
+            if env not in ("test", "prod"):
+                env = "test"
+            keys = [str(k).strip() for k in (args.get("keys") or ["token"]) if str(k).strip()] or ["token"]
+            return self.request_credential_card(
+                actor, sid, slot=slot, environment=env, keys=keys,
+                title=str(args.get("title") or ""), description=str(args.get("description") or ""),
+                force=args.get("force") is True,
+            )
+        if name == "CheckCredentialSlot":
+            slot = str(args.get("slot") or args.get("slot_id") or "").strip()
+            if not slot:
+                raise ValueError("请指定凭证槽 slot")
+            env = str(args.get("environment") or "test")
+            return self.check_credential_slot(actor, slot, env if env in ("test", "prod") else "test")
         raise ValueError("未知工单工具")
 
 

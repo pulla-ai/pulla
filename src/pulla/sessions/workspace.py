@@ -48,9 +48,30 @@ class Workspace:
                 raise WorkspaceError("资料库不能是链接")
             shared.mkdir(parents=True, exist_ok=True)
             link = self.root / SHARED_MOUNT
+            link_target = os.path.join("..", "..", SHARED_DIR)
+            if link.is_symlink() and os.name == "nt":
+                if os.readlink(link) == f"../../{SHARED_DIR}":
+                    # Rebuild legacy forward-slash links safely, falling back to the direct shared path
+                    # when the current process lacks symlink privileges (non-admin, developer mode off).
+                    tmp_link = self.root / f".{SHARED_MOUNT}.relink-{os.getpid()}"
+                    try:
+                        tmp_link.unlink(missing_ok=True)
+                        os.symlink(link_target, tmp_link, target_is_directory=True)
+                        link.unlink()
+                        os.rename(tmp_link, link)
+                    except OSError:
+                        try:
+                            tmp_link.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        # Old installations may now run without symlink privileges.
+                        # Use the known account directory, never follow the broken link.
+                        if link.is_symlink() and os.readlink(link) == f"../../{SHARED_DIR}":
+                            self.shared = shared
+                            return
             if not link.exists() and not link.is_symlink():
                 try:
-                    os.symlink(f"../../{SHARED_DIR}", link, target_is_directory=True)
+                    os.symlink(link_target, link, target_is_directory=True)
                 except OSError:
                     # Windows can disallow symlinks for non-admin users.
                     if os.name == "nt" and not link.exists():
@@ -129,7 +150,11 @@ class Workspace:
             if not base.is_dir():
                 raise WorkspaceError("那是文件，不是目录")
         items = []
-        for path in sorted(base.iterdir(), key=lambda p: p.name):
+        entries = {p.name: p for p in base.iterdir()}
+        if base == self.root and self.shared is not None:
+            # A Windows account may have a usable library but no physical link.
+            entries[SHARED_MOUNT] = self.shared
+        for path in sorted(entries.values(), key=lambda p: p.name):
             if path.name.startswith("."):
                 continue
             if base == self.root and path.name == SHARED_MOUNT and self.shared is not None:

@@ -1740,6 +1740,56 @@ test("2026-12-31v3 & v4 UI: protocol_error honesty, WL-9104 folding, honest conf
   }
 });
 
+test("chat waits for a referenced file and discards reads from an old draft", async t => {
+  const { default: Pane } = await vite.ssrLoadModule("/src/components/SessionPane.vue");
+  const pane = await setupForm(Pane, { sessionId: "", studio: true });
+  let finish, uploads = 0;
+  t.mock.method(globalThis, "fetch", async url => {
+    if (String(url).startsWith("/api/filesystem/download?")) return new Promise(resolve => { finish = resolve; });
+    uploads++;
+    return Response.json({ path: "uploads/memo.txt" });
+  });
+  const mention = { path: "memo.txt", home: true, fullPath: "/pulla/home/memo.txt" };
+  pane.pickMention(mention);
+  const old = pane.readingFiles;
+  pane.draftEpoch++;
+  finish(new Response("old"));
+  assert.equal(await old, false);
+  assert.equal(pane.pendingFiles.value.length, 0);
+  pane.pickMention(mention);
+  const sent = pane.uploadPending("s");
+  await Promise.resolve();
+  assert.equal(uploads, 0);
+  finish(new Response("new"));
+  assert.deepEqual(await sent, ["uploads/memo.txt"]);
+  assert.equal(uploads, 1);
+});
+
+test("chat clears a removed preset and preserves real model errors", async t => {
+  const { default: Pane } = await vite.ssrLoadModule("/src/components/SessionPane.vue");
+  const pane = await setupForm(Pane, { sessionId: "", studio: true });
+  let choices = [{ id: "mine" }], status = 400;
+  t.mock.method(globalThis, "fetch", async url => String(url).endsWith("/choices")
+    ? Response.json({ choices }) : Response.json({ error: "model error" }, { status }));
+  pane.pendingModel.value = "mine";
+  await assert.rejects(pane.applyPendingModel("s"), { status: 400 });
+  assert.equal(pane.pendingModel.value, "mine");
+  choices = [];
+  status = 503;
+  await assert.rejects(pane.applyPendingModel("s"), { status: 503 });
+  status = 400;
+  await pane.applyPendingModel("s");
+  assert.equal(pane.pendingModel.value, "");
+});
+
+test("template tags deduplicate before applying both published and draft limits", async () => {
+  const { templateTags } = await vite.ssrLoadModule("/src/directory.ts");
+  assert.deepEqual(templateTags(" A，B、A, "), ["A", "B"]);
+  assert.equal(templateTags("a,b,c,d,e,f,g,h,i"), null);
+  assert.equal(templateTags("长".repeat(33)), null);
+  assert.deepEqual(templateTags("🌿".repeat(32)), ["🌿".repeat(32)]);
+});
+
 test("designer keeps human changes through a concurrent agent refresh until explicit reload", async t => {
   const { default: Board } = await vite.ssrLoadModule("/src/components/work/DesignBoard.vue");
   const form = await setupForm(Board, { tid: "t", sid: "s", expanded: false });

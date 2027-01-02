@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { request } from "../api";
-import { groups, memberNames, type Group, type Policy } from "../directory";
+import { groups, memberNames, templateTags, type Group, type Policy } from "../directory";
 import { t } from "../i18n";
 import DetailDrawer from "./DetailDrawer.vue";
 const props = defineProps<{ path: string; title: string }>();
@@ -17,7 +17,9 @@ onMounted(async () => {
 async function save() {
   busy.value = true; error.value = "";
   try {
-    await request(props.path, { method: "PUT", body: JSON.stringify({...policy.value, tags: labelText.value.split(/[,，、]/)}) });
+    const tags = templateTags(labelText.value);
+    if (!tags) { error.value = t("studio.access.tagsLimit"); return; }
+    await request(props.path, { method: "PUT", body: JSON.stringify({...policy.value, tags}) });
     emit("saved"); emit("close");
   } catch (e) { error.value = e instanceof Error ? e.message : String(e); } finally { busy.value = false; }
 }

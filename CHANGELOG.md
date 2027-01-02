@@ -2,6 +2,14 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.4.10] - 2027-01-02
+
+### Highlights
+
+- **Windows Native Sandbox, Workspace Links & Local Browser Fixes**: Hardened Windows native sandbox execution, egress/layout/file access handling, SDK host sandbox transport, workspace symlink/junction resolution, and local browser worker launch/runtime behavior, with native Windows symlink and sandbox regression tests wired into `windows-local` CI (`src/pulla/container/windows_sandbox.py`, `src/pulla/container/local_sandbox.py`, `src/pulla/container/egress.py`, `src/pulla/container/files.py`, `src/pulla/container/layout.py`, `src/pulla/sdkhost/sandbox_transport.py`, `src/pulla/sdkhost/runtime.py`, `src/pulla/browser/local.py`, `src/pulla/browser/worker/`, `src/pulla/sessions/workspace.py`, `tests/test_win_workspace_links.py`, `tests/test_account_sandbox.py`, `.github/workflows/ci.yml`).
+- **Cross-Platform Backend & API Validation Fixes**: Fixed shared-library symlink resolution under account file spaces, returned 400 validation errors instead of 500 on malformed template JSON imports, enforced the 8-tag limit on template business tags, validated connector capability timeout bounds (5–120s), and improved invalid cron expression error reporting (`src/pulla/accounts/file_access.py`, `src/pulla/server/app.py`, `src/pulla/server/builder.py`, `src/pulla/server/workbench.py`, `src/pulla/templates/connectors.py`, `src/pulla/schedule/cron.py`, `src/pulla/work/declaration.py`, `tests/test_shared_symlink_resolve.py`, `tests/test_template_import_tags.py`, `tests/test_connector_timeout_validation.py`, `tests/test_cron_validation.py`, `tests/test_panorama_049_fixes.py`).
+- **Frontend & UX QA Polish**: Added branded 404 handling, wired Esc dismissal for notification drawers, modals, and `@` file-mention popovers, enabled `?` / `Ctrl+/` shortcuts panel trigger, prevented viewport clipping on execution-mode menus, persisted selected model presets across refreshes, included enabled personal skills in `/` slash completions and home-directory files in `@` mentions, fixed Excel preview column widths and work-order conclusion clamping, cleared stale skill-publish error banners after success, surfaced browser launch conflict reasons, and completed English i18n for pending confirmation subtitles (`web/src/components/`, `web/src/i18n/locales/`, `web/src/styles.css`, `web/tests/work-components.test.mjs`).
+
 ## [0.4.9] - 2027-01-01
 
 ### Highlights

@@ -90,6 +90,7 @@ export const settingsZh = {
   "settings.shortcuts.groupGlobal": "全局",
   "settings.shortcuts.cmdPalette": "打开命令面板：搜对话、跳页面、新建对话",
   "settings.shortcuts.esc": "关闭命令面板、菜单或重命名框",
+  "settings.shortcuts.openHelp": "打开快捷键说明",
   "settings.shortcuts.groupInput": "输入框",
   "settings.shortcuts.send": "发送",
   "settings.shortcuts.newline": "换行",

@@ -1,12 +1,13 @@
 """Native Windows 10+ process boundary. Run the launcher in a separate process.
 
-CreateProcessW receives the package token, job and inherited pipe list atomically.
+Process creation binds the account token, job and inherited pipe list atomically.
 Only the launcher holds the job handle. Killing it also stops the whole child tree.
 """
 from __future__ import annotations
 
 import ctypes as c
 from ctypes import wintypes as w
+from contextlib import contextmanager
 from functools import lru_cache
 import hashlib
 import json
@@ -23,41 +24,70 @@ _INTERNET_CLIENT = "S-1-15-3-1"
 _PRIVATE_NETWORK_CLIENT_SERVER = "S-1-15-3-3"
 
 
-def policy(writable, read, network, *, allow_lan=False):
+def policy(writable, read, network, *, allow_lan=False, browser=False):
     rw = sorted({os.path.normcase(str(p)) for p in writable})
     ro = sorted({os.path.normcase(str(p)) for p in read})
     if not rw:
         raise ValueError("缺少账号工作目录")
     # Separate identities also prevent a shell from inheriting the CLI or browser ACL.
-    key = json.dumps([rw, ro, network]).encode()
+    key = json.dumps([rw, ro, "browser" if browser else network]).encode()
     # Network capabilities belong to each new token. Keep the account profile
     # and its existing file ACLs stable across upgrades.
-    sids = [_INTERNET_CLIENT] if network else []
-    if network and allow_lan:
+    # Desktop Chromium uses its own proxy, not AppContainer capabilities.
+    if browser and not network:
+        raise ValueError("浏览器进程需要联网策略")
+    sids = [_INTERNET_CLIENT] if network and not browser else []
+    if sids and allow_lan:
         sids.append(_PRIVATE_NETWORK_CLIENT_SERVER)
-    return dict(name="Pulla." + hashlib.sha256(key).hexdigest()[:32], rw=rw, ro=ro, network_sids=sids)
+    return dict(name="Pulla." + hashlib.sha256(key).hexdigest()[:32], rw=rw, ro=ro,
+                network_sids=sids, browser=browser)
 
 
 def command(argv, spec):
     # The base interpreter avoids a venv redirector between Popen and the job owner.
-    if spec["network_sids"]:
+    if spec["network_sids"] or spec.get("browser"):
         _prepare(spec)
     return [sys._base_executable, "-I", "-S", __file__, json.dumps(spec), *map(str, argv)]
 
 
 def sdk_wrapper(cli, spec, env):
-    import sysconfig
-    wrapper = Path(sysconfig.get_path("scripts")) / "pulla-sandbox.exe"
-    if not wrapper.is_file():
-        raise RuntimeError("缺少 Windows 沙箱启动器，请重新运行安装脚本")
+    """Return the signed base Python interpreter as the sandboxed CLI executable.
+
+    Console-script .exe wrappers (pulla-sandbox.exe) are unsigned and blocked by Smart App
+    Control (WinError 4551) on managed Windows machines, and are absent in source/editable
+    checkouts. sdkhost.sandbox_transport.WindowsSandboxCLITransport passes windows_sandbox.py
+    right after the interpreter flags and forwards the remaining SDK CLI arguments here.
+    """
     _prepare(spec)
+    # The SDK merges the host environment again. Omit unreachable desktop
+    # proxies from the child allow-list, keeping remote enterprise proxies.
+    for key in list(env):
+        if key.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"} and _local_proxy(env[key]):
+            del env[key]
     keys = [*env, "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION"]
     env[_SDK_SPEC] = json.dumps([str(cli), spec, keys])
-    return str(wrapper)
+    return sys._base_executable
+
+
+def _local_proxy(value):
+    from ipaddress import ip_address
+    from urllib.parse import urlsplit
+    try:
+        host = (urlsplit(value if "://" in value else "//" + value).hostname or "").rstrip(".")
+        if host == "localhost" or host.endswith(".localhost"):
+            return True
+        address = ip_address(host)
+        return (getattr(address, "ipv4_mapped", None) or address).is_loopback
+    except ValueError:
+        return False
 
 
 class _Sid(c.Structure):
     _fields_ = [("sid", _PTR), ("attributes", w.DWORD)]
+
+
+class _LogonGroup(c.Structure):
+    _fields_ = [("count", w.DWORD), ("group", _Sid)]
 
 
 class _Capabilities(c.Structure):
@@ -135,6 +165,11 @@ def _winapi():
     adv.SetSecurityDescriptorDacl.restype = w.BOOL
     adv.SetKernelObjectSecurity.argtypes = [w.HANDLE, w.DWORD, _PTR]
     adv.SetKernelObjectSecurity.restype = w.BOOL
+    adv.GetNamedSecurityInfoW.argtypes = [w.LPCWSTR, c.c_int, w.DWORD, c.POINTER(_PTR), c.POINTER(_PTR),
+                                          c.POINTER(_PTR), c.POINTER(_PTR), c.POINTER(_PTR)]
+    adv.GetNamedSecurityInfoW.restype = w.DWORD
+    adv.SetFileSecurityW.argtypes = [w.LPCWSTR, w.DWORD, _PTR]
+    adv.SetFileSecurityW.restype = w.BOOL
     kernel.LocalFree.argtypes = [_PTR]
     kernel.LocalFree.restype = _PTR
     kernel.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, _PTR, w.DWORD, w.DWORD, w.HANDLE]
@@ -157,6 +192,15 @@ def _winapi():
     kernel.DeleteProcThreadAttributeList.restype = None
     kernel.CreateProcessW.argtypes = [w.LPCWSTR, _PTR, _PTR, _PTR, w.BOOL, w.DWORD, _PTR, w.LPCWSTR, _PTR, _PTR]
     kernel.CreateProcessW.restype = w.BOOL
+    kernel.GetCurrentProcess.argtypes = []
+    kernel.GetCurrentProcess.restype = w.HANDLE
+    adv.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, c.POINTER(w.HANDLE)]
+    adv.GetTokenInformation.argtypes = [w.HANDLE, c.c_int, _PTR, w.DWORD, c.POINTER(w.DWORD)]
+    adv.SetTokenInformation.argtypes = [w.HANDLE, c.c_int, _PTR, w.DWORD]
+    adv.CreateRestrictedToken.argtypes = [w.HANDLE, w.DWORD, w.DWORD, _PTR, w.DWORD, _PTR,
+                                          w.DWORD, c.POINTER(_Sid), c.POINTER(w.HANDLE)]
+    adv.CreateProcessAsUserW.argtypes = [w.HANDLE, *kernel.CreateProcessW.argtypes]
+    adv.CreateProcessAsUserW.restype = w.BOOL
     kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
     kernel.WaitForSingleObject.restype = w.DWORD
     kernel.GetExitCodeProcess.argtypes = [w.HANDLE, c.POINTER(w.DWORD)]
@@ -180,7 +224,7 @@ def _check(ok, step=""):
     if not ok:
         err = c.WinError(c.get_last_error())
         if step:
-            raise OSError(err.winerror, f"{step}: {err.strerror}") from err
+            raise OSError(err.errno, f"{step}: {err.strerror}", None, err.winerror) from err
         raise err
 
 
@@ -195,27 +239,116 @@ def _profile(name):
     return package
 
 
-def _acl(path, sid, permission):
-    system = Path(os.environ["SYSTEMROOT"])
-    shared = [system, *(Path(os.environ[k]) for k in ("PROGRAMFILES", "PROGRAMFILES(X86)") if k in os.environ)]
+_REPARSE_POINT_ATTR = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+_MASK_MODIFY = 0x1301BF      # Read, Write, Execute and Delete. No WRITE_DAC or WRITE_OWNER.
+_MASK_RX = 0x1200A9          # Read & Execute
+_MASK_READ_ATTR = 0x80       # FILE_READ_ATTRIBUTES only (lstat/realpath without directory listing)
+
+
+def _extended(path_str):
+    s = str(path_str)
+    if s.startswith("\\\\?\\"):
+        return s
+    return "\\\\?\\" + os.path.abspath(s)
+
+
+def _apply_dacl_entry(ext_path, sid, permission_mask, inheritance):
+    """Apply or revoke explicit DACL entries for one SID on one object, without tree propagation.
+
+    Uses Win32 security APIs on extended-length paths so paths beyond MAX_PATH and
+    reparse points never fail like `icacls /T` did. `permission_mask=None` revokes.
+    """
+    kernel, _, adv = _winapi()
+    sid_ptr = _PTR()
+    if not adv.ConvertStringSidToSidW(sid, c.byref(sid_ptr)):
+        raise c.WinError(c.get_last_error())
+    sd = _PTR()
+    old_dacl = _PTR()
+    acl1 = _PTR()
+    acl2 = _PTR()
+    try:
+        rc = adv.GetNamedSecurityInfoW(ext_path, 1, 4, None, None, c.byref(old_dacl), None, c.byref(sd))
+        if rc:
+            raise c.WinError(rc)
+        revoke = _ExplicitAccess(0, 4, 0, _Trustee(None, 0, 0, 0, sid_ptr))  # REVOKE_ACCESS
+        rc = adv.SetEntriesInAclW(1, c.byref(revoke), old_dacl if old_dacl.value else None, c.byref(acl1))
+        if rc:
+            raise OSError(rc, f"SetEntriesInAclW: {c.WinError(rc).strerror}")
+        target = acl1
+        if permission_mask is not None:
+            ea = _ExplicitAccess(permission_mask, 1, inheritance, _Trustee(None, 0, 0, 0, sid_ptr))  # GRANT_ACCESS
+            rc = adv.SetEntriesInAclW(1, c.byref(ea), target if target.value else None, c.byref(acl2))
+            if rc:
+                raise OSError(rc, f"SetEntriesInAclW: {c.WinError(rc).strerror}")
+            target = acl2
+        nsd = c.create_string_buffer(64)
+        if not adv.InitializeSecurityDescriptor(nsd, 1):
+            raise c.WinError(c.get_last_error())
+        if not adv.SetSecurityDescriptorDacl(nsd, True, target if target.value else None, False):
+            raise c.WinError(c.get_last_error())
+        if not adv.SetFileSecurityW(ext_path, 4, nsd):
+            raise c.WinError(c.get_last_error())
+    finally:
+        for ptr in (acl2, acl1):
+            if ptr.value:
+                kernel.LocalFree(ptr)
+        if sd.value:
+            kernel.LocalFree(sd)
+        kernel.LocalFree(sid_ptr)
+
+
+def _system_path(path):
+    return any(path.is_relative_to(Path(os.environ[k]))
+               for k in ("SYSTEMROOT", "PROGRAMFILES", "PROGRAMFILES(X86)") if k in os.environ)
+
+
+def _acl(path, sid, permission, touched=None):
     if path.resolve(strict=True) != path or path.parent == path or path.drive.startswith("\\"):
         raise ValueError("Windows 沙箱只支持已验证的本地目录")
-    if any(path.is_relative_to(root) for root in shared):
+    if _system_path(path):
         if permission == "M":
             raise ValueError("账号文件不能存放在 Windows 系统或应用目录")
         return  # System installations already grant package RX. Never edit their ACLs.
-    is_dir = path.is_dir()
-    inherit = "(OI)(CI)" if is_dir else ""
-    opts = ["/grant:r", f"*{sid}:{inherit}({permission})"] if permission else ["/remove:g", f"*{sid}"]
-    if is_dir:
-        opts.append("/T")
-    try:
-        subprocess.run([system / "System32/icacls.exe", path, *opts, "/L", "/Q"],
-                       check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or "").strip()
-        raise RuntimeError(f"icacls 失败 ({path}): {detail or exc}") from exc
+    mask = _MASK_MODIFY if permission == "M" else _MASK_RX
+    def grant(target, is_dir):
+        _apply_dacl_entry(target, sid, mask, 3 if is_dir else 0)
+        if touched is not None:
+            touched.append(target)
+
+    root_ext = _extended(path)
+    grant(root_ext, path.is_dir())
+    if not path.is_dir():
+        return
+    skipped = 0
+    stack = [root_ext]
+    while stack:
+        cur = stack.pop()
+        try:
+            entries = list(os.scandir(cur))
+        except OSError:
+            skipped += 1
+            continue
+        for entry in entries:
+            child = entry.path
+            try:
+                st = os.lstat(child)
+            except OSError:
+                skipped += 1
+                continue
+            attrs = st.st_file_attributes
+            # Never traverse or modify reparse points (symlinks, junctions) from inside the tree:
+            # they can point outside the sandbox boundary or use '/' targets that confuse tools.
+            if attrs & _REPARSE_POINT_ATTR:
+                continue
+            is_dir = bool(attrs & 0x10)
+            try:
+                grant(child, is_dir)
+            except OSError:
+                skipped += 1
+            if is_dir:
+                stack.append(child)
+    if skipped:
+        print(f"windows_sandbox: skipped {skipped} inaccessible item(s) under {path}", file=sys.stderr)
 
 
 @lru_cache(maxsize=512)
@@ -223,6 +356,36 @@ def _grant_once(path, sid, permission, inode):
     # File IDs change when an account folder is replaced. Avoid reapplying
     # inheritable ACLs to every file in the Python runtime on every command.
     _acl(path, sid, permission)
+
+
+def _grant_traverse(path, sid):
+    """Only enable lstat of ancestors, never directory listing or inheritance."""
+    if (path == path.parent or _system_path(path)
+            or path == Path(os.environ["SYSTEMROOT"]).parent / "Users"):
+        return None
+    target = _extended(path)
+    try:
+        if os.lstat(target).st_file_attributes & _REPARSE_POINT_ATTR:
+            return None
+        _apply_dacl_entry(target, sid, _MASK_READ_ATTR, 0)
+    except PermissionError:
+        # A standard user cannot edit system-managed ancestors. Their existing
+        # permissions may already suffice. The actual child probe checks access.
+        return None
+    return target
+
+
+_cached_traverse = lru_cache(maxsize=4096)(_grant_traverse)
+
+
+def _revoke_temporary(touched, sid):
+    # SetFileSecurityW does not propagate revocation into an existing tree.
+    for target in reversed(touched):
+        try:
+            if not os.lstat(target).st_file_attributes & _REPARSE_POINT_ATTR:
+                _apply_dacl_entry(target, sid, None, 0)
+        except OSError:
+            pass  # A processor can remove or replace its own temporary files.
 
 
 _INVALID_HANDLES = (None, 0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
@@ -301,30 +464,114 @@ def _allow_sandbox_devices():
             _grant_kernel_handle(_open_nt_object(nt.NtOpenSymbolicLinkObject, rf"\GLOBAL??\{drive}:"), 0x00020001)
 
 
-def _prepare(spec):
-    _allow_sandbox_devices()
+def _prepare(spec, touched=None):
+    if not spec.get("browser"):
+        _allow_sandbox_devices()
     kernel, _, adv = _winapi()
     package = _profile(spec["name"])
     sid = w.LPWSTR()
     try:
         _check(adv.ConvertSidToStringSidW(package, c.byref(sid)), "ConvertSidToStringSidW")
-        grant = _grant_once if spec["network_sids"] else (lambda p, s, perm, _ino: _acl(p, s, perm))
-        for permission, paths in (("M", spec["rw"]), ("RX", spec["ro"])):
+        roots = {Path(p) for p in [*spec["rw"], *spec["ro"]]}
+        parents = {parent for path in roots for parent in path.parents} - roots
+        for parent in parents:
+            if touched is None:
+                _cached_traverse(parent, sid.value)
+            elif target := _grant_traverse(parent, sid.value):
+                touched.append(target)
+        for permission, paths in (("RX", spec["ro"]), ("M", spec["rw"])):
             for raw in paths:
                 path = Path(raw)
-                grant(path, sid.value, permission, path.stat().st_ino)
+                if touched is None:
+                    _grant_once(path, sid.value, permission, path.stat().st_ino)
+                else:
+                    _acl(path, sid.value, permission, touched)
         return sid.value
+    except BaseException:
+        if touched and sid.value:
+            _revoke_temporary(touched, sid.value)
+        raise
     finally:
         adv.FreeSid(package)
         kernel.LocalFree(sid)
 
 
+def _token_info(adv, token, kind):
+    size = w.DWORD()
+    adv.GetTokenInformation(token, kind, None, 0, c.byref(size))
+    _check(size.value, "GetTokenInformation(size)")
+    buf = c.create_string_buffer(size.value)
+    _check(adv.GetTokenInformation(token, kind, buf, size, c.byref(size)), "GetTokenInformation")
+    return buf
+
+
+@contextmanager
+def _browser_token(package):
+    """Restrict the desktop browser to its account without AppContainer's pipe namespace.
+
+    Windows checks both the original identity and the restricting SIDs. Keep
+    package-readable software, restricted-code resources and desktop IPC. Never
+    add the host user, Administrators, Users or Everyone to the restricting list.
+    """
+    kernel, _, adv = _winapi()
+    source, token = w.HANDLE(), w.HANDLE()
+    sids = []
+    acl = _PTR()
+    try:
+        # CreateRestrictedToken preserves the source handle's rights. We need
+        # ASSIGN_PRIMARY | DUPLICATE | QUERY | ADJUST_DEFAULT on the result.
+        _check(adv.OpenProcessToken(kernel.GetCurrentProcess(), 0x008B, c.byref(source)), "OpenProcessToken")
+        logon = _token_info(adv, source, 28)  # TokenLogonSid
+        group = _LogonGroup.from_buffer(logon)
+        _check(group.count == 1, "TokenLogonSid")
+        for name in ("S-1-5-12", "S-1-15-2-1"):  # RESTRICTED, ALL APPLICATION PACKAGES
+            sid = _PTR()
+            _check(adv.ConvertStringSidToSidW(name, c.byref(sid)), "ConvertStringSidToSidW")
+            sids.append(sid)
+        restricted = (_Sid * 4)(_Sid(package, 0), _Sid(group.group.sid, 0), *(_Sid(s, 0) for s in sids))
+        _check(adv.CreateRestrictedToken(source, 1, 0, None, 0, None, len(restricted), restricted,
+                                         c.byref(token)), "CreateRestrictedToken")
+        # Node creates pipe endpoints with the token's default DACL. Give its
+        # children access to their own new objects, without changing host objects.
+        default = _token_info(adv, token, 6)  # TokenDefaultDacl
+        entry = _ExplicitAccess(0x10000000, 1, 0, _Trustee(None, 0, 0, 0, package))
+        rc = adv.SetEntriesInAclW(1, c.byref(entry), _PTR.from_buffer(default), c.byref(acl))
+        if rc:
+            raise c.WinError(rc)
+        _check(adv.SetTokenInformation(token, 6, c.byref(acl), c.sizeof(acl)), "SetTokenInformation")
+        yield token
+    finally:
+        if acl.value:
+            kernel.LocalFree(acl)
+        for sid in sids:
+            kernel.LocalFree(sid)
+        if token.value:
+            kernel.CloseHandle(token)
+        if source.value:
+            kernel.CloseHandle(source)
+
+
 def _launch(spec, argv, env):
+    _, userenv, _ = _winapi()
+    if spec["network_sids"] or spec.get("browser"):
+        return _run_job(spec, argv, env)
+    # One-shot processors must undo grants even on partial preparation or a
+    # failed launch. Long-lived account profiles are shared between turns.
+    touched = []
+    try:
+        sid = _prepare(spec, touched)
+        try:
+            return _run_job(spec, argv, env)
+        finally:
+            _revoke_temporary(touched, sid)
+    finally:
+        userenv.DeleteAppContainerProfile(spec["name"])
+
+
+def _run_job(spec, argv, env):
     kernel, userenv, adv = _winapi()
     name = spec["name"]
-    # Offline processors have one-shot directories. Remove their temporary
-    # distribution grants and profile when the job exits.
-    temporary = None if spec["network_sids"] else _prepare(spec)
+    browser = spec.get("browser", False)
     package = _PTR()
     result = userenv.DeriveAppContainerSidFromAppContainerName(name, c.byref(package))
     if result:
@@ -349,7 +596,9 @@ def _launch(spec, argv, env):
         unique = [h for h in dict.fromkeys(handles) if h]
         for handle in unique:
             _check(kernel.SetHandleInformation(w.HANDLE(handle), 1, 1), "SetHandleInformation")
-        attrs = [(0x20009, caps), (0x2000D, job)]
+        attrs = [(0x2000D, job)]
+        if not browser:
+            attrs.insert(0, (0x20009, caps))
         if unique:
             pipes = (w.HANDLE * len(unique))(*unique)
             attrs.insert(1, (0x20002, pipes))
@@ -372,38 +621,40 @@ def _launch(spec, argv, env):
             line = c.create_unicode_buffer(subprocess.list2cmdline([exe, *argv[1:]]))
             block = c.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(env.items(), key=lambda kv: kv[0].upper())))
             flags = 0x00080000 | 0x400 | subprocess.CREATE_NO_WINDOW  # EXTENDED_STARTUPINFO_PRESENT | UNICODE_ENVIRONMENT
-            _check(kernel.CreateProcessW(exe, line, None, None, bool(unique), flags, block, os.getcwd(),
-                                         c.byref(startup), c.byref(proc)),
-                   f"CreateProcessW({exe})")
+            args = (exe, line, None, None, bool(unique), flags, block, os.getcwd(),
+                    c.byref(startup), c.byref(proc))
+            if browser:
+                with _browser_token(package) as token:
+                    _check(adv.CreateProcessAsUserW(token, *args), f"CreateProcessAsUserW({exe})")
+            else:
+                _check(kernel.CreateProcessW(*args), f"CreateProcessW({exe})")
         finally:
             kernel.DeleteProcThreadAttributeList(buf)
         kernel.CloseHandle(w.HANDLE(proc.thread))
         process = w.HANDLE(proc.process)
-        _check(kernel.WaitForSingleObject(process, 0xFFFFFFFF) == 0, "WaitForSingleObject")
-        code = w.DWORD()
-        _check(kernel.GetExitCodeProcess(process, c.byref(code)), "GetExitCodeProcess")
-        kernel.CloseHandle(process)
-        return code.value
+        try:
+            _check(kernel.WaitForSingleObject(process, 0xFFFFFFFF) == 0, "WaitForSingleObject")
+            code = w.DWORD()
+            _check(kernel.GetExitCodeProcess(process, c.byref(code)), "GetExitCodeProcess")
+            return code.value
+        finally:
+            kernel.CloseHandle(process)
     finally:
         kernel.CloseHandle(job)
         adv.FreeSid(package)
         for sid in allocated:
             kernel.LocalFree(sid)
-        if temporary:
-            try:
-                for path in spec["ro"]:
-                    _acl(Path(path), temporary, None)
-            finally:
-                userenv.DeleteAppContainerProfile(name)
 
 
 def main():
     if os.name != "nt":
         raise SystemExit("Windows only")
+    if _SDK_SPEC in os.environ:
+        cli, spec, keys = json.loads(os.environ.pop(_SDK_SPEC))
+        return _launch(spec, [cli, *sys.argv[1:]], {k: os.environ[k] for k in keys if k in os.environ})
     if __name__ == "__main__":
         return _launch(json.loads(sys.argv[1]), sys.argv[2:], dict(os.environ))
-    cli, spec, keys = json.loads(os.environ.pop(_SDK_SPEC))
-    return _launch(spec, [cli, *sys.argv[1:]], {k: os.environ[k] for k in keys if k in os.environ})
+    raise SystemExit("windows_sandbox requires _SDK_SPEC environment or explicit command arguments")
 
 
 if __name__ == "__main__":
