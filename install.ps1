@@ -76,6 +76,108 @@ function Ensure-Uv {
   }
 }
 
+function Stop-RunningPulla {
+  Add-LocalBinToPath
+  $pidFile = Join-Path $PullaHome 'pulla.pid'
+  $runningPid = 0
+  $wasRunning = $false
+  if (Test-Path $pidFile) {
+    try {
+      $rawPid = (Get-Content $pidFile -Raw -ErrorAction SilentlyContinue).Trim()
+      if ($rawPid -match '^\d+$') {
+        $runningPid = [int]$rawPid
+        if (Get-Process -Id $runningPid -ErrorAction SilentlyContinue) { $wasRunning = $true }
+      }
+    } catch {}
+  }
+  if (Get-Command pulla -ErrorAction SilentlyContinue) {
+    try {
+      Write-Host 'Stopping running Pulla service before upgrade...'
+      & pulla stop *> $null
+    } catch {}
+  }
+  if ($runningPid -gt 0) {
+    for ($i = 0; $i -lt 40; $i++) {
+      if (-not (Get-Process -Id $runningPid -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+  return $wasRunning
+}
+
+function Get-UvToolPullaDir {
+  try {
+    $root = (& uv tool dir 2>$null | Select-Object -First 1)
+    if ($root -and $root.Trim()) { return (Join-Path $root.Trim() 'pulla') }
+  } catch {}
+  if ($env:UV_TOOL_DIR) { return (Join-Path $env:UV_TOOL_DIR 'pulla') }
+  if ($env:APPDATA) { return (Join-Path $env:APPDATA 'uv\tools\pulla') }
+  return ''
+}
+
+function Install-PullaLocalTool([string]$Python, [string]$InstallSpec) {
+  $wasRunning = Stop-RunningPulla
+  $toolDir = Get-UvToolPullaDir
+  $toolPython = if ($toolDir) { Join-Path $toolDir 'Scripts\python.exe' } else { '' }
+  $hasExisting = ($toolDir -and (Test-Path $toolDir) -and $toolPython -and (Test-Path $toolPython))
+
+  if (-not $hasExisting) {
+    & uv tool install --force --python $Python $InstallSpec
+    if ($LASTEXITCODE -ne 0) { throw 'Pulla installation failed.' }
+    return
+  }
+
+  # Test whether the existing tool directory can be replaced cleanly without
+  # deleting a single file. On Windows, Move-Item on the same volume fails
+  # atomically if another process holds a file lock or has its working
+  # directory inside the tool folder (avoiding uv --force partial deletion).
+  $backupDir = "$toolDir.bak.$(Get-Date -Format 'yyyyMMddHHmmss').$PID"
+  $moved = $false
+  $moveErr = ''
+  try {
+    # Use .NET Directory.Move directly (Win32 MoveFileW), which is strictly atomic
+    # on the same volume and never falls back to partial copy-and-delete like Move-Item.
+    [System.IO.Directory]::Move($toolDir, $backupDir)
+    $moved = $true
+  } catch {
+    $moveErr = $_.Exception.Message
+  }
+
+  if ($moved) {
+    try {
+      & uv tool install --force --python $Python $InstallSpec
+      if ($LASTEXITCODE -ne 0) { throw 'uv tool install failed.' }
+    } catch {
+      if (Test-Path $toolDir) {
+        Remove-Item -Recurse -Force $toolDir -ErrorAction SilentlyContinue
+      }
+      if (-not (Test-Path $toolDir) -and (Test-Path $backupDir)) {
+        try {
+          [System.IO.Directory]::Move($backupDir, $toolDir)
+          Write-Warning "Upgrade failed; restored previous Pulla installation at $toolDir."
+        } catch {
+          Write-Warning "Upgrade failed and automatic restore could not move $backupDir back to $toolDir."
+        }
+      }
+      throw 'Pulla installation failed; previous installation preserved.'
+    }
+    if (Test-Path $backupDir) {
+      Remove-Item -Recurse -Force $backupDir -ErrorAction SilentlyContinue
+    }
+    return
+  }
+
+  # Directory is locked by another process (e.g., an open shell or agent whose
+  # working directory is inside $toolDir). Do NOT run 'uv tool install --force'
+  # or 'uv pip install --reinstall-package pulla', as both delete files inside
+  # site-packages before failing with os error 32. Because Directory.Move failed
+  # atomically, zero files were modified and the existing installation is intact.
+  if ($wasRunning -and (Get-Command pulla -ErrorAction SilentlyContinue)) {
+    try { & pulla start --port $Port *> $null } catch {}
+  }
+  throw "Cannot upgrade Pulla because $toolDir is currently in use by another process ($moveErr). No files were deleted and your existing Pulla installation remains intact. Close any terminal or process using $toolDir and rerun."
+}
+
 function Write-PullaConfig([string]$Mode, [string]$ComposeDir, [string]$DataDir, [string]$EffectiveMirror, [string]$BrowserMode = 'auto') {
   $logsDir = Join-Path $PullaHome 'logs'
   New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
@@ -204,8 +306,7 @@ if (-not $Docker) {
       Write-Host 'Installing Pulla (native Windows local mode, no Docker or WSL required)...'
     }
 
-    & uv tool install --force --python $python $installSpec
-    if ($LASTEXITCODE -ne 0) { throw 'Pulla installation failed.' }
+    Install-PullaLocalTool -Python $python -InstallSpec $installSpec
   } finally {
     if ($stagedStatic -and (Test-Path $stagedStatic)) {
       Remove-Item -Recurse -Force $stagedStatic -ErrorAction SilentlyContinue

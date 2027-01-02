@@ -393,6 +393,8 @@ export const chatEn = {
   "browser.controlHuman": "You have control",
   "browser.controlAgent": "Assistant is working",
   "browser.controlReady": "Browser ready",
+  "browser.controlBlank": "Blank page",
+  "browser.controlError": "Page load error",
   "browser.controlIdle": "Browser not started",
   "browser.hintHuman": "When you're done, just tell the assistant—it will continue automatically without handing back control first.",
   "browser.hintAgent": "Live view of the assistant's actions. Click Stop in the chat to interrupt.",

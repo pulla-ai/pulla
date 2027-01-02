@@ -54,6 +54,9 @@ async function dispatch(message) {
     if (!runtime) {
       runtime = new BrowserRuntime(playwright(), message.params)
       runtime.onPipeClosed = shutdown
+      runtime.onStateChange = () => {
+        void runtime.state().then((state) => output({ state })).catch(() => {})
+      }
     }
     return { initialized: true }
   }

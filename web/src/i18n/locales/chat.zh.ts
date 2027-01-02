@@ -391,6 +391,8 @@ export const chatZh = {
   "browser.controlHuman": "你正在操作",
   "browser.controlAgent": "助手正在操作",
   "browser.controlReady": "浏览器已就绪",
+  "browser.controlBlank": "空白页",
+  "browser.controlError": "页面加载异常",
   "browser.controlIdle": "浏览器未启动",
   "browser.hintHuman": "完成后直接告诉助手，它会接着操作，无需先点交还。",
   "browser.hintAgent": "画面同步展示助手的操作；需要中断时可在对话中点停止。",

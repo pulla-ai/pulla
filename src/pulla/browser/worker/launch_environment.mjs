@@ -328,7 +328,7 @@ export function desktopChromeLaunchArgs({
       '--disable-stack-profiler',
       '--disable-crash-reporter',
       '--disable-breakpad',
-      '--in-process-gpu',
+      '--disable-gpu',
     )
   }
   if (proxy) args.push(`--proxy-server=${typeof proxy === 'string' ? proxy : proxy.server}`)

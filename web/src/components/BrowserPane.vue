@@ -31,15 +31,25 @@ const started = computed(() => Boolean(status.value?.started));
 const handoffReason = computed(() => status.value?.reason_for_human || "");
 const src = computed(() => (frame.value?.data ? `data:${frame.value.mime || "image/jpeg"};base64,${frame.value.data}` : ""));
 const tabs = computed(() => status.value?.tabs || []);
+const activeUrl = computed(() => {
+  const tab = tabs.value.find(item => item.active) || tabs.value[0];
+  return tab?.url || frame.value?.url || "";
+});
 const agentBusy = computed(() => !human.value && Boolean(status.value?.busy));
+const statusError = computed(() => error.value || previewError.value || status.value?.last_error || "");
+const isBlank = computed(() => started.value && (!activeUrl.value || activeUrl.value === "about:blank"));
 const controlLabel = computed(() =>
   human.value
     ? t("browser.controlHuman")
     : agentBusy.value
       ? t("browser.controlAgent")
-      : started.value
-        ? t("browser.controlReady")
-        : t("browser.controlIdle"),
+      : started.value && statusError.value
+        ? t("browser.controlError")
+        : isBlank.value
+          ? t("browser.controlBlank")
+          : started.value
+            ? t("browser.controlReady")
+            : t("browser.controlIdle"),
 );
 const controlHint = computed(() =>
   human.value
@@ -121,6 +131,16 @@ function applyStatus(next: BrowserStatus) {
   if (!editingAddress.value) address.value = tab?.url || "";
 }
 
+async function refreshStatus() {
+  try {
+    const next = await api.browserStatus();
+    if (!alive) return;
+    applyStatus(next);
+  } catch {
+    // Keep the surfaced error; the regular poll will retry.
+  }
+}
+
 function pause() {
   if (timer) clearTimeout(timer);
   preview?.abort();
@@ -168,11 +188,16 @@ async function update(start = false) {
     applyStatus({
       available: true, started: next.started, busy: next.busy, control: next.control,
       tabs: next.tabs, active_tab: next.tab, reason_for_human: next.reason,
+      last_error: next.last_error || "",
     });
     if (!editingAddress.value && next.url) address.value = next.url;
+    if (next.started && next.url && next.url !== "about:blank" && !next.last_error) error.value = "";
     previewError.value = "";
   } catch (err) {
-    if (!request.signal.aborted) previewError.value = err instanceof Error ? err.message : String(err);
+    if (!request.signal.aborted) {
+      previewError.value = err instanceof Error ? err.message : String(err);
+      await refreshStatus();
+    }
   } finally {
     if (preview === request) {
       preview = undefined;
@@ -216,7 +241,7 @@ const inputs = browserInputQueue(async (input) => {
   if (isVnc.value || !frame.value?.frame_id) schedule();
 }, (err) => {
   error.value = err instanceof Error ? err.message : String(err);
-  schedule();
+  void refreshStatus().finally(() => schedule());
 });
 
 function send(input: BrowserInput) {
@@ -417,7 +442,7 @@ onBeforeUnmount(() => {
     </div>
 
     <template v-else>
-      <div class="browser-control-status" role="status" aria-live="polite" :class="{ human, agent: agentBusy }">
+      <div class="browser-control-status" role="status" aria-live="polite" :class="{ human, agent: agentBusy, error: started && !human && !agentBusy && Boolean(statusError) }">
         <span class="control-indicator" aria-hidden="true"></span>
         <div><strong>{{ controlLabel }}</strong><p v-if="human || agentBusy">{{ controlHint }}</p></div>
       </div>
@@ -515,7 +540,7 @@ onBeforeUnmount(() => {
         </span>
       </footer>
     </template>
-    <p v-if="error || previewError" class="browser-error" role="alert">{{ error || previewError }}</p>
+    <p v-if="statusError" class="browser-error" role="alert">{{ statusError }}</p>
   </section>
 </template>
 
@@ -534,6 +559,7 @@ onBeforeUnmount(() => {
 .browser-control-status p { margin: 4px 0 0; font-size: 12px; line-height: 1.5; }
 .browser-control-status.human { background: #fff0d7; color: #82500e; }
 .browser-control-status.agent { background: #e8f0ff; color: #234f92; }
+.browser-control-status.error { background: #fdecea; color: #a62b23; }
 .control-indicator { width: 9px; height: 9px; flex: 0 0 9px; border-radius: 50%; background: currentColor; margin-top: 5px; }
 .agent .control-indicator { animation: control-pulse 1.5s ease-in-out infinite; }
 @keyframes control-pulse { 50% { opacity: .35; } }

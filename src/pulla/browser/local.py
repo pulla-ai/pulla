@@ -45,6 +45,36 @@ def _active_url(state) -> str:
         if tab.get("active"):
             return tab.get("url") or ""
     return ""
+
+
+def _windows_has_loopback_system_proxy() -> bool:
+    """Return True when Windows WinINET has a loopback proxy enabled (unreachable inside AppContainer)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        from pulla.container.windows_sandbox import _local_proxy
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+            if not enabled:
+                return False
+            server, _ = winreg.QueryValueEx(key, "ProxyServer")
+    except (ImportError, OSError):
+        return False
+    raw = str(server or "").strip()
+    if not raw:
+        return False
+    for entry in raw.split(";"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        val = entry.split("=", 1)[1].strip() if "=" in entry else entry
+        if _local_proxy(val):
+            return True
+    return False
 MAC_CHROME = (
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -233,6 +263,11 @@ class LocalBrowser:
             raw_headless = self.environ.get("PULLA_BROWSER_HEADLESS")
             if raw_headless is not None and raw_headless.strip() != "":
                 headless = raw_headless.strip().lower() in {"1", "true", "on"}
+            elif sys.platform == "win32":
+                # Windows local mode runs Edge inside an AppContainer with CREATE_NO_WINDOW;
+                # headed mode cannot commit navigations there, while headless renders frames
+                # cleanly for Pulla's built-in browser pane.
+                headless = True
             elif sys.platform.startswith("linux") and not self.environ.get("DISPLAY") and not self.environ.get("WAYLAND_DISPLAY"):
                 headless = True
             else:
@@ -289,6 +324,7 @@ class LocalBrowser:
                 active_tab=state.get("active_tab"),
                 busy=actor in self._agent_calls,
                 activity=self._agent_activity.get(actor),
+                last_error=state.get("last_error") or "",
             )
         return base
 
@@ -448,19 +484,25 @@ class LocalBrowser:
                         return command, resources.pop_all()
 
                 args = ["--window-size=1280,720"]
-                if os.name == "nt":
+                if sys.platform == "win32":
                     # Windows cannot nest Chromium's renderer sandbox inside the
                     # outer account AppContainer. Keep the account AppContainer
                     # and disable the inner renderer sandbox, matching macOS Seatbelt.
+                    # Use --disable-gpu instead of --in-process-gpu: in-process GPU
+                    # crashes Edge pages on setViewportSize during preview.
                     args.extend([
                         "--disable-background-networking",
                         "--disable-breakpad",
                         "--disable-crash-reporter",
-                        "--in-process-gpu",
+                        "--disable-gpu",
                         "--edge-skip-compat-layer-relaunch",
                         "--do-not-de-elevate",
                         "--no-sandbox",
                     ])
+                    if _windows_has_loopback_system_proxy():
+                        # AppContainer cannot reach host loopback proxies (e.g. 127.0.0.1:7897);
+                        # bypass the unreachable WinINET loopback proxy so pages load directly.
+                        args.append("--no-proxy-server")
                 if sys.platform == "darwin":
                     # macOS cannot nest Seatbelt. The default-deny account sandbox
                     # is inherited by Chrome and its children before Node starts.

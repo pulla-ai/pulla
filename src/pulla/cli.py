@@ -730,6 +730,109 @@ def _resolve_tool_python(pulla_bin: str | None) -> Path | None:
     return current if current.is_file() else None
 
 
+def _windows_safe_upgrade_ps1(
+    *,
+    uv_bin: str,
+    python_spec: str,
+    install_spec: str,
+    mirror: str,
+    saved_pkgs: list[str],
+    was_running: bool,
+    caller_pid: int,
+) -> str:
+    def _ps_quote(val: str) -> str:
+        return "'" + val.replace("'", "''") + "'"
+
+    index_args = f", '--default-index', {_ps_quote(CN_PYPI_INDEX)}" if mirror == "cn" else ""
+    pkgs_literal = ", ".join(_ps_quote(p) for p in saved_pkgs)
+    return "\r\n".join([
+        "$ErrorActionPreference = 'Continue'",
+        f"$callerPid = {caller_pid}",
+        "for ($i = 0; $i -lt 40; $i++) { if (-not (Get-Process -Id $callerPid -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 250 }",
+        f"$uv = {_ps_quote(uv_bin)}",
+        f"$pySpec = {_ps_quote(python_spec)}",
+        f"$spec = {_ps_quote(install_spec)}",
+        "$toolRoot = (& $uv tool dir 2>$null | Select-Object -First 1)",
+        "if (-not $toolRoot -and $env:UV_TOOL_DIR) { $toolRoot = $env:UV_TOOL_DIR }",
+        r"if (-not $toolRoot -and $env:APPDATA) { $toolRoot = Join-Path $env:APPDATA 'uv\tools' }",
+        "$toolDir = if ($toolRoot) { Join-Path $toolRoot.Trim() 'pulla' } else { '' }",
+        r"$toolPy = if ($toolDir) { Join-Path $toolDir 'Scripts\python.exe' } else { '' }",
+        "$hasExisting = ($toolDir -and (Test-Path $toolDir) -and $toolPy -and (Test-Path $toolPy))",
+        "$ok = $false",
+        "if (-not $hasExisting) {",
+        f"  & $uv tool install --force --python $pySpec $spec{index_args.replace(', ', ' ')}",
+        "  $ok = ($LASTEXITCODE -eq 0)",
+        "} else {",
+        '  $backupDir = "$toolDir.bak.$(Get-Date -Format \'yyyyMMddHHmmss\').$PID"',
+        "  $moved = $false",
+        '  try { [System.IO.Directory]::Move($toolDir, $backupDir); $moved = $true } catch { Write-Output "Tool dir locked ($toolDir): $($_.Exception.Message)" }',
+        "  if ($moved) {",
+        f"    & $uv tool install --force --python $pySpec $spec{index_args.replace(', ', ' ')}",
+        "    if ($LASTEXITCODE -eq 0) {",
+        "      $ok = $true",
+        "      Remove-Item -Recurse -Force $backupDir -ErrorAction SilentlyContinue",
+        "    } else {",
+        "      Remove-Item -Recurse -Force $toolDir -ErrorAction SilentlyContinue",
+        "      if (-not (Test-Path $toolDir) -and (Test-Path $backupDir)) { try { [System.IO.Directory]::Move($backupDir, $toolDir) } catch {} }",
+        "      Write-Output 'Upgrade failed; restored previous installation.'",
+        "    }",
+        "  } else {",
+        '    Write-Output "Cannot upgrade Pulla because $toolDir is in use by another process. Existing installation was left intact."',
+        "    $ok = $false",
+        *(["    & pulla start"] if was_running else []),
+        "  }",
+        "}",
+        *(
+            [
+                f"if ($ok -and $toolPy -and (Test-Path $toolPy)) {{ & $uv pip install --no-upgrade --python $toolPy{index_args.replace(', ', ' ')} {pkgs_literal.replace(', ', ' ')} }}",
+            ]
+            if saved_pkgs
+            else []
+        ),
+        *(["if ($ok) { & pulla start }"] if was_running else []),
+        "Remove-Item -Force $PSCommandPath -ErrorAction SilentlyContinue",
+    ]) + "\r\n"
+
+
+def _spawn_windows_safe_upgrade(
+    *,
+    uv_bin: str,
+    python_spec: str,
+    install_spec: str,
+    mirror: str,
+    saved_pkgs: list[str],
+    was_running: bool,
+    log_file: Path,
+    env: dict[str, str] | None = None,
+) -> Path:
+    import tempfile
+
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_script = tempfile.mkstemp(prefix="pulla-upgrade-", suffix=".ps1")
+    script_path = Path(raw_script)
+    body = _windows_safe_upgrade_ps1(
+        uv_bin=uv_bin,
+        python_spec=python_spec,
+        install_spec=install_spec,
+        mirror=mirror,
+        saved_pkgs=saved_pkgs,
+        was_running=was_running,
+        caller_pid=os.getpid(),
+    )
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    run_env = dict(os.environ if env is None else env)
+    ps_cmd = subprocess.list2cmdline([
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(script_path),
+    ])
+    return _spawn_windows_deferred([ps_cmd], log_file=log_file, env=run_env)
+
+
 def _spawn_windows_deferred(lines: list[str], *, log_file: Path, env: dict[str, str] | None = None) -> Path:
     """Run deferred commands via a temp .cmd script using ping delay and UTF-8 codepage (safe for non-ASCII paths)."""
     import tempfile
@@ -800,19 +903,21 @@ def cmd_upgrade(args, home: Path) -> int:
         cmd_stop(args, home)
 
     if os.name == "nt" and uv_bin:
-        # Windows locks running pulla.exe / python.exe; hand off upgrade to a temp .cmd script with full env and log.
+        # Windows locks running pulla.exe / python.exe and fails uv --force halfway if
+        # another process has its CWD inside the tool directory. Hand off to a deferred
+        # PowerShell script that atomically backs up, rolls back on failure, and falls
+        # back to safe in-place uv pip upgrade when the tool directory is externally locked.
         upgrade_log = home / "logs" / "upgrade.log"
-        steps = [subprocess.list2cmdline(cmd)]
-        if saved_pkgs:
-            restore_py = _resolve_tool_python(shutil.which("pulla"))
-            if restore_py:
-                r_cmd = [uv_bin, "pip", "install", "--no-upgrade", "--python", str(restore_py), *saved_pkgs]
-                if mirror == "cn":
-                    r_cmd.extend(["--default-index", CN_PYPI_INDEX])
-                steps.append(subprocess.list2cmdline(r_cmd))
-        if was_running:
-            steps.append("pulla start")
-        _spawn_windows_deferred([" && ".join(steps)], log_file=upgrade_log, env=env)
+        _spawn_windows_safe_upgrade(
+            uv_bin=uv_bin,
+            python_spec=python,
+            install_spec=spec,
+            mirror=mirror,
+            saved_pkgs=saved_pkgs,
+            was_running=was_running,
+            log_file=upgrade_log,
+            env=env,
+        )
         print(f"已将升级任务交由后台执行（Windows 需先释放当前 pulla.exe 文件锁），日志输出到：{upgrade_log}")
         if saved_pkgs:
             print(f"升级后将自动尝试恢复自定义 Python 包：{', '.join(saved_pkgs)}")

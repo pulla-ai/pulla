@@ -87,7 +87,7 @@ jobs:
       - name: Check native installer syntax
         run: |
           $null = [scriptblock]::Create((Get-Content -Raw install.ps1))
-      - run: uv run --no-sync pytest tests/test_account_sandbox.py tests/test_win_workspace_links.py tests/test_local_runtime.py tests/test_cli.py tests/test_browser_install.py tests/test_container_runtime.py tests/test_skill_folders.py::test_followup_turn_refreshes_readonly_skills -ra
+      - run: uv run --no-sync pytest tests/test_account_sandbox.py tests/test_win_workspace_links.py tests/test_local_runtime.py tests/test_cli.py tests/test_browser_install.py tests/test_container_runtime.py tests/test_windows_0412_fixes.py tests/test_skill_folders.py::test_followup_turn_refreshes_readonly_skills -ra
         env:
           PULLA_TEST_WINDOWS_BROWSER: "1"
           PULLA_TEST_WINDOWS_NETWORK_URL: https://pypi.org/simple/idna/

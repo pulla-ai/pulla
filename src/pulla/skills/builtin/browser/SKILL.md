@@ -51,4 +51,4 @@ await browser.observe({ scope: '.results' })
 
 打开浏览器只是启动画面，不会锁住助手。用户接管时仍可用 observe/read/screenshot 观察；下一次实际操作会自动接回控制，无需用户先点交还。handoff 立即返回，等当前用户表示完成或页面有明确完成证据后再继续，不要循环等待或打断用户输入。
 
-页面 evaluate 最长 15 秒；超时会关闭该标签页停止脚本，浏览器仍可继续使用。页面内 fetch 使用 AbortSignal.timeout(5000)，不要串行无上限地探测站点。优先用 pulla-netcheck 诊断容器网络；no-cors 的 opaque 响应不能用于证明网站可用。
+页面 evaluate 最长 15 秒；超时会关闭该标签页停止脚本，浏览器仍可继续使用。页面内 fetch 使用 AbortSignal.timeout(5000)，不要串行无上限地探测站点。仅在 Docker 容器模式下可用 pulla-netcheck 诊断容器网络；本地模式（含 Windows 本地）没有 pulla-netcheck 命令，切勿调用，直接根据页面/工具报错或 WebFetch 排查；no-cors 的 opaque 响应不能用于证明网站可用。

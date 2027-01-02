@@ -2,6 +2,15 @@
 
 All notable changes to Pulla are documented in this file.
 
+## [0.4.13] - 2027-01-02
+
+### Highlights
+
+- **Windows Upgrade No Longer Destroys the Old Install on Failure**: `install.ps1` and `pulla upgrade` now stop a running Pulla service first, then atomically rename the existing tool directory to a backup before installing. If another process still holds the install directory (so the rename fails), the upgrade aborts without deleting files and restarts the previous service when it had been running (`install.ps1`, `src/pulla/cli.py`, `tests/test_windows_0412_fixes.py`).
+- **Windows Built-in Browser Can Open Pages Again**: Windows local mode defaults to headless Chromium, no longer points the AppContainer browser at an unreachable host-loopback account proxy, adds `--no-proxy-server` when the system proxy is a loopback address, and replaces `--in-process-gpu` with `--disable-gpu` so preview resize no longer crashes the page (`src/pulla/browser/local.py`, `src/pulla/container/egress.py`, `src/pulla/browser/worker/launch_environment.mjs`, `src/pulla/browser/worker/runtime.mjs`).
+- **Browser Pane Status Matches the Real Page**: Opening a blank tab shows a blank-page status instead of “browser ready”; navigation errors clear stale ready state and surface `last_error` (`src/pulla/browser/session.py`, `src/pulla/browser/worker/worker.mjs`, `web/src/components/BrowserPane.vue`, `web/src/api.ts`, i18n).
+- **Local-Mode Skills Stop Directing Agents to Missing `pulla-netcheck`**: Built-in browser/runtime-ops skills now state that `pulla-netcheck` exists only in Docker container mode (`src/pulla/skills/builtin/browser/SKILL.md`, `src/pulla/skills/builtin/runtime-ops/SKILL.md`).
+
 ## [0.4.12] - 2027-01-02
 
 > Note: `v0.4.10` and `v0.4.11` were tagged on `main` but left unpublished due to `windows-local` CI failures; `v0.4.12` is the first published release since `v0.4.9` and includes all changes from both.

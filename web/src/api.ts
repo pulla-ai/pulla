@@ -1103,6 +1103,7 @@ export type BrowserStatus = {
   tabs?: BrowserTab[];
   active_tab?: string | null;
   busy?: boolean;
+  last_error?: string;
   web?: { available: boolean; engines?: string[]; preferred?: string | null };
 };
 
@@ -1115,6 +1116,7 @@ export type BrowserFrame = {
   title?: string;
   control?: "agent" | "human";
   reason?: string;
+  last_error?: string;
   viewport?: { width: number; height: number };
   mime?: string;
   data?: string;

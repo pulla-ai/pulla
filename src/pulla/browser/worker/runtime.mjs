@@ -109,6 +109,7 @@ export class BrowserRuntime {
     this.active = null
     this.control = 'agent'
     this.reason = ''
+    this.lastError = ''
     this.refs = new Map()
     this.revision = 0
     this.unrestoredTabs = []
@@ -266,6 +267,8 @@ export class BrowserRuntime {
         this.active = null
         this.control = 'agent'
         this.reason = ''
+        this.lastError = ''
+        this.onStateChange?.()
         // Only a fresh worker has a fresh pair of inherited DevTools pipes.
         if (env.PULLA_CDP_PIPES === '1') this.onPipeClosed?.()
       }
@@ -299,13 +302,15 @@ export class BrowserRuntime {
       if (this.active === id) {
         this.previewStream.stop()
         this.active = [...this.tabs.keys()].at(-1) || null
-        if (!this.active) { this.control = 'agent'; this.reason = '' }
+        if (!this.active) { this.control = 'agent'; this.reason = ''; this.lastError = '' }
       }
+      this.onStateChange?.()
       void this.saveTabs()
     })
     page.on('framenavigated', (frame) => {
       if (frame === page.mainFrame()) {
         if (id === this.initialBlank) this.initialBlank = null
+        if (page.url() && page.url() !== 'about:blank') this.lastError = ''
         this.refs.delete(id)
         void this.saveTabs()
       }
@@ -472,8 +477,12 @@ export class BrowserRuntime {
     const page = new_tab && !reuse ? await context.newPage() : await this.page()
     this.attach(page)
     this.active = this.idOf(page)
+    this.lastError = ''
     try { await page.goto(url, { waitUntil: 'domcontentloaded' }) }
-    catch (error) { throw this.fail(error, page) }
+    catch (error) {
+      this.lastError = String(error?.message || error).split('\n')[0].slice(0, 240)
+      throw this.fail(error, page)
+    }
     this.unrestoredTabs = this.unrestoredTabs.filter((tab) => tab.url !== url)
     await page.bringToFront()
     await this.saveTabs()
@@ -487,7 +496,7 @@ export class BrowserRuntime {
     // This path also delivers navigation errors, status and human takeover.
     // It must never evaluate JavaScript in a loading/unresponsive renderer.
     return { unrestored_tabs: this.unrestoredTabs, available: true, started: tabs.length > 0, control: this.control, reason: this.reason,
-      tabs, active_tab: this.active, restored: this.restored, downloads: this.downloadItems,
+      last_error: this.lastError, tabs, active_tab: this.active, restored: this.restored, downloads: this.downloadItems,
       dialog_policy: this.dialogPolicy, ...this.dialogExtras(),
       ...(this.launchInfo ? { launch: this.launchInfo } : {}),
       recovery_note: this.restored ? 'Saved profile and active URL recovery attempted; other URLs are in unrestored_tabs. Previous in-memory forms and JS bindings are not restored.' : undefined }
@@ -1101,7 +1110,7 @@ export class BrowserRuntime {
   async preview(params = {}) {
     if (this.context && params.tab && !this.tabs.has(params.tab)) throw new Error('Tab no longer exists.')
     const page = params.start ? await this.page(params.tab) : this.tabs.get(params.tab || this.active)
-    if (!page || page.isClosed()) return { started: false, control: 'agent', tabs: [], active_tab: null, reason: '' }
+    if (!page || page.isClosed()) return { started: false, control: 'agent', tabs: [], active_tab: null, reason: '', last_error: this.lastError }
     // Fit the pane without stretching the frame. Keep desktop layouts readable
     // on a narrow split and cap the viewport's CSS dimensions.
     const w = Number(params.width), h = Number(params.height)
@@ -1129,7 +1138,7 @@ export class BrowserRuntime {
       format: 'jpeg', quality, captureBeyondViewport: false,
     }), 8000, 'Browser preview')
     return { started: true, tab, url: page.url(), title: this.titles.get(tab) || '',
-      control: this.control, reason: this.reason, active_tab: this.active,
+      control: this.control, reason: this.reason, last_error: this.lastError, active_tab: this.active,
       viewport, mime: 'image/jpeg', ...pixels, tabs: (await this.state()).tabs }
   }
   async selectTab(page) {
@@ -1183,13 +1192,21 @@ export class BrowserRuntime {
       if (!url) throw new Error('缺少网址。')
       if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = `https://${url}`
       if (!/^https?:/i.test(url)) throw new Error('只能打开 http/https 网址。')
-      await page.goto(url, { waitUntil: 'commit' })
+      this.lastError = ''
+      try { await page.goto(url, { waitUntil: 'commit' }) }
+      catch (error) { this.lastError = String(error?.message || error).split('\n')[0].slice(0, 240); throw error }
     } else if (kind === 'back') {
-      await page.goBack({ waitUntil: 'commit' })
+      this.lastError = ''
+      try { await page.goBack({ waitUntil: 'commit' }) }
+      catch (error) { this.lastError = String(error?.message || error).split('\n')[0].slice(0, 240); throw error }
     } else if (kind === 'forward') {
-      await page.goForward({ waitUntil: 'commit' })
+      this.lastError = ''
+      try { await page.goForward({ waitUntil: 'commit' }) }
+      catch (error) { this.lastError = String(error?.message || error).split('\n')[0].slice(0, 240); throw error }
     } else if (kind === 'reload') {
-      await page.reload({ waitUntil: 'commit' })
+      this.lastError = ''
+      try { await page.reload({ waitUntil: 'commit' }) }
+      catch (error) { this.lastError = String(error?.message || error).split('\n')[0].slice(0, 240); throw error }
     } else if (kind === 'select_tab') {
       await this.selectTab(page)
     } else {

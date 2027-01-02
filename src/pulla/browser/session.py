@@ -173,6 +173,7 @@ class BrowserWorker:
                     else:
                         future.set_result(item.get("result", {}))
         finally:
+            self.state = self._empty_state()
             for future in list(self._pending.values()):
                 if not future.done():
                     future.set_result(_WORKER_EXITED)
@@ -250,7 +251,7 @@ class BrowserWorker:
         if isinstance(result, dict):
             if op == "preview":
                 # Refresh the status cache without retaining any image data.
-                keys = ("started", "control", "reason", "tabs", "active_tab")
+                keys = ("started", "control", "reason", "tabs", "active_tab", "last_error")
                 self.state.update({key: result[key] for key in keys if key in result})
             else:
                 state = result.get("state") or (result if "tabs" in result else None)

@@ -84,7 +84,9 @@ def test_windows_private_network_is_scoped_to_the_browser_and_shell(tmp_path, mo
     assert "PULLA_CDP_PIPES" not in worker.env
     assert worker.env["NO_PROXY"] == "127.0.0.1,localhost,::1"
     assert worker.options["pipe"] is False
-    assert worker.env["PULLA_ACCOUNT_PROXY"].startswith("http://127.0.0.1:")
+    assert "PULLA_ACCOUNT_PROXY" not in worker.env
+    assert "--disable-gpu" in worker.options["args"]
+    assert "--in-process-gpu" not in worker.options["args"]
     # The SDK and sealed MCP launchers keep their previous network capabilities.
     assert windows_sandbox.policy([tmp_path], [], True)["network_sids"] == ["S-1-15-3-1"]
     assert windows_sandbox.policy([tmp_path], [], False, allow_lan=True)["network_sids"] == []

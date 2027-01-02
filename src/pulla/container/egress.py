@@ -111,9 +111,9 @@ def _set_proxy(env, port):
 
 @contextmanager
 def outlet(env, *, browser=False):
-    # Windows AppContainer tools have their own network capabilities and cannot
-    # reach a listener on host loopback. Only the desktop browser needs this proxy.
-    if sys.platform == "darwin" or (sys.platform == "win32" and browser):
+    # Windows AppContainer tools (including the desktop browser) have their own
+    # network capabilities and cannot reach a listener on host loopback.
+    if sys.platform == "darwin":
         with _listen(("127.0.0.1", 0), _Proxy) as server:
             port = server.server_address[1]
             _set_proxy(env, port)
