@@ -139,3 +139,26 @@ export function stepConfirmLabel(s: Lamp): string {
   if (s.confirmation_mode === "step_authorized") return t("ledger.stepBadge.stepAuthBy", { by: who });
   return t("ledger.stepBadge.confirmedBy", { by: who });
 }
+
+export function localizeStepMissing(text?: string | null): string {
+  if (!text) return "";
+  const clean = text.trim();
+  if (clean === "等你在确认卡上核对") return t("work.track.missingWaitingConfirm");
+  if (clean === "还没办") return t("work.track.missingNotStarted");
+  const m = clean.match(/^先办「([^」]+)」：(.+)$/);
+  if (m) {
+    const reason = m[2] === "等你在确认卡上核对" ? t("work.track.missingWaitingConfirm")
+      : m[2] === "还没办" ? t("work.track.missingNotStarted") : m[2];
+    return t("work.track.missingFirstStep", { step: m[1], reason });
+  }
+  if (clean.includes("等你在确认卡上核对") || clean.includes("还没办")) {
+    return clean
+      .replaceAll("等你在确认卡上核对", t("work.track.missingWaitingConfirm"))
+      .replaceAll("还没办", t("work.track.missingNotStarted"));
+  }
+  return text;
+}
+
+export function localizeOrderNext(text?: string | null): string {
+  return localizeStepMissing(text);
+}

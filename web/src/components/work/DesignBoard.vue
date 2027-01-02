@@ -277,6 +277,15 @@ async function drain() {
   }
 }
 
+function onMetaTagsChange(raw: string) {
+  const tags = raw.split(/[,，、]/).map((tag) => tag.trim()).filter(Boolean);
+  if (tags.length > 8 || tags.some((tag) => tag.length > 32)) {
+    error.value = t("studio.access.tagsLimit");
+    return;
+  }
+  error.value = "";
+  draft.value.tags = tags;
+}
 async function finishSettings() {
   if (await save()) drawer.value = "";
 }
@@ -1186,7 +1195,7 @@ const switchOptions = computed<Record<string, string>>(() => ({
             </div>
             <div class="form-grid-2">
               <label v-if="detail.current_version" class="field">{{ t("studio.board.metaAccess") }}<button class="btn" type="button" @click="accessOpen=true">{{ t("studio.board.metaAccessBtn") }}</button></label>
-              <label v-else class="field">{{ t("studio.board.metaTags") }}<input :value="(draft.tags || []).join(t('studio.common.commaSep'))" :placeholder="t('studio.board.metaTagsPlaceholder')" @change="draft.tags = ($event.target as HTMLInputElement).value.split(/[,，、]/).map(tag=>tag.trim()).filter(Boolean)" /></label>
+              <label v-else class="field">{{ t("studio.board.metaTags") }}<input :value="(draft.tags || []).join(t('studio.common.commaSep'))" :placeholder="t('studio.board.metaTagsPlaceholder')" @change="onMetaTagsChange(($event.target as HTMLInputElement).value)" /></label>
               <label class="field">{{ t("studio.board.metaDomain") }}<input v-model="draft.domain" :placeholder="t('studio.board.metaDomainPlaceholder')" /></label>
               <label class="field">
                 {{ t("studio.board.metaVisibility") }}

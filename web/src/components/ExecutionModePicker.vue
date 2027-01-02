@@ -19,15 +19,21 @@ const panel = ref<HTMLDivElement>();
 const open = ref(false);
 const consent = ref(false);
 const current = computed(() => props.state?.effective_permission_level || "default");
-const position = ref({ left: "0px", bottom: "0px" });
+const position = ref({ left: "0px", top: "0px", bottom: "auto" });
 
 function place() {
   if (!open.value || !trigger.value || !panel.value) return;
   const rect = trigger.value.getBoundingClientRect();
-  position.value = {
-    left: Math.max(8, Math.min(rect.left, window.innerWidth - panel.value.offsetWidth - 8)) + "px",
-    bottom: Math.max(8, window.innerHeight - rect.top + 6) + "px",
-  };
+  const pw = panel.value.offsetWidth;
+  const ph = panel.value.offsetHeight;
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - pw - 8));
+  const above = rect.top - ph - 6;
+  const below = rect.bottom + 6;
+  let top: number;
+  if (above >= 8) top = above;
+  else if (below + ph <= window.innerHeight - 8) top = below;
+  else top = Math.max(8, Math.min(above, window.innerHeight - ph - 8));
+  position.value = { left: left + "px", top: Math.max(8, top) + "px", bottom: "auto" };
 }
 function close(focus = true) {
   open.value = false;

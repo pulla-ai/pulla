@@ -98,7 +98,11 @@ class _LocalFiles:
                     check = target.resolve()
                     check.relative_to(root_resolved)
                 except ValueError:
-                    raise ContainerFileError('路径超出了当前账号文件空间', 403) from None
+                    # In-session account symlinks (such as ./shared pointing to the account library)
+                    # legitimately resolve into another mounted root owned by the same account.
+                    # Anything outside all mounted roots for this account remains blocked.
+                    if not any(check.is_relative_to(other_root.resolve()) for other_root in self._mounts.values()):
+                        raise ContainerFileError('路径超出了当前账号文件空间', 403) from None
                 return virtual, target
         raise ContainerFileError('路径超出了当前账号文件空间', 403)
 

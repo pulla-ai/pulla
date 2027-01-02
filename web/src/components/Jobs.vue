@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref, watch, onBeforeUnmount } from "vue";
 import {
   api,
   formatSchedule,
@@ -211,6 +211,17 @@ async function load() {
     error.value = item instanceof Error ? item.message : t("jobs.errLoad");
   }
 }
+
+function onJobsWindowKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape" && showForm.value) {
+    showForm.value = false;
+    resetForm();
+  }
+}
+if (typeof window !== "undefined") window.addEventListener("keydown", onJobsWindowKeydown);
+onBeforeUnmount(() => {
+  if (typeof window !== "undefined") window.removeEventListener("keydown", onJobsWindowKeydown);
+});
 
 async function save() {
   formError.value = "";

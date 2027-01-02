@@ -58,9 +58,15 @@ def parse_declaration_text(text: str, *, format: str = "json") -> dict:
             import yaml
         except ImportError as exc:
             raise ValueError("读取 YAML 模板声明需要安装 pyyaml") from exc
-        data = yaml.safe_load(text)
+        try:
+            data = yaml.safe_load(text)
+        except Exception as exc:  # YAMLError and parser failures
+            raise ValueError("模板声明 YAML 格式无效") from exc
     else:
-        data = json.loads(text)
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError("模板声明 JSON 格式无效") from exc
     if not isinstance(data, dict):
         raise ValueError("模板声明必须是一个对象")
     return data

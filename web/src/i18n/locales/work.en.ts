@@ -3,6 +3,9 @@ import type { workZh } from "./work.zh";
 export const workEn = {
   "work.sessionLabel": "Resultflow {id}",
   "ledger.confirmedAt": "Last manual confirmation · {time}",
+  "work.track.missingWaitingConfirm": "Waiting for your review on the confirmation card",
+  "work.track.missingNotStarted": "Not started yet",
+  "work.track.missingFirstStep": "Complete '{step}' first: {reason}",
   "work.track.addFile": "+ Add files",
   "ledger.moreActions": "More actions",
   "ledger.submittedSummary": "Summary at submission",
@@ -836,6 +839,8 @@ export const workEn = {
   "work.sheet.clearFilter": "Clear filter",
   "work.compare.rawParamsSummary": "Raw parameters",
   "work.legend.external": "System read/write",
+  "ledger.featureFilterAria": "Feature filter",
+  "ledger.allFeatures": "All features",
   "work.legend.confirm": "Human confirmation",
   "work.legend.delivery": "Deliverable",
   "work.track.originalsCount": "{count} files",

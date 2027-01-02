@@ -311,7 +311,7 @@ export function desktopChromeLaunchArgs({
   if (proxy) args.push(`--proxy-server=${typeof proxy === 'string' ? proxy : proxy.server}`)
   for (const raw of extraArgs) {
     const arg = String(raw)
-    if (arg === AUTOMATION_SWITCH || arg.startsWith(`${AUTOMATION_SWITCH}=`)) continue
+    if (arg.startsWith(`${AUTOMATION_SWITCH}=`)) continue
     if (arg.startsWith('--remote-debugging-port=')) continue
     if (arg.startsWith('--user-data-dir=')) continue
     if (arg.startsWith('--lang=') || arg === '--lang') continue

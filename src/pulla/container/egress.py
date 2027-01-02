@@ -110,7 +110,7 @@ def _set_proxy(env, port):
 
 @contextmanager
 def outlet(env):
-    if sys.platform == "darwin":
+    if sys.platform in ("darwin", "win32"):
         with _listen(("127.0.0.1", 0), _Proxy) as server:
             port = server.server_address[1]
             _set_proxy(env, port)
@@ -121,7 +121,7 @@ def outlet(env):
             with _listen(path, _Proxy):
                 yield path
     else:
-        yield None  # Windows uses its native outbound capability.
+        yield None
 
 
 if __name__ == "__main__":

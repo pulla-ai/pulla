@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { externalStateBadge } from "../utils/workStatus";
-import { streamTurn, formatTime } from "../api";
-import { sizeLabel } from "../fileApi";
+import { streamTurn, formatTime, getToken } from "../api";
+import { fileApi, type FileEntry, sizeLabel } from "../fileApi";
 import { replyFiles } from "../utils/replyFiles";
 import {relativeName, droppedFiles} from "../droppedFiles";
 import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
@@ -92,7 +92,13 @@ const interruptExternalBadge = computed(() => interruptSummary.value
 const pendingWorkStep = computed(() => detail.value?.work?.goal_met ? undefined : (detail.value?.work as import("../workApi").Order | undefined)?.steps?.find(s => s.waiting_confirm) ||
   ((detail.value?.work as import("../workApi").Order | undefined)?.preview ? { label: t("chat.externalAction") } : undefined));
 const text = ref("");
-const pendingModel = ref("");
+const pendingModel = ref(typeof localStorage !== "undefined" ? localStorage.getItem("pulla.pendingModel") || "" : "");
+watch(pendingModel, (v) => {
+  try {
+    if (v) localStorage.setItem("pulla.pendingModel", v);
+    else localStorage.removeItem("pulla.pendingModel");
+  } catch { /* storage unavailable */ }
+});
 const executionMode = ref<SessionPermission | null>(null);
 const modeSaving = ref(false);
 const modeError = ref("");
@@ -1824,9 +1830,9 @@ async function loadLandingContext() {
 }
 watch(
   () => props.sessionId,
-  (sid) => {
+  (sid, prevSid) => {
     if (!sid && !props.studio) {
-      pendingModel.value = "";
+      if (prevSid) pendingModel.value = "";
       if (templateSearch.value) templateSearch.value = "";
       else void loadLandingContext();
     }
@@ -2268,6 +2274,19 @@ function withAttachments(message: string, paths: string[]) {
 
 // Slash commands and @file references.
 const menuIndex = ref(0);
+const composerSkills = ref<{ name: string; title?: string; enabled?: boolean }[]>([]);
+const mentionDismissed = ref(false);
+let skillsLoadedAt = 0;
+function loadComposerSkills(force = false) {
+  const now = Date.now();
+  if (!force && now - skillsLoadedAt < 5000) return;
+  skillsLoadedAt = now;
+  api.mySkills().then((res) => {
+    composerSkills.value = (res.skills || []).filter((s: any) => s.enabled !== false).map((s: any) => ({ name: s.name, title: s.title }));
+  }).catch(() => { /* optional for slash menu */ });
+}
+onMounted(() => loadComposerSkills(true));
+
 const slashItems = computed(() => {
   const value = text.value;
   if (!value.startsWith("/") || value.includes("\n")) return [] as { key: string; label: string; hint: string }[];
@@ -2277,21 +2296,40 @@ const slashItems = computed(() => {
     { key: "/compact", label: "/compact", hint: t("chat.slashCompactHint") },
     { key: "/export", label: "/export", hint: t("chat.slashExportHint") },
   ];
-  const skills = (detail.value?.skills || []).map((skill) => ({
-    key: `/skill:${skill.name}`,
-    label: `/${skill.title || skill.name}`,
-    hint: t("chat.slashSkillHint"),
+  const rawSkills = detail.value?.skills?.length ? detail.value.skills : composerSkills.value;
+  const skills = (rawSkills || []).map((skill) => ({
+    key: "/skill:" + skill.name,
+    label: "/" + skill.name,
+    hint: (skill.title && skill.title !== skill.name ? skill.title + " · " : "") + t("chat.slashSkillHint"),
   }));
   return [...base, ...skills].filter((item) => item.label.toLowerCase().includes(q) || item.key.includes(q)).slice(0, 8);
 });
 const mentionQuery = computed(() => {
+  if (mentionDismissed.value) return null;
   const match = text.value.match(/(?:^|\s)@([^\s@]*)$/);
   return match ? match[1] : null;
 });
+type MentionCandidate = WorkspaceFile & { home?: boolean; fullPath?: string; mime?: string; name?: string };
+const homeMentionFiles = ref<FileEntry[]>([]);
+let homeMentionLoadedAt = 0;
+function loadHomeMentions(force = false) {
+  const now = Date.now();
+  if (!force && now - homeMentionLoadedAt < 4000) return;
+  homeMentionLoadedAt = now;
+  fileApi.list("/pulla/home", { limit: 100 }).then((res) => {
+    homeMentionFiles.value = (res.files || []).filter((f) => f.kind === "file");
+  }).catch(() => { /* home mention optional if filesystem unavailable */ });
+}
+onMounted(() => loadHomeMentions(true));
+
 const mentionItems = computed(() => {
-  if (mentionQuery.value === null) return [] as WorkspaceFile[];
+  if (mentionQuery.value === null) return [] as MentionCandidate[];
   const q = mentionQuery.value.toLowerCase();
-  return files.value.filter((file) => (file.path || "").toLowerCase().includes(q)).slice(0, 8);
+  const sessionItems: MentionCandidate[] = files.value.filter((f) => (f.path || "") && f.path !== "shared");
+  const homeItems: MentionCandidate[] = homeMentionFiles.value
+    .filter((f) => !sessionItems.some((s) => s.path === f.name))
+    .map((f) => ({ path: f.name, kind: "file", size: f.size, modified: f.modified, etag: f.etag, home: true, fullPath: f.path, mime: f.mime } as unknown as MentionCandidate));
+  return [...sessionItems, ...homeItems].filter((file) => (file.path || "").toLowerCase().includes(q)).slice(0, 8);
 });
 
 async function pickSlash(item: { key: string }) {
@@ -2313,15 +2351,32 @@ async function pickSlash(item: { key: string }) {
   }
   if (item.key.startsWith("/skill:")) {
     const name = item.key.slice(7);
-    const skill = (detail.value?.skills || []).find((entry) => entry.name === name);
-    text.value = t("chat.useSkillPrompt", { name: skill?.title || name });
+    const pool = detail.value?.skills?.length ? detail.value.skills : composerSkills.value;
+    const skill = pool.find((entry) => entry.name === name);
+    text.value = t("chat.useSkillPrompt", { name: skill?.title || skill?.name || name });
+    menuIndex.value = 0;
     nextTick(() => composerBox.value?.focus());
   }
 }
 
-function pickMention(file: WorkspaceFile) {
-  text.value = text.value.replace(/@([^\s@]*)$/, `@${file.path} `);
+async function stageHomeFileToPending(file: MentionCandidate) {
+  if (!file.fullPath) return;
+  try {
+    const token = getToken();
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+    const res = await fetch(fileApi.url([file.fullPath], false), { headers, credentials: "same-origin" });
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const name = file.fullPath.split("/").pop() || file.path;
+    addPending([new File([blob], name, { type: file.mime || blob.type || "application/octet-stream" })]);
+  } catch { /* text mention still retained */ }
+}
+
+function pickMention(file: MentionCandidate) {
+  const fname = file.fullPath ? file.fullPath.split("/").pop() || file.path : file.path;
+  text.value = text.value.replace(/@([^\s@]*)$/, `@${fname} `);
   menuIndex.value = 0;
+  if (file.home && file.fullPath) void stageHomeFileToPending(file);
   nextTick(() => composerBox.value?.focus());
 }
 
@@ -2350,11 +2405,13 @@ function onComposerKey(event: KeyboardEvent) {
       else pickMention(mentionItems.value[menuIndex.value]);
       return;
     }
-    if (event.key === "Escape") {
-      menuIndex.value = 0;
-      if (slashItems.value.length) text.value = "";
-      return;
-    }
+  }
+  if (event.key === "Escape" && (slashItems.value.length || mentionQuery.value !== null)) {
+    menuIndex.value = 0;
+    event.preventDefault();
+    if (slashItems.value.length) text.value = "";
+    else mentionDismissed.value = true;
+    return;
   }
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
@@ -2362,6 +2419,11 @@ function onComposerKey(event: KeyboardEvent) {
   }
 }
 
+watch(text, (v) => {
+  mentionDismissed.value = false;
+  if (v.startsWith("/")) loadComposerSkills();
+  if (mentionQuery.value !== null) loadHomeMentions();
+});
 watch(searchHit, hit => { if (hit) void applySearchHit(); });
 async function applySearchHit() {
   const hit = searchHit.value, session = detail.value;
@@ -2407,6 +2469,14 @@ function onDocMouseDown(event: MouseEvent) {
   if (!editingTitle.value) return;
   if (target?.closest(".header-rename")) return;
   closeRename();
+}
+
+function onGlobalKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape" && moreOpen.value) {
+    moreOpen.value = false;
+    confirmDeleteSession.value = false;
+    moreWrap.value?.querySelector<HTMLElement>(".header-more-btn")?.focus({ preventScroll: true });
+  }
 }
 
 function toggleMore() {
@@ -2516,6 +2586,7 @@ onMounted(() => {
   }, 10000);
   load();
   document.addEventListener("mousedown", onDocMouseDown);
+  window.addEventListener("keydown", onGlobalKeydown);
 });
 onUnmounted(() => {
   modeGeneration++;
@@ -2531,6 +2602,7 @@ onUnmounted(() => {
   window.removeEventListener("storage", executionStorage);
   leaveTurn();
   document.removeEventListener("mousedown", onDocMouseDown);
+  window.removeEventListener("keydown", onGlobalKeydown);
   renameLock?.release("header");
 });
 </script>
@@ -3149,7 +3221,7 @@ onUnmounted(() => {
         <template v-else>
           <li v-if="!mentionItems.length" class="muted" role="status">{{ mentionQuery ? t("chat.noMatchingFiles") : t("chat.noWorkspaceFiles") }}</li>
           <li v-for="(file, index) in mentionItems" :key="file.path" :class="{ active: index === menuIndex }" role="option" @mousedown.prevent="pickMention(file)">
-            <strong>@{{ file.path }}</strong> <span class="muted">{{ file.kind === "dir" ? t("chat.folder") : formatSize(file.size) }}</span>
+            <strong>@{{ file.path }}</strong> <span class="muted">{{ file.kind === "dir" ? t("chat.folder") : formatSize(file.size) }}{{ (file as MentionCandidate).home ? " · " + t("files.shortcutHome") : "" }}</span>
           </li>
         </template>
       </ul>

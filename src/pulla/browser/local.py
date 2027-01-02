@@ -409,6 +409,10 @@ class LocalBrowser:
                 from pulla.browser.install import browser_root
                 state = _browser_dir(self.data_dir, actor)
                 env = tool_env(state)
+                if sys.platform == "win32" and os.environ.get("USERPROFILE"):
+                    # Windows PathService resolves default profile paths via USERPROFILE;
+                    # a non-profile folder makes Edge refuse DevTools startup.
+                    env["USERPROFILE"] = os.environ["USERPROFILE"]
                 deps = [self.worker.parent, Path(self.node)]
                 env["OPENSSL_CONF"] = os.devnull
                 if self.playwright:
@@ -424,10 +428,19 @@ class LocalBrowser:
                     from pulla.container.egress import outlet
                     with ExitStack() as resources:
                         endpoint = resources.enter_context(outlet(worker.env))
-                        command = sandbox_command(
-                            [self.node, self.worker], network=True, allow_lan=True, browser=True, outlet=endpoint,
-                            writable=[state, *work_mounts(self.data_dir, actor).values()], read=deps,
-                        )
+                        if sys.platform == "win32":
+                            # Windows named AppContainers block named-pipe creation, which breaks
+                            # Chromium Mojo IPC. Keep the browser tree in a kill-on-close Job
+                            # Object and route web traffic through Pulla's loopback-blocking
+                            # egress proxy (same policy as macOS Seatbelt).
+                            from pulla.container.windows_sandbox import job_command
+
+                            command = job_command([self.node, self.worker])
+                        else:
+                            command = sandbox_command(
+                                [self.node, self.worker], network=True, allow_lan=True, browser=True, outlet=endpoint,
+                                writable=[state, *work_mounts(self.data_dir, actor).values()], read=deps,
+                            )
                         return command, resources.pop_all()
 
                 args = ["--window-size=1280,720"]

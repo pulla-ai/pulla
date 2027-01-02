@@ -217,8 +217,15 @@ export class BrowserRuntime {
         environment,
         chromium: this.config.pipe ? this.driver.chromium : undefined,
         proxy: env.PULLA_ACCOUNT_PROXY || this.config.proxy,
-        extraArgs: [...(this.config.args || []), ...(env.PULLA_ACCOUNT_PROXY
-          ? ['--proxy-bypass-list=<-loopback>', '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'] : [])],
+        extraArgs: [
+          ...(this.config.args || []),
+          // ignoreDefaultArgs strips Playwright's --enable-automation; Edge on Windows
+          // exits immediately without it when opening a DevTools endpoint. Combined with
+          // --disable-blink-features=AutomationControlled, navigator.webdriver stays false.
+          ...(process.platform === 'win32' ? ['--enable-automation'] : []),
+          ...(env.PULLA_ACCOUNT_PROXY
+            ? ['--proxy-bypass-list=<-loopback>', '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'] : []),
+        ],
         env: chromeProcessEnv(env, environment),
         timeout,
       })

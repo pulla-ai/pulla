@@ -48,9 +48,30 @@ class Workspace:
                 raise WorkspaceError("资料库不能是链接")
             shared.mkdir(parents=True, exist_ok=True)
             link = self.root / SHARED_MOUNT
+            link_target = f"../../{SHARED_DIR}"
+            if os.name == "nt":
+                # Windows kernel symlink resolution requires backslash separators in relative targets;
+                # forward-slash targets create links that neither Windows nor icacls /T can resolve.
+                link_target = link_target.replace("/", "\\")
+            if link.is_symlink() and os.name == "nt":
+                current = os.readlink(link)
+                if "/" in current and not current.startswith(("\\", "//")):
+                    # Rebuild legacy forward-slash links safely, falling back to the direct shared path
+                    # when the current process lacks symlink privileges (non-admin, developer mode off).
+                    tmp_link = self.root / f".{SHARED_MOUNT}.relink-{os.getpid()}"
+                    try:
+                        tmp_link.unlink(missing_ok=True)
+                        os.symlink(link_target, tmp_link, target_is_directory=True)
+                        link.unlink()
+                        os.rename(tmp_link, link)
+                    except OSError:
+                        try:
+                            tmp_link.unlink(missing_ok=True)
+                        except OSError:
+                            pass
             if not link.exists() and not link.is_symlink():
                 try:
-                    os.symlink(f"../../{SHARED_DIR}", link, target_is_directory=True)
+                    os.symlink(link_target, link, target_is_directory=True)
                 except OSError:
                     # Windows can disallow symlinks for non-admin users.
                     if os.name == "nt" and not link.exists():

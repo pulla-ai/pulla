@@ -10,6 +10,7 @@ const groups = computed(() => [
     title: t("settings.shortcuts.groupGlobal"),
     items: [
       [`${mod} + K`, t("settings.shortcuts.cmdPalette")],
+      ["?", t("settings.shortcuts.openHelp")],
       ["Esc", t("settings.shortcuts.esc")],
     ],
   },

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import CommandPalette from "./CommandPalette.vue";
+import ShortcutsPanel from "./ShortcutsPanel.vue";
 import BrandMark from "./BrandMark.vue";
 import NavIcon from "./NavIcon.vue";
 import { composerDraftsKey } from "../utils/composerDrafts";
@@ -220,13 +221,46 @@ onMounted(() => {
   void refreshNotices();
   noticeTimer = setInterval(refreshNotices, 15000);
   window.addEventListener("resize", onResize);
+  window.addEventListener("keydown", onWindowKeydown);
+});
+const noticeDialogEl = ref<HTMLElement | null>(null);
+const shortcutDialogEl = ref<HTMLElement | null>(null);
+const showShortcutHelp = ref(false);
+watch(showNotices, (open) => {
+  if (open) nextTick(() => noticeDialogEl.value?.focus());
+});
+watch(showShortcutHelp, (open) => {
+  if (open) nextTick(() => shortcutDialogEl.value?.focus());
 });
 onBeforeUnmount(() => {
   mounted = false;
   if (noticeTimer) clearInterval(noticeTimer);
   if (reconnectTimer) clearTimeout(reconnectTimer);
   window.removeEventListener("resize", onResize);
+  window.removeEventListener("keydown", onWindowKeydown);
 });
+
+function onWindowKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape") {
+    if (showShortcutHelp.value) {
+      event.stopPropagation();
+      showShortcutHelp.value = false;
+      return;
+    }
+    if (showNotices.value) {
+      event.stopPropagation();
+      showNotices.value = false;
+    }
+    return;
+  }
+  if (event.key === "?" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    const target = event.target as HTMLElement | null;
+    const tag = target?.tagName || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+    event.preventDefault();
+    showShortcutHelp.value = !showShortcutHelp.value;
+  }
+}
 
 const onChat = computed(() => route.path === "/chat" || route.path.startsWith("/chat/"));
 const pendingSkillReviewCount = computed(() => notifications.value.filter((n) => n.kind === "skill_review").length);
@@ -406,10 +440,30 @@ const initial = computed(() => (actor.value || "?").slice(0, 1).toUpperCase());
     </aside>
     <CommandPalette :modules="modules" />
     <div
-      v-if="showNotices"
+      v-if="showShortcutHelp"
+      ref="shortcutDialogEl"
       class="drawer-mask"
       role="dialog"
       aria-modal="true"
+      aria-label="Shortcuts"
+      tabindex="-1"
+      @click.self="showShortcutHelp = false"
+    >
+      <section class="modal-card shortcut-help-card" style="max-width: 680px; margin: 6vh auto; padding: 18px; background: var(--panel, #fff); border-radius: 12px;">
+        <header class="modal-head">
+          <h3 class="modal-title">{{ locale === 'zh' ? '快捷键说明' : 'Keyboard shortcuts' }}</h3>
+          <button class="btn ghost icon-btn" type="button" :aria-label="t('notice.close')" @click="showShortcutHelp = false"><NavIcon name="close" :size="15" /></button>
+        </header>
+        <ShortcutsPanel />
+      </section>
+    </div>
+    <div
+      v-if="showNotices"
+      ref="noticeDialogEl"
+      class="drawer-mask"
+      role="dialog"
+      aria-modal="true"
+      tabindex="-1"
       :aria-label="t('notice.dialogLabel')"
       @click.self="showNotices = false"
       @keydown.escape="showNotices = false"

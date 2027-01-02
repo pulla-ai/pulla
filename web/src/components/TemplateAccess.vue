@@ -17,7 +17,8 @@ onMounted(async () => {
 async function save() {
   busy.value = true; error.value = "";
   try {
-    await request(props.path, { method: "PUT", body: JSON.stringify({...policy.value, tags: labelText.value.split(/[,，、]/)}) });
+    const tags = [...new Set(labelText.value.split(/[,，、]/).map(s => s.trim()).filter(Boolean))].slice(0, 8);
+    await request(props.path, { method: "PUT", body: JSON.stringify({...policy.value, tags}) });
     emit("saved"); emit("close");
   } catch (e) { error.value = e instanceof Error ? e.message : String(e); } finally { busy.value = false; }
 }

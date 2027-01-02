@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { defineAsyncComponent, onMounted, ref } from "vue";
+import { defineAsyncComponent, onMounted, ref, onBeforeUnmount, watch } from "vue";
 import { api, type AccountSkill, type EnterpriseSkill } from "../../api";
 import { skillsApi, submissionLabel, type SkillSubmission } from "../../skillsApi";
 import { t } from "../../i18n";
@@ -23,6 +23,15 @@ const git = ref({ url: "", ref: "", subdir: "", name: "", overwrite: false });
 const importing = ref(false);
 const addMode = ref<"write" | "zip" | "git">("write");
 const showAddModal = ref(false);
+function onAddSkillWindowKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape" && showAddModal.value) showAddModal.value = false;
+}
+if (typeof window !== "undefined") {
+  window.addEventListener("keydown", onAddSkillWindowKeydown);
+}
+onBeforeUnmount(() => {
+  if (typeof window !== "undefined") window.removeEventListener("keydown", onAddSkillWindowKeydown);
+});
 
 function openAddModal(mode: "write" | "zip" | "git" = "write") {
   addMode.value = mode;
@@ -46,7 +55,13 @@ async function load() {
 }
 
 async function saveSkill() {
+  const trimmedName = skillForm.value.name.trim();
+  if (skills.value.some((s) => s.name === trimmedName && s.source === "personal")) {
+    error.value = t("skill.nameExists");
+    return;
+  }
   try {
+    error.value = "";
     const saved = await api.saveSkill(skillForm.value);
     skillForm.value = { name: "", title: "", body: "" };
     showAddModal.value = false;

@@ -96,18 +96,23 @@ def _parse_field(text: str, lo: int, hi: int) -> frozenset[int]:
     for chunk in text.split(","):
         chunk = chunk.strip()
         step = 1
-        if "/" in chunk:
-            chunk, step_s = chunk.split("/", 1)
-            step = int(step_s)
-            if step <= 0:
-                raise ValueError("cron 步长必须大于 0")
-        if chunk in {"*", "?"}:
-            start, end = lo, hi
-        elif "-" in chunk:
-            a, b = chunk.split("-", 1)
-            start, end = int(a), int(b)
-        else:
-            start = end = int(chunk)
+        try:
+            if "/" in chunk:
+                chunk, step_s = chunk.split("/", 1)
+                step = int(step_s)
+            if chunk in {"*", "?"}:
+                start, end = lo, hi
+            elif "-" in chunk:
+                a, b = chunk.split("-", 1)
+                start, end = int(a), int(b)
+            else:
+                start = end = int(chunk)
+        except ValueError as exc:
+            raise ValueError(f"cron 字段「{text}」格式不正确，应为数字、范围（a-b）或步长（*/n）") from exc
+        if step <= 0:
+            raise ValueError("cron 步长必须大于 0")
+        if start < lo or end > hi:
+            raise ValueError(f"cron 字段数值超出范围（应在 {lo}–{hi} 之间）")
         if start > end:
             raise ValueError("cron 字段范围反了")
         for value in range(start, end + 1, step):

@@ -51,12 +51,20 @@ def test_windows_private_network_is_scoped_to_the_browser_and_shell(tmp_path, mo
     monkeypatch.setattr(local_sandbox, "_shell_environment", lambda access: ({}, []))
     monkeypatch.setattr(local_sandbox, "_execute_shell", lambda cmd, *args: cmd)
     monkeypatch.setattr(windows_sandbox, "command", lambda argv, spec: spec)
+    monkeypatch.setattr(windows_sandbox, "job_command", lambda argv: [sys.executable, "--job-only", *argv])
     shell = run_shell(account, {"command": "curl https://erp.internal"})
     browser, resources = worker.launcher()
     resources.close()
-    assert shell["network_sids"] == browser["network_sids"] == ["S-1-15-3-1", "S-1-15-3-3"]
-    assert shell["name"] != browser["name"]
+    assert shell["network_sids"] == ["S-1-15-3-1", "S-1-15-3-3"]
     assert shell["rw"] == sorted(os.path.normcase(str(p)) for p in account.mounts.values())
+    if sys.platform == "win32":
+        # Windows browser uses Job Object process isolation plus Pulla's egress proxy
+        # (Windows named AppContainers block Chromium Mojo named pipes).
+        assert "--job-only" in browser
+        assert worker.env.get("PULLA_ACCOUNT_PROXY", "").startswith("http://127.0.0.1:")
+    else:
+        assert shell["name"] != browser["name"]
+        assert browser["network_sids"] == ["S-1-15-3-1", "S-1-15-3-3"]
     # The SDK and sealed MCP launchers keep their previous network capabilities.
     assert windows_sandbox.policy([tmp_path], [], True)["network_sids"] == ["S-1-15-3-1"]
     assert windows_sandbox.policy([tmp_path], [], False, allow_lan=True)["network_sids"] == []
@@ -234,9 +242,13 @@ def test_windows_sdk_launcher_and_path_aliases(tmp_path):
     config.mkdir()
     env = tool_env(config)
     exe = cli_wrapper(access, config, bundled_cli(), env)
-    output = subprocess.check_output([exe, "--version"], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                     cwd=access.workspace, env=env, timeout=30)
-    assert output.strip()
+    # Windows launcher uses the signed base Python interpreter (never unsigned .exe shims
+    # that Smart App Control blocks with WinError 4551), executing windows_sandbox.py.
+    assert Path(exe) == Path(sys._base_executable)
+    script = str(Path(windows_sandbox.__file__).resolve())
+    output = subprocess.check_output([exe, "-I", "-S", script, "--version"], stdin=subprocess.DEVNULL,
+                                     stderr=subprocess.PIPE, cwd=access.workspace, env=env, timeout=30)
+    assert b"Claude Code" in output or output.strip()
 
 
 def test_shell_cancellation_closes_descendants(tmp_path):
@@ -352,3 +364,70 @@ def test_windows_busybox_preparation_stages_verified_binary_once(tmp_path, monke
     assert first == second == (home / "tools/busybox/busybox.exe").resolve()
     assert len(downloads) == 1
     assert downloads[0].startswith("https://github.com/pulla-ai/pulla/releases/download/busybox-w32-FRP-6354/")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows sandbox")
+def test_windows_sandbox_long_paths_and_metadata_ancestors(tmp_path):
+    import win32security
+    from pulla.container import local_sandbox
+
+    base = tmp_path.resolve()
+    work = base / "account" / "work"
+    work.mkdir(parents=True)
+    sentinel_dir = base / "outside_sentinel"
+    sentinel_dir.mkdir()
+    (sentinel_dir / "keep.txt").write_text("outside", encoding="utf-8")
+
+    # Pre-create a file whose full path exceeds legacy MAX_PATH (260 chars).
+    long_rel = "sdk/" + ("seg" * 22 + "/") * 3 + "logs"
+    long_file = work / long_rel / ("f" * 60 + ".jsonl")
+    from pulla.container.windows_sandbox import _extended
+    ext_lf = Path(_extended(long_file))
+    ext_lf.parent.mkdir(parents=True)
+    ext_lf.write_text("LONG_OK_123", encoding="utf-8")
+    assert len(str(long_file)) > 280
+
+    # Forward-slash symlink (unresolvable on Windows) and junction pointing outside rw.
+    symlink_ok = True
+    try:
+        os.symlink("../../missing_target", work / "fwd_link", target_is_directory=True)
+    except OSError:
+        symlink_ok = False
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(work / "junc"), str(sentinel_dir)], check=True,
+                   capture_output=True)
+
+    node_code = r"""
+const fs = require('fs');
+const out = {};
+out.realpath = true;
+try { fs.realpathSync(process.argv[1]); } catch (e) { out.realpath = e.code; }
+out.longRead = fs.readFileSync(process.argv[2], 'utf8');
+try { fs.readdirSync(process.argv[3]); out.listParent = 'LEAK'; } catch (e) { out.listParent = 'DENIED'; }
+console.log(JSON.stringify(out));
+"""
+    # Run node from available distribution or skip when node not present
+    from pulla.browser.local import find_node
+    node = find_node(os.environ)
+    if not node:
+        pytest.skip("node runtime not available for AppContainer node check")
+    node_path = Path(node).resolve()
+    cmd = local_sandbox._sandbox_command([str(node_path), "-e", node_code, str(work), str(long_file), str(base)],
+                                         writable=[work], read=[node_path], network=False, allow_lan=False)
+    env = tool_env(base / "home")
+    (base / "home").mkdir(exist_ok=True)
+    out = subprocess.run(cmd, cwd=str(work), env=env, capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", timeout=40)
+    assert out.returncode == 0, out.stderr
+    import json as _json
+    line = [l for l in out.stdout.splitlines() if l.strip().startswith("{")][-1]
+    data = _json.loads(line)
+    assert data["realpath"] is True
+    assert data["longRead"] == "LONG_OK_123"
+    assert data["listParent"] == "DENIED"
+
+    # Junction target outside rw must not have received sandbox grants.
+    sd = win32security.GetFileSecurity(str(sentinel_dir), win32security.DACL_SECURITY_INFORMATION)
+    dacl = sd.GetSecurityDescriptorDacl()
+    sids = [win32security.ConvertSidToStringSid(dacl.GetAce(i)[2]) for i in range(dacl.GetAceCount())]
+    assert not any(s.startswith("S-1-15-2-") and s not in ("S-1-15-2-1", "S-1-15-2-2") for s in sids)
+

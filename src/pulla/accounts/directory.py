@@ -243,6 +243,7 @@ class Directory:
                 for k in ("allowed_groups", "allowed_actors", "tags")
             ]
             groups, actors = strings(groups, "分组"), strings(actors, "成员")
+            labels = list(dict.fromkeys(strings(labels, "标签")))[:8]
             self.validate_names(db, "account_group", "id", groups)
             self.validate_names(db, "account", "name", actors)
             db.execute(
