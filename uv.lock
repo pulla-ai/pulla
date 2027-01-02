@@ -568,7 +568,7 @@ wheels = [
 
 [[package]]
 name = "pulla"
-version = "0.4.10"
+version = "0.4.11"
 source = { editable = "." }
 
 [package.optional-dependencies]

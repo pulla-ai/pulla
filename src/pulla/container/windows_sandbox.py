@@ -199,6 +199,7 @@ def _winapi():
     adv.SetTokenInformation.argtypes = [w.HANDLE, c.c_int, _PTR, w.DWORD]
     adv.CreateRestrictedToken.argtypes = [w.HANDLE, w.DWORD, w.DWORD, _PTR, w.DWORD, _PTR,
                                           w.DWORD, c.POINTER(_Sid), c.POINTER(w.HANDLE)]
+    adv.CreateRestrictedToken.restype = w.BOOL
     adv.CreateProcessAsUserW.argtypes = [w.HANDLE, *kernel.CreateProcessW.argtypes]
     adv.CreateProcessAsUserW.restype = w.BOOL
     kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
@@ -360,8 +361,9 @@ def _grant_once(path, sid, permission, inode):
 
 def _grant_traverse(path, sid):
     """Only enable lstat of ancestors, never directory listing or inheritance."""
-    if (path == path.parent or _system_path(path)
-            or path == Path(os.environ["SYSTEMROOT"]).parent / "Users"):
+    # Node's realpathSync stats every component, including the volume root and
+    # Users. Try metadata-only access there too, subject to the existing DACL.
+    if _system_path(path):
         return None
     target = _extended(path)
     try:
@@ -464,36 +466,51 @@ def _allow_sandbox_devices():
             _grant_kernel_handle(_open_nt_object(nt.NtOpenSymbolicLinkObject, rf"\GLOBAL??\{drive}:"), 0x00020001)
 
 
-def _prepare(spec, touched=None):
-    if not spec.get("browser"):
-        _allow_sandbox_devices()
+def _browser_sid(name):
+    # Use the same 128-bit policy key for file ACLs, IPC and the desktop token.
+    # Package identities belong to AppContainer. No local user is created.
+    key = name.removeprefix("Pulla.")
+    return "S-1-5-21-" + "-".join(str(int(key[i:i + 8], 16)) for i in range(0, 32, 8))
+
+
+def _profile_sid(name):
     kernel, _, adv = _winapi()
-    package = _profile(spec["name"])
+    package = _profile(name)
     sid = w.LPWSTR()
     try:
         _check(adv.ConvertSidToStringSidW(package, c.byref(sid)), "ConvertSidToStringSidW")
+        return sid.value
+    finally:
+        adv.FreeSid(package)
+        kernel.LocalFree(sid)
+
+
+def _prepare(spec, touched=None):
+    if spec.get("browser"):
+        sid = _browser_sid(spec["name"])
+    else:
+        _allow_sandbox_devices()
+        sid = _profile_sid(spec["name"])
+    try:
         roots = {Path(p) for p in [*spec["rw"], *spec["ro"]]}
         parents = {parent for path in roots for parent in path.parents} - roots
         for parent in parents:
             if touched is None:
-                _cached_traverse(parent, sid.value)
-            elif target := _grant_traverse(parent, sid.value):
+                _cached_traverse(parent, sid)
+            elif target := _grant_traverse(parent, sid):
                 touched.append(target)
         for permission, paths in (("RX", spec["ro"]), ("M", spec["rw"])):
             for raw in paths:
                 path = Path(raw)
                 if touched is None:
-                    _grant_once(path, sid.value, permission, path.stat().st_ino)
+                    _grant_once(path, sid, permission, path.stat().st_ino)
                 else:
-                    _acl(path, sid.value, permission, touched)
-        return sid.value
+                    _acl(path, sid, permission, touched)
+        return sid
     except BaseException:
-        if touched and sid.value:
-            _revoke_temporary(touched, sid.value)
+        if touched:
+            _revoke_temporary(touched, sid)
         raise
-    finally:
-        adv.FreeSid(package)
-        kernel.LocalFree(sid)
 
 
 def _token_info(adv, token, kind):
@@ -506,7 +523,7 @@ def _token_info(adv, token, kind):
 
 
 @contextmanager
-def _browser_token(package):
+def _browser_token(account_sid):
     """Restrict the desktop browser to its account without AppContainer's pipe namespace.
 
     Windows checks both the original identity and the restricting SIDs. Keep
@@ -524,17 +541,22 @@ def _browser_token(package):
         logon = _token_info(adv, source, 28)  # TokenLogonSid
         group = _LogonGroup.from_buffer(logon)
         _check(group.count == 1, "TokenLogonSid")
-        for name in ("S-1-5-12", "S-1-15-2-1"):  # RESTRICTED, ALL APPLICATION PACKAGES
+        for name in (account_sid, "S-1-5-12", "S-1-15-2-1"):  # RESTRICTED, ALL APPLICATION PACKAGES
             sid = _PTR()
             _check(adv.ConvertStringSidToSidW(name, c.byref(sid)), "ConvertStringSidToSidW")
             sids.append(sid)
-        restricted = (_Sid * 4)(_Sid(package, 0), _Sid(group.group.sid, 0), *(_Sid(s, 0) for s in sids))
-        _check(adv.CreateRestrictedToken(source, 1, 0, None, 0, None, len(restricted), restricted,
-                                         c.byref(token)), "CreateRestrictedToken")
+        restricted = (_Sid * (1 + len(sids)))(_Sid(group.group.sid, 0), *(_Sid(s, 0) for s in sids))
+        # If the desktop token rejects the shared package group, retry with
+        # strictly fewer permissions. The account restriction is always present.
+        count = len(restricted)
+        ok = adv.CreateRestrictedToken(source, 1, 0, None, 0, None, count, restricted, c.byref(token))
+        if not ok and c.get_last_error() == 87:  # ERROR_INVALID_PARAMETER
+            ok = adv.CreateRestrictedToken(source, 1, 0, None, 0, None, count - 1, restricted, c.byref(token))
+        _check(ok, "CreateRestrictedToken")
         # Node creates pipe endpoints with the token's default DACL. Give its
         # children access to their own new objects, without changing host objects.
         default = _token_info(adv, token, 6)  # TokenDefaultDacl
-        entry = _ExplicitAccess(0x10000000, 1, 0, _Trustee(None, 0, 0, 0, package))
+        entry = _ExplicitAccess(0x10000000, 1, 0, _Trustee(None, 0, 0, 0, sids[0]))
         rc = adv.SetEntriesInAclW(1, c.byref(entry), _PTR.from_buffer(default), c.byref(acl))
         if rc:
             raise c.WinError(rc)
@@ -573,22 +595,10 @@ def _run_job(spec, argv, env):
     name = spec["name"]
     browser = spec.get("browser", False)
     package = _PTR()
-    result = userenv.DeriveAppContainerSidFromAppContainerName(name, c.byref(package))
-    if result:
-        raise c.WinError(result)
     job = w.HANDLE(kernel.CreateJobObjectW(None, None))
     _check(job, "CreateJobObjectW")
     allocated = []
     try:
-        # SECURITY_CAPABILITIES points to a contiguous SID_AND_ATTRIBUTES array.
-        # Keep all SIDs alive until CreateProcessW has consumed the attributes.
-        for capability in spec["network_sids"]:
-            sid = _PTR()
-            _check(adv.ConvertStringSidToSidW(capability, c.byref(sid)), "ConvertStringSidToSidW")
-            allocated.append(sid)
-        entries = (_Sid * len(allocated))(*(_Sid(sid, 4) for sid in allocated))  # SE_GROUP_ENABLED
-        caps = _Capabilities(package, entries if allocated else None, len(entries), 0)
-
         limits = _Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         _check(kernel.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits)), "SetInformationJobObject")
         raw_handles = [kernel.GetStdHandle(n & 0xFFFFFFFF) for n in (-10, -11, -12)]
@@ -598,6 +608,16 @@ def _run_job(spec, argv, env):
             _check(kernel.SetHandleInformation(w.HANDLE(handle), 1, 1), "SetHandleInformation")
         attrs = [(0x2000D, job)]
         if not browser:
+            result = userenv.DeriveAppContainerSidFromAppContainerName(name, c.byref(package))
+            if result:
+                raise c.WinError(result)
+            # Keep the capability array alive until CreateProcessW consumes it.
+            for capability in spec["network_sids"]:
+                sid = _PTR()
+                _check(adv.ConvertStringSidToSidW(capability, c.byref(sid)), "ConvertStringSidToSidW")
+                allocated.append(sid)
+            entries = (_Sid * len(allocated))(*(_Sid(sid, 4) for sid in allocated))  # SE_GROUP_ENABLED
+            caps = _Capabilities(package, entries if allocated else None, len(entries), 0)
             attrs.insert(0, (0x20009, caps))
         if unique:
             pipes = (w.HANDLE * len(unique))(*unique)
@@ -624,7 +644,7 @@ def _run_job(spec, argv, env):
             args = (exe, line, None, None, bool(unique), flags, block, os.getcwd(),
                     c.byref(startup), c.byref(proc))
             if browser:
-                with _browser_token(package) as token:
+                with _browser_token(_browser_sid(name)) as token:
                     _check(adv.CreateProcessAsUserW(token, *args), f"CreateProcessAsUserW({exe})")
             else:
                 _check(kernel.CreateProcessW(*args), f"CreateProcessW({exe})")
@@ -641,7 +661,8 @@ def _run_job(spec, argv, env):
             kernel.CloseHandle(process)
     finally:
         kernel.CloseHandle(job)
-        adv.FreeSid(package)
+        if package.value:
+            adv.FreeSid(package)
         for sid in allocated:
             kernel.LocalFree(sid)
 

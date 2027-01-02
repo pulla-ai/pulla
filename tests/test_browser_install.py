@@ -152,7 +152,16 @@ def test_plan_install_fast_path_and_self_heal(tmp_path, monkeypatch):
     assert plan2["need_node"] is False and plan2["need_playwright"] is False
 
 
-def test_plan_install_reuses_system_chrome(tmp_path):
+@pytest.mark.parametrize("worker_has_playwright", [False, True])
+def test_plan_install_reuses_system_chrome(tmp_path, monkeypatch, worker_has_playwright):
+    # The Edge integration job installs Playwright in the checkout before pytest.
+    # Exercise both fresh and already provisioned worker trees on every runner.
+    worker = tmp_path / "worker"
+    monkeypatch.setattr(blocal, "WORKER_DIR", worker)
+    playwright = worker / "node_modules" / "playwright-core"
+    if worker_has_playwright:
+        playwright.mkdir(parents=True)
+        (playwright / "package.json").write_text("{}", encoding="utf-8")
     home = tmp_path / "pulla-home"
     fake_chrome = tmp_path / "Chrome"
     fake_chrome.write_text("", encoding="utf-8")
@@ -161,7 +170,9 @@ def test_plan_install_reuses_system_chrome(tmp_path):
     assert plan["need_chromium"] is False
     assert plan["chrome"] == str(fake_chrome)
     assert plan["chrome_source"] == "system"
-    assert plan["need_node"] is True and plan["need_playwright"] is True
+    assert plan["need_node"] is True
+    assert plan["need_playwright"] is (not worker_has_playwright)
+    assert plan["playwright"] == (str(playwright) if worker_has_playwright else None)
 
 
 def test_download_with_sha256_verifies_and_rejects_bad_hash(tmp_path):

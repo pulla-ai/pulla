@@ -2,7 +2,16 @@
 
 All notable changes to Pulla are documented in this file.
 
-## [0.4.10] - 2027-01-02
+## [0.4.11] - 2027-01-02
+
+### Highlights
+
+- **Windows Native Sandbox & Browser Install CI Fixes**: Fixed `CreateRestrictedToken` return typing and switched Windows browser worker isolation to a dedicated non-AppContainer restricted-token SID (`_browser_sid`), allowed metadata-only ancestor traverse grants on volume roots and `Users` so Node `fs.realpathSync` succeeds inside AppContainer, and updated browser install planning tests to match system-Chrome reuse behavior (`src/pulla/container/windows_sandbox.py`, `tests/test_account_sandbox.py`, `tests/test_browser_install.py`).
+- **Includes All Changes from Unreleased `0.4.10`**: Carries forward the full Windows sandbox/workspace-links/browser fixes, cross-platform backend API validation fixes, and frontend UX polish originally prepared for `0.4.10`.
+
+## [0.4.10] - 2027-01-02 (unreleased)
+
+> Note: Tagged on `main` (`b48e258`) but not published as a GitHub Release due to `windows-local` CI failures (`CreateRestrictedToken` WinError 87, AppContainer `fs.realpathSync` EPERM, and `test_plan_install_reuses_system_chrome`); superseded by `0.4.11`.
 
 ### Highlights
 

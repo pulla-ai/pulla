@@ -85,6 +85,65 @@ def test_windows_proxy_scope(monkeypatch):
         assert endpoint is None and install_env == {}
 
 
+def test_windows_browser_acl_uses_a_stable_account_sid(tmp_path, monkeypatch):
+    ws = windows_sandbox
+    grants = []
+    monkeypatch.setattr(ws, "_cached_traverse", lambda path, sid: None)
+    monkeypatch.setattr(ws, "_grant_once", lambda path, sid, mode, inode: grants.append((path, sid, mode)))
+    alice, bob, worker = (tmp_path / p for p in ("alice", "bob", "worker"))
+    for path in (alice, bob, worker):
+        path.mkdir()
+    spec = ws.policy([alice], [worker], True, browser=True)
+    sid = ws._prepare(spec)
+    assert sid.startswith("S-1-5-21-")
+    assert sid == ws._browser_sid(spec["name"])
+    assert sid != ws._browser_sid(ws.policy([bob], [worker], True, browser=True)["name"])
+    assert grants == [(worker, sid, "RX"), (alice, sid, "M")]
+
+
+@pytest.mark.parametrize("error", [87, 5])
+def test_windows_browser_token_keeps_account_restriction(monkeypatch, error):
+    from unittest.mock import Mock
+
+    ws = windows_sandbox
+    kernel, adv = Mock(), Mock()
+    account = ws._browser_sid("Pulla." + "1234abcd" * 4)
+    identifiers = {1: "logon"}
+    attempts = []
+
+    def convert(name, dest):
+        index = len(identifiers) + 1
+        identifiers[index] = name
+        dest._obj.value = index
+        return True
+
+    def restrict(source, flags, disable, disabled, delete, deleted, count, entries, token):
+        assert flags == 1  # DISABLE_MAX_PRIVILEGE, including on the retry
+        attempts.append([identifiers[entries[i].sid] for i in range(count)])
+        return len(attempts) == 2
+
+    group = ws._LogonGroup(1, ws._Sid(1, 0))
+    monkeypatch.setattr(ws, "_winapi", lambda: (kernel, None, adv))
+    monkeypatch.setattr(ws, "_token_info", lambda api, token, kind: group if kind == 28 else ws._PTR())
+    denied = PermissionError(13, "denied")
+    denied.winerror = error
+    monkeypatch.setattr(ws, "c", Mock(wraps=ws.c, get_last_error=lambda: error, WinError=lambda n: denied))
+    adv.ConvertStringSidToSidW.side_effect = convert
+    adv.CreateRestrictedToken.side_effect = restrict
+    adv.SetEntriesInAclW.return_value = 0
+    expected = ["logon", account, "S-1-5-12"]
+    if error == 87:
+        with ws._browser_token(account):
+            assert attempts == [[*expected, "S-1-15-2-1"], expected]
+            entry = adv.SetEntriesInAclW.call_args.args[1]._obj
+            assert identifiers[entry.trustee.name] == account
+    else:
+        with pytest.raises(OSError):
+            with ws._browser_token(account):
+                pytest.fail("access denied must stop the launch")
+        assert attempts == [[*expected, "S-1-15-2-1"]]
+
+
 def test_windows_ancestor_grants_do_not_require_admin(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -101,7 +160,7 @@ def test_windows_ancestor_grants_do_not_require_admin(tmp_path, monkeypatch):
     monkeypatch.setattr(ws, "os", SimpleNamespace(environ=os.environ, lstat=lambda _: SimpleNamespace(st_file_attributes=0)))
     for ancestor in (Path(tmp_path.anchor), tmp_path / "Users", tmp_path / "Windows", tmp_path / "Managed"):
         assert ws._grant_traverse(ancestor, "test") is None
-    assert calls == [(str(tmp_path / "Managed"), 0x80, 0)]
+    assert calls == [(str(p), 0x80, 0) for p in (Path(tmp_path.anchor), tmp_path / "Users", tmp_path / "Managed")]
     assert not (ws._MASK_MODIFY & 0xC0000)  # WRITE_DAC and WRITE_OWNER
     with pytest.raises(PermissionError):
         ws._acl(tmp_path, "test", "M")
@@ -524,7 +583,9 @@ def test_windows_sandbox_long_paths_and_metadata_ancestors(tmp_path):
 const fs = require('fs');
 const out = {};
 out.realpath = true;
-try { fs.realpathSync(process.argv[1]); } catch (e) { out.realpath = e.code; }
+try { fs.realpathSync(process.argv[1]); } catch (e) {
+  out.realpath = {code: e.code, syscall: e.syscall, path: e.path};
+}
 out.longRead = fs.readFileSync(process.argv[2], 'utf8');
 try { fs.readdirSync(process.argv[3]); out.listParent = 'LEAK'; } catch (e) { out.listParent = 'DENIED'; }
 console.log(JSON.stringify(out));
@@ -545,7 +606,7 @@ console.log(JSON.stringify(out));
     import json as _json
     line = [l for l in out.stdout.splitlines() if l.strip().startswith("{")][-1]
     data = _json.loads(line)
-    assert data["realpath"] is True
+    assert data["realpath"] is True, data
     assert data["longRead"] == "LONG_OK_123"
     assert data["listParent"] == "DENIED"
 
